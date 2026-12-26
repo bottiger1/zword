@@ -2994,7 +2994,8 @@ pub struct RecoveredCall {
     /// ([`narrow_stack_argument`]) and the call is reported as dropping a
     /// stack argument.
     /// So is one that may take another argument behind the last it shows
-    /// ([`further_argument_in_doubt`]).
+    /// ([`further_argument_in_doubt`]), and one that shows the low part of
+    /// a slot that code not known may load more of.
     #[serde(skip)]
     pub(crate) narrow_stack: bool,
     /// The callee may hand its stack argument slots on to a destination
@@ -6272,7 +6273,10 @@ fn ordered_arguments(
 /// the store, a direct callee whose loads of the slot take only its low 8,
 /// 16 or 32 bits, as the store wrote (`CalleeSource::stack_argument_widths`),
 /// or a callee nothing is known of, which the convention says reads no
-/// more of an 8-, 16- or 32-bit argument than its width.
+/// more of an 8-, 16- or 32-bit argument than its width. Where only code
+/// that is not known may load more, and all the loads seen take no more
+/// than was written, the argument stays in the list, and the last value
+/// returned says that this is in doubt.
 /// A store narrower than the slot leaves the bytes above it as they were,
 /// which nothing here knows. A slot a Microsoft x64 callee computes with as a
 /// `float` takes one: its position becomes a floating-point argument (a type
@@ -6286,18 +6290,18 @@ fn narrow_stack_argument(
     args: &mut [RecoveredArg],
     prototype: Option<Prototype>,
     callees: &dyn CalleeSource,
-) -> (Option<usize>, Vec<(usize, u32)>) {
+) -> (Option<usize>, Vec<(usize, u32)>, bool) {
     use super::protos::{DataModel, RowId, TypeKind, by_row_id};
     let Some(convention) = site.convention else {
-        return (None, Vec::new());
+        return (None, Vec::new(), false);
     };
     let model = match convention {
         CallConvention::MicrosoftX64 => DataModel::Llp64,
         CallConvention::SysvAmd64 => DataModel::Lp64,
-        _ => return (None, Vec::new()),
+        _ => return (None, Vec::new(), false),
     };
     let Some(base) = outgoing_stack_base(convention) else {
-        return (None, Vec::new());
+        return (None, Vec::new(), false);
     };
     let slot_bytes = stack_argument_slot_bytes(convention);
     let registers = argument_registers(convention).len();
@@ -6319,6 +6323,7 @@ fn narrow_stack_argument(
         });
     let mut widths = None;
     let mut low = Vec::new();
+    let mut in_doubt = false;
     for (position, arg) in args.iter_mut().enumerate() {
         let ArgPlace::Stack { offset } = arg.place else {
             continue;
@@ -6328,7 +6333,7 @@ fn narrow_stack_argument(
             continue;
         }
         let Ok(index) = usize::try_from((i64::from(offset) - base) / slot_bytes) else {
-            return (Some(position), low);
+            return (Some(position), low, in_doubt);
         };
         if declared
             .as_ref()
@@ -6358,11 +6363,19 @@ fn narrow_stack_argument(
                 .is_none_or(|widths| super::callee_reads::stack_slot_within(widths, index, bits))
         {
             low.push((position, bits));
+        } else if widths
+            .is_some_and(|widths| super::callee_reads::stack_slot_seen_within(widths, index, bits))
+            && reads_address(function, site, convention)
+                .and_then(|address| callees.stack_argument_reads(address, convention))
+                .is_some_and(|reads| index < 32 && reads & (1 << index) != 0)
+        {
+            low.push((position, bits));
+            in_doubt = true;
         } else {
-            return (Some(position), low);
+            return (Some(position), low, in_doubt);
         }
     }
-    (None, low)
+    (None, low, in_doubt)
 }
 
 /// The values the caller stored in the first `wanted` stack argument slots
@@ -8473,8 +8486,11 @@ fn describe(
         arity = Source::Summary;
     }
     let handed_on = handed_on_to_variadic(function, site, prototype, &args, callees);
-    let (narrow, low_stack) = narrow_stack_argument(function, site, &mut args, prototype, callees);
-    let narrow_stack = further || narrow.is_some() || (stale.0 != 0 && !stale_stack);
+    let (narrow, low_stack, low_in_doubt) =
+        narrow_stack_argument(function, site, &mut args, prototype, callees);
+    let incomplete_arguments = incomplete_arguments || low_in_doubt && explicit_call_arguments;
+    let narrow_stack =
+        further || low_in_doubt || narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);
     }

@@ -2682,6 +2682,59 @@ fn a_stack_argument_written_as_a_byte_is_shown_where_the_callee_reads_a_byte() {
     assert!(dropped(&output), "{partial}");
 }
 
+/// A callee whose own loads of the sixth slot take 32 bits, and that jumps
+/// to code not known with the slot in place: the value written is shown,
+/// and the call says that more of the slot may be read.
+#[test]
+fn a_slot_only_unknown_code_may_read_whole_is_shown_and_in_doubt() {
+    /// `stack` and `seen` are the slots loaded, and those loaded whole.
+    struct Handed {
+        stack: u32,
+        seen: u32,
+    }
+    impl CalleeSource for Handed {
+        fn argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+            Some(0b1111)
+        }
+        fn stack_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+            Some(self.stack)
+        }
+        fn hands_on_stack(&self, _address: u64, _convention: CallConvention) -> bool {
+            true
+        }
+        fn stack_argument_widths(&self, _address: u64, _convention: CallConvention) -> Option<u64> {
+            crate::decompile::callee_reads::resolve_stack_widths(0x9000, |_| {
+                Some(crate::decompile::callee_reads::BodyReads {
+                    stack: self.stack,
+                    stack_wide: self.seen,
+                    stack_wide_narrow: [self.stack; 2],
+                    unknown_exit: true,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let shown = |stack, seen| {
+        let output = explicit_with(add6_dword_call(), "pe", &Handed { stack, seen });
+        let partial = output.decompilation.unknowns.iter().any(|unknown| {
+            unknown
+                .reason
+                .starts_with("stack argument of a call is not rendered")
+        });
+        (text(&output), partial)
+    };
+    let (printed, partial) = shown(0b11, 0);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, /*low 32*/ 6, ?)"),
+        "{printed}"
+    );
+    assert!(partial, "{printed}");
+    // One that loads the slot whole takes bytes nothing here wrote.
+    let (printed, partial) = shown(0b11, 0b10);
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5) "), "{printed}");
+    assert!(partial, "{printed}");
+}
+
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
 /// else only the first three registers set: the seventh and eighth
 /// arguments are stored at the bottom of the frame.

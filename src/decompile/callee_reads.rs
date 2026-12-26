@@ -5539,20 +5539,28 @@ pub fn resolve_stack_reads(
 /// inverted), so that an answer that knows only the 32-bit mask says no
 /// narrower slot is known. From bit 16, the slots `entry` itself computes
 /// with as a `float` ([`BodyReads::stack_single`]).
+///
+/// A slot with both its bits from bit 0 and from bit 16 set is past the low
+/// 32 bits only as that upper bound: every load seen, of `entry` and of the
+/// functions it jumps to, stays within them, and its bits from bit 32 and
+/// bit 48 say so of the low 16 and 8 bits ([`stack_slot_seen_within`]).
 pub fn resolve_stack_widths(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
 ) -> Option<u64> {
     const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
+    // With `seen`, what is not known adds nothing: a lower bound.
     fn visit(
         entry: u64,
+        seen: bool,
         pick: fn(&BodyReads) -> u32,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyReads>,
     ) -> Option<u32> {
         let reads = body(entry)?;
         let own = ALL & !reads.stack_stored;
-        if reads.unknown_exit {
+        let unknown = if seen { 0 } else { own };
+        if reads.unknown_exit && !seen {
             return Some(own | pick(&reads));
         }
         let mut mask = pick(&reads);
@@ -5560,31 +5568,40 @@ pub fn resolve_stack_widths(
             return Some(mask);
         }
         if chain.len() >= MAX_DEPTH {
-            return Some(own | mask);
+            return Some(unknown | mask);
         }
         chain.push(entry);
         for &destination in &reads.stack_forwarded {
             if chain.contains(&destination) {
                 continue;
             }
-            mask |= visit(destination, pick, chain, body).unwrap_or(ALL) & own;
+            mask |= visit(destination, seen, pick, chain, body).unwrap_or(unknown) & own;
         }
         chain.pop();
         Some(mask)
     }
-    let mut resolve = |pick: fn(&BodyReads) -> u32| {
+    let mut resolve = |seen: bool, pick: fn(&BodyReads) -> u32| {
         let mut budget = MAX_BODIES;
         let mut limited = |address: u64| {
             budget = budget.checked_sub(1)?;
             body(address)
         };
-        visit(entry, pick, &mut Vec::new(), &mut limited)
+        visit(entry, seen, pick, &mut Vec::new(), &mut limited)
     };
-    let wide = resolve(|reads| reads.stack_wide)?;
-    let wide16 = resolve(|reads| reads.stack_wide_narrow[1]).unwrap_or(ALL);
-    let wide8 = resolve(|reads| reads.stack_wide_narrow[0]).unwrap_or(ALL);
+    let past_32: fn(&BodyReads) -> u32 = |reads| reads.stack_wide;
+    let past_16: fn(&BodyReads) -> u32 = |reads| reads.stack_wide_narrow[1];
+    let past_8: fn(&BodyReads) -> u32 = |reads| reads.stack_wide_narrow[0];
+    let wide = resolve(false, past_32)?;
+    let mut wide16 = resolve(false, past_16).unwrap_or(ALL);
+    let mut wide8 = resolve(false, past_8).unwrap_or(ALL);
+    // Slots past the low 32 bits only for what is not known.
+    let bound = wide & ALL & !resolve(true, past_32).unwrap_or(ALL);
+    if bound != 0 {
+        wide16 = wide16 & !bound | resolve(true, past_16).unwrap_or(ALL) & bound;
+        wide8 = wide8 & !bound | resolve(true, past_8).unwrap_or(ALL) & bound;
+    }
     let single = body(entry).map_or(0, |reads| reads.stack_single & ALL & !wide);
-    Some(pack_stack_widths(wide, wide16, wide8) | u64::from(single) << 16)
+    Some(pack_stack_widths(wide, wide16, wide8) | u64::from(single | bound) << 16)
 }
 
 /// An answer of [`resolve_stack_widths`] from the slots loaded past their
@@ -5598,18 +5615,29 @@ pub fn pack_stack_widths(wide32: u32, wide16: u32, wide8: u32) -> u64 {
 /// parameter `slot` reads only within its low `bits` (8, 16 or 32) bits.
 pub fn stack_slot_within(widths: u64, slot: usize, bits: u32) -> bool {
     slot < MAX_STACK_ARGUMENTS
+        && widths & (1 << slot) == 0
         && match bits {
-            32 => widths & (1 << slot) == 0,
+            32 => true,
             16 => widths >> 32 & (1 << slot) != 0,
             8 => widths >> 48 & (1 << slot) != 0,
             _ => false,
         }
 }
 
+/// Whether an answer of [`resolve_stack_widths`] says that a load of stack
+/// parameter `slot` past its low `bits` (8, 16 or 32) bits is possible only
+/// in code that is not known, and every load seen stays within them.
+pub fn stack_slot_seen_within(widths: u64, slot: usize, bits: u32) -> bool {
+    let only_bound = 1 | 1 << 16;
+    slot < MAX_STACK_ARGUMENTS
+        && widths >> slot & only_bound == only_bound
+        && stack_slot_within(widths & !(1 << slot), slot, bits)
+}
+
 /// Whether an answer of [`resolve_stack_widths`] says the function computes
 /// with stack parameter `slot` as a `float`.
 pub fn stack_slot_single(widths: u64, slot: usize) -> bool {
-    slot < MAX_STACK_ARGUMENTS && widths >> 16 & (1 << slot) != 0
+    slot < MAX_STACK_ARGUMENTS && widths >> slot & (1 | 1 << 16) == 1 << 16
 }
 
 /// Whether the function at `entry`, or one it jumps to in tail position

@@ -5,6 +5,7 @@
 # - numbers_gcc.so (-O2), numbers_o0.so (-O0), numbers.dll (/O2) and
 #   numbers_od.dll (/Od) from numbers.c, the same way;
 # - behind_o1.dll (/O1) and behind_o2.dll (/O2) from behind.cpp, no runtime;
+# - handed_o1.dll (/O1) and handed_o2.dll (/O2) from handed.cpp, with their PDBs;
 # - behind_o1.so, behind_o2.so and behind_os.so from behind_gcc.cpp, with DWARF;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
@@ -41,6 +42,13 @@ msvc)
             /link /Brepro /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF
     done
     rm -f behind.obj behind_o*.lib behind_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro handed.cpp /Fe:handed_o$level.dll \
+            /Fd:handed_types.pdb /link /DEBUG /PDB:handed_o$level.pdb \
+            /PDBALTPATH:handed_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    done
+    rm -f handed.obj handed_types.pdb handed_o*.lib handed_o*.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp

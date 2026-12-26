@@ -389,6 +389,41 @@ fn an_argument_behind_an_indexed_table_is_shown_or_in_doubt() {
     }
 }
 
+/// `relay` and `relay_flag` read the low 32 and 8 bits of the slots the
+/// caller wrote as much of (`mov dword [rsp+20h]`, `mov byte [rsp+28h]`), and
+/// jump through a virtual function that is not known with the slots in
+/// place: the values are shown, and whether more is read stays open. `add`
+/// returns, and a slot written whole has no more to read.
+#[test]
+fn a_part_of_a_slot_a_tail_jump_hands_on_is_shown_and_in_doubt() {
+    for image in ["handed_o1.dll", "handed_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", image);
+        for (function, low, open) in [
+            ("passes_a_number", &["32"][..], true),
+            ("passes_a_flag", &["32", "8"], true),
+            ("passes_a_wide", &[], false),
+            ("passes_to_a_return", &["32", "8"], false),
+        ] {
+            for view in [&[][..], &["--readable"]] {
+                let text = fixture.text(function, view);
+                let callee = text[text.find(") {\n").unwrap()..]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find(|word| word.starts_with("sub_"))
+                    .unwrap();
+                let list = &lists(&text, callee)[0];
+                for (position, bits) in low.iter().enumerate() {
+                    let note = format!("/*low {bits}*/ ");
+                    assert!(list[4 + position].starts_with(&note), "{text}");
+                }
+                assert_eq!(list.last().unwrap().starts_with('?'), open, "{text}");
+                let passed = 4 + low.len().max(1);
+                assert_eq!(list.len(), passed + usize::from(open), "{text}");
+                assert_eq!(text.contains("// partial: stack argument"), open, "{text}");
+            }
+        }
+    }
+}
+
 /// Each call of `callee` in the body of `text`: the list it is shown with.
 fn lists(text: &str, callee: &str) -> Vec<Vec<String>> {
     let body = &text[text.find(") {\n").unwrap()..];

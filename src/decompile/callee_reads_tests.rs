@@ -822,7 +822,7 @@ fn stack_slots_loaded_past_their_low_32_bits_are_wide() {
     let all = (1u32 << MAX_STACK_ARGUMENTS) - 1;
     let widths = |entry| {
         resolve_stack_widths(entry, |address| bodies.get(&address).cloned())
-            .map(|widths| widths as u32)
+            .map(|widths| widths as u32 & all)
     };
     assert_eq!(widths(0x10), Some(all & !1));
     assert_eq!(widths(0x20), Some(all));
@@ -868,6 +868,45 @@ fn stack_slots_loaded_only_in_their_low_bytes_are_narrow() {
     assert!(!crate::decompile::callee_reads::stack_slot_within(
         widths, 0, 32
     ));
+    // The loads that were seen are still told apart from those only that
+    // exit may do.
+    let seen =
+        |slot, bits| crate::decompile::callee_reads::stack_slot_seen_within(widths, slot, bits);
+    assert!(seen(0, 8) && seen(0, 32));
+    assert!(!seen(1, 8) && seen(1, 16));
+    assert!(!seen(2, 16) && seen(2, 32));
+    assert!(!seen(3, 32));
+    assert!(!crate::decompile::callee_reads::stack_slot_single(
+        widths, 0
+    ));
+}
+
+#[test]
+fn a_wide_load_past_a_tail_jump_is_seen_and_an_unknown_one_is_not() {
+    let body = |stack_forwarded: Vec<u64>, stack_wide: u32| BodyReads {
+        stack: 0b1,
+        stack_forwarded,
+        stack_wide,
+        stack_wide_narrow: [0b1; 2],
+        ..BodyReads::default()
+    };
+    // 0x10 jumps to a function without an answer, 0x20 to one that loads
+    // the whole slot.
+    let widths = |entry| {
+        resolve_stack_widths(entry, |address| match address {
+            0x10 => Some(body(vec![0x40], 0)),
+            0x20 => Some(body(vec![0x30], 0)),
+            0x30 => Some(body(Vec::new(), 0b1)),
+            _ => None,
+        })
+        .unwrap()
+    };
+    use crate::decompile::callee_reads::{stack_slot_seen_within, stack_slot_within};
+    assert!(!stack_slot_within(widths(0x10), 0, 32));
+    assert!(stack_slot_seen_within(widths(0x10), 0, 32));
+    assert!(!stack_slot_seen_within(widths(0x10), 0, 16));
+    assert!(!stack_slot_within(widths(0x20), 0, 32));
+    assert!(!stack_slot_seen_within(widths(0x20), 0, 32));
 }
 
 #[test]
