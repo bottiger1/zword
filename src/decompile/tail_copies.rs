@@ -47,7 +47,7 @@ const MAX_WORK: usize = 1_500_000;
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Item {
+pub(super) enum Item {
     Line(String),
     Label(String),
     /// `case 1: case 2:` or `default:`.
@@ -71,7 +71,7 @@ enum Item {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Loop,
     /// `do { } while (0);`
     Once,
@@ -81,7 +81,7 @@ enum Kind {
 }
 
 /// The index of each enclosing item, and which of its lists (1: `else`).
-type Path = Vec<(usize, usize)>;
+pub(super) type Path = Vec<(usize, usize)>;
 
 /// Where control is: before an item of a list, or at the end of a loop's body
 /// or of the function.
@@ -129,26 +129,38 @@ fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
     {
         return None;
     }
-    let void = gives_nothing(header);
-    let most = lines.len() + MAX_GROWTH.max(lines.len() / 4);
+    let joined = super::jump_tests::joined(&mut tree);
+    let done = |tree: &[Item]| {
+        let mut out = printed(tree);
+        out.push("}".to_owned());
+        out
+    };
+    let copied = copied(&tree, gives_nothing(header));
+    copied.or(joined.then_some(tree)).map(|tree| done(&tree))
+}
+
+/// The tree with a tail in the place of each jump, where that can be all.
+fn copied(tree: &[Item], void: bool) -> Option<Vec<Item>> {
+    let mut jumps = HashMap::new();
+    count_jumps(tree, &mut jumps);
+    let lines = printed(tree).len() + 1;
+    let most = lines + MAX_GROWTH.max(lines / 4);
+    let mut tree = tree.to_vec();
     // Each round takes one jump out and writes none.
-    for _ in 0..total {
+    for _ in 0..jumps.values().sum() {
         let mut sites = Vec::new();
         find_jumps(&tree, &mut Vec::new(), &mut sites);
-        let next = sites
+        tree = sites
             .iter()
             .find_map(|(path, index, label)| replaced(&tree, path, *index, label, void))?;
-        tree = next;
         if printed(&tree).len() + 1 > most {
             return None;
         }
         if !jumps_in(&tree) {
-            let mut out = printed(&tree);
-            out.push("}".to_owned());
-            return Some(out);
+            break;
         }
     }
-    None
+    Some(tree)
 }
 
 /// Whether a function declared as `header` gives nothing: `void f(..)`, not
@@ -318,7 +330,7 @@ fn opened(head: &str, lines: &mut &[String], depth: usize, chained: bool) -> Opt
     })
 }
 
-fn printed(tree: &[Item]) -> Vec<String> {
+pub(super) fn printed(tree: &[Item]) -> Vec<String> {
     let mut out = Vec::new();
     print(tree, 1, &mut out);
     out
@@ -378,7 +390,7 @@ fn print_if(item: &Item, depth: usize, before: &str, out: &mut Vec<String>) {
 }
 
 /// The lists of an item, by their slots.
-fn lists(item: &Item) -> Vec<&Vec<Item>> {
+pub(super) fn lists(item: &Item) -> Vec<&Vec<Item>> {
     match item {
         Item::If { then_, else_, .. } => [Some(then_), else_.as_ref()]
             .into_iter()
@@ -389,11 +401,14 @@ fn lists(item: &Item) -> Vec<&Vec<Item>> {
     }
 }
 
-fn list_at<'a>(tree: &'a Vec<Item>, path: &[(usize, usize)]) -> &'a Vec<Item> {
+pub(super) fn list_at<'a>(tree: &'a Vec<Item>, path: &[(usize, usize)]) -> &'a Vec<Item> {
     (path.iter()).fold(tree, |list, &(index, slot)| lists(&list[index])[slot])
 }
 
-fn list_at_mut<'a>(tree: &'a mut Vec<Item>, path: &[(usize, usize)]) -> Option<&'a mut Vec<Item>> {
+pub(super) fn list_at_mut<'a>(
+    tree: &'a mut Vec<Item>,
+    path: &[(usize, usize)],
+) -> Option<&'a mut Vec<Item>> {
     let Some((&(index, slot), rest)) = path.split_first() else {
         return Some(tree);
     };
@@ -417,6 +432,13 @@ fn count_jumps(list: &[Item], count: &mut HashMap<String, usize>) {
             count_jumps(inner, count);
         }
     }
+}
+
+/// Whether `list` has at least `count` jumps to `label`.
+pub(super) fn jumps_to(list: &[Item], label: &str, count: usize) -> bool {
+    let mut jumps = HashMap::new();
+    count_jumps(list, &mut jumps);
+    jumps.get(label).is_some_and(|&jumps| jumps >= count)
 }
 
 fn jumps_in(list: &[Item]) -> bool {
@@ -451,7 +473,7 @@ fn find_jumps(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize, Stri
     }
 }
 
-fn find_label(list: &[Item], path: &mut Path, label: &str) -> Option<(Path, usize)> {
+pub(super) fn find_label(list: &[Item], path: &mut Path, label: &str) -> Option<(Path, usize)> {
     for (index, item) in list.iter().enumerate() {
         if matches!(item, Item::Label(name) if name == label) {
             return Some((path.clone(), index));
@@ -468,7 +490,7 @@ fn find_label(list: &[Item], path: &mut Path, label: &str) -> Option<(Path, usiz
     None
 }
 
-fn remark(item: &Item) -> bool {
+pub(super) fn remark(item: &Item) -> bool {
     matches!(item, Item::Line(text) if text.starts_with("//"))
 }
 
@@ -603,7 +625,7 @@ fn code(text: &str) -> String {
 }
 
 /// The variables a line declares.
-fn declared(text: &str) -> Vec<String> {
+pub(super) fn declared(text: &str) -> Vec<String> {
     let code = code(text);
     code.split(';').flat_map(declared_by).collect()
 }
@@ -684,7 +706,7 @@ fn declared_by(statement: &str) -> Vec<String> {
 }
 
 /// What an item declares for the items behind it.
-fn declares(item: &Item) -> Vec<String> {
+pub(super) fn declares(item: &Item) -> Vec<String> {
     match item {
         Item::Line(text) => declared(text),
         Item::Block {
@@ -698,7 +720,7 @@ fn declares(item: &Item) -> Vec<String> {
 
 /// Where the variable `name` is declared as seen from `index` of the list at
 /// `path`. None for a parameter, a global or a function.
-fn seen(
+pub(super) fn seen(
     tree: &Vec<Item>,
     path: &[(usize, usize)],
     index: usize,
@@ -728,14 +750,17 @@ fn seen(
 }
 
 /// The names `list` reads or writes, and those it declares.
-fn mentions(list: &[Item], read: &mut Vec<String>, made: &mut Vec<String>) {
+pub(super) fn mentions(list: &[Item], read: &mut Vec<String>, made: &mut Vec<String>) {
     for item in list {
         let text = match item {
             Item::Line(text) | Item::If { head: text, .. } | Item::Block { head: text, .. } => text,
             _ => continue,
         };
         made.extend(declares(item));
-        let code = code(text);
+        let mut code = code(text);
+        if let Item::Block { close, .. } = item {
+            code.push_str(&self::code(close));
+        }
         let bytes = code.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
@@ -759,7 +784,7 @@ fn mentions(list: &[Item], read: &mut Vec<String>, made: &mut Vec<String>) {
 }
 
 /// A name the printer gives a variable, which is declared somewhere.
-fn numbered(name: &str) -> bool {
+pub(super) fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }

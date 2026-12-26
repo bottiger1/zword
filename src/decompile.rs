@@ -82,6 +82,7 @@ pub mod inferred_types;
 mod inline_copy;
 pub(crate) mod insert_demand;
 mod joined_tests;
+mod jump_tests;
 #[cfg(test)]
 mod layout_tests;
 mod left_over;
