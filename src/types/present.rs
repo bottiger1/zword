@@ -100,6 +100,7 @@ mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use mirrors::READ_IN_PLACE;
 pub(crate) use own::{STATED_VOID, caller_reads};
+mod elements;
 mod globals;
 mod members;
 mod mirrors;
@@ -2184,6 +2185,7 @@ fn apply_under(
             if Some(index) != header_line {
                 referred &= context.references(line, &mut edits[index], &names, result);
                 context.keep_addresses(line, &mut edits[index], result);
+                context.name_elements(line, &mut edits[index]);
             }
         }
     }
