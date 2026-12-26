@@ -58,3 +58,12 @@ unsigned long long Purse::at(char of) { return left + of; }
 API int purse_above(Purse *of, int by) { return (wide)of->at(by) > 9; }
 API int purse_more(Purse *of, int by) { return of->at(by) > 9; }
 API int purse_part(Purse *of, char by) { return of->at(by) > 9; }
+struct Loan {
+    long long left;
+    virtual long long due(int of);
+    virtual int due(char of);
+};
+long long Loan::due(int of) { return left ^ of; }
+int Loan::due(char of) { return (int)left ^ of; }
+API int loan_due(Loan *of, char by) { return (int)((unsigned)of->due(by) + 100u); }
+API int loan_sum(Loan *of, int by) { return (wide)of->due(by) + 1 > 9; }

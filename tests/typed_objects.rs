@@ -348,6 +348,17 @@ fn an_unsigned_compare_of_a_signed_result_says_so() {
             "purse_part",
             "return (uint64_t)of->__vftable->at(of, by) > 9;",
         ),
+        // `due(char)` returns an `int`, whose sum with 100 may overflow.
+        (
+            "carry_o1.dll",
+            "loan_due",
+            "return (uint32_t)of->__vftable->due(of, by) + 0x64;",
+        ),
+        (
+            "carry_o1.dll",
+            "loan_sum",
+            "return (uint64_t)of->__vftable->due(of, by) + 1 > 9;",
+        ),
         ("carry_o1.dll", "hook_above", "return (uint64_t)(*hook)("),
         ("carry_o1.dll", "hook_more", "return (*hook)("),
         ("carry_o1.dll", "graded", "return (uint64_t)grade(of) > 5;"),

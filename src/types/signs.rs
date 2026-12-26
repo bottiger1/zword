@@ -189,7 +189,8 @@ struct Node {
     kind: Kind,
     ty: Type,
     /// `f(x)` of a function declared to return a signed 64-bit integer: the
-    /// line computes with all of the register, `ty`, and C has this.
+    /// line computes with all of the register, `ty`, and C has this. `ty`
+    /// itself where C may have any type: then a conversion always says it.
     call: Option<Int>,
 }
 
@@ -576,17 +577,27 @@ impl Reader<'_> {
             signed: false,
         };
         let called = code.ends_with(')');
-        // `v->at(x) > 9` has to say which it is, and `(int64_t)v->at(x)` does.
-        let overloaded = ty == Type::Other && called && self.places.overloaded(code);
-        let converted = self.code[..from].ends_with("_t)");
+        // `v->at(x)` of an `at(int)` and an `at(char)` that return different
+        // types: whatever converts it stays, and where nothing does an
+        // operand has to say that it is all of the register.
+        let before = &self.code[..from];
+        let overloaded =
+            ty == Type::Other && called && !before.ends_with(')') && self.places.overloaded(code);
+        let value = ["= ", "return ", "(", ", "]
+            .iter()
+            .any(|left| before.ends_with(left))
+            && self.code[to..].starts_with([';', ',', ')']);
         let ty = match overloaded {
             true => Type::Int(Int {
-                signed: !converted,
+                signed: value,
                 ..register
             }),
             false => ty,
         };
         let node = self.add(from, to, Kind::Path(parts), ty);
+        if overloaded && !value {
+            self.nodes[node].call = Some(register);
+        }
         if let Type::Int(
             int @ Int {
                 bits: 64,
@@ -967,7 +978,7 @@ impl<'l> Writer<'l> {
                 };
                 whole.ty = Type::Int(now);
                 whole.same = false;
-                if need.low().is_some_and(|low| low <= now.bits) {
+                if now != was && need.low().is_some_and(|low| low <= now.bits) {
                     return Some(whole);
                 }
                 Some(self.cast(was, &whole, (false, true)))
