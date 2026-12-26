@@ -3076,6 +3076,34 @@ fn a_width_that_decides_a_value_stays() {
     assert!(!store.contains(counter), "{down}");
 }
 
+/// `typed_negated`, the readable view: the code negates a register, which
+/// wraps where the value is `INT_MIN`; the source has `0u - (u32)k` for it.
+#[test]
+fn a_negated_value_wraps() {
+    let scratch = fixtures::Scratch::new("types-negated");
+    for text in both_images_as(&scratch.0, "negated", true) {
+        for (name, holds) in [
+            ("neg_back", "return 0u - k;"),
+            ("neg_given", "0u - k"),
+            ("neg_stored", "c->step = 0u - k;"),
+            ("neg_member", "return 0u - c->step;"),
+            ("neg_kept", " = 0u - k;"),
+            ("neg_long", "c->total = 0 - (uint64_t)k;"),
+            ("neg_result", "return 0u - look(k, c);"),
+            // `1 - k` may be the source's own difference of two `int`s.
+            ("one_less", "return 1 - k;"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: {holds}\n{text}");
+            assert!(!text.contains("0 - k") && !text.contains("0 - c"), "{text}");
+        }
+        // Negated as a whole, the sum of the two wraps as well.
+        let sum = text("neg_sum");
+        assert!(!sum.contains("(c->key + k)"), "{sum}");
+        assert!(!sum.contains("(k + c->key)"), "{sum}");
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]
