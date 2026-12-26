@@ -228,19 +228,41 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
 /// allocates a computed number of bytes has facts of the part of its frame
 /// above them ([`StackFacts::variable`]).
 pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
+    let cookie = (graph.exception_cleanup.as_deref()).is_some_and(only_checks_the_cookie);
     let mut facts = StackFacts {
         entry: graph.entry,
         microsoft: graph.format == "pe",
-        guarded: graph.exception_cleanup.is_some()
+        guarded: graph.exception_cleanup.is_some() && !cookie
             || graph.warnings.iter().any(|warning| {
+                let known = crate::analysis::HANDLER_PROVENANCE_PREFIX;
                 ["exception", "handler", "landing pad"]
                     .iter()
                     .any(|word| warning.contains(word))
+                    // How that handler was read.
+                    && !(cookie && warning.starts_with(known))
             }),
         ..StackFacts::default()
     };
     facts.lowest = walk(graph, Some(&mut facts))?;
     Some(facts)
+}
+
+/// Whether all an exception runs for the function is the check of its stack
+/// cookie (`/GS`): the image analysis read the handler, which compares the
+/// cookie and lets the search go on, so no code of the program sees the frame
+/// again.
+fn only_checks_the_cookie(cleanup: &crate::analysis::ExceptionCleanup) -> bool {
+    let evidence = &cleanup.evidence;
+    cleanup.blocks.is_empty()
+        && evidence.call_sites.is_empty()
+        && evidence.call_targets.is_empty()
+        && evidence.lsda_address.is_none()
+        && evidence.go_recovery.is_none()
+        && evidence.pe_scope_table.as_ref().is_some_and(|table| {
+            table.kind == "gs_cookie_check"
+                && table.fh4.is_none()
+                && table.termination_callbacks.is_empty()
+        })
 }
 
 /// The walk of both: without `facts` only the registers are followed.

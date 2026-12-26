@@ -2,7 +2,10 @@
 //! of x86-64 instruction bytes.
 
 use super::stack_floor::{lowest_stack_pointer, stack_facts};
-use crate::analysis::{AnalysisStatus, Block, FunctionGraph};
+use crate::analysis::{
+    AnalysisStatus, Block, ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph,
+    PeExceptionScopeEvidence, PeExceptionTermination,
+};
 
 const ENTRY: u64 = 0x1_4000_1000;
 
@@ -316,4 +319,78 @@ fn the_stores_in_the_frame_are_known() {
     .unwrap();
     assert!(facts.calls);
     assert_eq!(facts.stored, [(-8, 8), (-0x18, 4)].into());
+}
+
+/// A function of `/GS` has a handler that checks the cookie alone, one with
+/// `__try` or a `catch` one that runs code of the program in the frame.
+#[test]
+fn a_cookie_check_is_no_code_an_exception_runs_in_the_frame() {
+    let guarded = |change: &dyn Fn(&mut ExceptionCleanup)| {
+        let mut graph = graph(&[&[0xc3]]);
+        graph.warnings = vec![format!(
+            "{}0x1700 is identified by its code: every path returns ExceptionContinueSearch",
+            crate::analysis::HANDLER_PROVENANCE_PREFIX
+        )];
+        let mut cleanup = ExceptionCleanup {
+            blocks: Vec::new(),
+            evidence: ExceptionCleanupEvidence {
+                ordinary_block_count: 1,
+                code_end: ENTRY + 1,
+                descriptor_file_offset: 0x280,
+                descriptor_bytes: String::new(),
+                lsda_address: None,
+                lsda_file_offset: None,
+                macho_lsda_type_table: None,
+                pe_scope_table: Some(PeExceptionScopeEvidence {
+                    kind: "gs_cookie_check".to_owned(),
+                    language_data_address: 0x4448,
+                    language_data_file_offset: 0x3448,
+                    language_handler_address: 0x1700,
+                    handler_slot_address: None,
+                    termination_callbacks: Vec::new(),
+                    witnesses: Vec::new(),
+                    fh4: None,
+                }),
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Complete,
+                call_targets: Vec::new(),
+                stack_arguments: Vec::new(),
+            },
+        };
+        change(&mut cleanup);
+        graph.exception_cleanup = Some(Box::new(cleanup));
+        stack_facts(&graph).unwrap().guarded
+    };
+    assert!(!guarded(&|_| {}));
+    for kind in ["c_scope", "fh3_catch", "fh4"] {
+        assert!(guarded(&|cleanup| {
+            cleanup.evidence.pe_scope_table.as_mut().unwrap().kind = kind.to_owned();
+        }));
+    }
+    assert!(guarded(&|cleanup| cleanup.evidence.pe_scope_table = None));
+    assert!(guarded(
+        &|cleanup| cleanup.evidence.call_targets = vec![0x1800]
+    ));
+    assert!(guarded(&|cleanup| {
+        let table = cleanup.evidence.pe_scope_table.as_mut().unwrap();
+        table.termination_callbacks = vec![PeExceptionTermination {
+            protected_start: ENTRY,
+            protected_end: ENTRY + 1,
+            callback_address: 0x1800,
+            file_offset: 0x3448,
+            bytes: String::new(),
+        }];
+    }));
+    // A handler the analysis could not read is one it warns of, and a part of
+    // another function's frame has the note alone.
+    for warning in [
+        "Windows exception metadata: the handler is not identified",
+        "Windows language handler provenance: 0x1700 is identified by its code; this code is a \
+         chained fragment of the function at 0x1000",
+    ] {
+        let mut graph = graph(&[&[0xc3]]);
+        graph.warnings = vec![warning.to_owned()];
+        assert!(stack_facts(&graph).unwrap().guarded);
+    }
 }
