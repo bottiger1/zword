@@ -7043,8 +7043,9 @@ impl Context<'_> {
             };
             if used
                 && self.unproven.get().is_none()
-                && !(returns == Some(false)
-                    && whole.is_some_and(|(lines, index)| only_returned(lines, index, start)))
+                && !whole.is_some_and(|(lines, index)| {
+                    never_read(lines, index, start, returns == Some(false))
+                })
                 && (float || !self.loses(address, argument_losses::RESULT))
             {
                 self.unproven.set(Some(match signature {
@@ -8800,19 +8801,30 @@ impl Order {
 }
 
 /// Whether the call whose callee is named at `callee` on the line `index`
-/// gives its value to a variable, and to nothing else, that is only read by
-/// the `return`s of the function: in one that returns nothing, that reads
-/// what the call happened to leave in RAX and shows no value of the program.
-fn only_returned(lines: &[SourceLine], index: usize, callee: usize) -> bool {
+/// gives its value to a variable, and to nothing else, that nothing reads
+/// from there on. In a function that returns nothing (`void`) its `return`s
+/// may: that reads what the call happened to leave in RAX and shows no value
+/// of the program.
+fn never_read(lines: &[SourceLine], index: usize, callee: usize, void: bool) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let codes: Vec<Option<String>> = lines.iter().map(|line| operand::code(&line.text)).collect();
     let Some(code) = codes[index].as_deref() else {
         return false;
     };
-    // `v1 = f(x);` or `uint64_t v1 = f(x);`
+    // `v1 = f(x);` or `uint64_t v1 = f(x);`, the first also after `if (c) `.
     let Some(target) = code[..callee].trim_end().strip_suffix('=') else {
         return false;
     };
+    let lead = code.len() - code.trim_start().len();
+    let condition = if code[lead..].starts_with("if (") {
+        match operand::enclosing(code, lead + 4, lead + 4) {
+            Ok(Some((_, close))) if close < target.len() => close + 1,
+            _ => return false,
+        }
+    } else {
+        0
+    };
+    let target = &target[condition..];
     let target = target.trim();
     let start = target.rfind(|c| !word(c)).map_or(0, |at| at + 1);
     let (declared, name) = target.split_at(start);
@@ -8820,7 +8832,8 @@ fn only_returned(lines: &[SourceLine], index: usize, callee: usize) -> bool {
         || name.len() < 2
         || !name[1..].bytes().all(|byte| byte.is_ascii_digit())
         || !declared.is_empty()
-            && !(declared.starts_with(char::is_alphabetic)
+            && !(condition == 0
+                && declared.starts_with(char::is_alphabetic)
                 && declared.chars().all(|c| word(c) || matches!(c, ' ' | '*')))
     {
         return false;
@@ -8849,16 +8862,21 @@ fn only_returned(lines: &[SourceLine], index: usize, callee: usize) -> bool {
                 return false;
             }
             if to == index {
-                return at < callee || !order.in_loop(index, index);
+                // The name itself is written, the condition and the
+                // arguments read what is there before the call.
+                return (condition..callee).contains(&at)
+                    || !order.jumps && !order.in_loop(index, index);
             }
             let before = before.trim();
             // `return v1;`, `if (c) return v1;`
-            if after.trim() == ";" && before.rsplit(|c| !word(c)).next() == Some("return") {
+            let returned = before.rsplit(|c| !word(c)).next() == Some("return");
+            if void && returned && after.trim() == ";" {
                 return true;
             }
             // `v1 = x;`, `uint64_t v1;`: writes and declarations.
             let written = after.trim_start().starts_with("= ") || after.trim() == ";";
             if written
+                && !returned
                 && (before.is_empty()
                     || before.starts_with(char::is_alphabetic)
                         && before.chars().all(|c| word(c) || matches!(c, ' ' | '*')))
@@ -16658,14 +16676,21 @@ mod tests {
             "    v1 = 3; sub_2700(3);",
             // Nothing reads what RAX holds.
             "    v1 = sub_2700(3);",
+            "    if (rsi == 0) v1 = sub_2700(3);",
+            "    v1 = 3; if (v1 == rsi) v1 = 2;",
             "    return sub_2800(3);",
         ] {
             let (_, unproven) = returned_as("int", &["    uint64_t v1;", body]);
             assert_eq!(unproven, None, "{body}");
         }
         // No prototype says that this one returns anything (`f.isra.0`).
-        let taken = &["    uint64_t v1;", "    v1 = sub_3000(3);"];
+        let taken = &[
+            "    uint64_t v1;",
+            "    v1 = sub_3000(3);",
+            "    return v1;",
+        ];
         assert_eq!(returned_as("int", taken).1, Some(UNKNOWN_RESULT));
+        assert_eq!(returned_as("int", &taken[..2]).1, None);
         let (_, unproven) = returned_as("void", &["    return sub_2700(3); /* tail call */"]);
         assert_eq!(unproven, None);
         // Written in assembly, with no type in the debug information.
@@ -16686,7 +16711,9 @@ mod tests {
         }
         // `double get(struct rec *s)` returns in XMM0, not in RAX.
         for (body, expected) in [
-            ("    v1 = sub_2000(rsi);", Some(RAX_KEPT)),
+            ("    v1 = sub_2000(rsi); rsi = v1;", Some(RAX_KEPT)),
+            // Nothing reads it.
+            ("    v1 = sub_2000(rsi);", None),
             ("    v1 = *(uint64_t*)sub_2000(rsi);", Some(RAX_KEPT)),
             ("    d1 = sub_2000(rsi);", None),
             ("    sub_2000(rsi);", None),
@@ -16772,6 +16799,61 @@ mod tests {
             .map(|text| crate::types::flow::tests::stored(text, None))
             .collect();
         rec_applied_in(&prototypes, &lines, Some(&Losing(lost))).unproven
+    }
+
+    /// What a call that returns nothing left in RAX stands for a value where
+    /// the program reads it: not in a variable that is read before the call
+    /// alone, but in one a loop, a jump or a later line reads.
+    #[test]
+    fn a_variable_nothing_reads_after_the_call_holds_no_result() {
+        let call = "    if (v1 <= 0x27) v1 = sub_2700(3);";
+        for (body, expected) in [
+            (&["    v1 = rdi;", call, "    return 1;"][..], None),
+            (
+                &["    v1 = rdi;", call, "    v1 = 4;", "    return 1;"],
+                None,
+            ),
+            (
+                &["    v1 = rdi;", call, "    return v1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                &[
+                    "    v1 = rdi;",
+                    call,
+                    "    *(uint32_t*)rsi = v1;",
+                    "    return 1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                &[
+                    "    v1 = rdi;",
+                    "    while (rsi != 0) {",
+                    "    if (v1 <= 0x27) v1 = sub_2700(3);",
+                    "    rsi = *(uint64_t*)rsi;",
+                    "    }",
+                    "    return 1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                &["    v1 = rdi;", "L1:", call, "    goto L1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                &[
+                    "    v1 = rdi;",
+                    "    if (sub_2700(3) != 0) v1 = 2;",
+                    "    return 1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+        ] {
+            let mut body = body.to_vec();
+            body.insert(0, "    uint64_t v1;");
+            assert_eq!(returned_as("int", &body).1, expected, "{body:?}");
+        }
     }
 
     /// `int f(...) { int t = p->n; note(3); return t; }`: a compiler that
