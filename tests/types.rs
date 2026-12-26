@@ -2301,22 +2301,23 @@ fn what_is_read_before_an_object_is_made_is_not_of_it() {
 /// is given to a reference as itself, and what a callee returns by reference
 /// as the call. Another type at the same address stays a cast, and so does
 /// what C++ would read as another object or give to another function: a member
-/// the class hides, and an object as its base.
+/// the class hides, an object as its base, and a member of a `const` object,
+/// which is not `const` if it is `mutable`.
 #[test]
 fn an_object_at_the_start_of_a_place_is_given_by_name() {
     let scratch = fixtures::Scratch::new("types-starts");
     let [msvc, gcc] = both_images(&scratch.0, "starts");
     for text in [&msvc, &gcc] {
         for (name, holds) in [
-            ("of_value", "far_off(s->at.value)"),
+            ("of_value", "far_off(*(const struct Point *)&s->at)"),
             ("of_held", "changes(s->at)"),
-            ("of_first", "far_off(held->value)"),
+            ("of_first", "far_off(*(const struct Point *)held)"),
             ("of_base", "far_off(*(const struct Point *)&s->mark)"),
             ("of_mark", "far_off(*(const struct Point *)mark)"),
             ("of_picked", "far_off(pick(*a, *b, (int)which))"),
             (
                 "of_held_pick",
-                "far_off(pick_held(*a, *b, (int)which).value)",
+                "far_off(*(const struct Point *)&pick_held(*a, *b, (int)which))",
             ),
             (
                 "of_second",
@@ -2329,7 +2330,7 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
                 "of_picked_as",
                 "changes(*(const struct Held *)&pick(*a, *b, (int)which))",
             ),
-            ("ref_value", "far_off(h.value)"),
+            ("ref_value", "far_off(*(const struct Point *)&h)"),
             ("ref_whole", "changes(h)"),
             ("ref_mark", "far_off(*(const struct Point *)&m)"),
             // `n->pos` is another member, `t->at` no one of the two.
@@ -2353,7 +2354,7 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
     }
     // A PDB lists all a class declares; DWARF may leave out what hides it.
     let text = msvc("inherited");
-    assert!(text.contains("far_off(p->pos)"), "{text}");
+    assert!(text.contains("far_off(*(const struct Point *)p)"), "{text}");
 }
 
 /// `typed_overloads`: a function may have an overload for the class of the
@@ -2368,7 +2369,7 @@ fn an_object_of_a_derived_class_is_given_as_its_base() {
     for text in [&msvc, &gcc] {
         for (name, holds) in [
             ("a1", "held(*q->r)"),
-            ("a5", "take(s.at.value)"),
+            ("a5", "take(*(const struct Point *)&s.at)"),
             ("a5", "held(s.at)"),
             ("a5", "markf(s.mk)"),
             ("a5", "take(*(const struct Point *)&s.mk)"),
@@ -2436,7 +2437,8 @@ fn an_object_is_given_to_a_reference_as_const_as_it_is() {
             ("a1", "cn(s->at.value)"),
             ("a4", "cn(*(const struct Point *)h)"),
             ("a5", "cn(*(const struct Point *)&h)"),
-            ("a6", "cn(h->value)"),
+            // `value` may be `mutable`.
+            ("a6", "cn(*(const struct Point *)h)"),
             ("a9", "cn(*(const struct Point *)&ph(*h))"),
             ("b0", "rv(*(const struct Point *)&s->at)"),
             // Two types of one name.
@@ -2451,6 +2453,113 @@ fn an_object_is_given_to_a_reference_as_const_as_it_is() {
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
         }
     }
+}
+
+/// `typed_qualified`: of two functions that differ in the `const` or the
+/// `volatile` of what they refer to C++ takes the one for the place as it is
+/// written, so the place is given bare only where it is known to be exactly
+/// that. That a member is `mutable` (`m0`, `m1`) no debug information says.
+#[test]
+fn an_object_is_given_bare_only_as_what_the_parameter_refers_to() {
+    let scratch = fixtures::Scratch::new("types-qualified");
+    let [msvc, gcc] = both_images(&scratch.0, "qualified");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            // Members that are `const` by themselves.
+            ("a0", "cn(s->c)"),
+            ("a1", "cn(*(struct Point *)s)"),
+            ("a2", "cn(s->m.c)"),
+            ("a3", "cn(*(struct Point *)&s->m)"),
+            ("a8", "cn(s->cm.c)"),
+            ("m0", "cn(*(struct Point *)m)"),
+            ("m1", "cn(*(const struct Point *)m)"),
+            ("m2", "cn(*(const struct Point *)m)"),
+            ("m3", "cn(*(struct Point *)m)"),
+            ("c0", "cn(*(struct Point *)a)"),
+            ("c1", "cn(*(const struct Point *)a)"),
+            ("d0", "vo(*(const volatile struct Point *)h)"),
+            ("d1", "vo(*(volatile struct Point *)h)"),
+            ("d2", "vw(*(volatile struct Point *)h)"),
+            ("d3", "vw(*(const struct Point *)h)"),
+            ("d4", "vw(h->value)"),
+            ("d5", "vw(*h)"),
+            ("d6", "vw(*(volatile struct Point *)&h->at)"),
+            ("f0", "cn(pr(*h).value)"),
+            ("f1", "cn(*(const struct Point *)&pr(*h))"),
+            ("f2", "cn(*(const struct Point *)&pc(*h))"),
+            ("f3", "cn(*(struct Point *)&pc(*h))"),
+            ("f4", "cn(qr(*h))"),
+            ("f5", "cn(*(const struct Point *)&qr(*h))"),
+            ("f6", "cn(qc(*h))"),
+            ("f7", "cn(*(struct Point *)&qc(*h))"),
+            ("h0", "cn(*(const struct Point *)&h)"),
+            ("h1", "cn(*(const struct Point *)&h)"),
+            ("h2", "cn(h.value)"),
+            // `const` by a typedef's name.
+            ("h3", "cn(t->c)"),
+            ("h4", "cn(*(struct Point *)t)"),
+            // A pointer in a `const` object is not one to `const`.
+            ("h7", "cn(*(const struct Point *)l->p)"),
+            ("h8", "cn(l->k->value)"),
+            ("h9", "cn(l->p->value)"),
+            ("i0", "cn(*(const struct Point *)l->k)"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    }
+}
+
+/// `typed_stepped`: C++ adds the offset of the base where a pointer to a
+/// derived class is stored in one to the base, and says nothing. The text
+/// stores the address as it is, bare only where the types are the same.
+#[test]
+fn a_pointer_is_stored_in_a_member_of_its_own_type() {
+    let scratch = fixtures::Scratch::new("types-stepped");
+    let [msvc, gcc] = both_images_as(&scratch.0, "stepped", true);
+    let holds = |text: &dyn Fn(&str) -> String, cases: &[(&str, &str)]| {
+        for (name, holds) in cases {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    };
+    for text in [&msvc, &gcc] {
+        holds(
+            text,
+            &[
+                ("a1", "*(uint64_t*)&h.t = *(uint64_t*)&h.p = d;"),
+                ("a2", "*(uint64_t*)&h.t = (uint64_t)d + 0x18;"),
+                // `Obj *const c` and `Obj *volatile v`.
+                ("e0", "*(uint64_t*)&h.c = o;"),
+                ("e0", "*(uint64_t*)&h.v = q;"),
+                ("e0", "h.pp = 0;"),
+                // A `bool`.
+                ("f2", "*(uint64_t*)&h.a[2] = b;"),
+                ("g1", "h.a = o;"),
+                ("g1", "h.b = q;"),
+                ("p3", "*(uint64_t*)&h.p = mkv(v);"),
+            ],
+        );
+    }
+    holds(
+        &msvc,
+        &[
+            ("a4", "*(uint64_t*)&h.t = mkp(d);"),
+            ("a6", "*(uint64_t*)&h.t = d;"),
+            ("p1", "*(uint64_t*)&h.t = d;"),
+            ("p2", "*(uint64_t*)&h.t = o->w;"),
+        ],
+    );
+    holds(
+        &gcc,
+        &[
+            // An address the text keeps as a number.
+            ("a4", "uint64_t v1 = mkp(d);"),
+            ("a4", "h.t = v1;"),
+            ("p2", "struct Two *v1 = o->w;"),
+            ("p2", "*(uint64_t*)&h.t = v1;"),
+        ],
+    );
 }
 
 /// `typed_results`: a callee that returns `T &` gives an address, which C
