@@ -1099,13 +1099,20 @@ fn a_signed_comparison_prints_its_constant_at_a_signed_type() {
             0xffff_ffff_8000_0000u64,
             "} while ((int64_t)v1 < -(int64_t)0x80000000);",
         ),
-        (0x8000_0000_0000_0000, "} while ((int64_t)v1 < INT64_MIN);"),
+        (
+            0x8000_0000_0000_0001,
+            "} while ((int64_t)v1 < -0x7fffffffffffffff);",
+        ),
         (0xffff_ffff_ffff_ff9c, "} while ((int64_t)v1 < -0x64);"),
     ] {
         let ir = latch_tested_loop(compare(read("rax"), constant(constant_value)), "l");
         let (_, text) = checked("signed constant", &ir);
         assert!(text.contains(expected), "{text}");
     }
+    // Nothing is below the least number: the loop does not run again.
+    let ir = latch_tested_loop(compare(read("rax"), constant(1 << 63)), "l");
+    let (_, text) = checked("least signed constant", &ir);
+    assert!(!text.contains("while"), "{text}");
 }
 
 #[test]

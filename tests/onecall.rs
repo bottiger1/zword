@@ -14518,3 +14518,55 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
         assert_eq!(excerpt["partial"].is_string(), types, "{found}");
     }
 }
+
+/// `tests/fixtures/width_compares` (see its `widths.cpp`): a comparison that
+/// the width of its operand decides is gone with the branch nothing takes,
+/// in the code of `cl.exe` and in that of g++. One that some number
+/// satisfies stays, and so does one that is the only reader of the memory it
+/// tests: the program makes that access.
+#[test]
+fn a_comparison_decided_by_the_width_of_its_operand_is_gone() {
+    for (image, state) in [("widths_o2.dll", "g_180003000"), ("widths_o0.so", "g_4000")] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/width_compares")
+                .join(image),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-{image}"), &bytes);
+        let text = |function: &str| {
+            let answer = cold.cold("decompile", &[function]);
+            settled(&answer);
+            assert_eq!(answer["status"], "complete", "{answer}");
+            answer["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let mut gone = vec!["over_64", "over_32", "below_zero", "never_equal"];
+        if image.ends_with(".dll") {
+            gone.push("divided");
+        }
+        for function in gone {
+            let text = text(function);
+            assert!(
+                !text.contains("if (") && !text.contains(state) && text.contains(" + 1"),
+                "{text}"
+            );
+        }
+        let every = text("every_byte");
+        assert!(
+            every.contains(&format!("{state} = 0xe;"))
+                && !every.contains("0xf")
+                && !every.contains("if ("),
+            "{every}"
+        );
+        for (function, compare) in [
+            ("almost_64", "> 0xfffffffffffffffe)"),
+            ("below_signed", " < 0)"),
+            ("sign_extended", "> 0xff)"),
+            ("only_reader", "> 0xffffffffffffffff)"),
+            ("read_again", "> 0xffffffffffffffff)"),
+        ] {
+            let text = text(function);
+            assert!(text.contains(compare) && text.contains(state), "{text}");
+        }
+    }
+}
