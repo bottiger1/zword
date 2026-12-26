@@ -1413,3 +1413,64 @@ fn a_statically_linked_fh3_handler_is_identified_by_its_code() {
     check(&image, false);
     let _ = std::fs::remove_file(&changed);
 }
+
+/// `tests/fixtures/msvc_fh4_cleanups/cleanups.dll` (see its README): the
+/// handler is known by its owners' data alone. `cleanup_only` has all of its
+/// code shown whatever the handler does. Where one instruction is jumped
+/// over, only the handler could know what those bytes are for, and where the
+/// data of one owner does not decode, nothing says what the handler of any
+/// is: then the functions are partial and say why.
+#[test]
+fn a_cleanup_owner_is_whole_only_with_all_its_code_and_every_owners_data() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/msvc_fh4_cleanups/cleanups.dll");
+    let original = std::fs::read(&path).expect("read fixture");
+    let limits = Limits {
+        max_instructions: 4096,
+        max_blocks: 512,
+    };
+    const CLEANUP_ONLY: u64 = 0x1_8000_10a0;
+    const CLEANUP_SWITCH: u64 = 0x1_8000_10e0;
+    let reasons_of = |name: &str, change: Option<(usize, &[u8], &[u8])>, entry: u64| {
+        let mut bytes = original.clone();
+        if let Some((at, old, new)) = change {
+            assert_eq!(&bytes[at..at + old.len()], old, "{name}");
+            bytes[at..at + new.len()].copy_from_slice(new);
+        }
+        let changed =
+            std::env::temp_dir().join(format!("zword-fh4-{name}-{entry:x}-{}", std::process::id()));
+        std::fs::write(&changed, &bytes).expect("write copy");
+        let image = crate::image::Image::open(&changed).expect("open copy");
+        let graph = crate::analysis::analyze_function(&image, entry, limits).expect("analysis");
+        let _ = std::fs::remove_file(&changed);
+        let run = run(&graph);
+        reasons(&run).join("\n")
+    };
+    let by_data = "identified by its owners' data alone";
+    for entry in [CLEANUP_ONLY, CLEANUP_SWITCH] {
+        let found = reasons_of("same", None, entry);
+        assert!(!found.contains("source IR"), "{found}");
+    }
+    // `lea rcx, [rsp+40h]` becomes `jmp` over its last three bytes.
+    let jumped = Some((
+        0x4c0,
+        &[0x48, 0x8d, 0x4c, 0x24, 0x40][..],
+        &[0xeb, 0x03][..],
+    ));
+    let found = reasons_of("jumped", jumped, CLEANUP_ONLY);
+    assert!(found.contains(by_data), "{found}");
+    // The FuncInfo of `cleanup_only` names an unwind map outside the image.
+    let damaged = Some((
+        0x17d51,
+        &[0x59, 0x93, 0x01, 0x00][..],
+        &[0x59, 0x93, 0x01, 0x70][..],
+    ));
+    for entry in [CLEANUP_ONLY, CLEANUP_SWITCH] {
+        let found = reasons_of("damaged", damaged, entry);
+        assert!(
+            found.contains("source IR coverage is partial: Windows "),
+            "{found}"
+        );
+        assert_eq!(found.contains(by_data), entry == CLEANUP_SWITCH, "{found}");
+    }
+}

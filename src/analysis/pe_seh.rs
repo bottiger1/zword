@@ -354,11 +354,18 @@ pub(crate) const EXCEPTION_STATE_PREFIX: &str =
 /// alone (`image::pe_eh::kinds`), not by a name or by its code.
 pub(crate) const HANDLER_BY_OWNER_DATA: &str = "identified by its owners' data";
 
+/// In the same warning: the data of some owner decodes only in part, for a
+/// reason other than a limit of the decoder.
+pub(crate) const HANDLER_DATA_MALFORMED: &str = " (that of some only in part)";
+
 /// The gap of a function whose handler only its owners' data identifies.
 /// Handler data says what a compiler emitted for some handler, not what
 /// the routine named does with an exception: a routine any assembler or
 /// compiler attaches the same data to may catch where the runtime handler
-/// would not. The regions are still shown, as assumed.
+/// would not. The regions are still shown, as assumed. No gap where the data
+/// of every owner is whole, that of this one says no more than which cleanups
+/// run, and the graph has all of the function's code ([`whole`]): then
+/// there is no code left that the routine could go on in.
 const BY_OWNER_DATA_GAP: &str = "Windows exception metadata: the language handler is identified by its owners' data alone; what its code does with an exception is not checked";
 
 /// The store keeps a warning of at most 512 bytes and refuses a graph that
@@ -433,6 +440,8 @@ pub(super) fn append_by_kind(
     unwind_in_code: bool,
 ) {
     use crate::image::PeOwnerEvidence;
+    let by_owner_data;
+    let malformed;
     let table =
         match image.pe_x64_exception_scopes_by_kind(graph.entry, prove_rethrows, unwind_in_code) {
             Ok(PeOwnerEvidence::Absent) => return,
@@ -444,10 +453,8 @@ pub(super) fn append_by_kind(
                 return;
             }
             Ok(PeOwnerEvidence::Table { table, provenance }) => {
-                if provenance.contains(HANDLER_BY_OWNER_DATA) {
-                    graph.status = AnalysisStatus::Partial;
-                    push_warning(&mut graph.warnings, BY_OWNER_DATA_GAP.to_owned());
-                }
+                by_owner_data = provenance.contains(HANDLER_BY_OWNER_DATA);
+                malformed = provenance.contains(HANDLER_DATA_MALFORMED);
                 push_warning(
                     &mut graph.warnings,
                     bounded(format!("{HANDLER_PROVENANCE_PREFIX}{provenance}")),
@@ -877,8 +884,78 @@ pub(super) fn append_by_kind(
             ),
         );
     }
+    let only_cleanups = table.targets.is_empty()
+        && table.terminations.is_empty()
+        && match (&table.fh3, &table.fh4) {
+            (Some(fh3), None) => {
+                fh3.catch_functions.is_empty() && fh3.catch_continuations.is_empty()
+            }
+            (None, Some(fh4)) => {
+                fh4.catch_functions.is_empty() && fh4.catch_continuations.is_empty()
+            }
+            _ => false,
+        };
+    if by_owner_data && !(only_cleanups && !malformed && whole(image, graph, &owner)) {
+        graph.status = AnalysisStatus::Partial;
+        push_warning(&mut graph.warnings, BY_OWNER_DATA_GAP.to_owned());
+    }
     blocks.sort_by_key(|block| block.start);
     graph.exception_cleanup = Some(Box::new(ExceptionCleanup { evidence, blocks }));
+}
+
+/// Whether the ordinary traversal has every byte the exception directory
+/// gives the function, in its own row `owner` and in the rows chained to it,
+/// but for jump tables it has read and padding.
+fn whole(image: &Image, graph: &FunctionGraph, owner: &Range<u64>) -> bool {
+    let hex_bytes = |bytes: &str| bytes.len() as u64 / 2;
+    let instructions = || graph.blocks.iter().flat_map(|block| &block.instructions);
+    // End of each piece known, by start.
+    let mut known = BTreeMap::<u64, u64>::new();
+    let mut add = |start: u64, bytes: u64| {
+        let end = known.entry(start).or_default();
+        *end = (*end).max(start.saturating_add(bytes));
+    };
+    for instruction in instructions() {
+        add(instruction.address, u64::from(instruction.size));
+        if let Some(table) = &instruction.jump_table {
+            for entry in &table.entries {
+                add(entry.entry_address, hex_bytes(&entry.bytes));
+            }
+            if let Some(map) = &table.index_remap {
+                add(map.address, hex_bytes(&map.bytes));
+            }
+        }
+    }
+    let Some(chained) = image.pe_x64_chained_rows(graph.entry) else {
+        return false;
+    };
+    let mut rows = vec![owner.clone()];
+    for start in chained {
+        let Some(end) = image.pe_x64_unwind_row_end(start) else {
+            return false;
+        };
+        rows.push(start..end);
+    }
+    rows.into_iter().all(|row| {
+        let mut at = row.start;
+        while at < row.end {
+            if let Some((_, &end)) = known.range(..=at).next_back()
+                && end > at
+            {
+                at = end;
+                continue;
+            }
+            let Ok(bytes) = image.read_code(at, (row.end - at).min(15) as usize) else {
+                return false;
+            };
+            let padding = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).decode();
+            if !matches!(padding.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+                return false;
+            }
+            at += padding.len() as u64;
+        }
+        true
+    })
 }
 
 /// Decode the frameless cleanup veneers among `entries` into detached blocks
