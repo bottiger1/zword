@@ -10,13 +10,19 @@
 //! A comparison stays where a load or an instruction that may trap would have
 //! no reader without it, because it is the only one or because its answer
 //! discards what the others compute: the text would not show that the program
-//! makes that access. So does one whose operand an indirect jump is
-//! computed from: `(x & 3) > 3` before a jump table says how long the table
-//! is, and recognising the `switch` reads it there.
+//! makes that access. A load that is then left to a register at a call or a
+//! return, which the text need not show, becomes a statement.
+//!
+//! A comparison also stays whose operand an indirect jump is computed from:
+//! `(x & 3) > 3` before a jump table says how long the table is, and
+//! recognising the `switch` reads it there.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use super::hir::{Class, Function, Op, Pred, Terminator, Value, ValueId};
+use super::hir::{
+    CallSite, Class, Function, IntrinsicId, Op, Pred, Target, Terminator, Value, ValueId,
+};
+use super::origin::InsnIx;
 use super::rules::{const_compare, low_mask};
 use super::{simplify, unread_loads};
 use crate::ir::BinaryOp;
@@ -27,6 +33,10 @@ const DEPTH: u32 = 6;
 /// How many comparisons of a function are tried one by one where replacing
 /// all of them loses an access.
 const MAX_SINGLE: usize = 16;
+
+/// How many operands are followed to find what reads the accesses of a
+/// function. Past it the comparisons stay.
+const MAX_READERS: usize = 1 << 22;
 
 /// The greatest number the bits of `id` can hold, read as unsigned.
 fn highest(function: &Function, id: ValueId, depth: u32) -> u128 {
@@ -176,6 +186,132 @@ fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
     live
 }
 
+/// A place that reads a value at the end of the operations between them,
+/// named by its instruction: simplification numbers values and blocks anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reader {
+    /// The text always shows it: a condition, a store, the target of a call.
+    Shown,
+    /// A register or a stack slot at the call `.0`, its argument `.1`, which
+    /// the callee may not take.
+    Argument(InsnIx, usize),
+    /// Register `.1` where instruction `.0` leaves the function: one of them
+    /// holds the result, if there is one.
+    Left(InsnIx, usize),
+    /// A store to the function's own frame.
+    Spilled(InsnIx),
+}
+
+/// The first instruction the value `id` cites.
+fn cited(function: &Function, id: ValueId) -> InsnIx {
+    let cited = function.origins.members(function.value(id).origin);
+    cited.first().copied().unwrap_or(InsnIx::MAX)
+}
+
+/// What reads each value, in the blocks `reached`.
+struct Readers {
+    /// The operations a value is an operand of.
+    users: Vec<Vec<ValueId>>,
+    /// The places that read it.
+    places: Vec<Vec<Reader>>,
+}
+
+impl Readers {
+    fn new(function: &Function, reached: &[bool], frame: &[bool]) -> Self {
+        let count = function.values.len();
+        let mut found = Self {
+            users: vec![Vec::new(); count],
+            places: vec![Vec::new(); count],
+        };
+        for (at, block) in function.blocks.iter().enumerate() {
+            if !reached[at] {
+                continue;
+            }
+            for &id in block.phis.iter().chain(&block.body) {
+                found.operation(function, id, reached, frame);
+            }
+            let last = (block.first_insn + block.insn_count).saturating_sub(1);
+            found.leaving(last, &block.term);
+        }
+        found
+    }
+
+    fn operation(&mut self, function: &Function, id: ValueId, reached: &[bool], frame: &[bool]) {
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => {
+                for &(from, input) in inputs {
+                    if reached[from as usize] {
+                        self.users[input as usize].push(id);
+                    }
+                }
+            }
+            Op::Call(site) => self.call(cited(function, id), site),
+            Op::Store { mem_in, addr, v } if frame[*addr as usize] => {
+                self.places[*mem_in as usize].push(Reader::Shown);
+                self.places[*addr as usize].push(Reader::Shown);
+                self.places[*v as usize].push(Reader::Spilled(cited(function, id)));
+            }
+            op if function.is_root(id) => {
+                op.for_each_operand(|operand| self.places[operand as usize].push(Reader::Shown));
+            }
+            op => op.for_each_operand(|operand| self.users[operand as usize].push(id)),
+        }
+    }
+
+    fn call(&mut self, at: InsnIx, site: &CallSite) {
+        if let Target::Indirect { value } = site.target {
+            self.places[value as usize].push(Reader::Shown);
+        }
+        self.places[site.mem as usize].push(Reader::Shown);
+        let args = site.args.iter().map(|arg| arg.value);
+        for (nth, value) in args.chain(site.stack.iter().copied()).enumerate() {
+            self.places[value as usize].push(Reader::Argument(at, nth));
+        }
+    }
+
+    fn leaving(&mut self, last: InsnIx, term: &Terminator) {
+        let left = match term {
+            Terminator::Return { values, target, .. } => {
+                if let Some(target) = target {
+                    self.places[*target as usize].push(Reader::Shown);
+                }
+                values
+            }
+            Terminator::TailCall { site, values } => {
+                self.call(last, site);
+                values
+            }
+            Terminator::IndirectJump { target, values, .. } => {
+                self.places[*target as usize].push(Reader::Shown);
+                values
+            }
+            Terminator::Unrecovered { values, .. } => values,
+            term => {
+                term.for_each_operand(|id| self.places[id as usize].push(Reader::Shown));
+                return;
+            }
+        };
+        for (nth, &(_, value)) in left.iter().enumerate() {
+            self.places[value as usize].push(Reader::Left(last, nth));
+        }
+    }
+
+    /// The places that read what `id` computes, through any operations.
+    /// `None` when `work` is spent.
+    fn of(&self, id: ValueId, work: &mut usize) -> Option<BTreeSet<Reader>> {
+        let mut found = BTreeSet::new();
+        let mut seen = HashSet::from([id]);
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            found.extend(&self.places[id as usize]);
+            let users = &self.users[id as usize];
+            *work = work.checked_sub(1 + users.len())?;
+            pending.extend(users.iter().copied().filter(|&user| seen.insert(user)));
+        }
+        Some(found)
+    }
+}
+
 /// Whether `op` is a load, but for one from the function's own `frame`, or an
 /// operation that may trap.
 fn accesses(op: &Op, frame: &[bool]) -> bool {
@@ -186,20 +322,57 @@ fn accesses(op: &Op, frame: &[bool]) -> bool {
     }
 }
 
-/// The instructions of the accesses among the values `live`, in the blocks
-/// `reached`.
-fn accessing(function: &Function, live: &HashSet<ValueId>, reached: &[bool]) -> HashSet<u32> {
-    let frame = unread_loads::frame_addresses(function);
-    let mut found = HashSet::new();
+/// An access of the program.
+struct Access {
+    value: ValueId,
+    bits: u16,
+    /// What it does; `None` for a load.
+    operation: Option<IntrinsicId>,
+    /// The instructions it cites.
+    cites: Vec<InsnIx>,
+}
+
+/// The accesses among the values `live`, in the blocks `reached`, in the
+/// order of their numbers.
+fn accessing(
+    function: &Function,
+    live: &HashSet<ValueId>,
+    reached: &[bool],
+    frame: &[bool],
+) -> Vec<Access> {
+    let mut found = Vec::new();
     for (block, _) in function.blocks.iter().zip(reached).filter(|(_, on)| **on) {
-        for id in block.body.iter().filter(|id| live.contains(id)) {
-            let value = function.value(*id);
-            if accesses(&value.op, &frame) {
-                found.extend(function.origins.members(value.origin));
+        for &id in block.body.iter().filter(|id| live.contains(id)) {
+            let value = function.value(id);
+            if accesses(&value.op, frame) {
+                found.push(Access {
+                    value: id,
+                    bits: value.bits,
+                    operation: match value.op {
+                        Op::Intrinsic { name, .. } => Some(name),
+                        _ => None,
+                    },
+                    cites: function.origins.members(value.origin).to_vec(),
+                });
             }
         }
     }
+    found.sort_unstable_by_key(|access| access.value);
     found
+}
+
+/// Whether `after` are the accesses `before`, one for one. Simplification
+/// makes no load, and it numbers the values that are left anew in their
+/// order: where none is missing, the nth is the nth. A value may cite more
+/// instructions than before, so what it cites alone does not tell that
+/// another one is still there.
+fn same_accesses(before: &[Access], after: &[Access]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(before, after)| {
+            before.bits == after.bits
+                && before.operation == after.operation
+                && before.cites.iter().all(|at| after.cites.contains(at))
+        })
 }
 
 /// Whether `compare` reads, through whatever computes its operands, an
@@ -264,15 +437,27 @@ fn found(function: &Function) -> Vec<(ValueId, bool)> {
 }
 
 /// The function with the comparisons `answered` replaced, simplified again,
-/// and the totals; `None` where an access of the program is gone with a value
-/// the answers leave unread: `x > max ? x : 7` reads `x` twice.
+/// and the totals; `None` where it does not make the same accesses then. One
+/// is gone with a value the answers leave unread: `x > max ? x : 7` reads `x`
+/// twice.
+///
+/// One may also be left to a register only that a call or a return finds
+/// something in, and that the text need not show: `x > max ? x : y` leaves
+/// `x` where it was loaded. Where the places that read an access are other
+/// ones than before and none is always shown, a load becomes a statement
+/// (`Value::for_effect`). An operation that may trap cannot, and the
+/// comparisons stay.
 fn folded(
     function: &Function,
     answered: &[(ValueId, bool)],
     options: &simplify::Options,
     stats: &simplify::Stats,
 ) -> Option<(Function, simplify::Stats)> {
-    let before = accessing(function, &read(function, &[]), &reached(function, answered));
+    let frame = unread_loads::frame_addresses(function);
+    let on = reached(function, answered);
+    let before = accessing(function, &read(function, &[]), &on, &frame);
+    // Also in the blocks the answers cut off: the text shows those now.
+    let readers = Readers::new(function, &reached(function, &[]), &frame);
     let mut function = function.clone();
     for &(id, holds) in answered {
         function.values[id as usize].op = Op::constant(u128::from(holds));
@@ -281,8 +466,28 @@ fn folded(
     if stats.limit.is_some() {
         return None;
     }
-    let after = accessing(&function, &read(&function, &[]), &reached(&function, &[]));
-    before.is_subset(&after).then_some((function, stats))
+    let frame = unread_loads::frame_addresses(&function);
+    let on = reached(&function, &[]);
+    let after = accessing(&function, &read(&function, &[]), &on, &frame);
+    if !same_accesses(&before, &after) {
+        return None;
+    }
+    let left = Readers::new(&function, &on, &frame);
+    let mut work = MAX_READERS;
+    for (before, after) in before.iter().zip(&after) {
+        let id = after.value;
+        let now = left.of(id, &mut work)?;
+        if now.contains(&Reader::Shown) || function.is_root(id) {
+            continue;
+        }
+        if now != readers.of(before.value, &mut work)? {
+            if after.operation.is_some() {
+                return None;
+            }
+            function.values[id as usize].for_effect = true;
+        }
+    }
+    Some((function, stats))
 }
 
 /// Replaces the comparisons a width decides and simplifies again where there

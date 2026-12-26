@@ -4,6 +4,8 @@
 set -e
 g++-13 -std=c++14 -O0 -fPIC -shared -nostdlib -fvisibility=hidden -fno-stack-protector \
   -fcf-protection=none -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o widths_o0.so widths.cpp
+g++-13 -std=c++14 -w -O2 -fPIC -shared -nostdlib -fvisibility=hidden -fno-stack-protector \
+  -fcf-protection=none -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o widths_o2.so widths.cpp
 cl /nologo /c /O2 /d2SSAOptimizer- /GS- /Brepro widths.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:REF /OPT:NOICF /Brepro /OUT:widths_o2.dll widths.obj
 rm -f widths.obj widths_o2.lib widths_o2.exp

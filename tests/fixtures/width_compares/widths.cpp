@@ -4,7 +4,12 @@
 #ifdef _MSC_VER
 #define EXPORT extern "C" __declspec(dllexport)
 #define register
+#define HIDE(limit)
+#define NOINLINE __declspec(noinline)
 #else
+// g++ -O2 does not know the number then.
+#define HIDE(limit) __asm__("" : "+r"(limit))
+#define NOINLINE __attribute__((noinline, noclone))
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 typedef unsigned long long u64;
@@ -111,4 +116,58 @@ EXPORT u64 one_of_two(const volatile u32 *at, u64 size) {
     if (size > all) state = 41;
     u32 value = *at;
     return ((u64)value > most ? value : 7) + size;
+}
+// The value no number selects stays in the register it was loaded into: the
+// return and the call find it there, and neither takes it.
+EXPORT u32 or_other(const volatile u32 *at, const volatile u32 *other) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = *at, second = *other;
+    return (u64)value > most ? value : second;
+}
+EXPORT u32 or_quotient(const volatile u32 *at, u32 all, u32 parts) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = *at;
+    return (u64)value > most ? value : all / parts;
+}
+EXPORT u32 or_next(const volatile u32 *at, const volatile u32 *other) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = *at, next = *other + 1;
+    if ((u64)value > most) next = value;
+    return next;
+}
+EXPORT u32 divided_or(u32 all, u32 parts, const volatile u32 *other) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = all / parts, second = *other;
+    return (u64)value > most ? value : second;
+}
+EXPORT u32 repeated(const volatile u32 *at, u32 count) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = *at, last = value;
+    for (u32 i = 0; i < count; i++) {
+        if ((u64)value > most) last = last * 3 + value;
+        state += i;
+    }
+    return (u64)last > most ? last : state;
+}
+EXPORT u32 one_each(const volatile u32 *at, const volatile u32 *other, u32 size) {
+    u64 most = 0xffffffffu;
+    u32 none = 0;
+    HIDE(most);
+    HIDE(none);
+    u32 value = *at, second = *other;
+    u32 sum = (u64)value > most ? value : 7;
+    return sum + (size < none ? second : 3);
+}
+NOINLINE int taken(int step) { return state += step; }
+EXPORT int left_for_a_call(int step, const volatile u32 *at) {
+    u64 most = 0xffffffffu;
+    HIDE(most);
+    u32 value = *at;
+    if ((u64)value > most) return 2;
+    return taken(step) + 1;
 }
