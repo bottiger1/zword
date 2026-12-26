@@ -5895,14 +5895,19 @@ impl Context<'_> {
         let open = callee.is_none() && listed_arguments(text, after).is_some_and(|(_, open)| open);
         // The note that the text shows fewer values than the prototype lists,
         // whatever else can be said of those it shows.
-        let missing = (count < params.len() && !open).then(|| LineEdit {
+        // A `?` is no argument either: `f(a, ?)` for two parameters.
+        let shown = self.shown_with(text, (after, close), out);
+        let fewer = match callee {
+            Some(_) => shown.unwrap_or(count) < params.len(),
+            None => count < params.len() && !open,
+        };
+        let missing = fewer.then(|| LineEdit {
             start: close + 1,
             end: close + 1,
             // What the code sets is not known from that: a number in
             // an XMM register or a value in a stack slot may be missing
             // in the text, and a `?` stands for any count.
             text: if callee.is_some() {
-                let shown = self.shown_with(text, (after, close), out);
                 let parameters = format!("{} parameters", params.len());
                 format!(" {}", guesses::shows_fewer(&parameters, shown))
             } else {
@@ -5990,6 +5995,7 @@ impl Context<'_> {
         {
             removed.push((spans.last().map_or(after + 1, |span| span.1), close));
         }
+        out.extend(missing);
         for (&(from, to), (size, float, pointer, ty)) in spans.iter().zip(&params) {
             let lead = text[from..to].len() - text[from..to].trim_start().len();
             let mut at = from + lead;
@@ -14778,13 +14784,15 @@ mod tests {
                 "    sub_6100(rcx, \"\\\") /*\", ')', 0xffffffff);",
                 "    sub_6100(rcx, \"[\", ?);",
                 "    sub_6000(\"a, b\");",
+                "    sub_6100(rcx, \"]\", 0x100, ?);",
+                "    sub_6000(?);",
                 "    return rcx;",
                 "}",
             ],
             None,
         );
         assert_eq!(
-            shown[1..6],
+            shown[1..8],
             [
                 "    join(rcx, \" ) \") /* the prototype has 4 parameters; the call shows 2 */;",
                 "    join(rcx, \"a, (b\", 0x100) \
@@ -14792,6 +14800,9 @@ mod tests {
                 "    join(rcx, \"\\\") /*\", ')', 0xffffffff);",
                 "    join(rcx, \"[\", ?) /* the prototype has 4 parameters; the call shows 2 */;",
                 "    one(\"a, b\");",
+                "    join(rcx, \"]\", 0x100, ?) \
+                 /* the prototype has 4 parameters; the call shows 3 */;",
+                "    one(?) /* the prototype has 1 parameters; the call shows 0 */;",
             ],
             "{shown:#?}"
         );

@@ -719,7 +719,7 @@ fn a_prototype_without_parameters_takes_none() {
     );
     assert_eq!(
         line(&all, "int draw(const char *form, ...);", call),
-        "draw(?);"
+        "draw(?) /* the prototype has 1 parameters; the call shows 0 */;"
     );
 }
 
