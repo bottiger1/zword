@@ -36,6 +36,7 @@ pub mod pdb;
 mod places;
 pub mod present;
 mod ranges;
+pub(crate) mod register_locals;
 pub(crate) mod signs;
 pub mod store;
 pub mod symbols;

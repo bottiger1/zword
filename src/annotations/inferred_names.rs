@@ -260,7 +260,7 @@ fn nameable(text: &str, kind: TokenKind) -> bool {
 }
 
 /// Whether `name` may be shown as a variable's name at all.
-fn acceptable(name: &str) -> bool {
+pub(crate) fn acceptable(name: &str) -> bool {
     crate::annotations::validate_variable_name(name).is_ok()
         && !MORE_RESERVED.contains(&name)
         && !register_name(name)
