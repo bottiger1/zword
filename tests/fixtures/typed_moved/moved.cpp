@@ -80,6 +80,37 @@ EX int again(Hold *h, Two *d, int n) { int s = 0; for (int i = 0; i < (n & 3); i
 EX int either(Two *d, Two *o, int n) { Tag *t = n > 1 ? as<Tag>(o) : as<Tag>(d); int s = use_tag(t); return s * n + use_tag(t); }
 EX int read_twice(Hold *h) { int s = over(as<Tag>(h->vw)); return s + over(as<Tag>(h->w)); }
 
+// Names with letters outside ASCII, which the text writes as `\u{e9}`: of callees, variables,
+// members and classes; called without a PLT. `Hy` has members of the names of its base, of other types.
+#ifdef _MSC_VER
+#define IN NI
+#else
+#define IN NI __attribute__((visibility("hidden")))
+#endif
+struct Hd { Tag *t; Two *w; };
+struct Hy : Obj, Hd { Two *t; Tag *w; };
+struct Caf\u00e9 { Tag *cl\u00e9; Two *two; };
+struct Cr\u00e8me : Obj, Tag { int q; };
+IN Hd *cach\u00e9(Hy *h) { sink++; return h; }
+IN Two *id\u00e9(Two *d) { sink++; return d; }
+IN int use_creme(Cr\u00e8me *c) { sink += c->q; return c->v; }
+EX int letter_first(Hy *h, Tag *t) { cach\u00e9(h)->t = t; return sink; }
+EX int letter_second(Hy *h, Two *d) { cach\u00e9(h)->w = d; return sink; }
+EX int letter_moved(Hy *h, Two *d) { cach\u00e9(h)->t = as<Tag>(d); return sink; }
+EX int letter_given(Two *d) { return use_tag(as<Tag>(id\u00e9(d))) + 1; }
+EX int letter_back(Tag *t) { return use_tag(as<Tag>(id\u00e9(as<Two>(t)))) + 1; }
+EX int letter_names(Caf\u00e9 *c, Two *na\u00eff) { c->cl\u00e9 = as<Tag>(na\u00eff); return sink; }
+EX int letter_member(Caf\u00e9 *c) { return use_two(as<Two>(c->cl\u00e9)) + 1; }
+EX int letter_class(Tag *t) { return use_creme(as<Cr\u00e8me>(t)) + 1; }
+
+// A base that begins the class, which has a table of virtual functions.
+struct Shown { virtual int show(); int s; };
+int Shown::show() { return s; }
+struct Wide : Shown { int show() override; int w; };
+int Wide::show() { return w; }
+IN int use_wide(Wide *w) { sink += w->w; return w->s; }
+EX int wide_given(Shown *v) { return use_wide(static_cast<Wide *>(v)) + 1; }
+
 #ifdef _MSC_VER
 extern "C" int _fltused = 0;
 #endif

@@ -352,24 +352,39 @@ impl<'t> Scan<'t> {
     }
 }
 
-/// Where the name that starts at `at` ends, `at` where none does. A letter
-/// outside ASCII is one of it, itself or as the `\u{e9}` it is printed as.
+/// Where the name that starts at `at` ends, `at` where none does.
 fn letters_end(bytes: &[u8], at: usize) -> usize {
-    let mut end = at;
-    loop {
-        let rest = &bytes[end..];
-        end += match rest.first() {
-            Some(byte) if byte.is_ascii_digit() && end == at => return at,
-            Some(&byte) if word(byte) || !byte.is_ascii() => 1,
-            Some(b'\\') if rest.starts_with(b"\\u{") => {
-                match rest.iter().position(|&byte| byte == b'}') {
-                    Some(close) => close + 1,
-                    None => return end,
-                }
-            }
-            _ => return end,
-        };
+    match bytes.get(at) {
+        Some(byte) if byte.is_ascii_digit() => at,
+        _ => name_end(bytes, at),
     }
+}
+
+/// Whether the byte at `at` is one of a name. A letter outside ASCII is,
+/// itself or as the `\u{e9}` it is printed as.
+pub(crate) fn in_name(bytes: &[u8], at: usize) -> bool {
+    let before = &bytes[..at.min(bytes.len())];
+    match bytes.get(at) {
+        Some(b'\\') => bytes[at..].starts_with(b"\\u{"),
+        Some(b'{') => before.ends_with(b"\\u"),
+        Some(b'}') => {
+            let digits = before.iter().rev().take_while(|b| b.is_ascii_hexdigit());
+            before[..before.len() - digits.count()].ends_with(b"\\u{")
+        }
+        Some(&byte) => word(byte) || !byte.is_ascii(),
+        None => false,
+    }
+}
+
+/// Where the letters and digits of a name end that go on at `at`.
+pub(crate) fn name_end(bytes: &[u8], at: usize) -> usize {
+    (at..).find(|at| !in_name(bytes, *at)).unwrap_or(at)
+}
+
+/// Where the letters and digits of a name begin that end at `at`.
+pub(crate) fn name_start(bytes: &[u8], at: usize) -> usize {
+    let letters = (0..at).rev().take_while(|at| in_name(bytes, *at));
+    at - letters.count()
 }
 
 /// Where the literal or comment that starts at `at` ends.
