@@ -6161,6 +6161,22 @@ fn a_call_that_does_not_come_back_has_its_result_returned_by_no_one() {
     }
 }
 
+/// Seven arrays of 16 around one of none are 16 to the 7th elements of no
+/// size: none of them is out of its place, and none is looked at.
+#[test]
+fn an_object_with_nested_arrays_of_nothing_is_shown_in_time() {
+    let member = "struct Noted { double weight;";
+    let none = format!("{member} int none{}[0];", "[16]".repeat(7));
+    let table = CHECKED_TABLE.replace(member, &none);
+    assert_ne!(table, CHECKED_TABLE);
+    let scratch = fixtures::Scratch::new("types-objects-of-nothing");
+    let text = stated(&scratch.0, "checked.so", &table, &CHECKED);
+    let start = std::time::Instant::now();
+    let text = text("pass_noted", &[]);
+    assert!(text.contains("->noted"), "{text}");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 #[test]
 fn objects_by_value_are_never_said_not_to_fit() {
     for extension in ["dll", "so"] {

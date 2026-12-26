@@ -1601,7 +1601,10 @@ impl Context<'_> {
                 of,
                 count: Some(count),
             } => self.size_of(&of).is_some_and(|size| {
-                (0..count.min(16)).any(|index| self.unaligned(&of, at + index * size, depth + 1))
+                // (Nothing of size 0 is out of place, nor are 16 of 16 of it.)
+                size > 0
+                    && (0..count.min(16))
+                        .any(|index| self.unaligned(&of, at + index * size, depth + 1))
             }),
             other => self.aggregate(&other).is_some_and(|def| {
                 (def.fields.iter())
