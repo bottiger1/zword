@@ -256,8 +256,8 @@ fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> 
     })
 }
 
-/// A memory operand an instruction on vector registers reads, `[base +
-/// offset]` with nothing else in the address.
+/// A memory operand an instruction on vector registers, or one that converts
+/// a number to an integer, reads, `[base + offset]` with nothing else in the address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorRead {
     pub address: u64,
@@ -276,7 +276,8 @@ pub fn vector_reads(ir: &FunctionIr) -> Vec<VectorRead> {
         };
         if !(0..decoded.op_count()).any(|at| {
             decoded.op_kind(at) == OpKind::Register && decoded.op_register(at).is_vector_register()
-        }) {
+        }) && !converts_to_integer(decoded.mnemonic())
+        {
             continue;
         }
         for memory in factory.info(&decoded).used_memory() {
@@ -351,6 +352,23 @@ pub fn operand_reads(ir: &FunctionIr) -> Vec<OperandRead> {
     }
     found.sort_unstable_by_key(|read| read.address);
     found
+}
+
+/// Whether the instruction makes an integer of a `float` or `double`: its
+/// operand may be in memory, and no vector register is named then.
+fn converts_to_integer(mnemonic: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        mnemonic,
+        Cvtss2si
+            | Cvttss2si
+            | Cvtsd2si
+            | Cvttsd2si
+            | Vcvtss2si
+            | Vcvttss2si
+            | Vcvtsd2si
+            | Vcvttsd2si
+    )
 }
 
 /// Whether the source operand of the instruction is one `float`.

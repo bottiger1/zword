@@ -350,3 +350,62 @@ fn pointers_beside_a_number_are_marked_where_the_callee_ignores_them() {
         Fixture::of("passed_arguments", "numbers_gcc.so").text("kept_beside", &["--readable"]);
     assert!(!readable.contains("halved(v4"), "{readable}");
 }
+
+/// Behind an argument read from a table with an index that may be negative
+/// stands one more: the source passes 7, 6, 6 and 7. A callee may read a
+/// number on the stack by `cvttss2si` alone, and may leave a parameter unread:
+/// a slot written for the call and not shown is a `?`, never left out.
+#[test]
+fn an_argument_behind_an_indexed_table_is_shown_or_in_doubt() {
+    let shown = |text: &str, callee: &str| -> Vec<String> {
+        let start = text.find(&format!("{callee}(")).unwrap_or_else(|| {
+            panic!("no call of {callee}: {text}");
+        }) + callee.len();
+        let (mut depth, mut last, mut found) = (0, start + 1, Vec::new());
+        for (at, character) in text[start..].char_indices() {
+            match character {
+                '(' => depth += 1,
+                ',' if depth == 1 => {
+                    found.push(text[last..start + at].trim().to_owned());
+                    last = start + at + 1;
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        found.push(text[last..start + at].trim().to_owned());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    for image in ["behind_o1.dll", "behind_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", image);
+        for view in [&[][..], &["--readable"]] {
+            for (function, passed) in [
+                ("passes_two_floats", 7),
+                ("passes_a_float", 6),
+                ("passes_a_double", 6),
+                ("passes_structures", 7),
+            ] {
+                let text = fixture.text(function, view);
+                // Its only call; the header names the function itself.
+                let body = &text[text.find(") {\n").unwrap()..];
+                let callee = body
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find(|word| word.starts_with("sub_"))
+                    .unwrap();
+                let list = shown(body, callee);
+                assert!(list.len() >= passed, "{function}: {text}");
+                assert!(!list[..passed].iter().any(|one| one == "?"), "{text}");
+            }
+            let text = fixture.text("passes_an_unread_one", view);
+            let body = &text[text.find(") {\n").unwrap()..];
+            let list = shown(body, "unread_last");
+            assert!(list.len() == 6 && list[5] == "?", "{text}");
+            assert!(text.contains("// partial: stack argument"), "{text}");
+        }
+    }
+}

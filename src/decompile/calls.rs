@@ -2986,6 +2986,8 @@ pub struct RecoveredCall {
     /// before, so the argument is not known. The list stops before it
     /// ([`narrow_stack_argument`]) and the call is reported as dropping a
     /// stack argument.
+    /// So is one behind whose last argument a slot was written that may be
+    /// another ([`further_argument_in_doubt`]).
     #[serde(skip)]
     pub(crate) narrow_stack: bool,
     /// The callee may hand its stack argument slots on to a destination
@@ -6477,6 +6479,52 @@ fn variable_argument_in_doubt(
     .is_some_and(|(_, indexed)| indexed & (1 << shown) != 0)
 }
 
+/// Whether a slot behind the last stack argument `args` shows was written for
+/// this call and is no argument only because an index into the frame may reach
+/// it. What a callee is seen to read is the least it takes
+/// (`CalleeSource::stack_argument_reads`), so the slot may be one more.
+fn further_argument_in_doubt(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    args: &[RecoveredArg],
+    tail: bool,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)) =
+        site.convention
+    else {
+        return false;
+    };
+    let Some(base) = outgoing_stack_base(convention) else {
+        return false;
+    };
+    let word = stack_argument_slot_bytes(convention);
+    // With no stack argument shown nothing says the callee takes any, and
+    // what lies there is a local variable as a rule.
+    let Some(shown) = args
+        .iter()
+        .filter_map(|arg| match arg.place {
+            ArgPlace::Stack { offset } => u32::try_from((i64::from(offset) - base) / word + 1).ok(),
+            _ => None,
+        })
+        .max()
+    else {
+        return false;
+    };
+    walked_slots(
+        function,
+        site,
+        frame,
+        convention,
+        MAX_STACK_ARGUMENTS,
+        tail,
+        callees,
+        0,
+    )
+    .is_some_and(|(_, indexed)| indexed.checked_shr(shown).is_some_and(|behind| behind != 0))
+}
+
 /// [`stack_slots`], with the slots (a mask) that [`SlotWalk::indexed`] has.
 #[allow(clippy::too_many_arguments)]
 fn walked_slots(
@@ -8204,8 +8252,16 @@ fn describe(
     };
     // Without explicit call arguments there is no mark to give: partial.
     let stale_stack = stale.0 != 0 && stale.0 & stale.1 == 0 && explicit_call_arguments;
+    let further = arity != Source::Prototype
+        && prototype.is_none()
+        && declared_numbers.is_none()
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && !hide_arguments
+        && further_argument_in_doubt(function, site, frame, &args, tail, callees);
     let incomplete_arguments = explicit_call_arguments
-        && (i386::incomplete(site.convention, args.len())
+        && (further
+            || i386::incomplete(site.convention, args.len())
             || (tail
                 && arity == Source::Heuristic
                 && hands_on_received(function, site, &args, callees))
@@ -8260,7 +8316,7 @@ fn describe(
     }
     let handed_on = handed_on_to_variadic(function, site, prototype, &args, callees);
     let (narrow, low_stack) = narrow_stack_argument(function, site, &mut args, prototype, callees);
-    let narrow_stack = narrow.is_some() || (stale.0 != 0 && !stale_stack);
+    let narrow_stack = further || narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);
     }

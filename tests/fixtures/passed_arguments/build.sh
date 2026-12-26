@@ -4,6 +4,7 @@
 # - stacked_gcc.so and stacked.dll from stacked.cpp, the same way;
 # - numbers_gcc.so (-O2), numbers_o0.so (-O0), numbers.dll (/O2) and
 #   numbers_od.dll (/Od) from numbers.c, the same way;
+# - behind_o1.dll (/O1) and behind_o2.dll (/O2) from behind.cpp, no runtime;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -29,6 +30,11 @@ msvc)
         /Fe:passed_o1.dll /link /Brepro
     cl /nologo /O2 /EHs /MD /LD /GS- /GR- /Brepro stacked.cpp \
         /Fe:stacked.dll /link /Brepro
+    for level in 1 2; do
+        cl /nologo /O$level /LD /GS- /GR- /Brepro behind.cpp /Fe:behind_o$level.dll \
+            /link /Brepro /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF
+    done
+    rm -f behind.obj behind_o*.lib behind_o*.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp
