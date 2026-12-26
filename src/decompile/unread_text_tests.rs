@@ -1,6 +1,6 @@
 //! Tests of the bodies of functions declared `void /*~*/`.
 
-use super::unread_text::{drop_results, drop_unread_values, unread_assignments};
+use super::unread_text::{divides, drop_results, drop_unread_values, unread_assignments};
 
 fn body(text: &str) -> Option<String> {
     let mut lines: Vec<String> = std::iter::once("void /*~*/ f() {")
@@ -712,4 +712,24 @@ fn each_type_is_declared_on_a_line_of_its_own() {
         assert!(text.contains(kept), "{text}");
     }
     assert!(!text.contains("v6"), "{text}");
+}
+
+/// A name may start like a number in hexadecimal (`Count`): dividing by it
+/// may trap, which a test that is left out would have shown.
+#[test]
+fn a_divisor_whose_name_starts_like_a_number_is_no_constant() {
+    for text in ["v1 / 8", "v1 % 0x1f", "v1 / 0xffU", "v1 / 10 / 3"] {
+        assert!(!divides(text), "{text}");
+    }
+    for text in [
+        "v1 / Count",
+        "v1 % F_1",
+        "v1 / v2",
+        "v1 / 0",
+        "v1 / 0x0",
+        "v1 / -1",
+        "v1 / 8 / Each",
+    ] {
+        assert!(divides(text), "{text}");
+    }
 }
