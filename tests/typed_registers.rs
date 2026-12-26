@@ -1,0 +1,351 @@
+//! Local variables in registers under the names a PDB has for them, in the
+//! readable view: on `tests/fixtures/typed_registers`, the source beside it.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+fn zword(store: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .env("ZWORD_SYMBOL_PATH", "")
+        .args(args)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .expect("running zword");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{args:?}: {stdout}");
+    stdout
+}
+
+struct Library {
+    _scratch: fixtures::Scratch,
+    dll: String,
+    store: PathBuf,
+}
+
+/// The library, and a store that has its PDB.
+fn library(test: &str) -> Library {
+    let scratch = fixtures::Scratch::new(&format!("typed-registers-{test}"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_registers");
+    let place = |name: &str| {
+        let target = scratch.0.join(name);
+        std::fs::copy(source.join(name), &target).unwrap();
+        target.to_str().unwrap().to_owned()
+    };
+    let store = scratch.0.join("store");
+    let dll = place("registers.dll");
+    zword(&store, &["types-load", &dll, &place("registers.pdb")]);
+    Library {
+        _scratch: scratch,
+        dll,
+        store,
+    }
+}
+
+impl Library {
+    fn answer(&self, function: &str, more: &[&str]) -> Value {
+        let mut args = vec!["decompile", &self.dll, function, "--no-pdb"];
+        args.extend(more);
+        serde_json::from_str(&zword(&self.store, &args)).unwrap()
+    }
+
+    fn text(&self, function: &str) -> String {
+        let answer = self.answer(function, &["--readable"]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    }
+}
+
+/// Every name of `text`, but members and what stands in comments or strings.
+fn names(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap();
+        let mut word = String::new();
+        let mut before = ' ';
+        for char in line.chars().chain([' ']) {
+            if char.is_alphanumeric() || char == '_' || char == '$' {
+                word.push(char);
+                continue;
+            }
+            if !word.is_empty() && !matches!(before, '.' | '>') {
+                out.insert(word.clone());
+            }
+            word.clear();
+            before = char;
+        }
+    }
+    out
+}
+
+fn has(text: &str, lines: &[&str]) {
+    for line in lines {
+        assert!(
+            text.lines().any(|of| of.trim() == *line),
+            "no `{line}` in\n{text}"
+        );
+    }
+}
+
+/// None of `names` stands in `text` for a variable.
+fn lacks(text: &str, unwanted: &[&str]) {
+    let names = names(text);
+    for name in unwanted {
+        assert!(!names.contains(*name), "`{name}` in\n{text}");
+    }
+}
+
+/// `at`, `total` and `seen` of a loop: each is one register all the way, also
+/// where the readable view writes its step as `+=` or `++`.
+#[test]
+fn a_variable_has_the_name_of_its_register() {
+    let library = library("walked");
+    has(
+        &library.text("walked"),
+        &[
+            "struct node *at = head->link;",
+            "total += at->value;",
+            "seen++;",
+            "both(seen, total);",
+            "at = at->link;",
+            "return total + seen;",
+        ],
+    );
+    let results = library.text("results");
+    has(&results, &["both(low, high);", "sink(owner->value);"]);
+    assert!(results.contains(" low = next(a);"), "{results}");
+    assert!(results.contains(" high = next(b);"), "{results}");
+    // One variable the five ways of a `switch` set.
+    let cases = library.text("cases");
+    has(&cases, &["answer = 9;", "answer = step(kind);"]);
+}
+
+/// Each name says what it is and what it stands for in the stored text.
+#[test]
+fn the_answer_lists_the_names() {
+    let library = library("listed");
+    let answer = library.answer("results", &["--readable"]);
+    let rows = answer["names"]["debug_info"].as_array().unwrap();
+    let listed: BTreeSet<&str> = (rows.iter())
+        .map(|row| {
+            assert_eq!(row["source"], "debug_info", "{row}");
+            assert!(row["was"].as_str().unwrap().starts_with('v'), "{row}");
+            row["name"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(listed, BTreeSet::from(["low", "high", "owner"]));
+    // The default text and the one without names keep the numbers.
+    for view in [
+        &[][..],
+        &["--readable", "--no-names"],
+        &["--readable", "--no-types"],
+    ] {
+        let answer = library.answer("results", view);
+        lacks(
+            answer["pseudocode"].as_str().unwrap(),
+            &["low", "high", "owner"],
+        );
+    }
+}
+
+/// Two variables called `part` and one called `part_2`: every declaration has
+/// a name of its own, and `part_2` is the variable of that name.
+#[test]
+fn two_variables_of_one_name_stay_two() {
+    let library = library("scopes");
+    let text = library.text("scopes");
+    assert!(text.contains(" part_2 = (uint32_t)next(part_9);"), "{text}");
+    has(
+        &text,
+        &[
+            "both(part, part_2);",
+            "both(part_3, part_2);",
+            "return part_2;",
+        ],
+    );
+    let declared: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("uint64_t "))
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert!(
+        declared.contains(&"part") && declared.contains(&"part_3"),
+        "{text}"
+    );
+    let distinct: BTreeSet<&&str> = declared.iter().collect();
+    assert_eq!(distinct.len(), declared.len(), "{text}");
+}
+
+/// A variable of a block with the parameter's name: `depth` is the parameter.
+#[test]
+fn a_parameter_keeps_its_name_to_itself() {
+    let text = library("shadowed").text("shadowed");
+    has(&text, &["sink(depth);", "both(outer, depth);"]);
+    assert!(text.contains(" = (uint32_t)next(5);"), "{text}");
+    assert!(!text.contains("depth = "), "{text}");
+}
+
+/// Names of the source that mean something else in the text: macros of the
+/// platform's headers, a function called here, a global, a type, what the
+/// decompiler numbers its own variables by, and what C has no letters for.
+#[test]
+fn a_name_the_text_cannot_say_is_not_shown() {
+    let library = library("refused");
+    let refused = library.text("refused");
+    lacks(&refused, &["min", "$cost"]);
+    for number in 1..=6 {
+        assert!(
+            refused.contains(&format!(" v{number} = next(")),
+            "{refused}"
+        );
+    }
+    has(
+        &refused,
+        &["both(v1, v2);", "both(v3, v4);", "both(v5, v6);"],
+    );
+    assert!(refused.contains("limit = step(v7);"), "{refused}");
+    let too = library.text("refused_too");
+    lacks(&too, &["sub_10", "frame", "stack_28"]);
+    has(&too, &["both(v1, v2);", "both(v3, v4);", "both(v5, v4);"]);
+}
+
+/// `turn` counts up in the source and its register down; both values of
+/// `was` are read after the second is made, and it is given a third; the
+/// unrolled loop has two sums for one `sum`.
+#[test]
+fn what_is_not_the_variable_alone_has_no_name() {
+    let library = library("kept");
+    lacks(&library.text("rounds"), &["turn"]);
+    lacks(&library.text("kept"), &["was"]);
+    lacks(&library.text("adds"), &["sum"]);
+}
+
+/// The record of the PDB is wrong in each of these: two arms of a `switch`
+/// have one end, whose variable it calls `first` for both; it gives the
+/// register of `before` to `changing`, which lives in memory; and it calls
+/// `partial` what still lacks a term of the sum.
+#[test]
+fn a_record_that_may_be_wrong_names_nothing() {
+    let library = library("records");
+    let arms = library.text("arms");
+    lacks(&arms, &["first", "second"]);
+    assert!(arms.contains(" third = step(p->half);"), "{arms}");
+    lacks(&library.text("aliased"), &["changing"]);
+    lacks(&library.text("sums"), &["partial"]);
+    let less = library.text("less");
+    lacks(&less, &["near_by"]);
+    assert!(less.contains(" old = next(a);"), "{less}");
+}
+
+/// The register of a loop's `turn` is stepped before the last rounds of the
+/// loop inside it have read the older value, and the PDB gives the register
+/// of the low byte of `whole` to `whole`.
+#[test]
+fn a_register_that_holds_another_value_of_the_variable_names_nothing() {
+    let library = library("ahead");
+    lacks(&library.text("ahead"), &["turn"]);
+    let bytes = library.text("bytes");
+    lacks(&bytes, &["whole", "low"]);
+    assert!(bytes.contains(" = (uint8_t)v1;"), "{bytes}");
+}
+
+/// `part` and `seen` of a function inlined into `inlined`, which has a `seen`
+/// of its own.
+#[test]
+fn a_variable_of_an_inlined_function_has_no_name() {
+    let text = library("inlined").text("inlined");
+    lacks(&text, &["part"]);
+    assert!(text.contains(" seen = (uint32_t)next(a);"), "{text}");
+    has(&text, &["both(seen, other);", "return other + seen;"]);
+    // The next call takes `seen`, and its result is the inlined `part`.
+    has(
+        &text,
+        &["uint32_t v2 = next(seen);", "uint32_t v3 = next(v2);"],
+    );
+}
+
+/// The user's name wins, and a variable the PDB calls the same keeps its
+/// number.
+#[test]
+fn a_name_of_the_user_wins() {
+    let library = library("user");
+    let was = |name: &str| {
+        let answer = library.answer("results", &["--readable"]);
+        let rows = answer["names"]["debug_info"].as_array().unwrap().clone();
+        let row = rows.iter().find(|row| row["name"] == name);
+        row.unwrap()["was"].as_str().unwrap().to_owned()
+    };
+    let address = library.answer("results", &[])["address"].clone();
+    let name = |variable: &str, name: &str| {
+        zword(
+            &library.store,
+            &[
+                "annotate",
+                &library.dll,
+                "--kind",
+                "variable_name",
+                "--address",
+                address.as_str().unwrap(),
+                "--variable",
+                variable,
+                "--value",
+                name,
+            ],
+        );
+    };
+    let low = was("low");
+    let high = was("high");
+    name(&low, "first");
+    let text = library.text("results");
+    has(&text, &["both(first, high);"]);
+    lacks(&text, &["low"]);
+    // `high` is now the user's name of what the PDB calls `low`.
+    name(&low, "high");
+    let text = library.text("results");
+    has(&text, &[&format!("both(high, {high});")]);
+}
+
+/// The rows of an export have the text a single answer has.
+#[test]
+fn an_export_has_the_same_names() {
+    let library = library("export");
+    let mut rows = Vec::new();
+    for workers in ["1", "4"] {
+        let out = library.store.with_extension(format!("{workers}.tsv"));
+        zword(
+            &library.store,
+            &[
+                "sweep-export",
+                &library.dll,
+                "--readable",
+                "--workers",
+                workers,
+                "--output",
+                out.to_str().unwrap(),
+            ],
+        );
+        let mut texts = String::new();
+        for row in std::fs::read_to_string(out).unwrap().lines() {
+            use base64::Engine;
+            let text = row.split('\t').nth(2).unwrap_or_default();
+            let text = base64::engine::general_purpose::STANDARD.decode(text);
+            texts += &String::from_utf8(text.unwrap()).unwrap();
+            texts.push('\n');
+        }
+        rows.push(texts);
+    }
+    assert_eq!(rows[0], rows[1]);
+    for line in [
+        "total += at->value;",
+        "both(low, high);",
+        "both(part_3, part_2);",
+        "both(outer, depth);",
+    ] {
+        assert!(rows[0].contains(line), "{line}");
+    }
+}

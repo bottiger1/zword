@@ -1,0 +1,263 @@
+// Local variables the optimiser keeps in registers. `sink` and `next` are
+// opaque: what is live over a call has a register of its own.
+#define API extern "C" __declspec(dllexport)
+#define APART __declspec(noinline)
+
+struct node {
+    int value;
+    int weight;
+    node *link;
+    short half;
+};
+
+extern "C" {
+int _fltused;
+volatile int last;
+int limit;
+APART int next(int a) { last = a; return last * 3 + 1; }
+APART void sink(int a) { last = a; }
+APART void both(int a, int b) { last = a; last = b; }
+APART node *find(int a) { last = a; return (node *)(__int64)last; }
+APART void change(int *at) { *at = last; }
+APART int step(int a) { last = a; return last + 2; }
+}
+
+// Counted by hand: two variables, each set twice.
+API int walked(node *head) {
+    int seen = 0;
+    int total = 0;
+    for (node *at = head->link; at; at = at->link) {
+        seen++;
+        total += at->value;
+        both(seen, total);
+    }
+    return total + seen;
+}
+
+// Three variables of calls.
+API int results(int a, int b) {
+    int low = next(a);
+    int high = next(b);
+    both(low, high);
+    node *owner = find(low + high);
+    sink(owner->value);
+    return owner->weight + low * high;
+}
+
+// Two variables called `part` that live one after the other, and one called
+// `part_2` beside them.
+API int scopes(int a, int part_9) {
+    int part_2 = next(part_9);
+    if (a > 3) {
+        int part = next(a);
+        both(part, part_2);
+        sink(part);
+        a = 0;
+    }
+    int kept = next(a + 7);
+    {
+        int part = next(kept);
+        both(part, part_2);
+        both(part, kept);
+        sink(part);
+    }
+    return part_2;
+}
+
+// The inner variable has the parameter's name.
+API int shadowed(int depth) {
+    sink(depth);
+    int outer = 0;
+    {
+        int depth = next(5);
+        both(depth, depth);
+        outer = next(depth);
+        sink(depth);
+    }
+    both(outer, depth);
+    return outer;
+}
+
+// Names the text cannot say, or has for something else.
+API int refused(node *p, int a) {
+    int min = next(a);
+    int $cost = next(min);
+    int v2 = next($cost);
+    int step = next(v2);
+    int limit = next(step);
+    int uint32_t = next(limit);
+    both(min, $cost);
+    both(v2, step);
+    both(limit, uint32_t);
+    ::limit = ::step(min + $cost + v2 + step + limit + uint32_t);
+    return min ^ $cost ^ v2 ^ step ^ limit ^ uint32_t;
+}
+
+API int refused_too(int a) {
+    int sub_10 = next(a);
+    int frame = next(sub_10);
+    int stack_28 = next(frame);
+    int counted_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_ = next(stack_28);
+    int \u00e9tage = next(counted_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_);
+    both(sub_10, frame);
+    both(stack_28, counted_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_);
+    both(\u00e9tage, counted_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_);
+    return sub_10 ^ frame ^ stack_28 ^ counted_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_with_a_long_name_ ^ \u00e9tage;
+}
+
+// The compiler counts these rounds from 8 down to 1.
+API void rounds(int a) {
+    for (int turn = 0; turn < 8; turn++) {
+        sink(a);
+    }
+}
+
+// `rest` is set to a value made in its own register, of another variable's.
+API int steps(node *p, int a) {
+    int mask = p->value;
+    sink(a);
+    if (mask * 2 / 7 > p->half) return a;
+    int rest = mask & 7;
+    do {
+        sink(next(rest));
+        rest--;
+    } while (rest > 0);
+    return a;
+}
+
+// Both values of `was` are still read after the second is made.
+API int kept(int a) {
+    int was = next(a);
+    int old = was;
+    was = next(was);
+    both(old, was);
+    was = was * 5;
+    both(was, old);
+    return was - old;
+}
+
+// Each pass of the unrolled loop adds up two sums.
+API int adds(int *list, int count) {
+    int sum = 0;
+    for (int i = 0; i < count; i++) sum += list[i] * i;
+    return sum;
+}
+
+static __forceinline int helper(int a) {
+    int part = next(a);
+    int seen = next(part);
+    both(part, seen);
+    return part - seen;
+}
+
+// The inlined function has variables of the same names.
+API int inlined(int a) {
+    int seen = next(a);
+    int other = helper(seen);
+    both(seen, other);
+    return other + seen;
+}
+
+API float ratio(node *p, int count) {
+    float top = 0.0f;
+    for (int i = 0; i < count; i++) {
+        float cur = (float)p[i].weight;
+        sink(i);
+        top += cur * cur;
+        sink((int)cur);
+    }
+    return top;
+}
+
+API int cases(int a) {
+    int kind = next(a);
+    int answer;
+    switch (kind) {
+    case 0: answer = next(1); break;
+    case 1: answer = next(kind + 5); break;
+    case 2: answer = 9; break;
+    case 3: answer = next(2) + 1; break;
+    default: answer = step(kind); break;
+    }
+    both(answer, kind);
+    return answer;
+}
+
+// Both arms end alike: the compiler makes one end of them and keeps the
+// record of one variable.
+API int arms(node *p, int kind) {
+    switch (kind) {
+    case 0: {
+        int first = next(p->value);
+        sink(first);
+        p->weight = first;
+        break;
+    }
+    case 1: {
+        int second = next(p->weight);
+        sink(second);
+        p->weight = second;
+        break;
+    }
+    case 2: {
+        int third = step(p->half);
+        both(third, kind);
+        break;
+    }
+    }
+    return p->value;
+}
+
+// `changing` lives in memory, `before` in a register.
+API int aliased(node *p, int a) {
+    int changing = next(a);
+    int before = changing;
+    change(&changing);
+    sink(before);
+    sink(changing);
+    return before + p->value;
+}
+
+// The compiler may add 8 before the rest of the sum, or take the 1 away
+// where the sum is read.
+API int sums(node *p, int a, int b) {
+    int old = next(a);
+    int partial = old;
+    if (p->value > b) partial = b ^ old;
+    sink(b);
+    partial = partial + p->half;
+    sink(7);
+    return (b | a) | (partial + 8);
+}
+
+API int less(node *p, int a, int b) {
+    int old = next(a);
+    int near_by = (p->half - (b + 1)) + (3 * old + p->value);
+    change(&p->weight);
+    if (step(old * near_by) < a - p->weight) sink(near_by);
+    return old;
+}
+
+// The value before the step is still read after it, in the loop.
+API void ahead(node *p, int *v, int c, int d) {
+    for (int turn = 1; turn < d; turn += 2) {
+        if (p->value > turn + turn) sink(5);
+        for (int j = 1; j < 8; j++) {
+            d = (turn + j) + (turn - next(turn));
+            sink(1);
+            v[(8 + c) & 15] = v[(c + d) & 15];
+        }
+    }
+    sink(c);
+}
+
+// A register holds more than the byte of `low`.
+API int bytes(node *p) {
+    int whole = p->value;
+    sink(1);
+    unsigned char low = (unsigned char)whole;
+    int more = next(low);
+    p->value = more & whole;
+    sink(2);
+    return low + whole;
+}

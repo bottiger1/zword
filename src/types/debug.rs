@@ -528,6 +528,7 @@ impl Import {
                 object.remove("locals");
                 object.remove("virtuals");
                 object.remove("virtual_types");
+                object.remove("registers");
             }
             value = store::pack(unpacked);
             size = measure(&value);
@@ -1073,6 +1074,13 @@ fn convert_entries(
                 }));
             }
         }
+        if frames
+            && functions == 1
+            && let Some(Some(held)) = info.register_locals.get(&function.low)
+            && held.iter().any(|local| !local.parameter)
+        {
+            value["registers"] = super::register_locals::to_json(function.low, held);
+        }
         if !slots.is_empty() {
             value["slots"] = json!(slots);
             if assumed {
@@ -1504,6 +1512,7 @@ pub fn load_debug_info_with_display(
             }
             // A file of another build says nothing of this one's frames.
             info.frame_slots = if matches(&binary, &file_identity, "pdb").is_err() {
+                info.register_locals.clear();
                 Default::default()
             } else {
                 let frames = std::mem::take(&mut info.frames);

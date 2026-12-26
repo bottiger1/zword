@@ -1539,6 +1539,7 @@ fn read_row_text<'a>(
             convention,
             &private_slots,
         );
+        crate::types::register_locals::rename(&mut texts, &presenter.session.local_names.borrow());
         for (position, line) in texts.iter().enumerate() {
             if position != 0 {
                 encoded.write_all(b"\n")?;

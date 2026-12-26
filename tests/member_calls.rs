@@ -150,7 +150,10 @@ fn what_a_virtual_method_declares_is_no_doubtful_argument() {
             "{turned}"
         );
         let told = text("told", view);
-        assert!(told.contains("all(/*?*/ v2 /* or xmm0 */)"), "{told}");
+        // The PDB names the register's variable, in the readable view.
+        let next = if view.is_empty() { "v2" } else { "next" };
+        let all = format!("all(/*?*/ {next} /* or xmm0 */)");
+        assert!(told.contains(&all), "{told}");
     }
     let untyped = |function: &str| zword(&["decompile", image, function, "--no-pdb", "--text"]);
     let turned = untyped("turned_from");
