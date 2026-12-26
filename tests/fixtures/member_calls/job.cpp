@@ -101,3 +101,30 @@ API int scale(Meter *m, float from, int limit) {
     return limit + m->scaled(by) + (from > 0.5f);
 }
 #pragma optimize("", on)
+
+// The code of the functions that are not inlined ignores what it is given.
+#define NI __declspec(noinline)
+struct Dial {
+    virtual float turn(float from, float to) = 0;
+    virtual float move(double from, double to) = 0;
+    float most;
+    double far;
+};
+float last;
+int (*rest)();
+NI int all(Job *) { return rest() + 1; }
+
+// The first number goes where rdx still holds what a caller may pass.
+API float turned(Dial *d) { return d->turn(0, d->most) + 1.0f; }
+API float turned_from(Dial *d, float *from) {
+    last = from[0] * 3.0f;
+    return d->turn(last, from[1]) + 1.0f;
+}
+API float moved(Dial *d) { return d->move(0, d->far) + 1.0f; }
+// xmm0 still holds the number the first call returned and the function
+// stored, and rcx what is read later.
+API int told(Dial *d, Job *j) {
+    last = d->turn(0, d->most);
+    Job *next = j->next;
+    return all(next) + next->used;
+}

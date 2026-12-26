@@ -386,3 +386,60 @@ fn registers_past_the_source_arguments_are_marked() {
         }
     }
 }
+
+/// `same(get())` where `same` returns its argument has no instruction for it:
+/// the number `get` returned is what `same` is given, as its prototype says.
+/// `tick` leaves the same register alone and takes nothing.
+#[test]
+fn a_number_an_earlier_call_returned_is_passed_on() {
+    let same = Fixture::typed("same.dll");
+    for flags in [&["--no-pdb", "--readable"][..], &["--no-pdb"]] {
+        for (function, callee) in [
+            ("level", "same"),
+            ("level_wide", "same_wide"),
+            ("level_kept", "same"),
+        ] {
+            let text = same.view(function, flags);
+            assert_eq!(arguments(&text, callee), ["v1"], "{text}");
+            assert!(!text.contains("the prototype has"), "{text}");
+        }
+        for function in ["level_ticked", "level_unread"] {
+            let text = same.view(function, flags);
+            assert!(text.contains(" tick();"), "{text}");
+        }
+    }
+    // Without the prototype it is no more than possible, and only where
+    // something reads the number after the call.
+    let same = Fixture::of("same.dll");
+    let text = same.text("level");
+    assert!(text.contains("(/* xmm0=v1? */)"), "{text}");
+    complete(&text);
+    assert!(!same.text("level_unread").contains("xmm0="));
+}
+
+/// With `/GL` and `/LTCG` cl does not load an argument the callee ignores:
+/// XMM0 holds what an earlier call returned, and the call says that its
+/// argument is not known. `same` returns the number it was given, so it was
+/// given what XMM0 holds before and after it.
+#[test]
+fn a_number_a_callee_ignores_is_not_what_an_earlier_call_returned() {
+    let ignored = Fixture::typed("ignored.dll");
+    for flags in [&["--no-pdb", "--readable"][..], &["--no-pdb"]] {
+        for (function, callee, calls) in [
+            ("store", "igf", 1),
+            ("two", "igf", 2),
+            ("two", "igr", 1),
+            ("wide", "igd", 1),
+        ] {
+            let text = ignored.view(function, flags);
+            let note = format!(
+                "{callee}(/* xmm0=v1? */) /* the prototype has 1 parameters; the call shows 0 */"
+            );
+            assert_eq!(text.matches(&note).count(), calls, "{text}");
+            assert_eq!(text.matches(&format!("{callee}(")).count(), calls, "{text}");
+        }
+        let text = ignored.view("right", flags);
+        assert_eq!(arguments(&text, "same"), ["v1"], "{text}");
+        assert!(!text.contains("the prototype has"), "{text}");
+    }
+}

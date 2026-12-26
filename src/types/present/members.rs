@@ -19,6 +19,10 @@ use crate::types::model::{DefKind, Encoding, Signature, Ty};
 const VOID_MEMBER: &str = "a value is taken from a call through a member whose prototype \
      returns none";
 
+/// How a call names the XMM register that may be an argument instead of the
+/// integer register it shows: `/*?*/ v1 /* or xmm1=v2 */`.
+pub(super) const OTHER_REGISTER: &str = " /* or xmm";
+
 /// What a call through a member whose prototype returns a `float` or
 /// `double` leaves in RAX.
 const FLOAT_MEMBER: &str = "an integer is taken from a call through a member whose \
@@ -1132,9 +1136,10 @@ impl Context<'_> {
 
     /// Takes the marks of an argument the callee may not take off those that
     /// the prototype `signature` of the callee lists, in the call whose
-    /// callee ends at `after`: `/*?*/ v1 /* or xmm1 */` is `v1` where the
-    /// parameter is an integer or a pointer. A parameter that is neither
-    /// moves the integers after it under System V.
+    /// callee ends at `after`: `/*?*/ v1 /* or xmm1=v2 */` is `v1` where the
+    /// parameter is an integer or a pointer, and `v2` where it is a number
+    /// ([`Self::declared_number`]). A parameter that is no integer moves the
+    /// integers after it under System V.
     pub(super) fn declared_arguments(
         &self,
         text: &str,
@@ -1143,14 +1148,13 @@ impl Context<'_> {
         edits: &mut Vec<LineEdit>,
     ) {
         const MARK: &str = "/*?*/ ";
-        const OTHER: &str = " /* or xmm";
         if signature.variadic || self.hidden_return(signature) != Ok(None) {
             return;
         }
         let Some((spans, _)) = super::argument_list(text, after) else {
             return;
         };
-        for ((from, to), (_, ty)) in spans.into_iter().zip(&signature.params) {
+        for (index, ((from, to), (_, ty))) in spans.into_iter().zip(&signature.params).enumerate() {
             let stripped = self.strip(ty);
             let integer = match &stripped {
                 Ty::Pointer { .. }
@@ -1166,6 +1170,17 @@ impl Context<'_> {
                 return;
             }
             if !integer {
+                if let Some(size) = self.number(ty)
+                    && let Some(rest) = text[at..to].trim_end().strip_prefix(MARK)
+                {
+                    let start = at + MARK.len();
+                    self.declared_number(
+                        text,
+                        (at, start, start + rest.len()),
+                        (index, size),
+                        edits,
+                    );
+                }
                 continue;
             }
             let mut take = |from: usize, to: usize| {
@@ -1176,11 +1191,61 @@ impl Context<'_> {
             if text[at..to].starts_with(MARK) {
                 take(at, at + MARK.len());
             }
-            if let Some(note) = text[at..to].rfind(OTHER).map(|note| at + note)
+            if let Some(note) = text[at..to].rfind(OTHER_REGISTER).map(|note| at + note)
                 && text[note..to].trim_end().ends_with("*/")
             {
                 take(note, note + text[note..to].trim_end().len());
             }
+        }
+    }
+
+    /// Shows the number alone in the argument at `at..end`, whose value
+    /// starts at `start` (`v1 /* or xmm1=v2 */`), where the parameter
+    /// `index` takes a `float` or `double` of `size` bytes: Microsoft x64
+    /// passes it in the XMM register of its position. The text stays where
+    /// the register is not known to hold such a number, or the integer does
+    /// more than give a value.
+    fn declared_number(
+        &self,
+        text: &str,
+        (at, start, end): (usize, usize, usize),
+        (index, size): (usize, u64),
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let Some(note) = text[start..end]
+            .rfind(OTHER_REGISTER)
+            .map(|note| start + note)
+        else {
+            return;
+        };
+        let named = note + OTHER_REGISTER.len() - "xmm".len();
+        let Some(close) = text[named..end].strip_suffix(" */").map(str::len) else {
+            return;
+        };
+        let close = named + close;
+        let (register, value) = match text[named..close].split_once('=') {
+            Some((register, _)) => (register, named + register.len() + 1),
+            None => (&text[named..close], named),
+        };
+        let shown = &text[value..close];
+        let literal = match shown.strip_suffix('f') {
+            Some(number) => size == 4 && number.contains('.') && number.parse::<f32>().is_ok(),
+            None => size == 8 && shown.contains('.') && shown.parse::<f64>().is_ok(),
+        };
+        if register != format!("xmm{index}")
+            || !literal && !self.holds_number(shown, size)
+            || value == named && !self.declares(register)
+            || !super::pure_argument(&text[start..note])
+            || !self.whole(at, value, edits)
+            || !self.whole(close, end, edits)
+        {
+            return;
+        }
+        if value == named {
+            own::replace(edits, text, at, end, self.display(register), "argument");
+        } else {
+            own::replace(edits, text, at, value, String::new(), "argument");
+            own::replace(edits, text, close, end, String::new(), "argument");
         }
     }
 
