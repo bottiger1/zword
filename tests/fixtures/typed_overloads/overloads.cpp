@@ -20,7 +20,7 @@ EX int a1(RM *q) { return held(q->r) + 1; }
 EX int a2(RM *q) { return take(q->m) + markf(q->m) * 2; }
 EX int a3(RM &q) { return take(q.r.value) + take(q.p) * 2 + take(q.m) * 3; }
 EX int a4(RM *q) { return take(q->s.at.value) + held(q->s.at) * 2 + take(q->s.mk) * 3; }
-EX int a5(Spot &s) { return take(s.at.value) + held(s.at) * 2 + take(s.mk) * 3 + markf(s.mk) * 5; }
+EX int a5(const Spot &s) { return take(s.at.value) + held(s.at) * 2 + take(s.mk) * 3 + markf(s.mk) * 5; }
 EX int a6(Spot &s) { return take(s.more[0].value) + held(s.more[1]) + take(s.more[2].value); }
 EX int a7(Held (&h)[3]) { return held(h[0]) + take(h[0].value) + take(h[1].value); }
 struct RR { RM in; int z; }; EX int a8(RR *q) { return take(q->in.r.value) + 1; } EX int a9(RR &q, int i) { return take((&q)[i].in.r.value) + 1; }
@@ -33,17 +33,17 @@ EX int a17(Held &h, int c) { Held *p = &h; if (c) p = p + 1; return take(p->valu
 EX int a18(int n, Held &h) { auto f = [&h, &n](int k) { return take(h.value) + k + n; }; return f(1) + f(n); }
 // J2
 struct Base { Point pos; int id; }; struct Der : Base { Point pos; int more; }; struct Der2 : Der { int q; }; struct Un : Base { int o; }; struct Un2 : Un { int o2; };
-EX int b0(Der *d) { return take(d->Base::pos) + 1; } EX int b1(Der *d) { return take(d->pos) + 1; } EX int b2(Der2 *d) { return take(d->Base::pos) + 1; }
-EX int b3(Un2 *d) { return take(d->pos) + 1; } EX int b4(Der2 &d) { return take(d.Base::pos) + 1; }
-struct OT { int pre; Un2 u; Der d; }; EX int b5(OT &d) { return take(d.u.pos) + take(d.d.Base::pos) * 2 + take(d.d.pos) * 3; }
+EX int b0(const Der *d) { return take(d->Base::pos) + 1; } EX int b1(const Der *d) { return take(d->pos) + 1; } EX int b2(const Der2 *d) { return take(d->Base::pos) + 1; }
+EX int b3(const Un2 *d) { return take(d->pos) + 1; } EX int b4(const Der2 &d) { return take(d.Base::pos) + 1; }
+struct OT { int pre; Un2 u; Der d; }; EX int b5(const OT &d) { return take(d.u.pos) + take(d.d.Base::pos) * 2 + take(d.d.pos) * 3; }
 struct BL { Point at; }; struct BR { Point at; int q; }; struct Two : BL, BR { int t; }; struct Two2 : BL, Un { int t; };
-EX int b6(Two *t) { return take(t->BL::at) + 1; } EX int b7(Two *t) { return take(t->BR::at) + 1; } EX int b8(Two2 *t) { return take(t->at) + take(t->pos); }
+EX int b6(const Two *t) { return take(t->BL::at) + 1; } EX int b7(const Two *t) { return take(t->BR::at) + 1; } EX int b8(const Two2 *t) { return take(t->at) + take(t->pos); }
 struct Hm : Base { int z; NI int pos() const { return z; } }; struct Hs : Base { static int pos; int z; }; int Hs::pos = 3; struct Ht : Base { typedef int pos; pos z; }; struct He : Base { enum { pos = 4 }; int z; }; struct Hn : Base { struct pos { int a; }; pos z; };
 struct Hb : Base { unsigned pos : 4; }; struct Ha : Base { union { int pos; float fp; }; };
-EX int c0(Hm *d) { return take(d->Base::pos) + d->pos(); } EX int c1(Hs *d) { return take(d->Base::pos) + d->z + Hs::pos; } EX int c2(Ht *d) { return take(d->Base::pos) + d->z; }
-EX int c3(He *d) { return take(d->Base::pos) + d->z + He::pos; } EX int c4(Hn *d) { return take(d->Base::pos) + d->z.a; } EX int c5(Hb *d) { return take(d->Base::pos) + d->pos; } EX int c6(Ha *d) { return take(d->Base::pos) + d->pos; }
+EX int c0(const Hm *d) { return take(d->Base::pos) + d->pos(); } EX int c1(const Hs *d) { return take(d->Base::pos) + d->z + Hs::pos; } EX int c2(const Ht *d) { return take(d->Base::pos) + d->z; }
+EX int c3(const He *d) { return take(d->Base::pos) + d->z + He::pos; } EX int c4(const Hn *d) { return take(d->Base::pos) + d->z.a; } EX int c5(const Hb *d) { return take(d->Base::pos) + d->pos; } EX int c6(const Ha *d) { return take(d->Base::pos) + d->pos; }
 template <class B> struct Tm : B { int pos; int t; }; template <class B> struct Tn : B { int t; };
-EX int c7(Tm<Base> *d) { return take(d->Base::pos) + d->pos; } EX int c8(Tn<Base> *d) { return take(d->pos) + d->t; }
+EX int c7(const Tm<Base> *d) { return take(d->Base::pos) + d->pos; } EX int c8(const Tn<Base> *d) { return take(d->pos) + d->t; }
 struct Vb { Point vp; int v; }; struct Vd : virtual Vb { Point vp; int e; }; struct Vm : Vd, Base { int f; };
 EX int c9(Vm *d) { return take(d->Vb::vp) + take(d->Vd::vp) * 2 + take(d->pos); }
 struct VN : virtual Vb, Base { int g; }; EX int c10(VN *d) { return take(d->pos) + take(d->vp); }
