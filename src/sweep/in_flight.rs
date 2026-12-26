@@ -455,11 +455,13 @@ pub fn dead_marks(root: &Path) -> Vec<PathBuf> {
             let Ok(dead) = dead_journals(&sweep.path().join("claims")) else {
                 continue;
             };
-            found.extend(
-                dead.into_iter()
-                    .filter(|(_, mark)| mark.is_some())
-                    .map(|(journal, _)| journal.path),
-            );
+            for (journal, mark) in dead {
+                if mark.is_some() {
+                    found.push(journal.path.clone());
+                }
+                // Not only closed: a child being started may have a copy.
+                journal.release();
+            }
         }
     }
     found.sort();
@@ -631,6 +633,40 @@ mod tests {
             journals(&directory)
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Looking for dead marks holds no lock afterwards, also while this
+    /// process starts children, which have a copy of every open file until
+    /// they run their program.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_mark_that_was_looked_at_is_free_while_children_start() {
+        let root = scratch("looked-at");
+        let claims = root.join("sweeps/binary/sweep/claims");
+        fs::create_dir_all(&claims).unwrap();
+        leave_dead_journals(&claims, &[5]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut held = 0;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                });
+            }
+            for _ in 0..3000 {
+                assert!(dead_marks(&root).len() <= 1);
+                let dead = dead_journals(&claims).unwrap();
+                held += usize::from(dead.is_empty());
+                for (journal, _) in dead {
+                    journal.release();
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(held, 0);
     }
 
     #[test]
