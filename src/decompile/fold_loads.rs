@@ -846,7 +846,7 @@ impl<'l> Text<'l> {
                         Some(before) => format!("{before}{load}{after}"),
                         None => format!("{before}(int32_t){load}{after}"),
                     };
-                    return self.moved(at, to, (name, load), place, (old, new));
+                    return self.moved(at, (to, start), (name, load), place, (old, new));
                 }
                 // `v1->field_8` of `v1 = *(struct s *)(rcx + 8)`.
                 let next = code[start + name.len()..].trim_start();
@@ -886,15 +886,15 @@ impl<'l> Text<'l> {
             0 => new,
             _ => without(&new, &table_notes(&new, name)),
         };
-        self.moved(at, to, (name, load), place, (old, new))
+        self.moved(at, (to, start), (name, load), place, (old, new))
     }
 
     /// The line `to`, now `new` and before `old`, when the load of the line
-    /// `at` into the variable may run there.
+    /// `at` into the variable may run there, at `start`.
     fn moved(
         &self,
         at: usize,
-        to: usize,
+        (to, start): (usize, usize),
         (name, load): (&str, &str),
         place: Place<'_>,
         (old, new): (&str, String),
