@@ -108,9 +108,8 @@ fn declare(code: &str, out: &mut HashMap<String, Option<String>>) {
         let declarator = declarator.trim();
         let array = declarator.ends_with(']');
         let named = declarator.split('[').next().unwrap_or("");
-        let from = named
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |at| at + 1);
+        let from =
+            crate::ident::after_last(named, |c: char| !(c.is_ascii_alphanumeric() || c == '_'));
         let (before, name) = named.split_at(from);
         if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
             return;

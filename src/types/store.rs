@@ -1190,9 +1190,74 @@ pub fn config_of(set: &AnnotationSet) -> Option<(Abi, Platform)> {
     Some((abi, platform))
 }
 
+/// What the store holds, with its names as the text of a function has them
+/// ([`crate::ident::in_text`]).
+pub mod in_text {
+    use super::{Signature, Ty, TypeDef, Value};
+    use crate::ident;
+
+    fn name(name: &mut String) {
+        if !name.is_ascii() {
+            *name = ident::in_text(name).into_owned();
+        }
+    }
+
+    fn ty(of: &mut Ty) {
+        match of {
+            Ty::Void | Ty::Unknown { .. } => {}
+            Ty::Base { name: spelled, .. } | Ty::Named { name: spelled, .. } => name(spelled),
+            Ty::Pointer { to, .. } => ty(to),
+            Ty::Array { of, .. } => ty(of),
+            Ty::Function(function) => signature(function),
+            Ty::Qualified { ty: inner, .. } => ty(inner),
+        }
+    }
+
+    fn signature(of: &mut Signature) {
+        of.ret.iter_mut().for_each(ty);
+        for (parameter, of) in &mut of.params {
+            name(parameter);
+            ty(of);
+        }
+    }
+
+    pub(super) fn def(of: &mut TypeDef) {
+        name(&mut of.name);
+        for field in &mut of.fields {
+            name(&mut field.name);
+            ty(&mut field.ty);
+        }
+        for (enumerator, _) in &mut of.enumerators {
+            name(enumerator);
+        }
+        for function in &mut of.virtuals {
+            name(&mut function.name);
+            signature(&mut function.signature);
+        }
+        of.other_names.iter_mut().flatten().for_each(name);
+        of.target.iter_mut().for_each(ty);
+    }
+
+    /// [`super::ty_from_json`].
+    pub fn ty_from_json(value: &Value) -> Result<Ty, String> {
+        let mut found = super::ty_from_json(value)?;
+        ty(&mut found);
+        Ok(found)
+    }
+
+    /// [`super::signature_from_json`].
+    pub fn signature_from_json(value: &Value) -> Result<Signature, String> {
+        let mut found = super::signature_from_json(value)?;
+        signature(&mut found);
+        Ok(found)
+    }
+}
+
 /// Stored definitions of one set, read on demand.
 pub struct SetResolver<'a> {
     set: &'a AnnotationSet,
+    /// Its names are those of a function's text ([`in_text`]).
+    in_text: bool,
     memo: RefCell<HashMap<(DefKind, String), Option<TypeDef>>>,
 }
 
@@ -1203,15 +1268,27 @@ impl<'a> SetResolver<'a> {
     pub fn new(set: &'a AnnotationSet) -> Self {
         Self {
             set,
+            in_text: false,
             memo: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The name the set has a definition under that is `name`, one of the
+    /// text where the names are.
+    fn stored(&self, kind: DefKind, name: &str) -> Option<String> {
+        let has = |name: &str| self.set.get(def_kind_name(kind), name).is_some();
+        if has(name) {
+            return Some(name.to_owned());
+        }
+        let mut before = (self.in_text.then(|| crate::ident::before_text(name))).into_iter();
+        before.by_ref().flatten().find(|name| has(name))
     }
 
     /// The source label of a stored definition: [`provenance`], except that
     /// a definition always states its source, so one without is
     /// [`UNVERIFIED`]. `builtin` is never stored.
     pub fn source(&self, kind: DefKind, name: &str) -> Option<String> {
-        let entry = self.set.get(def_kind_name(kind), name)?;
+        let entry = (self.set).get(def_kind_name(kind), &self.stored(kind, name)?)?;
         if entry.value.get("source").is_none() {
             return Some(UNVERIFIED.to_owned());
         }
@@ -1225,13 +1302,18 @@ impl Resolver for SetResolver<'_> {
         if let Some(found) = self.memo.borrow().get(&key) {
             return found.clone();
         }
-        let found = self.set.get(def_kind_name(kind), name).and_then(|entry| {
-            if kind == DefKind::Enum {
-                let value = joined_enum(self.set, name, &entry.value)?;
-                def_from_json(kind, name, &value).ok()
+        let found = self.stored(kind, name).and_then(|name| {
+            let entry = self.set.get(def_kind_name(kind), &name)?;
+            let mut def = if kind == DefKind::Enum {
+                let value = joined_enum(self.set, &name, &entry.value)?;
+                def_from_json(kind, &name, &value).ok()?
             } else {
-                def_from_json(kind, name, &entry.value).ok()
+                def_from_json(kind, &name, &entry.value).ok()?
+            };
+            if self.in_text {
+                in_text::def(&mut def);
             }
+            Some(def)
         });
         let mut memo = self.memo.borrow_mut();
         if memo.len() >= MAX_MEMO {
@@ -1254,6 +1336,13 @@ impl<'a> Resolvers<'a> {
             stored: SetResolver::new(set),
             builtin: builtin::builtin_resolver(platform, abi),
         }
+    }
+
+    /// With the names a function's text has ([`in_text`]).
+    pub fn in_text(set: &'a AnnotationSet, abi: &Abi, platform: Platform) -> Self {
+        let mut resolvers = Self::new(set, abi, platform);
+        resolvers.stored.in_text = true;
+        resolvers
     }
 
     /// Where a definition comes from: `declared`, `debug_info`, `imported`,

@@ -914,7 +914,7 @@ impl Context<'_> {
                     } else {
                         "."
                     });
-                    out.push_str(&crate::ident::display(field));
+                    out.push_str(&crate::ident::display_in_text(field));
                 }
             }
         }

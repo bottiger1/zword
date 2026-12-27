@@ -2839,24 +2839,24 @@ fn a_pointer_read_as_another_class_keeps_its_address() {
                 ("element", "] = (struct Tag *)(void *)d;"),
                 ("read_twice", "over((struct Tag *)(void *)h->vw)"),
                 // A letter the text escapes is one of the name.
-                ("letter_first", r"cach\u{e9}(h)->t = t;"),
-                ("letter_second", r"cach\u{e9}(h)->w = d;"),
+                ("letter_first", r"cach_u00e9(h)->t = t;"),
+                ("letter_second", r"cach_u00e9(h)->w = d;"),
                 (
                     "letter_moved",
-                    r"cach\u{e9}(h)->t = (struct Tag *)(void *)d;",
+                    r"cach_u00e9(h)->t = (struct Tag *)(void *)d;",
                 ),
                 (
                     "letter_given",
-                    r"use_tag((const struct Tag *)(void *)id\u{e9}(d))",
+                    r"use_tag((const struct Tag *)(void *)id_u00e9(d))",
                 ),
                 (
                     "letter_back",
-                    r"use_tag((const struct Tag *)(void *)id\u{e9}((struct Two *)(void *)t))",
+                    r"use_tag((const struct Tag *)(void *)id_u00e9((struct Two *)(void *)t))",
                 ),
-                ("letter_names", r"->cl\u{e9} = (struct Tag *)(void *)na"),
+                ("letter_names", r"->cl_u00e9 = (struct Tag *)(void *)na"),
                 (
                     "letter_member",
-                    r"use_two((struct Two *)(void *)c->cl\u{e9})",
+                    r"use_two((struct Two *)(void *)c->cl_u00e9)",
                 ),
                 ("letter_class", " *)(void *)t)"),
                 // The base begins the class.
@@ -7523,5 +7523,76 @@ fn a_prototype_no_wider_than_the_store_settles_a_stack_argument() {
         let args = ["types-apply", dll, "--address", relay_flag, "--signature"];
         run(&store, &[&args[..], &[signature]].concat());
         check(&store, callers[1], "/*low 8*/ ", true);
+    }
+}
+
+/// Names that begin, end and consist of letters outside ASCII: every function
+/// is printed, and each name is one C name, spelled alike in the header, in
+/// the body and where it is called. The lines are the source's.
+#[test]
+fn a_name_outside_ascii_is_one_name_of_the_text() {
+    // The letters of `text` by their numbers, as C can name them.
+    let spelled = |text: &str| -> String {
+        text.chars()
+            .map(|c| match c.is_ascii() {
+                true => c.to_string(),
+                false => format!("_u{:04x}", u32::from(c)),
+            })
+            .collect()
+    };
+    let scratch = fixtures::Scratch::new("types-accents");
+    for (image, debug) in [("accents.so", None), ("accents.dll", Some("accents.pdb"))] {
+        let input = scratch.0.join("input");
+        let file = |name: &str| fixture(&format!("../typed_accents/{name}"), &input);
+        let binary = file(image);
+        let binary = binary.to_str().unwrap();
+        let debug = debug.map(|name| file(name).to_str().unwrap().to_owned());
+        let store = scratch.0.join(image);
+        let mut load = vec!["types-load", binary];
+        load.extend(debug.as_deref());
+        run(&store, &load);
+        for (number, view) in [&["--readable"][..], &[], &["--no-types"]]
+            .iter()
+            .enumerate()
+        {
+            let output = scratch.0.join(format!("{image}.{number}.tsv"));
+            let args = ["sweep-export", binary, "--output", output.to_str().unwrap()];
+            run(&store, &[&args[..], view].concat());
+        }
+        for (function, wanted) in [
+            ("f0", &["(struct Ä *ä) {", "ä->ü * 3", "ä->ñ[2]"][..]),
+            (
+                "f1",
+                &[
+                    "(struct Größé *ß, int é) {",
+                    "ß->ßa <= é || ß->aß == 0",
+                    "ß->名 != 0",
+                ],
+            ),
+            (
+                "f2",
+                &["int kß) {", "struct Größé *v2 = é;", "v2 = v2->nächsté;"],
+            ),
+            ("f3", &["int éa) {", "zähle(ä, éa)", "é(ß)"]),
+            ("f4", &["(struct Größé *aé) {", "aé->aß", "aé->é", "aé->ßa"]),
+            ("f5", &["é->ö == éA) return é->ä.ü;", "!é->ê", "é->ä.ñ[1]"]),
+            (
+                "f6",
+                &["struct Ä ä;", "ä.ü = é;", "ä.ñ[0] = é * 3", "zähle(&ä, 1)"],
+            ),
+            ("f7", &["(int ß) {", "holé(ß)"]),
+        ] {
+            let text = text(&store, binary, function, &["--readable"]);
+            // The debug information's own spelling stays in no line of code.
+            let code: Vec<&str> = (text.lines())
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+            let code = code.join("\n");
+            assert!(code.is_ascii() && !code.contains('\\'), "{image}: {code}");
+            for part in wanted {
+                let part = spelled(part);
+                assert!(code.contains(&part), "{image} {function} {part}: {code}");
+            }
+        }
     }
 }

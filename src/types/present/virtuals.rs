@@ -214,7 +214,7 @@ impl Context<'_> {
                 let signature = function.function.signature.clone();
                 let says = self.bool_result(&signature);
                 let known = (self.virtual_bools)
-                    .entry(crate::ident::display(&function.function.name).into_owned())
+                    .entry(crate::ident::display_in_text(&function.function.name).into_owned())
                     .or_insert(says);
                 *known &= says;
                 if let Some((start, stop, list)) =

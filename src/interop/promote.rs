@@ -208,9 +208,7 @@ fn is_identifier(name: &str) -> bool {
 fn split_ghidra_name(text: &str) -> Option<(&str, String)> {
     let open = text.find('(')?;
     let head = text[..open].trim_end();
-    let start = head
-        .rfind(|c: char| c.is_whitespace() || c == '*')
-        .map_or(0, |at| at + 1);
+    let start = crate::ident::after_last(head, |c: char| c.is_whitespace() || c == '*');
     let name = &head[start..];
     if name.is_empty() {
         return None;
