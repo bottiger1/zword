@@ -199,6 +199,8 @@ struct Flow {
     live: Vec<u64>,
     /// What the ways into a join bring.
     inputs: BTreeMap<Value, BTreeSet<Value>>,
+    /// The joins each value is brought to.
+    joins_of: HashMap<Value, Vec<Value>>,
     /// The registers each instruction reads.
     reads: Vec<u64>,
     /// The registers each instruction writes.
@@ -463,6 +465,12 @@ impl Flow {
                 }
             }
         }
+        let mut joins_of: HashMap<Value, Vec<Value>> = HashMap::new();
+        for (join, inputs) in &inputs {
+            for input in inputs {
+                joins_of.entry(*input).or_default().push(*join);
+            }
+        }
         let mask = |list: &[usize]| {
             list.iter()
                 .fold(0u64, |mask, register| mask | 1 << register)
@@ -504,6 +512,7 @@ impl Flow {
             known: numbers.known,
             live,
             inputs,
+            joins_of,
             reads: masks.iter().map(|(reads, _)| *reads).collect(),
             writes: masks.iter().map(|(_, writes)| *writes).collect(),
             wide,
@@ -512,22 +521,28 @@ impl Flow {
 
     /// `values` and the joins of nothing but them.
     fn joined(&self, values: &BTreeSet<Value>) -> BTreeSet<Value> {
-        let mut all: BTreeSet<Value> = self.inputs.keys().copied().collect();
-        loop {
-            let out: Vec<Value> = (all.iter())
-                .filter(|join| {
-                    !(self.inputs[*join].iter())
-                        .all(|input| values.contains(input) || all.contains(input))
-                })
-                .copied()
-                .collect();
-            if out.is_empty() {
-                break;
+        let mut out: BTreeSet<Value> = (self.inputs.iter())
+            .filter(|(_, inputs)| {
+                (inputs.iter())
+                    .any(|input| !values.contains(input) && !self.inputs.contains_key(input))
+            })
+            .map(|(join, _)| *join)
+            .collect();
+        let mut pending: Vec<Value> = out.iter().copied().collect();
+        while let Some(join) = pending.pop() {
+            if values.contains(&join) {
+                continue;
             }
-            for join in out {
-                all.remove(&join);
+            for &user in self.joins_of.get(&join).into_iter().flatten() {
+                if out.insert(user) {
+                    pending.push(user);
+                }
             }
         }
+        let mut all: BTreeSet<Value> = (self.inputs.keys())
+            .filter(|join| !out.contains(join))
+            .copied()
+            .collect();
         all.extend(values);
         all
     }
@@ -1283,6 +1298,9 @@ struct Solver<'a, 't> {
     variables: &'a BTreeMap<&'t str, Variable<'t>>,
     parameters: &'a HashMap<&'t str, Type>,
     given: BTreeMap<&'t str, Given>,
+    /// The values of `given` and the joins of nothing but them, as far as
+    /// asked for.
+    joined: BTreeMap<&'t str, BTreeSet<Value>>,
 }
 
 impl<'a, 't> Solver<'a, 't> {
@@ -1319,20 +1337,42 @@ impl<'a, 't> Solver<'a, 't> {
             variables,
             parameters,
             given,
+            joined: BTreeMap::new(),
         }
     }
 
     /// Keep of the values of every place those its expression is, given what
     /// the variables in it may be, until nothing changes.
     fn solve(&mut self) {
-        for _ in 0..6 {
+        // The pass in which the values of a variable changed last.
+        let mut changes: HashMap<&'t str, usize> = HashMap::new();
+        let names: Vec<&'t str> = self.given.keys().copied().collect();
+        for pass in 0..6 {
             let mut changed = false;
-            let names: Vec<&'t str> = self.given.keys().copied().collect();
-            for name in names {
+            for name in &names {
                 for number in 0..self.given[name].len() {
+                    // Nothing it is computed from is another since the last
+                    // pass: neither is what it keeps.
+                    let words = self.words(name, number);
+                    if pass > 0
+                        && !(words.iter())
+                            .any(|word| changes.get(word).is_some_and(|last| last + 1 >= pass))
+                    {
+                        continue;
+                    }
+                    for word in words {
+                        if let Some((word, given)) = self.given.get_key_value(word)
+                            && !self.joined.contains_key(word)
+                        {
+                            let all = given.iter().flatten().copied().collect();
+                            self.joined.insert(word, self.flow.joined(&all));
+                        }
+                    }
                     let kept = self.kept(name, number);
                     if kept != self.given[name][number] {
                         self.given.get_mut(name).expect("a known name")[number] = kept;
+                        self.joined.remove(name);
+                        changes.insert(name, pass);
                         changed = true;
                     }
                 }
@@ -1344,13 +1384,25 @@ impl<'a, 't> Solver<'a, 't> {
         self.given.clear();
     }
 
+    /// The variables of the text the value is computed from.
+    fn words(&self, name: &str, number: usize) -> BTreeSet<&'t str> {
+        let Some(definition) = &self.variables[name].set[number] else {
+            return BTreeSet::new();
+        };
+        (definition.tokens.iter())
+            .map(|token| (token, token.start as usize))
+            .filter(|(token, start)| {
+                definition.right.contains(start) && token.kind == TokenKind::Local
+            })
+            .map(|(token, start)| &definition.line[start..start + usize::from(token.len)])
+            .collect()
+    }
+
     /// Everything the variable `name` may be where one of `near` is read.
     fn choices(&self, name: &str, near: &BTreeSet<Value>) -> Vec<Value> {
-        let Some(given) = self.given.get(name) else {
-            return Vec::new();
-        };
-        let all: BTreeSet<Value> = given.iter().flatten().copied().collect();
-        (self.flow.joined(&all).intersection(near))
+        let joined = self.joined.get(name).into_iter().flatten();
+        joined
+            .filter(|value| near.contains(value))
             .copied()
             .collect()
     }
@@ -1369,17 +1421,9 @@ impl<'a, 't> Solver<'a, 't> {
         for is_float in [false, true] {
             near.extend(results(flow, &definition.members, is_float));
         }
-        let mut words: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for token in &definition.tokens {
-            let start = token.start as usize;
-            if !definition.right.contains(&start) || token.kind != TokenKind::Local {
-                continue;
-            }
-            let word = &definition.line[start..start + usize::from(token.len)];
-            words
-                .entry(word)
-                .or_insert_with(|| self.choices(word, &near));
-        }
+        let mut words: BTreeMap<&str, Vec<Value>> = (self.words(name, number).into_iter())
+            .map(|word| (word, self.choices(word, &near)))
+            .collect();
         // What only an argument of a call names is not asked for.
         words.retain(|_, values| !values.is_empty());
         let ways: usize = words.values().map(Vec::len).product();
@@ -1397,7 +1441,10 @@ impl<'a, 't> Solver<'a, 't> {
                 })
                 .collect();
             for signs in [true, false] {
-                found.extend(self.equal(definition, ty, known, &chosen, &near, signs));
+                let open: BTreeSet<Value> = known.difference(&found).copied().collect();
+                if !open.is_empty() {
+                    found.extend(self.equal(definition, ty, &open, &chosen, &near, signs));
+                }
             }
         }
         // Of a value and one computed from it that is the same number, the
