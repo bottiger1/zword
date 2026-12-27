@@ -44,7 +44,8 @@ API int results(int a, int b) {
     both(low, high);
     node *owner = find(low + high);
     sink(owner->value);
-    return owner->weight + low * high;
+    both(low, high);
+    return owner->weight;
 }
 
 // Two variables called `part` that live one after the other, and one called
@@ -158,7 +159,7 @@ API int inlined(int a) {
     int seen = next(a);
     int other = helper(seen);
     both(seen, other);
-    return other + seen;
+    return other;
 }
 
 API float ratio(node *p, int count) {
@@ -360,7 +361,7 @@ API int halves(int a) {
     __int64 big = wide(a);
     int part = (int)big;
     sink(part);
-    sink(part + 1);
+    sink_long(big);
     return part;
 }
 
@@ -382,4 +383,49 @@ API int counted(node *head) {
     for (node *at = head->link; at; at = at->link) total += at->value;
     sink(total);
     return total;
+}
+
+struct entry {
+    int key;
+    int count;
+    int more[2];
+};
+
+struct table {
+    int size;
+    entry *all;
+    unsigned __int64 bytes;
+};
+
+// The register the record calls `rest` has `half` first, which is added to.
+API short adjusted(node *p, short by) {
+    short rest = by;
+    if (p) {
+        if (p->half <= 0) rest += p->half;
+        else if ((p->value & 0x80) == 0) rest -= 20;
+    }
+    return rest;
+}
+
+// The compiler adds `mid` where `at` is read: the register has `t->all`.
+API int looked_up(table *t, int key) {
+    int low = 0, high = t->size;
+    while (low < high) {
+        int mid = (low + high) >> 1;
+        entry *at = t->all + mid;
+        if (at->key == key) return at->count;
+        if (at->key < key) low = mid + 1;
+        else high = mid;
+    }
+    return 0;
+}
+
+// `at` is one further where it is read again: the text has `at[1]`.
+API int next_one(node *p, int a) {
+    node *at = p->link;
+    sink(at->value);
+    at++;
+    sink(a);
+    sink(at->value);
+    return at->weight;
 }
