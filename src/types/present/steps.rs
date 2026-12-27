@@ -31,7 +31,7 @@ struct Call {
 
 /// What one class is to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Base {
+pub(super) enum Base {
     /// A base that begins it.
     Begins,
     /// A base behind its start.
@@ -196,8 +196,7 @@ impl Context<'_> {
                     && let Some(to) = shown.place(to, line)
                     && from < to
                 {
-                    let others = (namesakes.iter())
-                        .filter_map(|other| Some(other.params.get(index)?.1.clone()));
+                    let others = namesakes.iter().map(|other| other.params[index].1.clone());
                     given.push((from, to, ty.clone(), others.collect()));
                 }
             }
@@ -205,15 +204,14 @@ impl Context<'_> {
         (calls, given)
     }
 
-    /// The other functions of the callee's name that take `count` arguments:
-    /// one with more parameters may have a default for each of the rest,
-    /// which no debug information says. One without code of its own (inlined everywhere, or only declared) is
+    /// The other functions of the callee's name that take `count` parameters.
+    /// One without code of its own (inlined everywhere, or only declared) is
     /// not known here.
-    pub(super) fn namesakes(&self, callee: u64, count: usize) -> Vec<Signature> {
+    fn namesakes(&self, callee: u64, count: usize) -> Vec<Signature> {
         let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
         (globals::namesakes(self.set, callee).into_iter())
             .filter_map(|other| self.callee_signature(other))
-            .filter(|other| other.params.len() >= count || other.variadic)
+            .filter(|other| other.params.len() == count)
             .collect()
     }
 
@@ -561,14 +559,8 @@ impl Context<'_> {
         self.steps(from, to) || self.base(to, from) == Base::Behind
     }
 
-    /// Whether C++ may make a pointer `to` of `from`, one to a class of
-    /// which that is, or may be, a base.
-    pub(super) fn derives(&self, from: &Ty, to: &Ty) -> bool {
-        self.base(from, to) != Base::Not
-    }
-
     /// What the class `to` points to is to the one `from` points to.
-    fn base(&self, from: &Ty, to: &Ty) -> Base {
+    pub(super) fn base(&self, from: &Ty, to: &Ty) -> Base {
         let class = |ty: &Ty| match self.strip(ty) {
             Ty::Pointer {
                 to,

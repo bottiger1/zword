@@ -50,6 +50,24 @@ struct Gauge {
 struct Dial : Gauge { int extra; };
 int Gauge::tie(unsigned a, unsigned b) { return sink = a ^ b * 3; }
 int Gauge::tie(float a, float b) { return sink = (int)a ^ (int)b * 5; }
+struct Valve {
+    int at;
+    bool open;
+    virtual int turn_to(float x, const int &n);
+    virtual int turn_to(float x, bool n);
+};
+int Valve::turn_to(float x, const int &n) { return sink = (int)(x * 8) - n; }
+int Valve::turn_to(float x, bool n) { return sink = (int)(x * 9) - n; }
+KEPT int see(Pair &p, float x, const char *s) { return sink = (int)(p.a * 2 + x) + s[0]; }
+KEPT int see(const Pair &p, float x, const char *s) { return sink = (int)(p.a * 3 + x) + s[0]; }
+KEPT int nil(Rec *r, decltype(nullptr) p) { return sink = r->count; }
+KEPT int nil(Rec *r, void *p) { return sink = r->more[0]; }
+struct Spring { int at; virtual int pull(float x, int n); virtual int hold(float x, int n); };
+struct Coil { int at; virtual int pull(float x, int n, ...); virtual int push(Big b, float x, int n); };
+int Spring::pull(float x, int n) { return sink = (int)(x * 2) - n; }
+int Spring::hold(float x, int n) { return sink = (int)(x * 3) - n; }
+int Coil::pull(float x, int n, ...) { return sink = (int)(x * 4) - n; }
+int Coil::push(Big b, float x, int n) { return sink = (int)(x * 5) - n + (int)b.v[0]; }
 API int a0(Rec *r) { return one(r->part, r->count) + 1; }
 API int a1(Rec *r) { return one(r->count, r->whole) + 1; }
 API int a2(Rec *r) { return mid(r->count, r->part, 7) + 1; }
@@ -75,4 +93,10 @@ API int f2(Rec *r, Dial *s) { return look(s->pair, r->part) + 1; }
 API int f3(Rec *r) { return far(1, 2, 3, r->count, r->whole) + 1; }
 API int f4(Gauge *g, Rec *r) { return g->tie((unsigned)r->count, (unsigned)r->more[1]) + 1; }
 API int f5(Rec *r) { int n = some(r->part, r->count, 5); return mid(r->count, r->part, 3) + n; }
-API void make(void *at) { static Meter one; static Gauge two; *(Meter **)at = &one; ((Gauge **)at)[1] = &two; }
+API int g0(Valve *v, Rec *r) { return v->turn_to(r->part, v->at) + 1; }
+API int g1(Rec *r, Pair *p) { return see(*(const Pair *)p, r->part, "ab") + 1; }
+API int g2(Rec *r, Pair *p) { return see(*p, r->part, "ab") + 1; }
+API int g3(Rec *r) { return nil(r, nullptr) + 1; }
+API int h0(Spring *s, Coil *c, Rec *r) { return s->pull(r->part, r->count) + c->pull(r->part, r->count, 5); }
+API int h1(Spring *s, Coil *c, Big *b, Rec *r) { return s->hold(r->part, r->count) + c->push(*b, r->part, r->count); }
+API void make(void *at) { static Meter one; static Gauge two; *(Meter **)at = &one; ((Gauge **)at)[1] = &two; static Valve three; static Spring four; static Coil five; ((Valve **)at)[2] = &three; ((Spring **)at)[3] = &four; ((Coil **)at)[4] = &five; }

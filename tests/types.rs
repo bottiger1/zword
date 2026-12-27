@@ -4503,7 +4503,7 @@ fn an_integer_goes_to_a_virtual_function_as_it_is_declared() {
             // Beside `pick(int)`: the source's own conversion chooses.
             ("b2", "->pick(m, (int64_t)(uint32_t)m->count)"),
             // The other function of the name takes two.
-            ("b4", "->only(m, m->count)"),
+            ("b4", "->only(m, (uint32_t)m->count)"),
             ("b5", ", (uint32_t)m->count"),
             ("b6", "->set(m, m->small)"),
             ("b7", "->set(m, *(uint16_t*)&m->count)"),
@@ -7851,7 +7851,7 @@ fn a_call_lists_its_arguments_as_the_prototype_does() {
                 let text = text(&store, binary, function, view);
                 let shown = (["/*float*/ ", "/*double*/ ", "(uint32_t)", "(int32_t)"].iter())
                     .fold(text.clone(), |text, note| text.replace(note, ""))
-                    .replace("\"text\" /* 0x2000 */", "\"text\"");
+                    .replace("\"text\" /* 0x3000 */", "\"text\"");
                 // Only the readable view converts to choose a function.
                 let wanted = match view.is_empty() {
                     true => &wanted.replace("(enum Kind)", ""),
@@ -7926,6 +7926,44 @@ fn a_call_lists_its_arguments_as_the_prototype_does() {
                 assert!(text.contains(part), "{part}: {text}");
             }
             assert!(!text.contains(CLAUSE), "{text}");
+        }
+        // What a parameter takes, or what an argument is, that no text shows
+        // here leaves all of the call as it was: a reference to a number,
+        // one that may be `Pair &&`, a `nullptr_t`.
+        for (function, part, never) in [
+            ("g0", "turn_to(v, &v->at, /*float*/ r->part)", "(bool)"),
+            ("g2", "see(*p, \"ab\", /*float*/ r->part)", "(const"),
+            ("g3", "nil(r, 0)", "*)0"),
+        ] {
+            let text = text(&store, binary, function, &["--readable"]);
+            assert!(!text.contains(never), "{image} {function}: {text}");
+            assert!(!text.contains(CLAUSE), "{image} {function}: {text}");
+            assert!(
+                image == "order.dll" || text.contains(part),
+                "{function}: {text}"
+            );
+        }
+        let constant = text(&store, binary, "g1", &["--readable"]);
+        let constant = constant.replace("/*float*/ ", "");
+        assert!(
+            constant.contains("see(*(const struct Pair *)p, r->part, \"ab\""),
+            "{image}: {constant}"
+        );
+        if image == "order.so" {
+            // The other `pull` takes any number of arguments, and `push` a
+            // structure on the stack: both keep the order of the registers.
+            for view in [&["--readable"][..], &[]] {
+                let same = text(&store, binary, "h0", view);
+                assert!(!same.contains("as the prototype does"), "{same}");
+                assert!(!same.contains("/*float*/ r->part, "), "{same}");
+                let beside = text(&store, binary, "h1", view);
+                assert!(!beside.contains(CLAUSE), "{beside}");
+                assert!(
+                    beside.contains("hold list their arguments as the prototype does")
+                        && beside.contains("hold(s, /*float*/ r->part, "),
+                    "{beside}"
+                );
+            }
         }
         let few_text = text(&store, binary, "e1", &["--readable"]);
         let few = ["(enum Kind)4", "KIND_FEW"].map(|few| format!("r->part, {few})"));
