@@ -466,11 +466,12 @@ impl Reader<'_> {
                 // compare of such a call it leaves that to be read.
                 // Nothing converts what is no integer, so it is no other
                 // text there: `((float)p->n - 0.1f /* 0x2000 */)`.
-                let called = self.nodes[first..].iter().any(|node| node.call.is_some())
-                    || matches!(&self.nodes[inner].kind, Kind::Path(parts)
-                        if parts.iter().any(|(_, argument)| argument.is_some()))
-                    || matches!(self.nodes[inner].kind, Kind::Binary(..))
-                        && matches!(self.nodes[inner].ty, Type::Other);
+                let called = (self.nodes[first..].iter()).any(|node| {
+                    node.call.is_some()
+                        || matches!(&node.kind, Kind::Path(parts)
+                            if parts.iter().any(|(_, argument)| argument.is_some()))
+                }) || matches!(self.nodes[inner].kind, Kind::Binary(..))
+                    && matches!(self.nodes[inner].ty, Type::Other);
                 if self.text[from + 1..self.nodes[inner].from].contains("/*")
                     || !called && self.text[self.nodes[inner].to..close].contains("/*")
                 {

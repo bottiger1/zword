@@ -7710,10 +7710,9 @@ fn a_number_goes_to_the_function_of_a_name_the_code_calls() {
             ("o5", "ring(r, 0)"),
         ] {
             let text = text(&store, binary, function, &["--readable"]);
-            // The text lists a `float` behind the others for System V.
             let wanted = match (image, function) {
-                ("numbers.so", "o0") => "think((const char *)0, /*float*/ r->part)",
-                ("numbers.so", "o1") => "think((const char *)0, /*float*/ 1.5f + r->part)",
+                ("numbers.so", "o0") => "think(/*float*/ r->part, 0)",
+                ("numbers.so", "o1") => "think(/*float*/ 1.5f + r->part, 0)",
                 // The address in the table of the image's own functions.
                 ("numbers.so", "o4") => ", 0) + 1",
                 _ => wanted,
@@ -7726,6 +7725,90 @@ fn a_number_goes_to_the_function_of_a_name_the_code_calls() {
                 text.contains(&wanted),
                 "{image} {function} {wanted}: {text}"
             );
+        }
+    }
+}
+
+/// Numbers and integers in turn: the calls list them as the source does,
+/// also behind the sixth integer and in the view that is not readable. Where
+/// the prototype does not say it, a structure by value or `...`, the text
+/// stays as the registers are listed.
+#[test]
+fn a_call_lists_its_arguments_as_the_prototype_does() {
+    let scratch = fixtures::Scratch::new("types-order");
+    const CLAUSE: &str = "a call with a known prototype lists its arguments as the prototype does";
+    for (image, debug) in [("order.so", None), ("order.dll", Some("order.pdb"))] {
+        let input = scratch.0.join("input");
+        let file = |name: &str| fixture(&format!("../typed_order/{name}"), &input);
+        let binary = file(image);
+        let binary = binary.to_str().unwrap();
+        let debug = debug.map(|name| file(name).to_str().unwrap().to_owned());
+        let store = scratch.0.join(image);
+        let mut load = vec!["types-load", binary];
+        load.extend(debug.as_deref());
+        run(&store, &load);
+        for (function, wanted, moved) in [
+            ("a0", "one(r->part, r->count)", true),
+            ("a1", "one(r->count, r->whole)", false),
+            ("a2", "mid(r->count, r->part, 7)", true),
+            ("a3", "turn(r->whole, r->name, r->part, r->count)", true),
+            ("a4", "last(r->count, \"text\", r->part)", false),
+            ("a5", "one(r->parts[1], r->more[1])", true),
+            ("a6", "many(1, r->part, 2, 3, 4, 5, 6, 7, ", true),
+            ("c0", "set(m, r->part, r->count)", true),
+            ("c1", "put(m, r->part, ", true),
+            ("c2", "put(m, r->count, r->part)", false),
+            ("c3", "cut(m, r->whole, ", true),
+            ("d0", "one(r->part, n)", true),
+            ("d0", "one(r->parts[2], 3)", true),
+            ("d1", "one(r->part, 4)", true),
+            ("d1", "mid(1, r->parts[3], ", true),
+            // `two(long long, unsigned)` is the other.
+            ("e0", "two(r->part, (enum Kind)r->count)", true),
+            ("e1", "two(r->part, ", true),
+        ] {
+            for view in [&["--readable"][..], &[]] {
+                let text = text(&store, binary, function, view);
+                let shown = (["/*float*/ ", "/*double*/ ", "(uint32_t)", "(int32_t)"].iter())
+                    .fold(text.clone(), |text, note| text.replace(note, ""))
+                    .replace("\"text\" /* 0x2000 */", "\"text\"");
+                // Only the readable view converts to choose a function.
+                let wanted = match view.is_empty() {
+                    true => &wanted.replace("(enum Kind)", ""),
+                    false => wanted,
+                };
+                assert!(
+                    shown.contains(wanted)
+                        // cl keeps one in a variable, and the text of the other
+                        // goes on into the callee it jumps to.
+                        || image == "order.dll"
+                            && (view.is_empty() || function.starts_with('d')),
+                    "{image} {function} {view:?} {wanted}: {text}"
+                );
+                let says = image == "order.so" && moved;
+                assert_eq!(text.contains(CLAUSE), says, "{image} {function}: {text}");
+            }
+        }
+        if image == "order.so" {
+            for (function, wanted) in [
+                ("a8", "pair((uint32_t)r->count, "),
+                (
+                    "b0",
+                    "any(\"%f %d\", (uint32_t)r->count, /*double*/ r->whole)",
+                ),
+            ] {
+                let text = text(&store, binary, function, &["--readable"]);
+                assert!(text.contains(wanted), "{function} {wanted}: {text}");
+            }
+        }
+        let few_text = text(&store, binary, "e1", &["--readable"]);
+        let few = ["(enum Kind)4", "KIND_FEW"].map(|few| format!("r->part, {few})"));
+        assert!(few.iter().any(|few| few_text.contains(few)), "{few_text}");
+        // Nothing says it without the types.
+        let raw = text(&store, binary, "a2", &["--no-types"]);
+        assert!(!raw.contains(CLAUSE), "{raw}");
+        if image == "order.so" {
+            assert!(raw.contains(", 7, /*float*/"), "{raw}");
         }
     }
 }
