@@ -619,6 +619,11 @@ pub struct Arg {
     /// its own for (`xmm_results::Sites::read_for_more`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_more: bool,
+    /// An integer argument register that is [`Self::spare`] only because
+    /// calls stand between the instruction that wrote it and this one, all
+    /// shown to neither read nor write it (`xmm_results::Sites::carried`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
     /// An XMM argument register that shares a number loaded for this call
     /// with another one, which nothing else reads
     /// (`xmm_results::Sites::copied`).

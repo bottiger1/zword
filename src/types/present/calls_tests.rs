@@ -671,6 +671,11 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
         line(&all, &pdb, "    sub_6000(v4, ? /* xmm1=v4? */);"),
         "step(v4 /*~ also xmm1, r8, r9 of step */);"
     );
+    // The same marked as doubtful.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, /*?*/ &rcx->field_50, v4, ?);"),
+        "step(v4 /*~ also rdx, r8, r9 of step */);"
+    );
     // What XMM2 holds is not known to be left over.
     assert_eq!(
         line(&all, &pdb, "    sub_6000(v4, ? /* xmm2=v4? */);"),
