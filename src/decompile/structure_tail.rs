@@ -351,12 +351,13 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 }
             }
         }
-        let [read, elsewhere, for_more] = side.map_or_else(Default::default, |side| {
+        let [read, elsewhere, for_more, carried] = side.map_or_else(Default::default, |side| {
             let sites = &side.float_sites;
             [
                 &sites.read_integers,
                 &sites.read_elsewhere,
                 &sites.read_for_more,
+                &sites.carried,
             ]
             .map(|read| super::calls::read_integers(function, read, address, convention))
         });
@@ -374,6 +375,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                     spare,
                     elsewhere: elsewhere.contains(&var),
                     for_more: for_more.contains(&var),
+                    carried: carried.contains(&var),
                     copied: false,
                 })
             })

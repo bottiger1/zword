@@ -174,3 +174,55 @@ fn a_local_variable_in_the_argument_area_makes_no_argument() {
         }
     }
 }
+
+/// `hand_on(to, 4)` after other work left its values in the next registers:
+/// the callee only passes them to a function not known, so the text cannot
+/// tell, and says so. An argument made for the call alone is not in doubt.
+#[test]
+fn what_a_callee_only_hands_on_is_in_doubt_where_other_work_left_it() {
+    for (image, call) in [
+        ("o1.dll", "hand_on(rdx, 4, /*?*/ v2, /*?*/ v1)"),
+        ("o2.dll", "hand_on(rdx, 4, /*?*/ v2, /*?*/ v1)"),
+        ("o2.so", "hand_on(rsi, 4, /*?*/ &sum /* 0x"),
+    ] {
+        let text = text(image, "spare_after");
+        assert!(text.contains(call), "{image} {text}");
+    }
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let text = text(image, "three_made");
+        let call = text
+            .lines()
+            .find(|line| line.contains("hand_on_three(") && !line.starts_with("//"));
+        let call = call.unwrap_or_else(|| panic!("{image} {text}"));
+        // The third is no guess; what is behind it may be left over.
+        let sure = call.split("/*?*/").next().unwrap();
+        assert!(sure.contains(", 4, r"), "{image} {call}");
+        assert!(
+            sure.trim_end_matches(", ").matches(", ").count() == 2,
+            "{image} {call}"
+        );
+    }
+}
+
+/// A value set before a call that neither takes nor writes its register
+/// waits for the next one; what the call before was given is left over.
+#[test]
+fn a_value_kept_over_a_call_that_passes_it_by_is_no_left_over_one() {
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let line = |function: &str, callee: &str| {
+            text(image, function)
+                .lines()
+                .find(|line| line.contains(callee) && !line.starts_with("//"))
+                .unwrap_or_else(|| panic!("{image} {function}"))
+                .to_owned()
+        };
+        // hand_on_three(to, 4, 16): g++ -O2 sets both numbers before tick().
+        let call = line("made_before_tick", "hand_on_three(");
+        assert!(call.contains(", 4, 0x10"), "{image} {call}");
+        // weigh(to, 5, to + 3); hand_on(to, 4)
+        let call = line("left_by_weigh", " hand_on(");
+        let sure = call.split("/*?*/").next().unwrap();
+        let sure = sure.trim_end_matches([' ', ',', ')', ';']);
+        assert!(sure.ends_with(", 4"), "{image} {call}");
+    }
+}

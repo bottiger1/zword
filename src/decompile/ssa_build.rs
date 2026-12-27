@@ -1910,6 +1910,7 @@ impl<S: Sink> Lower<'_, S> {
                     spare: false,
                     elsewhere: false,
                     for_more: false,
+                    carried: false,
                     copied: false,
                 }]
             }
@@ -1936,6 +1937,7 @@ impl<S: Sink> Lower<'_, S> {
                         spare: false,
                         elsewhere: false,
                         for_more: false,
+                        carried: false,
                         copied: false,
                     });
                 }
@@ -6069,6 +6071,12 @@ impl Sink for Builder<'_> {
             .and_then(|insn| self.float_sites.read_for_more.get(&insn.address))
             .copied()
             .unwrap_or(0);
+        let carried_here = self
+            .insns
+            .get(self.current as usize)
+            .and_then(|insn| self.float_sites.carried.get(&insn.address))
+            .copied()
+            .unwrap_or(0);
         let float_copied = self
             .insns
             .get(self.current as usize)
@@ -6101,6 +6109,7 @@ impl Sink for Builder<'_> {
                     spare: false,
                     elsewhere: false,
                     for_more: false,
+                    carried: false,
                     copied: false,
                 });
                 continue;
@@ -6149,6 +6158,7 @@ impl Sink for Builder<'_> {
                     spare,
                     elsewhere,
                     for_more,
+                    carried: among(carried_here),
                     copied,
                 });
             }

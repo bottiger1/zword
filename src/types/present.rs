@@ -6123,10 +6123,13 @@ impl Context<'_> {
             // Unread code is not asked about an XMM register
             // (`flow::World::parameters_read`).
             let passed = |argument: &str| {
+                // The mark of a doubtful argument says nothing it does.
+                let plain = argument.trim();
+                let argument = plain.strip_prefix("/*?*/ ").unwrap_or(plain);
                 // `? /* xmm2=v1? */`: the note names more of what may pass.
                 let listed = argument.split("/*").next().unwrap_or_default();
                 pure_argument(argument)
-                    || readable && (more(listed) || member_address(argument.trim()))
+                    || readable && (more(listed) || member_address(argument))
                     // The bits above those written, which the prototype has
                     // no use for.
                     || more(argument) && self.widths_declared(text, after, signature)
