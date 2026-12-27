@@ -347,6 +347,34 @@ fn callee_writes(
     written & bit != 0
 }
 
+/// Whether `value` is what a call or an instruction the IR does not model
+/// left in another register than `var`, on every path or on some, and on
+/// none what one left in `var` itself.
+fn moved_unknown(function: &Function, value: ValueId, var: VarId) -> bool {
+    let mut seen = vec![value];
+    let mut at = 0;
+    let mut moved = false;
+    while let Some(&id) = seen.get(at) {
+        at += 1;
+        if at > 64 {
+            return false;
+        }
+        match &function.value(id).op {
+            Op::Unknown { var: of, .. } if *of == var => return false,
+            Op::Unknown { .. } => moved = true,
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    moved
+}
+
 /// Which values something other than a call's candidate argument list
 /// reads, directly or through phis. A candidate argument in an XMM
 /// register that the callee takes (`calls::callee_takes_float`, asked of
@@ -375,8 +403,7 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
             // handed it on.
             let moved = site.convention == Some(CallConvention::MicrosoftX64)
                 && arg.written
-                && matches!(function.value(arg.value).op,
-                            Op::Unknown { var: of, .. } if of != var);
+                && moved_unknown(function, arg.value, var);
             if (moved
                 || callees.is_some_and(|callees| {
                     super::calls::callee_takes_float(function, site, var, callees)
