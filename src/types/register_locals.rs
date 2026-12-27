@@ -7,6 +7,8 @@
 //! record names values, wherever else they are held, and a variable of the
 //! text that is only ever given values of `n` is `n`.
 
+mod proof;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{
@@ -15,13 +17,14 @@ use iced_x86::{
 };
 use serde_json::{Value as Json, json};
 
-use super::model::RegisterLocal;
+use self::proof::{Machine, ROUNDS, Text, Type, results, understood};
+use super::model::{RegisterKind, RegisterLocal};
 use crate::analysis::FunctionGraph;
 use crate::annotations::inferred_names::{acceptable, written};
 use crate::decompile::SourceLine;
 use crate::decompile::literals::printer_name;
 use crate::decompile::provenance::Provenance;
-use crate::decompile::tokens::{EntityRef, TokenKind};
+use crate::decompile::tokens::{EntityRef, Token, TokenKind};
 
 /// Instructions of a function that is followed.
 const MAX_INSTRUCTIONS: usize = 50_000;
@@ -43,15 +46,22 @@ pub(super) fn to_json(low: u64, locals: &[RegisterLocal]) -> Json {
             }
             Json::Array(row)
         });
-        let mut row = json!({"name": local.name, "ranges": ranges.collect::<Vec<_>>()});
+        let kind = match local.kind {
+            RegisterKind::Pointer => "pointer",
+            RegisterKind::Float => "float",
+            RegisterKind::Integer => "integer",
+            RegisterKind::Other => "other",
+        };
+        let mut row = json!({"name": local.name, "kind": kind, "size": local.size,
+            "ranges": ranges.collect::<Vec<_>>()});
         if local.parameter {
             row["parameter"] = json!(true);
         }
         if local.memory {
             row["memory"] = json!(true);
         }
-        if let Some((size, signed)) = local.narrow {
-            row["narrow"] = json!([size, signed]);
+        if local.signed {
+            row["signed"] = json!(true);
         }
         if let Some((start, end)) = local.block {
             row["block"] = json!([start.wrapping_sub(low) as i64, end.saturating_sub(start)]);
@@ -66,7 +76,9 @@ struct Local {
     name: String,
     parameter: bool,
     memory: bool,
-    narrow: Option<(u32, bool)>,
+    kind: RegisterKind,
+    size: u32,
+    signed: bool,
     block: Option<(u64, u64)>,
     ranges: Vec<Range>,
 }
@@ -98,10 +110,14 @@ fn from_json(low: u64, value: &Json) -> Option<Vec<Local>> {
             name: row["name"].as_str()?.to_owned(),
             parameter: row["parameter"] == true,
             memory: row["memory"] == true,
-            narrow: match row["narrow"].as_array() {
-                Some(narrow) => Some((narrow.first()?.as_u64()? as u32, narrow.get(1)? == true)),
-                None => None,
+            kind: match row["kind"].as_str()? {
+                "pointer" => RegisterKind::Pointer,
+                "float" => RegisterKind::Float,
+                "integer" => RegisterKind::Integer,
+                _ => RegisterKind::Other,
             },
+            size: row["size"].as_u64()? as u32,
+            signed: row["signed"] == true,
             block: match row["block"].as_array() {
                 Some(block) => {
                     let start = low.wrapping_add_signed(block.first()?.as_i64()?);
@@ -172,6 +188,10 @@ struct Flow {
     inputs: BTreeMap<Value, BTreeSet<Value>>,
     /// The registers each instruction reads.
     reads: Vec<u64>,
+    /// The registers each instruction writes.
+    writes: Vec<u64>,
+    /// Whether the low half of a register is another value than the whole.
+    wide: bool,
     /// Every way from one instruction to the next that is no plain step.
     edges: Vec<(usize, usize)>,
 }
@@ -197,9 +217,10 @@ impl Numbers {
     }
 }
 
-/// `mov r, r` of a whole or a zero-extended register, or of a vector one:
-/// from and to.
-fn copy(instruction: &Instruction) -> Option<(usize, usize)> {
+/// `mov r, r` of a whole or a vector register, or, where values are no more
+/// than four bytes (not `wide`), of a zero-extended one: from and to.
+fn copy(instruction: &Instruction, wide: bool) -> Option<(usize, usize)> {
+    let half = matches!(instruction.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32);
     let moves = matches!(
         instruction.code(),
         Code::Mov_r64_rm64
@@ -214,6 +235,7 @@ fn copy(instruction: &Instruction) -> Option<(usize, usize)> {
             | Code::Movdqa_xmm_xmmm128
     );
     (moves
+        && !(wide && half)
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register)
         .then(|| {
@@ -269,6 +291,7 @@ fn effects(
         FlowControl::Call | FlowControl::IndirectCall
     ) {
         // rax, rcx, rdx, r8 to r11, xmm0 to xmm5.
+        writes.retain(|register| *register != 4);
         writes.extend([0, 1, 2, 8, 9, 10, 11, FLAGS]);
         writes.extend(XMM0..XMM0 + 6);
         // It may take any of the argument registers.
@@ -283,7 +306,7 @@ fn effects(
 }
 
 impl Flow {
-    fn of(graph: &FunctionGraph) -> Option<Self> {
+    fn of(graph: &FunctionGraph, wide: bool) -> Option<Self> {
         if graph.architecture != "x86_64"
             || graph.format != "pe"
             || graph.instruction_count > MAX_INSTRUCTIONS
@@ -330,7 +353,7 @@ impl Flow {
             numbers.of(Origin::Entry(register))
         }));
         let step = |numbers: &mut Numbers, state: &mut State, at: usize| {
-            if let Some((from, to)) = copy(&code[at]) {
+            if let Some((from, to)) = copy(&code[at], wide) {
                 state[to] = state[from];
                 return;
             }
@@ -430,6 +453,8 @@ impl Flow {
             live,
             inputs,
             reads: masks.iter().map(|(reads, _)| *reads).collect(),
+            writes: masks.iter().map(|(_, writes)| *writes).collect(),
+            wide,
         })
     }
 
@@ -552,7 +577,7 @@ impl Flow {
                 (self.reads[at] | result) >> register & 1 != 0
                     && self.before[at].is_some_and(|state| values.contains(&state[register]))
             };
-            if copy(instruction).is_some() || !(0..FLAGS).any(read) {
+            if self.copy(at).is_some() || self.saves(at) || !(0..FLAGS).any(read) {
                 continue;
             }
             if !(made.iter()).any(|step| goes_on(instruction, *step, read)) {
@@ -621,6 +646,24 @@ impl Flow {
         }
     }
 
+    /// `copy` of the instruction at `at`.
+    fn copy(&self, at: usize) -> Option<(usize, usize)> {
+        copy(&self.code[at], self.wide)
+    }
+
+    /// Whether the instruction at `at` only puts a register on the stack:
+    /// what is read there later is read then.
+    fn saves(&self, at: usize) -> bool {
+        let instruction = &self.code[at];
+        instruction.mnemonic() == Mnemonic::Push
+            || instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.memory_base() == Register::RSP
+                && instruction.memory_index() == Register::None
+                && format!("{:?}", instruction.mnemonic()).starts_with("Mov")
+    }
+
     fn calls(&self, at: usize) -> bool {
         matches!(
             self.code[at].flow_control(),
@@ -646,7 +689,7 @@ impl Flow {
         steps.iter().any(|(new, old)| {
             !old.is_empty()
                 && (0..self.code.len()).any(|at| {
-                    copy(&self.code[at]).is_none()
+                    self.copy(at).is_none()
                         && self.held(at).any(|held| held == *new)
                         && (self.before[at].iter().flatten().enumerate()).any(|(register, held)| {
                             old.contains(held) && self.reads[at] >> register & 1 != 0
@@ -655,11 +698,80 @@ impl Flow {
         })
     }
 
+    /// Whether a value of `values` made from another one of them is used, and
+    /// more than compared, on the way back to where it is made: in a loop
+    /// `use(n + 1); ... n++;` may be one step made at the front, and nothing
+    /// shows that it is not.
+    fn ahead(&self, values: &BTreeSet<Value>) -> bool {
+        values.iter().any(|&new| {
+            let Origin::Set(made, _) = self.values[new as usize] else {
+                return false;
+            };
+            let old = (values.iter().copied()).filter(|old| *old != new).collect();
+            if !self.computed([new].into_iter(), &old) {
+                return false;
+            }
+            let after = self.reachable(made, |at| self.follows(at));
+            let ahead = self.reachable(made, |at| self.leads(at));
+            after.intersection(&ahead).any(|&at| {
+                let compares = matches!(
+                    self.code[at].mnemonic(),
+                    Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Comiss | Mnemonic::Ucomiss
+                );
+                let steps = (0..FLAGS).any(|register| {
+                    (self.set(at, register)).is_some_and(|value| values.contains(&value))
+                });
+                at != made
+                    && !compares
+                    && !steps
+                    && !self.saves(at)
+                    && self.copy(at).is_none()
+                    && (self.before[at].iter().flatten().enumerate())
+                        .any(|(register, held)| *held == new && self.reads[at] >> register & 1 != 0)
+            })
+        })
+    }
+
+    /// The instructions that run right after the one at `at`.
+    fn follows(&self, at: usize) -> Vec<usize> {
+        let mut next: Vec<usize> = (self.edges.iter())
+            .filter(|(from, _)| *from == at)
+            .map(|(_, to)| *to)
+            .collect();
+        if at + 1 < self.code.len() && !self.edges.iter().any(|(_, to)| *to == at + 1) {
+            next.push(at + 1);
+        }
+        next
+    }
+
+    /// The instructions that run right before the one at `at`.
+    fn leads(&self, at: usize) -> Vec<usize> {
+        let mut before: Vec<usize> = (self.edges.iter())
+            .filter(|(_, to)| *to == at)
+            .map(|(from, _)| *from)
+            .collect();
+        if before.is_empty() && at > 0 {
+            before.push(at - 1);
+        }
+        before
+    }
+
+    fn reachable(&self, from: usize, next: impl Fn(usize) -> Vec<usize>) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
+        let mut open = next(from);
+        while let Some(at) = open.pop() {
+            if found.insert(at) {
+                open.extend(next(at));
+            }
+        }
+        found
+    }
+
     /// Whether `value`, in a variable of `size` bytes, may be the low part of
     /// a variable or have more than one: for `int n = f(); unsigned char low =
     /// n;` the record may call the byte `n`, and what a register holds beside
     /// a `short` is no part of it.
-    fn cut(&self, value: Value, size: Option<&u32>, narrow: Option<(u32, bool)>) -> bool {
+    fn cut(&self, value: Value, size: Option<u32>, narrow: Option<(u32, bool)>) -> bool {
         use Mnemonic as M;
         let Origin::Set(at, _) = self.values[value as usize] else {
             return narrow.is_some();
@@ -684,11 +796,32 @@ impl Flow {
                 || matches!(instruction.mnemonic(), M::Xor | M::Sub)
                     && instruction.op1_kind() == OpKind::Register
                     && instruction.op0_register() == instruction.op1_register());
-        !(size == Some(&bytes)
+        !(size == Some(bytes)
             || constant
             || widened.is_some_and(|(from, sign)| {
                 from == bytes && sign == signed || from < bytes && (!sign || signed)
             }))
+    }
+
+    /// The values computed from one of `values` in its own register.
+    fn steps_on(&self, values: &BTreeSet<Value>) -> BTreeSet<Value> {
+        let mut found = BTreeSet::new();
+        for at in 0..self.code.len() {
+            let Some(before) = self.before[at] else {
+                continue;
+            };
+            if self.calls(at) {
+                continue;
+            }
+            for (register, held) in before.iter().enumerate().take(FLAGS) {
+                if (self.reads[at] & self.writes[at]) >> register & 1 != 0 && values.contains(held)
+                {
+                    found.extend(self.set(at, register));
+                }
+            }
+        }
+        found.retain(|value| !values.contains(value));
+        found
     }
 
     /// The values registers hold before the instruction at `at` that
@@ -781,7 +914,442 @@ pub(crate) struct Names {
     pub own: BTreeSet<String>,
 }
 
+/// One place where the text gives a variable a value.
+struct Definition<'a> {
+    line: &'a str,
+    tokens: Vec<&'a Token>,
+    /// Where the expression stands in the line.
+    right: std::ops::Range<usize>,
+    /// The instructions it comes from; none for a parameter as it came.
+    members: BTreeSet<usize>,
+}
+
+/// A variable of the text and all the places that set it.
+#[derive(Default)]
+struct Variable<'a> {
+    ty: Option<Type>,
+    /// `None` for one that is no `v = expression`.
+    set: Vec<Option<Definition<'a>>>,
+}
+
+/// The names a line declares and sets to nothing, and their types.
+fn declarations(line: &str) -> Vec<(&str, Type)> {
+    let declared = || {
+        let names = line.trim().strip_suffix(';')?;
+        let (first, more) = names.split_once(',').unwrap_or((names, ""));
+        let start = first.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')? + 1;
+        let ty = Type::read(&first[..start])?;
+        let mut all = vec![(&first[start..], ty.clone())];
+        all.extend((more.split(',').map(str::trim)).map(|name| (name, ty.clone())));
+        let plain =
+            |name: &str| (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        all.retain(|(name, _)| !name.is_empty());
+        all.iter().all(|(name, _)| plain(name)).then_some(all)
+    };
+    declared().unwrap_or_default()
+}
+
+/// The type in front of a name that is set where it is declared.
+fn declared_type(before: &str) -> Option<Type> {
+    let start = before.rfind(['(', ';', '{']).map_or(0, |at| at + 1);
+    Type::read(&before[start..])
+}
+
+/// The variables of the text and the types of its parameters.
+fn variables<'a>(
+    lines: &'a [SourceLine],
+    provenance: &Provenance,
+    at: &HashMap<u64, usize>,
+) -> (BTreeMap<&'a str, Variable<'a>>, HashMap<&'a str, Type>) {
+    let mut variables: BTreeMap<&str, Variable> = BTreeMap::new();
+    let mut parameters: HashMap<&str, Type> = HashMap::new();
+    for line in lines {
+        for (name, ty) in declarations(&line.text) {
+            variables.entry(name).or_default().ty.get_or_insert(ty);
+        }
+        // A cast that is not shown has a token of no length.
+        let mut tokens: Vec<&Token> = (line.tokens.iter()).filter(|token| token.len > 0).collect();
+        tokens.sort_by_key(|token| token.start);
+        let mut last_type = None;
+        for token in &tokens {
+            let (start, end) = (
+                token.start as usize,
+                token.start as usize + usize::from(token.len),
+            );
+            let Some(text) = line.text.get(start..end) else {
+                continue;
+            };
+            match token.kind {
+                TokenKind::Type => {
+                    last_type = Some(end);
+                    continue;
+                }
+                TokenKind::Param => {
+                    if !parameters.contains_key(text)
+                        && let Some(ty) = parameter_type(&line.text[..start])
+                    {
+                        parameters.insert(text, ty);
+                    }
+                    continue;
+                }
+                TokenKind::Local if matches!(token.entity, Some(EntityRef::Variable { .. })) => {}
+                _ => continue,
+            }
+            let variable = variables.entry(text).or_default();
+            let before = &line.text[..start];
+            if last_type.is_some() && !before.contains('=') && variable.ty.is_none() {
+                variable.ty = declared_type(before);
+            }
+            let declared = last_type.is_some_and(|to| {
+                line.text[to..start]
+                    .trim()
+                    .trim_matches('*')
+                    .trim()
+                    .is_empty()
+            });
+            // `/* rdx=v3? */` says what a register still holds there.
+            let comment = before.rfind("/*") > before.rfind("*/");
+            if comment || !written(&line.text, start, end, declared) {
+                continue;
+            }
+            // Only `v = expression;`: no step, no part of a call.
+            let after = line.text[end..].trim_start();
+            let definition = after
+                .strip_prefix('=')
+                .filter(|rest| !rest.starts_with('='))
+                .and_then(|right| {
+                    let from = line.text.len() - right.len();
+                    let right = from..from + header(right).len();
+                    let truncated = provenance.truncated_origins.contains(&token.origin);
+                    (!truncated).then_some(())?;
+                    let members = (provenance.members(token.origin).iter())
+                        .map(|member| {
+                            let row = provenance.instructions.get(*member as usize)?;
+                            at.get(&row.0).copied()
+                        })
+                        .collect::<Option<_>>()?;
+                    Some(Definition {
+                        line: &line.text,
+                        tokens: tokens.clone(),
+                        right,
+                        members,
+                    })
+                });
+            variable.set.push(definition);
+        }
+    }
+    (variables, parameters)
+}
+
+/// The type in front of a parameter in the function's header, where `before`
+/// ends with it.
+fn parameter_type(before: &str) -> Option<Type> {
+    let start = before.rfind(['(', ','])? + 1;
+    Type::read(&before[start..])
+}
+
+/// The values a variable is set to, one for each place that sets it.
+type Given = Vec<BTreeSet<Value>>;
+
+/// What the variables of a text are given: for each place the values of the
+/// code the expression there is proven to be.
+struct Solver<'a, 't> {
+    flow: &'a Flow,
+    machines: Vec<Machine<'a>>,
+    variables: &'a BTreeMap<&'t str, Variable<'t>>,
+    parameters: &'a HashMap<&'t str, Type>,
+    given: BTreeMap<&'t str, Given>,
+}
+
+impl<'a, 't> Solver<'a, 't> {
+    fn new(
+        flow: &'a Flow,
+        variables: &'a BTreeMap<&'t str, Variable<'t>>,
+        parameters: &'a HashMap<&'t str, Type>,
+    ) -> Self {
+        let mut given = BTreeMap::new();
+        for (name, variable) in variables {
+            let is_float = matches!(variable.ty, Some(Type::Float(_)));
+            let sets = (variable.set.iter())
+                .map(|definition| {
+                    let Some(definition) = definition else {
+                        return BTreeSet::new();
+                    };
+                    if definition.members.is_empty() {
+                        return entered(flow, definition).into_iter().collect();
+                    }
+                    let mut values = results(flow, &definition.members, is_float);
+                    // `v2 = v1` may have no instruction but what reads it.
+                    let right = definition.line[definition.right.clone()].trim();
+                    if right.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                        values.extend(readings(flow, &definition.members));
+                    }
+                    values
+                })
+                .collect();
+            given.insert(*name, sets);
+        }
+        Self {
+            flow,
+            machines: (0..ROUNDS).map(|round| Machine::new(flow, round)).collect(),
+            variables,
+            parameters,
+            given,
+        }
+    }
+
+    /// Keep of the values of every place those its expression is, given what
+    /// the variables in it may be, until nothing changes.
+    fn solve(&mut self) {
+        for _ in 0..6 {
+            let mut changed = false;
+            let names: Vec<&'t str> = self.given.keys().copied().collect();
+            for name in names {
+                for number in 0..self.given[name].len() {
+                    let kept = self.kept(name, number);
+                    if kept != self.given[name][number] {
+                        self.given.get_mut(name).expect("a known name")[number] = kept;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return;
+            }
+        }
+        self.given.clear();
+    }
+
+    /// Everything the variable `name` may be where one of `near` is read.
+    fn choices(&self, name: &str, near: &BTreeSet<Value>) -> Vec<Value> {
+        let Some(given) = self.given.get(name) else {
+            return Vec::new();
+        };
+        let all: BTreeSet<Value> = given.iter().flatten().copied().collect();
+        (self.flow.joined(&all).intersection(near))
+            .copied()
+            .collect()
+    }
+
+    fn kept(&self, name: &str, number: usize) -> BTreeSet<Value> {
+        let variable = &self.variables[name];
+        let known = &self.given[name][number];
+        let (Some(definition), Some(ty)) = (&variable.set[number], &variable.ty) else {
+            return BTreeSet::new();
+        };
+        if definition.members.is_empty() || known.is_empty() {
+            return known.clone();
+        }
+        let flow = self.flow;
+        let mut near = readings(flow, &definition.members);
+        for is_float in [false, true] {
+            near.extend(results(flow, &definition.members, is_float));
+        }
+        let mut words: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for token in &definition.tokens {
+            let start = token.start as usize;
+            if !definition.right.contains(&start) || token.kind != TokenKind::Local {
+                continue;
+            }
+            let word = &definition.line[start..start + usize::from(token.len)];
+            words
+                .entry(word)
+                .or_insert_with(|| self.choices(word, &near));
+        }
+        // What only an argument of a call names is not asked for.
+        words.retain(|_, values| !values.is_empty());
+        let ways: usize = words.values().map(Vec::len).product();
+        if ways > 24 {
+            return BTreeSet::new();
+        }
+        let mut found = BTreeSet::new();
+        for way in 0..ways {
+            let mut rest = way;
+            let chosen: BTreeMap<&str, Value> = (words.iter())
+                .map(|(word, values)| {
+                    let value = values[rest % values.len()];
+                    rest /= values.len();
+                    (*word, value)
+                })
+                .collect();
+            for signs in [true, false] {
+                found.extend(self.equal(definition, ty, known, &chosen, &near, signs));
+            }
+        }
+        // Of a value and one computed from it that is the same number, the
+        // last.
+        let last = |value: &Value| {
+            let itself = BTreeSet::from([*value]);
+            !flow.computed(
+                found.iter().copied().filter(|other| other != value),
+                &itself,
+            )
+        };
+        found.iter().copied().filter(last).collect()
+    }
+
+    /// Those of `values` that are the expression in every round.
+    fn equal(
+        &self,
+        definition: &Definition,
+        ty: &Type,
+        values: &BTreeSet<Value>,
+        chosen: &BTreeMap<&str, Value>,
+        near: &BTreeSet<Value>,
+        signs: bool,
+    ) -> BTreeSet<Value> {
+        let names = |name: &str| {
+            if let Some(value) = chosen.get(name) {
+                return Some((*value, self.variables.get(name)?.ty.clone()?));
+            }
+            // `rsp` is that of the entry, as a parameter is.
+            let ty = match name {
+                "rsp" => Type::Integer(8, false),
+                _ => self.parameters.get(name)?.clone(),
+            };
+            let entry = Origin::Entry(number(name)?);
+            Some((*self.flow.known.get(&entry)?, ty))
+        };
+        let mut left = values.clone();
+        let bytes = match ty.size() {
+            Some(bytes) if self.flow.wide => bytes,
+            Some(bytes) => bytes.min(4),
+            None => return BTreeSet::new(),
+        };
+        let cut = u64::MAX >> (64 - 8 * bytes);
+        for machine in &self.machines {
+            // First the code: it says how much is read from memory.
+            let numbers: Vec<(Value, u64)> = (left.iter())
+                .map(|value| (*value, machine.value(*value)))
+                .collect();
+            let mut text = Text {
+                machine,
+                flow: self.flow,
+                line: definition.line,
+                tokens: &definition.tokens,
+                members: &definition.members,
+                near,
+                names: &names,
+                signs,
+                returns: match ty {
+                    Type::Float(bytes) => Some(*bytes),
+                    _ => None,
+                },
+                at: definition.right.start,
+                end: definition.right.end,
+            };
+            let Some(said) = text.assigned(ty) else {
+                return BTreeSet::new();
+            };
+            for (value, number) in numbers {
+                if (number ^ said) & cut != 0 {
+                    left.remove(&value);
+                }
+            }
+            if left.is_empty() {
+                break;
+            }
+        }
+        left
+    }
+}
+
+/// The values the instructions `members` read in registers.
+fn readings(flow: &Flow, members: &BTreeSet<usize>) -> BTreeSet<Value> {
+    let read = members.iter().filter_map(|&at| {
+        let before = flow.before[at]?;
+        let read = (0..FLAGS).filter(move |register| flow.reads[at] >> register & 1 != 0);
+        Some(read.map(move |register| before[register]))
+    });
+    read.flatten().collect()
+}
+
+/// The value of `v = rcx;` where no instruction is behind it.
+fn entered(flow: &Flow, definition: &Definition) -> Option<Value> {
+    let name = definition.line[definition.right.clone()].trim();
+    let token = (definition.tokens.iter()).find(|token| {
+        definition.right.contains(&(token.start as usize)) && token.kind == TokenKind::Param
+    })?;
+    (name.len() == usize::from(token.len)).then_some(())?;
+    flow.known.get(&Origin::Entry(number(name)?)).copied()
+}
+
+/// Whether a register that `value` is put in by the instructions can hold
+/// what the type of `local` says.
+fn of_type(flow: &Flow, local: &Local, value: Value) -> bool {
+    use Mnemonic as M;
+    // An address is no number, and a number is no address.
+    let place = (0..flow.code.len()).any(|at| {
+        let instruction = &flow.code[at];
+        instruction.memory_index() == Register::None
+            && instruction.mnemonic() != M::Lea
+            && index(instruction.memory_base())
+                .is_some_and(|base| flow.before[at].is_some_and(|state| state[base] == value))
+    });
+    if place && local.kind != RegisterKind::Pointer {
+        return false;
+    }
+    let Origin::Set(at, register) = flow.values[value as usize] else {
+        return true;
+    };
+    if flow.calls(at) {
+        return (register == XMM0) == (local.kind == RegisterKind::Float);
+    }
+    let instruction = &flow.code[at];
+    let mnemonic = instruction.mnemonic();
+    if register >= XMM0 {
+        let single = matches!(
+            mnemonic,
+            M::Movss | M::Addss | M::Subss | M::Mulss | M::Divss | M::Cvtsd2ss | M::Cvtsi2ss
+        );
+        let zero = matches!(mnemonic, M::Xorps | M::Xorpd | M::Pxor);
+        let double = matches!(
+            mnemonic,
+            M::Movsd | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Cvtss2sd | M::Cvtsi2sd
+        );
+        return local.kind == RegisterKind::Float
+            && (zero || single && local.size == 4 || double && local.size == 8);
+    }
+    let zero = matches!(mnemonic, M::Xor | M::Sub)
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op0_register() == instruction.op1_register();
+    let constant = zero
+        || mnemonic == M::Mov
+            && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);
+    let bytes = instruction.op0_register().size() as u32;
+    match local.kind {
+        RegisterKind::Pointer => {
+            zero || bytes == 8 && !constant && matches!(mnemonic, M::Mov | M::Lea | M::Add | M::Sub)
+        }
+        RegisterKind::Integer if local.size == 8 => constant || bytes == 8,
+        RegisterKind::Integer => bytes <= 4,
+        _ => false,
+    }
+}
+
+/// A variable of the text that is a local of the record, so far as the two
+/// alone say.
+struct Found<'a> {
+    was: &'a str,
+    local: usize,
+    values: BTreeSet<Value>,
+}
+
+/// What of the record one reading of the code explains.
+struct Reading<'a> {
+    found: Vec<Found<'a>>,
+    /// For each local, its values and where a register has them.
+    places: Vec<BTreeMap<usize, Value>>,
+}
+
 /// The variables of the stored text `lines` that are locals the PDB names.
+///
+/// A name needs a proof of its own for each of these:
+/// - every expression that sets the variable is one value of the code, whole,
+///   computed from the instructions ([`Solver`]);
+/// - the record gives each of these values to the one local, and the local
+///   has no value but those of variables of the same proof;
+/// - what sets the values can set something of the local's type.
 pub(crate) fn plan(
     entry: u64,
     registers: &Json,
@@ -796,9 +1364,97 @@ pub(crate) fn plan(
         named: Vec::new(),
         own: locals.iter().map(|local| local.name.clone()).collect(),
     };
-    let Some(flow) = Flow::of(graph) else {
-        return names;
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    // Where a range of a register ends another one's may start.
+    let mut proven: BTreeSet<usize> = BTreeSet::new();
+    for wide in [false, true] {
+        let ours = |local: &Local| {
+            !local.parameter
+                && local.kind != RegisterKind::Other
+                && local.ranges.iter().any(|range| !range.doubtful)
+                && (local.size == 8 && local.kind != RegisterKind::Float) == wide
+        };
+        if !locals.iter().any(ours) {
+            continue;
+        }
+        let Some(flow) = Flow::of(graph, wide) else {
+            return names;
+        };
+        let (variables, parameters) = variables(lines, provenance, &flow.at);
+        let reading = read(&flow, &locals, &variables, &parameters, ours);
+        for local in 0..locals.len() {
+            let of = || reading.found.iter().filter(|found| found.local == local);
+            // The record of a local whose values are not all explained may be
+            // that of another one in part.
+            let whole = of().next().is_some()
+                && (reading.places[local].values())
+                    .all(|value| of().any(|found| found.values.contains(value)));
+            if !whole {
+                continue;
+            }
+            proven.insert(local);
+            found.extend(of().map(|found| {
+                let writes = variables[found.was].set.len();
+                (found.was.to_owned(), local, writes)
+            }));
+        }
+    }
+    // A register that goes from one local to the next at one place: where it
+    // does may be said wrongly, unless both are proven.
+    loop {
+        let doubtful: Vec<usize> = (proven.iter().copied())
+            .filter(|&local| {
+                locals.iter().enumerate().any(|(other, next)| {
+                    other != local
+                        && !next.parameter
+                        && !proven.contains(&other)
+                        && touches(&locals[local], next)
+                })
+            })
+            .collect();
+        if doubtful.is_empty() {
+            break;
+        }
+        for local in doubtful {
+            proven.remove(&local);
+        }
+    }
+    found.retain(|(_, local, _)| proven.contains(local));
+    for (was, local, writes) in &found {
+        if found.iter().filter(|(other, _, _)| other == was).count() == 1 {
+            names.named.push(Named {
+                was: was.clone(),
+                name: locals[*local].name.clone(),
+                writes: *writes,
+            });
+        }
+    }
+    names
+}
+
+/// Whether a range of one local starts where one of the other's ends, in the
+/// same register.
+fn touches(one: &Local, two: &Local) -> bool {
+    let live = |local: &Local| -> Vec<(usize, u64, u64)> {
+        (local.ranges.iter())
+            .flat_map(|range| {
+                (range.live.iter()).map(|(start, end)| (range.register, *start, *end))
+            })
+            .collect()
     };
+    let two = live(two);
+    live(one).iter().any(|(register, start, end)| {
+        (two.iter()).any(|(of, first, last)| of == register && (first == end || last == start))
+    })
+}
+
+fn read<'t>(
+    flow: &Flow,
+    locals: &[Local],
+    variables: &BTreeMap<&'t str, Variable<'t>>,
+    parameters: &HashMap<&'t str, Type>,
+    ours: impl Fn(&Local) -> bool,
+) -> Reading<'t> {
     // The locals each value is, and the values that one may be.
     let mut claims: HashMap<Value, BTreeSet<usize>> = HashMap::new();
     let mut doubted: BTreeSet<Value> = BTreeSet::new();
@@ -834,111 +1490,25 @@ pub(crate) fn plan(
             }
         }
     }
-    let mut info = InstructionInfoFactory::new();
-    // What each variable of the text is given: a value, or one not known.
-    let mut given: BTreeMap<String, BTreeSet<Option<Value>>> = BTreeMap::new();
-    let mut writes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut floats: BTreeSet<String> = BTreeSet::new();
-    let mut sizes: BTreeMap<String, u32> = BTreeMap::new();
-    for line in lines {
-        let mut last_type = None;
-        let mut tokens: Vec<_> = line.tokens.iter().collect();
-        tokens.sort_by_key(|token| token.start);
-        for (number, token) in tokens.iter().enumerate() {
-            let (start, end) = (
-                token.start as usize,
-                token.start as usize + usize::from(token.len),
-            );
-            let Some(text) = line.text.get(start..end) else {
-                continue;
-            };
-            if token.kind == TokenKind::Type {
-                last_type = Some((text, end));
-            }
-            if token.kind != TokenKind::Local
-                || !matches!(token.entity, Some(EntityRef::Variable { .. }))
-            {
-                continue;
-            }
-            if let Some((ty, _)) = last_type
-                && line.text.trim_start().starts_with(ty)
-                && !line.text[..start].contains('=')
-            {
-                sizes.entry(text.to_owned()).or_insert(match ty {
-                    "bool" | "char" | "uint8_t" | "int8_t" => 1,
-                    "uint16_t" | "int16_t" => 2,
-                    _ => 4,
-                });
-            }
-            let declared = last_type.is_some_and(|(_, to)| line.text[to..start].trim().is_empty());
-            if last_type.is_some_and(|(ty, _)| {
-                line.text.trim_start().starts_with(ty) && matches!(ty, "float" | "double")
-            }) && !line.text[..start].contains('=')
-            {
-                floats.insert(text.to_owned());
-            }
-            // `/* rdx=v3? */` says what a register still holds there.
-            let comment = line.text[..start].rfind("/*") > line.text[..start].rfind("*/");
-            if comment || !written(&line.text, start, end, declared) {
-                continue;
-            }
-            // Only `v = expression;`: no step, no part of a call.
-            let after = line.text[end..].trim_start();
-            let value = after
-                .strip_prefix('=')
-                .filter(|rest| !rest.starts_with('='))
-                .and_then(|right| {
-                    let members = provenance.members(token.origin);
-                    if members.is_empty() {
-                        // A parameter as it came.
-                        let next = tokens.get(number + 1..)?.iter().find(|next| {
-                            next.start as usize > end && next.kind != TokenKind::Operator
-                        })?;
-                        let to = next.start as usize + usize::from(next.len);
-                        let name = line.text.get(next.start as usize..to)?;
-                        let alone = right.trim_start().strip_prefix(name)?;
-                        return (next.kind == TokenKind::Param && matches!(alone.trim(), ";"))
-                            .then(|| self::number(name))
-                            .flatten()
-                            .and_then(|register| {
-                                flow.known.get(&Origin::Entry(register)).copied()
-                            });
-                    }
-                    if provenance.truncated_origins.contains(&token.origin) {
-                        return None;
-                    }
-                    let members: BTreeSet<usize> = members
-                        .iter()
-                        .map(|member| {
-                            let row = provenance.instructions.get(*member as usize)?;
-                            flow.at.get(&row.0).copied()
-                        })
-                        .collect::<Option<_>>()?;
-                    result(
-                        &flow,
-                        &mut info,
-                        &members,
-                        floats.contains(text),
-                        header(right),
-                    )
-                });
-            given.entry(text.to_owned()).or_default().insert(value);
-            *writes.entry(text.to_owned()).or_default() += 1;
-        }
-    }
-    let mut found: Vec<(&String, usize, BTreeSet<Value>)> = Vec::new();
-    for (was, values) in &given {
-        let Some(values) = values.iter().copied().collect::<Option<BTreeSet<Value>>>() else {
-            continue;
+    let mut solver = Solver::new(flow, variables, parameters);
+    let candidate = (solver.given.values().flatten().flatten())
+        .any(|value| (claims.get(value)).is_some_and(|of| of.iter().any(|&of| ours(&locals[of]))));
+    if !candidate {
+        return Reading {
+            found: Vec::new(),
+            places,
         };
+    }
+    solver.solve();
+    let mut found: Vec<Found> = Vec::new();
+    for (was, given) in &solver.given {
+        let values: BTreeSet<Value> = given.iter().flatten().copied().collect();
+        if given.iter().any(BTreeSet::is_empty) {
+            continue;
+        }
         let joined = flow.joined(&values);
-        let candidates: BTreeSet<usize> = (joined.iter())
-            .filter_map(|value| claims.get(value))
-            .flatten()
-            .copied()
-            .collect();
         // Every value is the variable's from where it is set.
-        let is: Vec<usize> = (candidates.into_iter())
+        let is: Vec<usize> = (0..locals.len())
             .filter(|local| {
                 (values.iter()).all(|value| claims.get(value).is_some_and(|of| of.contains(local)))
             })
@@ -946,7 +1516,27 @@ pub(crate) fn plan(
         let [local] = is[..] else {
             continue;
         };
-        if locals[local].parameter || split.contains(&local) {
+        let record = &locals[local];
+        if !ours(record) || split.contains(&local) {
+            continue;
+        }
+        let size = variables[was].ty.as_ref().and_then(Type::size);
+        let pointer = matches!(variables[was].ty, Some(Type::Pointer(_)));
+        if size.is_none_or(|size| size < record.size)
+            || pointer && record.kind != RegisterKind::Pointer
+            || !joined.iter().all(|value| of_type(flow, record, *value))
+        {
+            continue;
+        }
+        // `int left = count--;`: the register is the parameter's, whatever the
+        // record calls it.
+        if joined
+            .iter()
+            .any(|value| matches!(flow.values[*value as usize], Origin::Entry(_)))
+        {
+            continue;
+        }
+        if !joined.iter().all(|value| understood(flow, *value)) {
             continue;
         }
         // A value that is another variable's too is read as this one alone.
@@ -954,7 +1544,7 @@ pub(crate) fn plan(
             .filter(|value| claims.get(value).is_some_and(|of| of.len() > 1))
             .any(|value| {
                 (0..flow.code.len()).any(|at| {
-                    copy(&flow.code[at]).is_none()
+                    flow.copy(at).is_none()
                         && places[local].get(&at) != Some(value)
                         && (flow.before[at].iter().flatten().enumerate()).any(|(register, held)| {
                             held == value && flow.reads[at] >> register & 1 != 0
@@ -994,16 +1584,62 @@ pub(crate) fn plan(
         // What changes in memory is not what a register still holds. Arms
         // that end alike share the code and the record of one of them.
         let claimed = |value| claims.contains_key(&value) || doubted.contains(&value);
-        if locals[local].memory
-            || (locals[local].block).is_some_and(|block| !flow.one_entry(block))
+        let narrow = (record.kind == RegisterKind::Integer && record.size < 4)
+            .then_some((record.size, record.signed));
+        if record.memory
+            || (record.block).is_some_and(|block| !flow.one_entry(block))
             || (values.iter()).any(|value| flow.of_arms(*value, claimed))
-            || (values.iter()).any(|value| flow.cut(*value, sizes.get(was), locals[local].narrow))
-            || flow.early(&joined)
-            || !flow.read_as_is(&joined)
+            || (values.iter()).any(|value| flow.cut(*value, size, narrow))
         {
             continue;
         }
-        found.push((was, local, joined));
+        if flow.early(&joined) {
+            continue;
+        }
+        if !flow.read_as_is(&joined) {
+            continue;
+        }
+        if flow.ahead(&joined) {
+            continue;
+        }
+        // Read where the record does not have the local: for another one, that
+        // starts with the same number.
+        let outside = (0..flow.code.len()).any(|at| {
+            flow.copy(at).is_none()
+                && !flow.saves(at)
+                && !flow.calls(at)
+                && !(places[local].get(&at)).is_some_and(|value| joined.contains(value))
+                && (flow.before[at].iter().flatten().enumerate()).any(|(register, held)| {
+                    joined.contains(held) && flow.reads[at] >> register & 1 != 0
+                })
+        });
+        if outside {
+            continue;
+        }
+        // One of its values is one of another local's too, and this one has
+        // more: which of the two a reader sees is not known.
+        let divided = joined.len() > 1
+            && joined.iter().any(|value| {
+                (claims.get(value))
+                    .is_some_and(|of| of.iter().any(|&of| of != local && !locals[of].parameter))
+            });
+        if divided {
+            continue;
+        }
+        // The last value of one local may be a step to the next one's, under
+        // whose name the record has it.
+        let onward = flow
+            .steps_on(&joined)
+            .into_iter()
+            .any(|value| (claims.get(&value)).is_some_and(|of| of.iter().any(|&of| of != local)));
+        if onward {
+            continue;
+        }
+        found.push(Found {
+            was,
+            local,
+            values: joined,
+        });
     }
     // Two values of one variable, both still to be read: the name would say
     // of neither which.
@@ -1016,25 +1652,22 @@ pub(crate) fn plan(
                     .any(|held| two.contains(&held) && !one.contains(&held))
         })
     };
-    let mut named = Vec::new();
-    for (was, local, joined) in &found {
-        let name = &locals[*local].name;
-        let newer = places[*local].iter().any(|(at, value)| {
-            !joined.contains(value) && flow.held(*at).any(|held| joined.contains(&held))
-        });
-        let alone = found
-            .iter()
-            .all(|(other, of, values)| of != local || other == was || !both(joined, values));
-        if alone && !newer {
-            named.push(Named {
-                was: (*was).clone(),
-                name: name.clone(),
-                writes: writes[*was],
+    let alone: Vec<bool> = (found.iter())
+        .map(|one| {
+            let newer = places[one.local].iter().any(|(at, value)| {
+                !one.values.contains(value) && flow.held(*at).any(|held| one.values.contains(&held))
             });
-        }
-    }
-    names.named = named;
-    names
+            !newer
+                && (found.iter()).all(|other| {
+                    other.local != one.local
+                        || other.was == one.was
+                        || !both(&one.values, &other.values)
+                })
+        })
+        .collect();
+    let mut alone = alone.into_iter();
+    found.retain(|_| alone.next() == Some(true));
+    Reading { found, places }
 }
 
 /// Of `for (v = first; ...` or `v = v + 1) {`, the expression.
@@ -1050,365 +1683,6 @@ fn header(right: &str) -> &str {
         }
     }
     right
-}
-
-/// What an expression computes last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A variable or a parameter by its name.
-    Name,
-    Number,
-    Call,
-    Load,
-    Address,
-    Sum,
-    Product,
-    Quotient,
-    Left,
-    Right,
-    And,
-    Or,
-    Xor,
-    Not,
-    Negative,
-    Compared,
-    Chosen,
-}
-
-/// An expression without its casts: what it computes last, whether it was
-/// cast, and every number in it.
-struct Shape {
-    kind: Kind,
-    cast: bool,
-    numbers: Vec<u64>,
-    scaled: bool,
-    /// What a sum adds, brackets taken as one.
-    terms: usize,
-}
-
-fn shape(text: &str) -> Option<Shape> {
-    let mut plain = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("/*") {
-        plain.push_str(&rest[..at]);
-        rest = &rest[at + rest[at..].find("*/")? + 2..];
-    }
-    plain.push_str(rest);
-    if plain.contains(['"', '\'']) {
-        return None;
-    }
-    let mut code = plain.trim();
-    let mut cast = false;
-    loop {
-        if !code.starts_with('(') {
-            break;
-        }
-        let close = closing(code)?;
-        let (inside, after) = (&code[1..close], &code[close + 1..]);
-        if after.is_empty() {
-            code = inside.trim();
-        } else if inside
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_ *:".contains(&byte))
-            && after
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"_(*&-~!".contains(&byte))
-        {
-            // Of the whole expression only where no operator follows outside.
-            if binary(after)?.is_some() {
-                break;
-            }
-            code = after;
-            cast = true;
-        } else {
-            break;
-        }
-    }
-    let kind = match binary(code)? {
-        Some(kind) => kind,
-        None => match code.bytes().next()? {
-            b'*' => Kind::Load,
-            b'&' => Kind::Address,
-            b'-' if code[1..]
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.') =>
-            {
-                Kind::Number
-            }
-            b'-' => Kind::Negative,
-            b'~' => Kind::Not,
-            b'!' => Kind::Compared,
-            byte if byte.is_ascii_digit() => Kind::Number,
-            byte if byte.is_ascii_alphabetic() || byte == b'_' || byte == b'(' => {
-                if code.ends_with(')') {
-                    Kind::Call
-                } else if code.contains(['.', '[']) || code.contains("->") {
-                    Kind::Load
-                } else {
-                    Kind::Name
-                }
-            }
-            _ => return None,
-        },
-    };
-    let mut numbers = Vec::new();
-    for word in code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        let word = word.trim_end_matches(['u', 'U', 'l', 'L']);
-        let number = match word.strip_prefix("0x") {
-            Some(hex) => u64::from_str_radix(hex, 16).ok(),
-            None => word.parse().ok(),
-        };
-        numbers.extend(number);
-    }
-    Some(Shape {
-        kind,
-        cast,
-        numbers,
-        scaled: code.contains(" * ") || code.contains(" << "),
-        terms: terms(code),
-    })
-}
-
-/// How many terms the sum `code` has outside every bracket.
-fn terms(code: &str) -> usize {
-    let mut depth = 0usize;
-    let mut terms = 1;
-    for (at, byte) in code.bytes().enumerate() {
-        match byte {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth = depth.saturating_sub(1),
-            b' ' if depth == 0 => {
-                terms +=
-                    usize::from(code[at..].starts_with(" + ") || code[at..].starts_with(" - "));
-            }
-            _ => {}
-        }
-    }
-    terms
-}
-
-/// Whether a `lea` with a register in it computes the whole of `shape` and
-/// nothing more. One instruction is a product and a sum or two: where the
-/// text adds `all` only when it reads `i * 0x18`, a variable has the product
-/// alone, and the register the address.
-fn whole(instruction: &Instruction, shape: &Shape) -> bool {
-    let (base, scaled) = (instruction.memory_base(), instruction.memory_index());
-    let more = instruction.memory_displacement64() != 0;
-    let times = instruction.memory_index_scale() > 1;
-    match shape.kind {
-        Kind::Product | Kind::Left => !more && (base == Register::None || base == scaled),
-        Kind::Sum => {
-            let two = base != Register::None && scaled != Register::None && base != scaled;
-            // `x + 16` of `[all + x + 16]` may itself read `a + b + 16`.
-            shape.terms > usize::from(two) + usize::from(more) && (times || !two || !more)
-        }
-        _ => false,
-    }
-}
-
-/// The bracket that closes the one `code` starts with.
-fn closing(code: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (at, byte) in code.bytes().enumerate() {
-        match byte {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// The operator that `code` applies last outside every bracket; the printer
-/// puts a space on both sides of each.
-fn binary(code: &str) -> Option<Option<Kind>> {
-    let mut depth = 0usize;
-    let mut found: Option<(u8, Kind)> = None;
-    let bytes = code.as_bytes();
-    for (at, byte) in code.bytes().enumerate() {
-        match byte {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth = depth.checked_sub(1)?,
-            b' ' if depth == 0 => {
-                let word: &[u8] = bytes[at + 1..].split(|byte| *byte == b' ').next()?;
-                let operator = match word {
-                    b"?" => (0, Kind::Chosen),
-                    b"||" | b"&&" => (1, Kind::Compared),
-                    b"|" => (2, Kind::Or),
-                    b"^" => (3, Kind::Xor),
-                    b"&" => (4, Kind::And),
-                    b"==" | b"!=" | b"<" | b">" | b"<=" | b">=" => (5, Kind::Compared),
-                    b"<<" => (6, Kind::Left),
-                    b">>" => (6, Kind::Right),
-                    b"+" | b"-" => (7, Kind::Sum),
-                    b"*" => (8, Kind::Product),
-                    b"/" | b"%" => (8, Kind::Quotient),
-                    // Sets a variable besides what it computes.
-                    b"=" | b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"&=" | b"|=" | b"^="
-                    | b"<<=" | b">>=" => return None,
-                    _ => continue,
-                };
-                if found.is_none_or(|(level, _)| operator.0 <= level) {
-                    found = Some(operator);
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(found.map(|(_, kind)| kind))
-}
-
-/// Whether `instruction` may compute what `shape` says.
-fn computes(instruction: &Instruction, shape: &Shape) -> bool {
-    use Mnemonic as M;
-    let kind = shape.kind;
-    let memory = |operand: u32| instruction.op_kind(operand) == OpKind::Memory;
-    let registers = instruction.op_count() >= 2
-        && (0..2).all(|operand| instruction.op_kind(operand) == OpKind::Register);
-    let itself = registers && instruction.op0_register() == instruction.op1_register();
-    let immediate = instruction.op_count() == 2
-        && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);
-    let named = |number: i64| {
-        let same = |value: u64| shape.numbers.contains(&value);
-        number == 0
-            || same(number.unsigned_abs())
-            || same(number as u64)
-            || same(u64::from(number as u32))
-    };
-    let constant = !immediate || named(instruction.immediate(1) as i64);
-    match instruction.mnemonic() {
-        M::Mov if immediate => matches!(kind, Kind::Number | Kind::Address | Kind::Name),
-        M::Mov
-        | M::Movss
-        | M::Movsd
-        | M::Movaps
-        | M::Movups
-        | M::Movdqa
-        | M::Movdqu
-        | M::Movq
-        | M::Movd
-        | M::Movzx
-        | M::Movsx
-        | M::Movsxd
-            if memory(1) =>
-        {
-            kind == Kind::Load
-                || kind == Kind::Name && instruction.is_ip_rel_memory_operand()
-                || kind == Kind::Number && instruction.is_ip_rel_memory_operand()
-        }
-        M::Movzx | M::Movsx | M::Movsxd => shape.cast,
-        M::Lea => {
-            let address = matches!(kind, Kind::Address | Kind::Name);
-            if instruction.is_ip_rel_memory_operand() {
-                return address;
-            }
-            whole(instruction, shape)
-                && named(instruction.memory_displacement64() as i64)
-                && (instruction.memory_index_scale() == 1 || shape.scaled)
-        }
-        M::Inc | M::Dec => kind == Kind::Sum && named(1),
-        M::Add if itself => matches!(kind, Kind::Sum | Kind::Product | Kind::Left),
-        M::Sub if itself => kind == Kind::Number,
-        M::Add | M::Sub => kind == Kind::Sum && constant,
-        M::Addss | M::Addsd | M::Subss | M::Subsd => {
-            kind == Kind::Sum || itself && kind == Kind::Product
-        }
-        M::Imul => {
-            matches!(kind, Kind::Product | Kind::Left)
-                && (instruction.op_count() < 3 || named(instruction.immediate(2) as i64))
-        }
-        M::Mulss | M::Mulsd => kind == Kind::Product,
-        M::Divss | M::Divsd => kind == Kind::Quotient,
-        M::Shl => matches!(kind, Kind::Left | Kind::Product),
-        M::Shr | M::Sar => matches!(kind, Kind::Right | Kind::Quotient) && constant,
-        M::And => kind == Kind::And && constant || shape.cast && kind != Kind::Name,
-        M::Or => kind == Kind::Or && constant || kind == Kind::Number,
-        M::Xor | M::Xorps | M::Xorpd | M::Pxor if itself => kind == Kind::Number,
-        M::Xor => kind == Kind::Xor && constant,
-        M::Not => kind == Kind::Not,
-        M::Neg => kind == Kind::Negative,
-        M::Cvtsi2ss | M::Cvtsi2sd | M::Cvttss2si | M::Cvttsd2si | M::Cvtss2sd | M::Cvtsd2ss => {
-            shape.cast
-        }
-        mnemonic => {
-            let name = format!("{mnemonic:?}");
-            if name.starts_with("Set") {
-                matches!(kind, Kind::Compared)
-            } else if name.starts_with("Cmov") {
-                kind == Kind::Chosen
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// The value the instructions `members` compute: of those no other of them
-/// reads. A value may be cited by the moves of its register alone. `right` is
-/// the expression printed for it.
-fn result(
-    flow: &Flow,
-    info: &mut InstructionInfoFactory,
-    members: &BTreeSet<usize>,
-    float: bool,
-    right: &str,
-) -> Option<Value> {
-    let shape = shape(right)?;
-    let mut read: BTreeSet<usize> = BTreeSet::new();
-    for &member in members {
-        let before = flow.before[member].as_ref()?;
-        for register in effects(info, &flow.code[member]).0 {
-            if let Origin::Set(at, _) = flow.values[before[register] as usize]
-                && at != member
-            {
-                read.insert(at);
-            }
-        }
-    }
-    let result = if float { XMM0 } else { RAX };
-    let calls = |at: usize| {
-        matches!(
-            flow.code[at].flow_control(),
-            FlowControl::Call | FlowControl::IndirectCall
-        )
-    };
-    let mut found: Option<Value> = None;
-    for &last in members.iter().filter(|member| !read.contains(member)) {
-        let instruction = &flow.code[last];
-        let value = if let Some((from, _)) = copy(instruction) {
-            let value = flow.before[last].as_ref()?[from];
-            // What the moved value is has to be what the text says.
-            let fits = match flow.values[value as usize] {
-                Origin::Set(at, register) if calls(at) => {
-                    shape.kind == Kind::Name || shape.kind == Kind::Call && register == result
-                }
-                Origin::Set(at, _) => shape.kind == Kind::Name || computes(&flow.code[at], &shape),
-                _ => shape.kind == Kind::Name,
-            };
-            fits.then_some(value)?
-        } else if calls(last) {
-            (shape.kind == Kind::Call).then_some(())?;
-            flow.set(last, result)?
-        } else {
-            computes(instruction, &shape).then_some(())?;
-            let (_, writes) = effects(info, instruction);
-            let mut set = writes.iter().filter(|&&register| register < FLAGS);
-            let (&register, None) = (set.next()?, set.next()) else {
-                return None;
-            };
-            flow.set(last, register)?
-        };
-        if found.replace(value).is_some_and(|known| known != value) {
-            return None;
-        }
-    }
-    found
 }
 
 /// Names that a header of the platform defines as macros, or that the text
@@ -1761,41 +2035,5 @@ mod tests {
         ] {
             assert_eq!(writes(&[line.to_owned()], "v1"), 0, "{line}");
         }
-    }
-
-    /// Nothing is known of a value that sets something on its way.
-    #[test]
-    fn a_short_assignment_is_no_expression() {
-        for operator in [
-            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
-        ] {
-            assert_eq!(binary(&format!("v1 {operator} v2 + 1")), None, "{operator}");
-        }
-        for operator in ["<=", ">=", "!=", "=="] {
-            let known = binary(&format!("v1 {operator} v2"));
-            assert_eq!(known, Some(Some(Kind::Compared)), "{operator}");
-        }
-    }
-
-    /// `[rdi+rax*8]` and the like are the values of whole expressions only.
-    #[test]
-    fn a_lea_is_no_part_of_what_it_computes() {
-        let fits = |bytes: &[u8], text: &str| {
-            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
-            computes(&decoder.decode(), &shape(text).unwrap())
-        };
-        let all_scaled = [0x48, 0x8d, 0x1c, 0xc7]; // lea rbx, [rdi + rax * 8]
-        assert!(fits(&all_scaled, "all + (uint64_t)v1 * 8"));
-        assert!(!fits(&all_scaled, "(uint64_t)(v[v1] & 3) * 0x18"));
-        assert!(!fits(&all_scaled, "v1 << 3"));
-        let three = [0x48, 0x8d, 0x04, 0x40]; // lea rax, [rax + rax * 2]
-        assert!(fits(&three, "v1 * 3") && fits(&three, "v1 * 2 + v1"));
-        let member = [0x48, 0x8d, 0x5c, 0xc7, 0x10]; // lea rbx, [rdi + rax * 8 + 16]
-        assert!(fits(&member, "all + v1 * 8 + 0x10"));
-        assert!(!fits(&member, "v1 * 8 + 0x10") && !fits(&member, "v1 * 8"));
-        let sum = [0x48, 0x8d, 0x5c, 0x07, 0x10]; // lea rbx, [rdi + rax + 16]
-        assert!(!fits(&sum, "v1 + v2 + 0x10"));
-        let next = [0x48, 0x8d, 0x5f, 0x10]; // lea rbx, [rdi + 16]
-        assert!(fits(&next, "all + 0x10") && !fits(&next, "all * 0x10"));
     }
 }

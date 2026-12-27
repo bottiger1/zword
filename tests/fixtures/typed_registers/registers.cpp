@@ -16,6 +16,8 @@ volatile int last;
 int limit;
 APART int next(int a) { last = a; return last * 3 + 1; }
 APART void sink(int a) { last = a; }
+APART void sink_long(__int64 a) { last = (int)(a >> 32); last = (int)a; }
+APART __int64 wide(int a) { last = a; return ((__int64)last << 32) + last; }
 APART void both(int a, int b) { last = a; last = b; }
 APART node *find(int a) { last = a; return (node *)(__int64)last; }
 APART void last_node(node *at) { last = at->value; }
@@ -287,4 +289,97 @@ API int picked(node *all, int *v, int c, int d) {
     }
     sink(3);
     return same + c + same;
+}
+
+// The sum is `tot`; the address both of its terms are read at is nothing.
+API int sum_of_two(int *v, __int64 i, __int64 j) {
+    int tot = v[i + j] + v[i + j + 1];
+    sink(tot);
+    sink_long(i + j);
+    return tot;
+}
+
+// Of the unrolled loop the record gives the register of the last `cur` to
+// `best`, and that of the greatest value to `cur`.
+API int greatest(int *v) {
+    int best = v[0];
+    int at = 0;
+    for (int i = 1; i < 4; i++) {
+        int cur = v[i];
+        if (cur > best) {
+            best = cur;
+            at = i;
+        }
+    }
+    sink(best);
+    return at;
+}
+
+// Both arms start with a sum that is no variable; the record of `id` goes on
+// into its register.
+API int alike(node *p, int k) {
+    int id = next(k);
+    id &= 7;
+    if (id != 3) {
+        int one = p->value;
+        sink(one + k);
+        p->weight = one;
+    } else {
+        int two = p->value;
+        sink(two + k);
+        next(4);
+        p->weight = two;
+    }
+    return k;
+}
+
+static __forceinline int mix(int a, int b) {
+    unsigned h = a * 31u;
+    h ^= h >> 3;
+    h += b;
+    h ^= h << 5;
+    return (int)h;
+}
+
+// The record of `key` starts before the last step of its value.
+API int mixed(int c, int d) {
+    int key = 0;
+    if (c > 3) {
+        int idx = d & 15;
+        sink(idx);
+        key = mix(idx, idx);
+    } else if (c == 1) {
+        key = next(d);
+    }
+    sink(key);
+    return key;
+}
+
+// The low half of `big` is another value than `big`.
+API int halves(int a) {
+    __int64 big = wide(a);
+    int part = (int)big;
+    sink(part);
+    sink(part + 1);
+    return part;
+}
+
+// The register is that of `count` all the way, and the record says `old`.
+API int stepped(int *v, int count) {
+    for (int i = 0; i < 8; i++) {
+        if (v[i] == count) count = v[i + 1];
+        sink(count);
+    }
+    int old = count--;
+    count = next(old);
+    sink(old ^ count);
+    return v[0];
+}
+
+// A sum that nothing reads before the loop is over.
+API int counted(node *head) {
+    int total = 0;
+    for (node *at = head->link; at; at = at->link) total += at->value;
+    sink(total);
+    return total;
 }

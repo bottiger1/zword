@@ -600,12 +600,25 @@ pub struct RegisterLocal {
     /// It has a place in memory too, or its address is taken: a register
     /// then only holds what it was at one time.
     pub memory: bool,
-    /// The bytes of its type and whether that is signed, of an integer of one
-    /// or two: a register holds more.
-    pub narrow: Option<(u32, bool)>,
+    pub kind: RegisterKind,
+    /// The bytes of its type, and whether that is a signed integer.
+    pub size: u32,
+    pub signed: bool,
     /// The code of the block it is declared in; `None` for the function.
     pub block: Option<(u64, u64)>,
     pub ranges: Vec<RegisterRange>,
+}
+
+/// What a type says of a register that holds a value of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterKind {
+    /// A pointer or a reference.
+    Pointer,
+    /// An integer, a character, a `bool` or an `enum`.
+    Integer,
+    Float,
+    /// Anything else, a small structure too.
+    Other,
 }
 
 /// The code (first byte, one past the last) at whose instructions a register

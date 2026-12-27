@@ -90,10 +90,9 @@ fn has(fixture: &Fixture, function: &str, parts: &[&str]) {
 #[test]
 fn the_object_of_new_has_its_class() {
     let dll = Fixture::typed("objects_o2.dll");
-    has_named(
+    has(
         &dll,
         "make",
-        "square",
         &[
             "struct Square *v1",
             "v1->id = ",

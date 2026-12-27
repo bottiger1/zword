@@ -16,8 +16,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal, Function,
     Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
-    PublicFunction, RegisterLocal, RegisterRange, Signature, Ty, TypeDef, Variable, Virtual,
-    debug_name,
+    PublicFunction, RegisterKind, RegisterLocal, RegisterRange, Signature, Ty, TypeDef, Variable,
+    Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -794,15 +794,25 @@ impl<'a> TypeTable<'a> {
     }
 }
 
-/// The bytes of an integer type of one or two, and whether it is signed.
-fn narrow(ty: &Ty) -> Option<(u32, bool)> {
+/// What a register with a value of `ty` holds, and whether it is a signed
+/// integer.
+fn register_kind(ty: &Ty) -> (RegisterKind, bool) {
     match ty {
-        Ty::Qualified { ty, .. } => narrow(ty),
-        Ty::Base { size, encoding, .. } if *size < 4 => Some((
-            *size,
-            matches!(encoding, Encoding::Signed | Encoding::SignedChar),
-        )),
-        _ => None,
+        Ty::Qualified { ty, .. } => register_kind(ty),
+        Ty::Pointer { .. } => (RegisterKind::Pointer, false),
+        Ty::Base { encoding, .. } => match encoding {
+            Encoding::Signed | Encoding::SignedChar => (RegisterKind::Integer, true),
+            Encoding::Unsigned | Encoding::UnsignedChar | Encoding::Bool => {
+                (RegisterKind::Integer, false)
+            }
+            Encoding::Float => (RegisterKind::Float, false),
+            _ => (RegisterKind::Other, false),
+        },
+        Ty::Named {
+            kind: DefKind::Enum,
+            ..
+        } => (RegisterKind::Integer, false),
+        _ => (RegisterKind::Other, false),
     }
 }
 
@@ -2399,6 +2409,8 @@ impl<'a> Ctx<'a> {
             return self.push_inlined(cur, var);
         }
         if self.machine == Machine::X64 {
+            let (kind, signed) = register_kind(&ty);
+            let size = self.conv.size_of(p.ty, 0);
             match self.register_ranges(&p) {
                 Some(ranges) => pb.registers.push((
                     p.scope,
@@ -2407,7 +2419,9 @@ impl<'a> Ctx<'a> {
                         parameter: p.flags & 1 != 0,
                         // The second flag: its address is taken.
                         memory: p.flags & 2 != 0 || ranges.len() < p.ranges.len(),
-                        narrow: narrow(&ty),
+                        kind: size.map_or(RegisterKind::Other, |_| kind),
+                        size: size.map_or(0, |size| size.min(255) as u32),
+                        signed,
                         block: self.blocks.get(&p.scope).copied(),
                         ranges,
                     },
@@ -2667,6 +2681,9 @@ impl<'a> Ctx<'a> {
                     Some((_, known)) => {
                         known.parameter |= local.parameter;
                         known.memory |= local.memory;
+                        if (known.kind, known.size) != (local.kind, local.size) {
+                            known.kind = RegisterKind::Other;
+                        }
                         known.ranges.extend(local.ranges);
                     }
                     None => held.push((scope, local)),
