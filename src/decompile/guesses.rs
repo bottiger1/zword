@@ -569,6 +569,7 @@ pub fn apply_framed_with(
     // Every pass above reads `x = x + 1`.
     if whole {
         super::signed_halves::apply(lines);
+        super::signed_halves::complements(lines);
         super::compound::apply(lines);
     }
     guesses
