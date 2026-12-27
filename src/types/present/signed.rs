@@ -5,11 +5,12 @@
 
 use std::cell::RefCell;
 
+use super::overloads::{Number, Own};
 use super::{
     references::{Shown, shown},
     *,
 };
-use crate::types::signs::{self, Int, Type};
+use crate::types::signs::{self, Conversion, Int, Type};
 
 /// Longer functions keep their conversions.
 const MAX_LINES: usize = 20_000;
@@ -25,6 +26,9 @@ struct Said<'c, 'a> {
     callees: HashMap<String, Option<u64>>,
     /// The calls of the lines by the end of the callee's name.
     calls: HashMap<(usize, usize), Signature>,
+    /// The other functions of the callee's name with as many parameters,
+    /// where there are any.
+    others: HashMap<(usize, usize), Vec<Signature>>,
     /// What the virtual functions called so far take, by the callee's text
     /// ([`Said::virtual_parameters`]).
     tables: RefCell<HashMap<String, Option<Vec<Type>>>>,
@@ -77,7 +81,7 @@ impl signs::Places for Said<'_, '_> {
                 .as_ref()?;
             return (taken.len() == count).then(|| taken[index]);
         };
-        let position = |index| self.context.printed_position(signature, index);
+        let position = |index| self.context.listed_position(signature, index);
         let last = signature.params.len().checked_sub(1)?;
         // Not where more or fewer are printed than the prototype has.
         if (0..=last).any(|index| position(index).is_none())
@@ -88,9 +92,80 @@ impl signs::Places for Said<'_, '_> {
         let index = (0..=last).find(|&parameter| position(parameter) == Some(index))?;
         Some(self.context.said(&signature.params[index].1))
     }
+
+    fn chosen(
+        &self,
+        line: usize,
+        at: usize,
+        index: usize,
+        arguments: &[(&str, Type)],
+        (text, ty): (&str, Type),
+    ) -> Option<Conversion> {
+        let others = self.others.get(&(line, at))?;
+        let signature = self.calls.get(&(line, at))?;
+        let position = |index| self.context.listed_position(signature, index);
+        let parameter =
+            (0..signature.params.len()).find(|&parameter| position(parameter) == Some(index))?;
+        let given = |parameter: usize| {
+            let &(text, ty) = position(parameter).and_then(|at| arguments.get(at))?;
+            Some(self.own(text, ty))
+        };
+        (self.context).conversion_to_choose(
+            signature,
+            others,
+            parameter,
+            (text, &self.own(text, ty)),
+            given,
+        )
+    }
 }
 
 impl Said<'_, '_> {
+    /// What the argument `text` is, read as `ty`. A sum or product of
+    /// numbers is a `double` with one in it, else a `float` with one in it.
+    fn own(&self, text: &str, ty: Type) -> Own {
+        let own = (self.context).own_number(text, ty, self.typed(text).as_ref());
+        let (Own::Unknown, Some(code)) = (&own, operand::code(text)) else {
+            return own;
+        };
+        let operators = operand::operators(&code, 0, code.len());
+        if operators.is_empty()
+            || !(operators.iter()).all(|operator| matches!(operator.text, "+" | "-" | "*" | "/"))
+        {
+            return own;
+        }
+        let mut from = 0;
+        let mut found = None;
+        for to in (operators.iter())
+            .map(|operator| operator.at)
+            .chain([code.len()])
+        {
+            let part = code[from..to].trim();
+            from = (to + 1).min(code.len());
+            let number = match self.typed(part) {
+                Some(ty) => self
+                    .context
+                    .own_number(part, self.context.said(&ty), Some(&ty)),
+                None if part.contains('.')
+                    && part.starts_with(|first: char| first.is_ascii_digit()) =>
+                {
+                    self.context.own_number(part, Type::Float, None)
+                }
+                None => Own::Unknown,
+            };
+            match number {
+                Own::Number(Number::Double) => found = Some(Number::Double),
+                Own::Number(Number::Float) => {
+                    found.get_or_insert(Number::Float);
+                }
+                Own::Number(Number::Int(_) | Number::Short(_) | Number::Char(_) | Number::Bool) => {
+                }
+                _ => return own,
+            }
+        }
+        found.map_or(own, Own::Number)
+    }
+
     /// What `p->__vftable->name` takes, by the place each argument has in
     /// the text, where every function of the name in the table takes the
     /// same.
@@ -276,7 +351,7 @@ impl Context<'_> {
         }
     }
 
-    fn said(&self, ty: &Ty) -> Type {
+    pub(super) fn said(&self, ty: &Ty) -> Type {
         match self.strip(ty) {
             Ty::Base { encoding, size, .. } => {
                 let signed = match encoding {
@@ -408,6 +483,7 @@ impl Context<'_> {
             roots: HashMap::new(),
             callees: HashMap::new(),
             calls: HashMap::new(),
+            others: HashMap::new(),
             tables: RefCell::default(),
         };
         for (start, label) in self.labelled() {
@@ -456,7 +532,37 @@ impl Context<'_> {
                 .and_modify(|known| *known = known.filter(|known| *known == callee))
                 .or_insert(Some(callee));
             if let Some(signature) = self.callee_signature(callee) {
-                said.calls.insert((index - header - 1, open), signature);
+                let at = (index - header - 1, open);
+                let others = self.namesakes(callee, signature.params.len());
+                if !others.is_empty() {
+                    said.others.insert(at, others);
+                }
+                said.calls.insert(at, signature);
+            }
+        }
+        // The virtual functions, by the entry of the table each call loads.
+        for (index, line) in lines.iter().enumerate().skip(header + 1) {
+            let calls = self.overloaded_entries.get(&line.text);
+            for (open, called) in calls.into_iter().flatten() {
+                let Some(virtuals::Called {
+                    name,
+                    signature,
+                    others,
+                }) = called
+                else {
+                    continue;
+                };
+                let shown = &texts[index];
+                let Some(end) = shown.start(*open, line, &edits[index]).and_then(|from| {
+                    let called = format!("->{name}(");
+                    let found = shown.text[from..].find(&called)?;
+                    Some(from + found + "->".len() + name.len())
+                }) else {
+                    continue;
+                };
+                let at = (index - header - 1, end);
+                said.others.insert(at, others.clone());
+                said.calls.insert(at, signature.clone());
             }
         }
         // Signed since the prototype says so; `long long int` and a typedef

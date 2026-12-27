@@ -5,6 +5,8 @@
 //! the object, so the call reads `v5->__vftable->name(v5)`, by the member
 //! function that has the entry in the class `v5` points to.
 
+use std::collections::HashMap;
+
 use super::bases::is_base;
 use super::{Context, LineEdit, PathStep, fields, members, own};
 use crate::annotations::inferred_names::{group, identifiers};
@@ -24,6 +26,21 @@ pub(super) const TABLE: &str = "__vftable";
 struct Entry {
     offset: i64,
     function: Virtual,
+    /// What the other functions of its name in the table take that have as
+    /// many parameters.
+    others: Vec<Signature>,
+}
+
+/// The calls of virtual functions that have a namesake, by the stored line:
+/// where the callee opens, and what it and the others take. None for a call
+/// that is one of two functions.
+pub(super) type Overloaded = HashMap<String, Vec<(usize, Option<Called>)>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Called {
+    pub(super) name: String,
+    pub(super) signature: Signature,
+    pub(super) others: Vec<Signature>,
 }
 
 impl Context<'_> {
@@ -212,6 +229,7 @@ impl Context<'_> {
                 }
             {
                 let signature = function.function.signature.clone();
+                self.note_overloaded(text, open, &function);
                 let says = self.bool_result(&signature);
                 let known = (self.virtual_bools)
                     .entry(crate::ident::display(&function.function.name).into_owned())
@@ -230,6 +248,52 @@ impl Context<'_> {
         }
     }
 
+    fn entry(&self, pointer: &Ty, offset: i64) -> Option<Entry> {
+        let function = self.entry_at(pointer, offset)?;
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return None;
+        };
+        // An override differs in `this` only.
+        let taken = &function.signature.params;
+        let mut others = self.virtuals_named(&to, &function.name);
+        others.retain(|other| {
+            let same = other.params.len() == taken.len()
+                && (taken.iter().zip(&other.params).skip(1)).all(|((_, one), (_, other))| {
+                    self.canonical(one, 0) == self.canonical(other, 0)
+                });
+            !same && (other.params.len() >= taken.len() || other.variadic)
+        });
+        Some(Entry {
+            offset,
+            function,
+            others,
+        })
+    }
+
+    /// Keeps which of several functions of a name the call at `open` of
+    /// `text` is of ([`Overloaded`]).
+    fn note_overloaded(&mut self, text: &str, open: usize, entry: &Entry) {
+        if entry.others.is_empty() || entry.function.signature.variadic {
+            return;
+        }
+        let called = Called {
+            name: crate::ident::display(&entry.function.name).into_owned(),
+            signature: entry.function.signature.clone(),
+            others: entry.others.clone(),
+        };
+        let calls = (self.overloaded_entries)
+            .entry(text.to_owned())
+            .or_default();
+        match calls.iter_mut().find(|(at, _)| *at == open) {
+            Some((_, known)) => {
+                if known.as_ref() != Some(&called) {
+                    *known = None;
+                }
+            }
+            None => calls.push((open, Some(called))),
+        }
+    }
+
     /// What of the arguments of the virtual call of `function`, whose callee
     /// ends at `after` in `text`, reads as its prototype says in the
     /// readable view: the parameters the function hands on as it received
@@ -243,7 +307,9 @@ impl Context<'_> {
         sites: &[u64],
         function: Entry,
     ) -> Option<(usize, usize, String)> {
-        let Entry { offset, function } = function;
+        let Entry {
+            offset, function, ..
+        } = function;
         if function.name.starts_with('~') {
             return None;
         }
@@ -359,15 +425,11 @@ impl Context<'_> {
                 reference: false,
             };
             let function = self.entry_name(&pointer, offset)?;
-            let entry = self
-                .entry_at(&pointer, offset)
-                .map(|function| Entry { offset, function });
+            let entry = self.entry(&pointer, offset);
             return Some((close + 1, format!("{path}.{TABLE}->{function}"), entry));
         }
         let function = self.entry_name(&ty, offset)?;
-        let entry = self
-            .entry_at(&ty, offset)
-            .map(|function| Entry { offset, function });
+        let entry = self.entry(&ty, offset);
         self.note_type(&ty);
         Some((close + 1, format!("{object}->{TABLE}->{function}"), entry))
     }
