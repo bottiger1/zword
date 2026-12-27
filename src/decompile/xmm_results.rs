@@ -273,6 +273,10 @@ pub struct Sites {
     /// register do not count as reads: something else on some path has a use
     /// of its own for the value ([`read_for_more`]).
     pub read_for_more: BTreeMap<u64, u8>,
+    /// The registers of [`Self::read_integers`] that hold a value written for
+    /// that place alone after all, before calls that leave it alone
+    /// ([`carried`]).
+    pub carried: BTreeMap<u64, u8>,
     /// Microsoft x64: at a call or a jump out whose callee may hand its
     /// stack arguments on, what the calls since each argument register was
     /// last written may have done to it
@@ -293,6 +297,7 @@ impl Sites {
         read_integers: BTreeMap::new(),
         read_elsewhere: BTreeMap::new(),
         read_for_more: BTreeMap::new(),
+        carried: BTreeMap::new(),
         since_written: BTreeMap::new(),
     };
 
@@ -728,6 +733,111 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
     let places = call_places(ir);
     found.retain(|address, mask| *mask != 0 && places.contains(address));
     found
+}
+
+/// [`Sites::carried`]: at each call and each jump out of the blocks, the
+/// integer argument registers of `abi` among those `spare` names for it that
+/// every path reaches with a value written and not read since, where each
+/// call on the way neither takes the register nor destroys it: `passes` gives
+/// those registers for the call at an address (0 for one not known). No
+/// earlier call wanted such a value, and a compiler that keeps one in a
+/// register a call may destroy knows that callee and has a use for the value
+/// after it. Empty when the analysis does not settle.
+pub(crate) fn carried(
+    ir: &FunctionIr,
+    abi: Abi,
+    spare: &BTreeMap<u64, u8>,
+    passes: impl Fn(u64) -> u8,
+) -> BTreeMap<u64, u8> {
+    let registers = super::calls::argument_registers(match abi {
+        Abi::Microsoft => crate::ir::CallConvention::MicrosoftX64,
+        Abi::SystemV => crate::ir::CallConvention::SysvAmd64,
+    });
+    let bit = |variable: &Variable| {
+        let Variable::Register { root } = variable else {
+            return 0;
+        };
+        registers
+            .iter()
+            .position(|name| root == name)
+            .map_or(0u8, |index| 1 << index)
+    };
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    // The registers every path seen so far reaches a block with such a value
+    // in: shrinks to the fixed point.
+    let mut made_in: Vec<Option<u8>> = ir
+        .blocks
+        .iter()
+        .map(|block| (block.start == ir.entry).then_some(0))
+        .collect();
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut made) = made_in[position] else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                let (mut reads, mut writes) = (0, 0);
+                let (mut call, mut unknown) = (false, false);
+                for effect in &instruction.effects {
+                    call |= matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. });
+                    match effect_variables(effect, ir.schema_version) {
+                        Some((read, written)) => {
+                            reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                            writes |= written.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                        }
+                        None => unknown = true,
+                    }
+                }
+                if report {
+                    let target = instruction
+                        .effects
+                        .iter()
+                        .flat_map(|effect| target_reads(effect, ir.schema_version))
+                        .fold(0, |mask, variable| mask | bit(&variable));
+                    let spare = spare.get(&instruction.address).copied().unwrap_or(0);
+                    if made & spare & !target != 0 {
+                        found.insert(instruction.address, made & spare & !target);
+                    }
+                }
+                made = if call {
+                    if made == 0 {
+                        0
+                    } else {
+                        made & passes(instruction.address)
+                    }
+                } else if unknown || is_product(instruction) {
+                    0
+                } else {
+                    made & !reads | writes
+                };
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let met = made_in[next].map_or(made, |before| before & made);
+                if made_in[next] != Some(met) {
+                    made_in[next] = Some(met);
+                    changed = true;
+                }
+            }
+        }
+        if report {
+            return found;
+        }
+        settled = !changed;
+    }
+    BTreeMap::new()
 }
 
 /// What a call or jump through a pointer reads to find where it goes.
@@ -3613,6 +3723,46 @@ mod tests {
         assert_eq!(elsewhere.get(&5), Some(&0b1111));
         let for_more = read_for_more(&ir, Abi::Microsoft);
         assert_eq!(for_more.get(&5), Some(&0b1001));
+    }
+
+    #[test]
+    fn a_value_written_before_a_call_that_passes_it_over_waits_for_the_next_one() {
+        use crate::decompile::ssa_build::tests::{
+            block, branch, call, compare, constant, function, read, write,
+        };
+        let abi = crate::ir::CallConvention::MicrosoftX64;
+        // 0: rcx = 1; rdx = 7; r8 = 9; r9 = 5; compare r9, 5; if .. goto 0x20
+        // 0x10: call
+        // 0x11: call
+        // 0x20: rdx = 3; call
+        let ir = function(vec![
+            block(
+                0,
+                &[0x10, 0x20],
+                vec![
+                    write("rcx", constant(1)),
+                    write("rdx", constant(7)),
+                    write("r8", constant(9)),
+                    write("r9", constant(5)),
+                    compare(read("r9"), constant(5)),
+                    branch(0x20, Some("e")),
+                ],
+            ),
+            block(0x10, &[0x20], vec![call(abi, None), call(abi, None)]),
+            block(0x20, &[], vec![write("rdx", constant(3)), call(abi, None)]),
+        ]);
+        let spare = read_integers(&ir, Abi::Microsoft);
+        let found = |passes: u8| carried(&ir, Abi::Microsoft, &spare, |_| passes);
+        // The first call is handed the values themselves; `spare` names none
+        // but R9 there, which an instruction read.
+        assert_eq!(found(0b1110).get(&0x10), None);
+        // The second one: RCX may be the first call's.
+        assert_eq!(found(0b1110).get(&0x11), Some(&0b0110));
+        assert_eq!(found(0).get(&0x11), None);
+        // RDX is written again on both ways to the third one, R8 kept over two
+        // calls on one of them; `spare` has only what no way brings unread.
+        assert_eq!(found(0b1110).get(&0x21), None);
+        assert_eq!(found(0b1111).len(), 1);
     }
 
     #[test]
