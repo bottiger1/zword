@@ -66,6 +66,13 @@ struct Exits {
     /// last call's result, which the function also reads:
     /// `if (r != 0) return r;` hands it on.
     tested_result: bool,
+    /// The result of a last call that nothing reads, where on another way
+    /// more calls follow that call: `f(); if (a) g();`. A function that
+    /// returned the result of `f` would keep it over `g`.
+    dropped: bool,
+    /// Something reads what a join on the way to a return holds: `if (a) r =
+    /// f(); else r = g(); if (r != 0) return r;`.
+    join_read: bool,
 }
 
 impl Exits {
@@ -89,7 +96,9 @@ impl Exits {
         }
         known
             && !self.tested_result
-            && (self.plain_left_over || self.only_jumps && unread && all_unread())
+            && (self.plain_left_over
+                || self.dropped && !self.join_read && !self.zero_or_one
+                || self.only_jumps && unread && all_unread())
     }
 }
 
@@ -150,6 +159,7 @@ pub(crate) fn rax_left_over(
                     let join = (function.blocks.iter())
                         .position(|block| block.phis.contains(&id))
                         .and_then(|join| BlockId::try_from(join).ok());
+                    exits.join_read |= read[id as usize];
                     work.extend(inputs.iter().map(|&(from, input)| (input, from, join)));
                     continue;
                 }
@@ -167,6 +177,7 @@ pub(crate) fn rax_left_over(
                 if let (Leaf::LastCall, Op::CallResult { call, .. }) = (leaf, op) {
                     exits.last_call = true;
                     float |= table.of_value(*call).is_some_and(returns_float);
+                    exits.dropped |= dropped(function, table, *call);
                 }
                 exits.tested_result |= tested == Some(Tested::Otherwise)
                     || leaf == Leaf::Neutral
@@ -350,6 +361,44 @@ fn old_value(function: &Function, loaded: ValueId, address: ValueId) -> bool {
         }
     }
     false
+}
+
+/// Whether another call follows `call` on some path.
+fn dropped(function: &Function, table: &CallTable, call: ValueId) -> bool {
+    let calls = |id: &ValueId| {
+        *id != call
+            && matches!(function.value(*id).op, Op::Call(_))
+            && !table.of_value(*id).is_some_and(|call| call.keeps_result)
+    };
+    let Some((block, at)) = function.blocks.iter().find_map(|block| {
+        let at = block.body.iter().position(|&id| id == call)?;
+        Some((block, at))
+    }) else {
+        return false;
+    };
+    if block.body[at + 1..].iter().any(calls) {
+        return false;
+    }
+    let mut seen: Vec<BlockId> = Vec::new();
+    let mut work = block.term.successors();
+    let mut jumps = matches!(block.term, Terminator::TailCall { .. });
+    while let Some(next) = work.pop() {
+        if seen.contains(&next) || seen.len() >= MAX_FOLLOWED {
+            continue;
+        }
+        seen.push(next);
+        let block = &function.blocks[next as usize];
+        // (Again in a loop: the same call.)
+        if block.body.contains(&call) {
+            continue;
+        }
+        if block.body.iter().any(calls) {
+            return true;
+        }
+        jumps |= matches!(block.term, Terminator::TailCall { .. });
+        work.extend(block.term.successors());
+    }
+    jumps
 }
 
 /// Whether some path from `call` reaches a return with no store and no

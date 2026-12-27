@@ -9,10 +9,14 @@ mod exports;
 mod fixtures;
 
 fn shown(function: &str) -> String {
+    shown_of("exits", function)
+}
+
+fn shown_of(image: &str, function: &str) -> String {
     let store = fixtures::Scratch::new(&format!("left_over_{function}"));
     exports::body(&exports::decompile(
         &store.0,
-        "left_over/exits.dll",
+        &format!("left_over/{image}.dll"),
         function,
         &["--readable"],
     ))
@@ -83,4 +87,24 @@ fn a_zero_used_elsewhere_may_be_the_result() {
     }
     let text = shown("drop");
     assert!(is_void(&text, "drop"), "{text}");
+}
+
+/// The result of the call nothing follows on one way is lost on the way over
+/// the next call. A function whose result that is would keep it.
+#[test]
+fn a_result_the_next_call_overwrites_is_no_result() {
+    let text = shown_of("calls", "announce");
+    assert!(is_void(&text, "announce"), "{text}");
+    assert!(!text.contains("return /*?*/"), "{text}");
+}
+
+/// Nearly the same code: a caller reads the result, the function tests what
+/// one of two calls gave it, or no call is followed by another.
+#[test]
+fn a_result_of_one_of_several_calls_is_a_result() {
+    for function in ["latest", "check_all", "one_of"] {
+        let text = shown_of("calls", function);
+        assert!(!is_void(&text, function), "{text}");
+        assert!(text.contains("return "), "{text}");
+    }
 }
