@@ -1,13 +1,20 @@
 # Shown arguments
 
 Calls whose arguments are values joined with an earlier call's result, stack
-arguments after many calls that have some, and stack arguments beside an array
-with a computed index. `shown.cpp` is written for these tests; `build.sh` has
-the commands (g++ 13, MSVC 14.50) and builds each image at `O1` and `O2`.
+arguments after many calls that have some, local variables where a stack
+argument would lie, and registers a callee only hands on. `shown.cpp` is
+written for these tests, and `slots.cpp`, built by MSVC with a PDB, for the
+slot above the home space alone: an argument the callee hands on, or a local
+array. `build.sh` has the commands (g++ 13, MSVC 14.50) and builds each image
+at `O1` and `O2`.
 
 | File | SHA-256 |
 | --- | --- |
-| `shown-o1.dll` | `1682e4b50ca08fc056b854cf044cc7ff9781f42641183459eba305412af7d871` |
-| `shown-o2.dll` | `1d0fc40abc108fc29aaa7083e955d8ea38f491ff0513d534b7c9cae926c5e680` |
-| `shown-o1.so` | `278c5e91f9a9cb9a342380263c38afa4f001c019fb49cebc3d61bc402c92c243` |
-| `shown-o2.so` | `2e048890f9b1a0989f616b6d505c2ec79f5db9220f01b32430dd100470bdb34d` |
+| `shown-o1.dll` | `04c459b3c287e8019b57cf93e38dcdfc107c834765eea00a19e7ec53c4974d3b` |
+| `shown-o2.dll` | `4389928c658bf345b2abed16d934915350c99f8868b19c5ff2e344a5a36062ed` |
+| `shown-o1.so` | `1644faec0f33c1ae0c4a3a71b7fb9fffa42993259ea09f24feb718b325cdcb2a` |
+| `shown-o2.so` | `8a022cdef2e1b5c06606551b5bc8026d19d210b2940256c2429ac9495a523e0c` |
+| `slots-o1.dll` | `bc6509725b8589793fc73001f53fea34ceedcd03bb5cd7670d5c6cd51d790597` |
+| `slots-o1.pdb` | `4541da205ef32a493ef571b8dba6bb3d765522cacc0d1678d09a9b18b50ff749` |
+| `slots-o2.dll` | `98446df3f3c03802aec85e4d51e98bbbcf4447b04e65fa507e779bd6a97ab441` |
+| `slots-o2.pdb` | `78b23e0a95c17ddfb3e3148777a7de9d413aa88057a65bfce08d3c55b8019970` |

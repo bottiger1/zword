@@ -1751,7 +1751,7 @@ impl Context<'_> {
     /// wrote none of the registers for the call
     /// (`crate::decompile::call_leftovers`), nor, where the list ends in `?`
     /// (more the callee may take), any after them. None where one is on the
-    /// stack.
+    /// stack and more than its place says that it is an argument.
     pub(super) fn beyond(
         &self,
         (callee, line): (u64, &SourceLine),
@@ -1815,16 +1815,28 @@ impl Context<'_> {
             let argument = argument.map(|one| one.strip_prefix("/*?*/ ").unwrap_or(one));
             argument.filter(|argument| PRESERVED.contains(argument))
         };
+        // One whose place alone speaks for it, where the callee's code is not
+        // seen to read it, is a local variable the function keeps there.
+        let placed = |position: usize| {
+            spans
+                .get(position)
+                .is_some_and(|&(from, to)| text[from..to].trim().starts_with("/*?*/ "))
+        };
         let positions = match positions.end {
             0..=4 => positions,
-            _ if (positions.start.max(4)..positions.end).all(|at| saved(at).is_some()) => {
+            _ if (positions.start.max(4)..positions.end)
+                .all(|at| saved(at).is_some() || placed(at)) =>
+            {
                 positions.start..4.max(positions.start)
             }
             _ => return None,
         };
         let stack: Vec<String> = (4..spans.len())
             .filter(|&at| at >= signature.params.len())
-            .filter_map(|at| saved(at).map(|name| format!("stack {name}")))
+            .filter_map(|at| match saved(at) {
+                Some(name) => Some(format!("stack {name}")),
+                None => placed(at).then(|| "stack".to_owned()),
+            })
             .collect();
         // A position whose argument is printed as a number is in an XMM
         // register, as far as the text knows.

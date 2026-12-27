@@ -108,3 +108,207 @@ fn a_call_names_the_number_it_does_not_show() {
         }
     }
 }
+
+/// Nineteen calls that each store both stack arguments: every call shows its
+/// own, and none of an earlier call's. A slot written by a 32-bit store that
+/// nothing is seen to load may be a local variable: the call says that more
+/// may follow instead.
+#[test]
+fn stack_arguments_are_shown_however_many_calls_come_before() {
+    let lines = |image: &str, function: &str, callee: &str| {
+        let text = text(image, function);
+        let calls: Vec<String> = text
+            .lines()
+            .map(|line| line.trim().replace("/*?*/ ", ""))
+            .filter(|line| line.trim_start_matches("return ").starts_with(callee))
+            .collect();
+        assert_eq!(calls.len(), 19, "{image} {text}");
+        calls
+    };
+    let slots = (40..50).zip(50..60).chain((60..69).zip(70..79));
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let wide = lines(image, "many_wide", "forward_wide(");
+        for (call, at) in wide.iter().zip(0..) {
+            let shown = format!(", 1, 2, 3, {:#x}, {:#x}", 40 + at, 60 + at);
+            assert!(call.contains(&shown), "{image} {call}");
+        }
+        for (call, (fifth, sixth)) in lines(image, "many_forwards", "forward(")
+            .iter()
+            .zip(slots.clone())
+        {
+            let shown = format!(", 1, 2, 3, {fifth:#x}, {sixth:#x}");
+            let open = call.contains(", 1, 2, 3, ? /* stack argument not shown */);")
+                || call.contains(", 1, 2, 3, ?);");
+            assert!(open || call.contains(&shown), "{image} {call}");
+        }
+    }
+}
+
+/// hand_on(to, s->count) beside a local variable in the first slot past the
+/// home space: the slot is no argument for its place, and makes none of the
+/// registers before it one, of the call or of the function itself.
+#[test]
+fn a_local_variable_in_the_argument_area_makes_no_argument() {
+    for image in ["o1.dll", "o2.dll"] {
+        for function in ["narrow_local", "wide_local"] {
+            let text = text(image, function);
+            let line = |wanted: &str| {
+                text.lines()
+                    .find(|line| line.contains(wanted) && !line.starts_with("//"))
+                    .unwrap_or_else(|| panic!("{image} {text}"))
+            };
+            let head = line(&format!(" {function}("));
+            assert!(
+                !head.contains("r8") && !head.contains("r9"),
+                "{image} {head}"
+            );
+            let call = line("hand_on(");
+            // `? /* r9? */` names what may follow.
+            let listed = call.split(", ?").next().unwrap();
+            assert!(
+                !listed.contains("r9") && !listed.contains(", 0"),
+                "{image} {call}"
+            );
+            // Whether the slot is an argument the machine code leaves open.
+            assert!(call.contains(", ?"), "{image} {call}");
+        }
+    }
+}
+
+/// Status and readable text, without its comment lines, of `function` in
+/// `slots-LEVEL.dll`, with the PDB loaded where `typed`.
+fn slots(level: &str, function: &str, typed: bool) -> (String, String) {
+    let directory = format!(
+        "{}/tests/fixtures/shown_arguments",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dll = format!("{directory}/slots-{level}.dll");
+    let name = format!(
+        "zword-slots-{}-{level}-{function}-{typed}",
+        std::process::id()
+    );
+    let store = std::env::temp_dir().canonicalize().unwrap().join(name);
+    let _ = std::fs::remove_dir_all(&store);
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .env("ZWORD_SYMBOL_PATH", "")
+            .args(args)
+            .arg("--store")
+            .arg(&store)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{error}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    if typed {
+        run(&[
+            "types-load",
+            &dll,
+            &format!("{directory}/slots-{level}.pdb"),
+        ]);
+    }
+    let shown = run(&[
+        "decompile",
+        &dll,
+        function,
+        "--no-pdb",
+        "--text",
+        "--readable",
+    ]);
+    let _ = std::fs::remove_dir_all(&store);
+    let partial = shown.lines().any(|line| line.starts_with("// partial: "));
+    let status = if partial { "partial" } else { "complete" };
+    let lines = shown.lines().filter(|line| !line.starts_with("//"));
+    (status.to_owned(), lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// Calls with five and six arguments, where the registers after the first
+/// still hold what the function received. A slot written whole is in the
+/// list. A narrower one is not, and the function is partial for it: the value
+/// was stored for the call, so that no received argument explains the `?`.
+#[test]
+fn a_stored_argument_is_shown_or_the_function_is_partial() {
+    for level in ["o1", "o2"] {
+        for (typed, first, rest) in [
+            (false, "(*rcx, ", "/*?*/ rdx, /*?*/ r8, /*?*/ r9, "),
+            (true, "(t->name, ", "/*?*/ a, /*?*/ b, /*?*/ c, "),
+        ] {
+            for function in ["wide_fifth", "wide_received", "wide_repeated"] {
+                let (status, text) = slots(level, function, typed);
+                let list = format!("hand_wide{first}{rest}");
+                assert!(text.contains(&list), "{level} {text}");
+                assert_eq!(status, "complete", "{level} {text}");
+            }
+            let (_, text) = slots(level, "wide_fifth", typed);
+            assert!(text.contains(&format!("{rest}7);")), "{level} {text}");
+            for function in ["narrow_fifth", "narrow_received", "narrow_sixth"] {
+                let (status, text) = slots(level, function, typed);
+                assert_eq!(status, "partial", "{level} {text}");
+                assert!(text.contains(&format!("{first}? /* ")), "{level} {text}");
+                assert!(text.contains("stack argument not shown */"), "{text}");
+            }
+        }
+    }
+}
+
+/// Nineteen calls with six arguments each: every call shows its own, and one
+/// that says there may be more, to a callee that reads such a slot itself,
+/// leaves the function partial.
+#[test]
+fn a_list_that_may_be_short_is_no_complete_text() {
+    for level in ["o1", "o2"] {
+        for typed in [false, true] {
+            let (status, text) = slots(level, "many_read", typed);
+            let calls: Vec<String> = text
+                .lines()
+                .filter(|line| line.contains("hand_read("))
+                .map(|line| line.replace("/*?*/ ", ""))
+                .collect();
+            assert_eq!(calls.len(), 19, "{level} {text}");
+            for (at, call) in calls.iter().enumerate() {
+                let shown = format!(", 1, 2, 3, {:#x}, {:#x}", 40 + at, 60 + at);
+                assert!(call.contains(&shown), "{level} {call}");
+            }
+            let open = calls.iter().any(|call| call.contains(", ?"));
+            assert!(!open || status == "partial", "{level} {status} {text}");
+        }
+    }
+}
+
+/// The slot is the first element of a local array: the callee's prototype has
+/// fewer parameters, so neither the slot nor a register is one, of the call or
+/// of the function itself.
+#[test]
+fn a_prototype_settles_what_a_local_array_beside_the_call_is() {
+    for level in ["o1", "o2"] {
+        for (function, head, call) in [
+            ("local_first", "struct Item *t", "hand_one(/*?*/ t);"),
+            ("local_loaded", "struct Item *t", "hand_one(t->name);"),
+            (
+                "local_after_work",
+                "struct Item *t, int k, int m, int w",
+                "hand_one(t->name);",
+            ),
+            (
+                "local_made_third",
+                "struct Item *t",
+                "hand_three(t->name, t->size, 0);",
+            ),
+            ("local_handed_three", "", "/*?*/ n, /*?*/ k);"),
+            ("local_narrow", "struct Item *t, int i", "hand_one("),
+            ("local_wide", "struct Item *t, int i", "hand_one("),
+        ] {
+            let (_, text) = slots(level, function, true);
+            let head = format!(" {function}({head}");
+            assert!(text.contains(&head), "{level} {text}");
+            let line = text.lines().find(|line| line.contains("hand_")).unwrap();
+            assert!(line.contains(call), "{level} {text}");
+            assert!(!line.contains("r9"), "{level} {text}");
+            assert!(
+                !text.contains(", 0);") || function == "local_made_third",
+                "{text}"
+            );
+        }
+    }
+}
