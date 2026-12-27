@@ -8749,10 +8749,7 @@ impl Printer<'_> {
                         .any(|arg| arg.float.is_some())
             }))
         {
-            parts.push(
-                "floating-point arguments are listed after integer arguments; their positions are not known"
-                    .to_owned(),
-            );
+            parts.push(super::guesses::FLOATS_LISTED_LAST.to_owned());
         }
         if self.inferred() && self.decls.layout_sized {
             frame_parts.push((parts.len(), FrameAssumption::Sized));

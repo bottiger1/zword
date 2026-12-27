@@ -2225,18 +2225,60 @@ fn apply_under(
     };
     naming.apply(lines, &mut edits);
     // Behind all that finds an argument by its place in the stored text.
-    if context.order_arguments(lines, &mut edits) {
-        assume(&mut edits, order::DECLARED_ORDER.to_owned());
+    // The readable view alone converts no more than the numbers need, and to
+    // choose among functions of a name.
+    let readable = neighbours.is_some_and(|neighbours| neighbours.readable());
+    let order = if !readable {
+        context.order_arguments(lines, &mut edits, None)
+    } else if whole_text {
+        let signature = signature.as_ref().map(|(_, signature, _)| signature);
+        let known = context.settles_signs();
+        let before = edits.clone();
+        let mut order = context.order_arguments(lines, &mut edits, known.then(HashSet::new));
+        let settle = |edits: &mut [Vec<LineEdit>]| {
+            context.settle_signs(lines, edits, signature, prototype.1)
+        };
+        (naming.signs, naming.undecided) = settle(&mut edits);
+        if known && !naming.undecided.is_empty() {
+            edits = before;
+            order = context.order_arguments(lines, &mut edits, Some(naming.undecided.clone()));
+            naming.signs = settle(&mut edits).0;
+        }
+        order
+    } else {
+        let undecided = (context.settles_signs()).then(|| naming.undecided.clone());
+        let order = context.order_arguments(lines, &mut edits, undecided);
+        context.write_signs(&naming.signs, lines, &mut edits);
+        order
+    };
+    if let Some(order) = order {
+        // The header lists the parameters as they are declared, or none that
+        // is a floating-point number.
+        let header = header_line.is_some_and(|index| {
+            prototype.0
+                || !["xmm", "float ", "double "]
+                    .iter()
+                    .any(|word| lines[index].text.contains(word))
+        });
+        let said = (lines.iter().enumerate())
+            .filter(|(_, line)| order.known && header && line.text.starts_with(ASSUMES))
+            .find_map(|(index, line)| Some((index, line.text.find(guesses::FLOATS_LISTED_LAST)?)));
+        match said {
+            Some((index, start)) => edits[index].insert(
+                0,
+                LineEdit {
+                    start,
+                    end: start + guesses::FLOATS_LISTED_LAST.len(),
+                    text: order.clause,
+                    kind: "assumption",
+                    was: guesses::FLOATS_LISTED_LAST.to_owned(),
+                },
+            ),
+            None => assume(&mut edits, order.clause),
+        }
     }
     let mut settled = None;
-    // The readable view alone converts no more than the numbers need.
-    if neighbours.is_some_and(|neighbours| neighbours.readable()) {
-        if whole_text {
-            let signature = signature.as_ref().map(|(_, signature, _)| signature);
-            naming.signs = context.settle_signs(lines, &mut edits, signature, prototype.1);
-        } else {
-            context.write_signs(&naming.signs, lines, &mut edits);
-        }
+    if readable {
         // After the signs: a variable now has its member's type.
         if function.len() == lines.len() {
             settled = (!context.parked.is_empty()).then(|| edits.clone());
@@ -15109,7 +15151,7 @@ mod tests {
             Some(&reads_one),
         );
         assert_eq!(shown[1], "    one(rdi);", "{shown:#?}");
-        assert_eq!(shown[2], "    fl(rdi, xmm0);", "{shown:#?}");
+        assert_eq!(shown[2], "    fl(xmm0, rdi);", "{shown:#?}");
         // Folded with a function that passes its values otherwise.
         let shown = folded_texts(
             Abi::WIN64,

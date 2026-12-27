@@ -1296,7 +1296,7 @@ fn position_registers(
 
 /// The System V clause of a text whose calls list floating-point arguments
 /// after the integer ones (`emit_text`).
-const FLOATS_LISTED_LAST: &str =
+pub(crate) const FLOATS_LISTED_LAST: &str =
     "floating-point arguments are listed after integer arguments; their positions are not known";
 
 /// The clause of a text whose call of a function with no known prototype
