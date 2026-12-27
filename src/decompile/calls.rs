@@ -4528,9 +4528,36 @@ pub(crate) struct Frame {
     /// give (`indexed_start`). An array starts there, or above where the index
     /// is never zero (`text[c - '0']`).
     array: Option<i64>,
+    /// Entry-relative offsets of the stores.
+    stored: BTreeSet<i64>,
 }
 
 impl Frame {
+    /// Whether 32 bytes or more of the frame from `offset` on are never read,
+    /// written or addressed. A compiler fills the argument slots it reserves
+    /// and leaves up to 16 bytes behind them to align them and the frame, code
+    /// written by hand somewhat more, so these are the rest of a local variable
+    /// that begins before them.
+    fn unused_from(&self, offset: i64) -> bool {
+        let next = |set: &BTreeSet<i64>| set.range(offset..).next().copied();
+        // The return address ends the frame.
+        [
+            Some(0),
+            next(&self.stored),
+            next(&self.escaped),
+            (self.loaded.iter())
+                .filter(|&&(start, width)| start.saturating_add(width) > offset)
+                .map(|&(start, _)| start)
+                .min(),
+            self.indexed,
+            self.array,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .is_some_and(|next| next.saturating_sub(offset) >= 32)
+    }
+
     /// Whether the address of any of the eight bytes at `offset` is used
     /// as a value.
     pub(crate) fn escapes(&self, offset: i64) -> bool {
@@ -4604,6 +4631,7 @@ impl Frame {
             taken: BTreeSet::new(),
             indexed: None,
             array: None,
+            stored: BTreeSet::new(),
         };
         let escape = |frame: &mut Self, id: ValueId| {
             if let Some(offset) = entry_stack_offset(function, id, sp)
@@ -4635,7 +4663,10 @@ impl Frame {
                     }
                 }
                 Op::Load { .. } => {}
-                Op::Store { v, .. } => escape(&mut frame, *v),
+                Op::Store { addr, v, .. } => {
+                    frame.stored.extend(entry_stack_offset(function, *addr, sp));
+                    escape(&mut frame, *v);
+                }
                 Op::Call(site) => {
                     for arg in &site.args {
                         let ArgLoc::Register(var) = arg.loc;
@@ -6098,6 +6129,8 @@ fn ordered_arguments(
     // (`/*?*/`) unless the callee reads that register too.
     let mut walked = None;
     let mut stack_reads = 0u32;
+    // Those of them at which a local variable seems to begin.
+    let mut in_local = 0u32;
     // The positions past those the function set that the callee reads.
     let mut register_reads = if count > read_count && source == Source::Heuristic {
         reads_address(function, site, convention)
@@ -6131,7 +6164,35 @@ fn ordered_arguments(
                 .stack_argument_reads(address, convention)
                 .unwrap_or(0);
             if callees.hands_on_stack(address, convention) {
-                stack_reads |= stored_slots(slots.as_deref());
+                // One the callee is not seen to load is an argument where the
+                // registers before it are, or where it was written whole and
+                // no local variable is seen to begin there.
+                let number = (floats.iter().skip(2))
+                    .any(|entry| entry.is_some_and(|(.., uncertain)| !uncertain));
+                let placed = placed_slots(function, slots.as_deref());
+                let local = placed != 0
+                    && frame.is_some_and(|frame| {
+                        first_slot_offset(function, site, frame, convention, tail).is_some_and(
+                            |first| {
+                                let slots = i64::from(placed.count_ones());
+                                let bytes = slots * stack_argument_slot_bytes(convention);
+                                !tail && frame.unused_from(first + bytes)
+                            },
+                        )
+                    });
+                let whole = || {
+                    let first = slots.as_ref().and_then(|slots| slots.first()?.as_ref());
+                    first.is_some_and(|&value| function.value(value).bits >= 64)
+                };
+                let filled = number || fills_registers(function, &state);
+                stack_reads = if filled || !local && whole() {
+                    if local {
+                        in_local = placed & !stack_reads;
+                    }
+                    stack_reads | placed
+                } else {
+                    up_to_last(stack_reads)
+                };
             }
             if stack_reads != 0 && count < registers.len() {
                 register_reads = callees.argument_reads(address, convention).unwrap_or(0);
@@ -6303,6 +6364,7 @@ fn ordered_arguments(
             // So is one written for a variadic callee since the last call.
             confidence: match source {
                 Source::Prototype => Confidence::Medium,
+                _ if in_local & (1 << index) != 0 => Confidence::Low,
                 _ if stack_reads & (1 << index) != 0 || told.saved != 0 => Confidence::Medium,
                 _ => Confidence::Low,
             },
@@ -6422,10 +6484,6 @@ fn narrow_stack_argument(
     (None, low, in_doubt)
 }
 
-/// The values the caller stored in the first `wanted` stack argument slots
-/// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot, `tail` when
-/// the call is a jump; `None` when the call's stack pointer is not known
-/// relative to the entry.
 /// The stack argument slots `slots` (`stack_slots`) holds a known value
 /// in, from the first up to the first unknown one, as a mask (bit `k` for
 /// slot `k`): what a call whose callee may load any of them
@@ -6437,6 +6495,10 @@ fn stored_slots(slots: Option<&[Option<ValueId>]>) -> u32 {
     (0..known.min(MAX_STACK_ARGUMENTS)).fold(0, |mask, slot| mask | 1 << slot)
 }
 
+/// The values the caller stored in the first `wanted` stack argument slots
+/// of a call (at most [`MAX_STACK_ARGUMENTS`]), slot by slot, `tail` when
+/// the call is a jump; `None` when the call's stack pointer is not known
+/// relative to the entry.
 ///
 /// A slot loaded again after its store may be a local of the function, but
 /// not where the callee is known to take it (`declared`, a mask, by its
@@ -7073,6 +7135,99 @@ fn hands_on_received(
             })
 }
 
+/// The slots of [`stored_slots`] that may be arguments of a callee not seen
+/// to load them: none from one on that holds what a caller of this function
+/// left in a register that passes nothing, which is where the function saved
+/// that register.
+fn placed_slots(function: &Function, slots: Option<&[Option<ValueId>]>) -> u32 {
+    let registers = argument_registers(CallConvention::MicrosoftX64);
+    let saved = |slot: &Option<ValueId>| {
+        slot.is_some_and(|value| match function.value(value).op {
+            Op::LiveIn(var) => !registers
+                .iter()
+                .any(|root| register(function, root) == Some(var)),
+            _ => false,
+        })
+    };
+    let slots = slots.unwrap_or_default();
+    let end = slots.iter().position(saved).unwrap_or(slots.len());
+    stored_slots(Some(&slots[..end]))
+}
+
+/// The slots before the last one in `slots` too: a callee that takes a stack
+/// argument has the ones below it, whether it reads them or hands them on.
+fn up_to_last(slots: u32) -> u32 {
+    u32::MAX.checked_shr(slots.leading_zeros()).unwrap_or(0)
+}
+
+/// Whether the registers of a Microsoft x64 call (`state`) show that all four
+/// pass something: the function set none of them and hands its own on, it made
+/// the third or fourth for this call alone, or its code uses what it received
+/// in R9 for something else than a call, so that it has four parameters and
+/// the registers it leaves alone hold them.
+fn fills_registers(function: &Function, state: &[Option<(&Arg, Held)>]) -> bool {
+    let set = |entry: &Option<(&Arg, Held)>| entry.is_some_and(|(_, held)| held == Held::Set);
+    // A constant is no value of other work, even where an earlier call took it.
+    let made = |entry: &Option<(&Arg, Held)>| {
+        set(entry)
+            && entry.is_some_and(|(arg, _)| {
+                !arg.spare || matches!(function.value(arg.value).op, Op::Const(_))
+            })
+    };
+    !state.iter().any(set) || state.iter().skip(2).any(made) || receives_all(function)
+}
+
+/// Whether the code of a function uses what it received in R9, the last
+/// argument register of Microsoft x64, for something else than a call.
+fn receives_all(function: &Function) -> bool {
+    let Some(last) = argument_registers(CallConvention::MicrosoftX64)
+        .last()
+        .and_then(|root| register(function, root))
+    else {
+        return false;
+    };
+    let received = |id: ValueId| matches!(function.value(id).op, Op::LiveIn(var) if var == last);
+    let mut found = false;
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        let op = &function.value(id).op;
+        if !matches!(op, Op::Call(_) | Op::CallResult { .. }) {
+            op.for_each_operand(|operand| found |= received(operand));
+        }
+    }
+    found
+}
+
+/// Whether the function stored something in the first stack argument slot of
+/// a direct Microsoft x64 call whose list (`args`) has no stack argument, and
+/// the callee hands its slots on to code not known: the slot may be an
+/// argument, or a local variable that lies there.
+fn placed_slot_left_out(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    args: &[RecoveredArg],
+    since: Option<&[[super::register_flow::Since; 2]; 4]>,
+    tail: bool,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let convention = CallConvention::MicrosoftX64;
+    let Target::Direct { address } = site.target else {
+        return false;
+    };
+    let registers = argument_registers(convention).len();
+    site.convention == Some(convention)
+        && args
+            .iter()
+            .all(|arg| matches!(arg.place, ArgPlace::Register(_)))
+        && callees.hands_on_stack(address, convention)
+        && told_arguments(function, site, None, callees)
+            .most
+            .is_none_or(|most| usize::from(most) > registers)
+        && !passes_no_stack_argument(function, site, address, convention, since, callees)
+        && stack_slots(function, site, frame, convention, 1, tail, callees, 0)
+            .is_some_and(|slots| placed_slots(function, Some(&slots)) != 0)
+}
+
 /// The entry offset of the first stack argument slot of a call, `tail`
 /// when the call is a jump; `None` when the call's stack pointer is not
 /// known relative to the entry.
@@ -7186,13 +7341,33 @@ fn leftovers(
     // Nothing is known of a function reached through a pointer: a value that
     // something on another path uses for itself may be left over from there.
     let used_elsewhere = |raw: &Arg| raw.for_more && matches!(site.target, Target::Indirect { .. });
-    let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
-        let mut any = behind;
+    // The stack arguments the callee is not seen to load: the registers
+    // before them are as doubtful as without them.
+    let loaded = reads_address(function, site, convention)
+        .and_then(|address| callees.stack_argument_reads(address, convention))
+        .unwrap_or(0);
+    let base = outgoing_stack_base(convention).unwrap_or(0);
+    let placed = args
+        .iter()
+        .rev()
+        .take_while(|arg| {
+            let ArgPlace::Stack { offset } = arg.place else {
+                return false;
+            };
+            let slot = (i64::from(offset) - base) / stack_argument_slot_bytes(convention);
+            let slot = u32::try_from(slot).unwrap_or(u32::MAX);
+            loaded.checked_shr(slot).is_none_or(|reads| reads == 0)
+        })
+        .count();
+    let last = |placed: usize, wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
+        let mut any = behind || placed > 0;
         // That doubt says nothing of a parameter handed on in a lower
         // register.
         let mut only_elsewhere = false;
-        args.iter()
+        let doubtful = args
+            .iter()
             .rev()
+            .skip(placed)
             .take_while(|arg| {
                 let ArgPlace::Register(var) = arg.place else {
                     return false;
@@ -7243,12 +7418,15 @@ fn leftovers(
                 only_elsewhere |= last && elsewhere;
                 last
             })
-            .count()
+            .count();
+        if doubtful == 0 { 0 } else { placed + doubtful }
     };
     (
-        last(&|index, arg| arg.float.is_none() && unread & (1 << index) != 0),
-        last(&|_, arg| base_address(function, arg.value).is_some()),
-        last(&|index, arg| {
+        last(0, &|index, arg| {
+            arg.float.is_none() && unread & (1 << index) != 0
+        }),
+        last(0, &|_, arg| base_address(function, arg.value).is_some()),
+        last(placed, &|index, arg| {
             let bit = 1 << index;
             // The callee hands it to a function not known, which may or may
             // not take it; here one path never set it, or one before it.
@@ -7676,9 +7854,10 @@ fn passes_no_stack_argument(
 /// may hold a value this function stored there for an earlier call: a
 /// callee that hands its stack argument slots on to a destination not
 /// known (`CalleeSource::hands_on_stack`) may pass it on as an argument.
-/// Every slot where the walk passes its bounds. Walking back from the call
-/// through stores, joins and calls, each earlier direct call's own stored
-/// slots (`stack_slots`) are compared with this call's: a compiler that
+/// Every slot the stores leave unknown where the walk passes its bounds, which
+/// the second value says.
+/// Walking back from the call through stores, joins and calls, each earlier
+/// direct call's own stored slots (`stack_slots`) are compared with this call's: a compiler that
 /// knows that callee's code may rely on it leaving them as they were.
 fn stale_stack_slots(
     function: &Function,
@@ -7687,14 +7866,13 @@ fn stale_stack_slots(
     convention: CallConvention,
     tail: bool,
     callees: &dyn CalleeSource,
-) -> u32 {
+) -> (u32, bool) {
     /// Memory states visited, and earlier calls compared, at most: past
     /// either, a slot may hold anything.
     const MAX_STATES: usize = 4096;
     const MAX_CALLS: usize = 16;
-    const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
     let Some(frame) = frame else {
-        return 0;
+        return (0, false);
     };
     let (Some(here), Some(slots)) = (
         first_slot_offset(function, site, frame, convention, tail),
@@ -7709,8 +7887,13 @@ fn stale_stack_slots(
             0,
         ),
     ) else {
-        return 0;
+        return (0, false);
     };
+    // Past a bound a slot may hold anything, but not one this call's own
+    // stores fill.
+    let open = (0..MAX_STACK_ARGUMENTS)
+        .filter(|&slot| slots.get(slot).is_none_or(Option::is_none))
+        .fold(0_u32, |mask, slot| mask | 1 << slot);
     let slot_bytes = stack_argument_slot_bytes(convention);
     let mut seen: HashSet<ValueId> = HashSet::new();
     let mut calls = 0;
@@ -7721,7 +7904,7 @@ fn stale_stack_slots(
             continue;
         }
         if seen.len() > MAX_STATES {
-            return ALL;
+            return (open, true);
         }
         let Some(value) = function.values.get(id as usize) else {
             continue;
@@ -7738,7 +7921,7 @@ fn stale_stack_slots(
             Op::Call(earlier) => {
                 calls += 1;
                 if calls > MAX_CALLS {
-                    return ALL;
+                    return (open, true);
                 }
                 let (Some(there), Some(stored)) = (
                     first_slot_offset(function, earlier, frame, convention, false),
@@ -7753,7 +7936,7 @@ fn stale_stack_slots(
                         0,
                     ),
                 ) else {
-                    return ALL;
+                    return (open, true);
                 };
                 let known = stored.iter().take_while(|slot| slot.is_some()).count();
                 for slot in 0..known {
@@ -7776,7 +7959,7 @@ fn stale_stack_slots(
             _ => {}
         }
     }
-    stale
+    (stale, false)
 }
 
 /// Whether a load of the `bytes` (entry offset and width) in memory state
@@ -8435,10 +8618,14 @@ fn describe(
             reads_address(function, site, convention)
                 .filter(|&address| callees.hands_on_stack(address, convention))
                 .map(|address| {
-                    let stale = stale_stack_slots(function, site, frame, convention, tail, callees);
+                    let (stale, bounded) =
+                        stale_stack_slots(function, site, frame, convention, tail, callees);
                     let read = callees
                         .stack_argument_reads(address, convention)
                         .unwrap_or(0);
+                    // Past the bounds nothing says which slots an earlier call
+                    // filled, and one of those this callee reads may be behind.
+                    let read = if bounded && read != 0 { u32::MAX } else { read };
                     // A callee that reads such a slot itself says there is
                     // an argument, whatever the registers say.
                     if stale & read == 0
@@ -8474,6 +8661,11 @@ fn describe(
     });
     let further = !all_declared
         && (past || further_argument_in_doubt(function, site, frame, &args, tail, callees));
+    // A value stored for the call, or in a local variable: the text says that
+    // it is not shown.
+    let placed = arity == Source::Heuristic
+        && prototype.is_none()
+        && placed_slot_left_out(function, site, frame, &args, since, tail, callees);
     let incomplete_arguments = explicit_call_arguments
         && (further
             || i386::incomplete(site.convention, args.len())
@@ -8533,7 +8725,7 @@ fn describe(
     let (narrow, low_stack, low_in_doubt) =
         narrow_stack_argument(function, site, &mut args, prototype, callees);
     let incomplete_arguments = incomplete_arguments || low_in_doubt && explicit_call_arguments;
-    let narrow_stack = further || narrow.is_some() || (stale.0 != 0 && !stale_stack);
+    let narrow_stack = further || placed || narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);
     }
@@ -8604,7 +8796,13 @@ fn describe(
             let (shown, listed) = (integers, integers - unread);
             if arity == Source::Heuristic {
                 let first = listed.min(shown - doubtful.max(ignored));
-                for arg in &mut args[first.max(named.unwrap_or(0)).min(listed)..listed] {
+                let doubted = &mut args[first.max(named.unwrap_or(0)).min(listed)..listed];
+                // Behind a register the function set for other work a stack
+                // slot is as doubtful; not behind one it only received.
+                let stack = |arg: &RecoveredArg| matches!(arg.place, ArgPlace::Stack { .. });
+                let set =
+                    (doubted.iter()).any(|arg| !stack(arg) && arg.confidence != Confidence::Low);
+                for arg in doubted.iter_mut().filter(|arg| set || !stack(arg)) {
                     arg.confidence = Confidence::Low;
                 }
             }
@@ -8619,6 +8817,7 @@ fn describe(
     let takes_nothing = args.is_empty()
         && arity == Source::Heuristic
         && !incomplete_arguments
+        && !placed
         // A jump may enter a part of a function, which reads what the
         // function computed in any register.
         && !tail

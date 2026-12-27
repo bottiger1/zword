@@ -296,10 +296,6 @@ impl Sites {
         since_written: BTreeMap::new(),
     };
 
-    pub fn is_empty(&self) -> bool {
-        self.arguments.is_empty() && self.spare.is_empty() && self.returns.is_empty()
-    }
-
     /// The XMM registers listed for the call or jump at `address`, of
     /// either kind.
     pub fn shown(&self, address: u64) -> u8 {
@@ -3540,7 +3536,7 @@ mod tests {
         assert_eq!(found.arguments, BTreeMap::from([(0x1004, 0b10)]));
 
         // mov eax, ecx; ret: no place.
-        assert!(sites(&lifted(&[&[0x8b, 0xc1], RET])).is_empty());
+        assert_eq!(sites(&lifted(&[&[0x8b, 0xc1], RET])), Sites::default());
     }
 
     #[test]
