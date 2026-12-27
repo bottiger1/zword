@@ -27,9 +27,9 @@ struct Said<'c, 'a> {
     callees: HashMap<String, Option<u64>>,
     /// The calls of the lines by the end of the callee's name.
     calls: HashMap<(usize, usize), Signature>,
-    /// The other functions of the callee's name with as many parameters,
-    /// where there are any.
-    others: HashMap<(usize, usize), Vec<Signature>>,
+    /// The other functions of the callee's name, where there are any
+    /// ([`Context::overloads`]).
+    others: HashMap<(usize, usize), Option<Vec<Signature>>>,
     /// The calls whose text has the arguments the prototype declares, and in
     /// its order.
     declared: HashSet<(usize, usize)>,
@@ -90,7 +90,7 @@ impl signs::Places for Said<'_, '_> {
         };
         let position = |index| match self.declared.contains(&(line, at)) {
             true => self.context.declared_place(signature, index),
-            false => self.context.listed_position(signature, index),
+            false => self.context.printed_position(signature, index),
         };
         let last = signature.params.len().checked_sub(1)?;
         // Not where more or fewer are printed than the prototype has.
@@ -115,9 +115,12 @@ impl signs::Places for Said<'_, '_> {
             return Vec::new();
         };
         // C++ reads the text: its arguments must be the declared ones.
-        if others.is_empty() || !self.declared.contains(&(line, at)) {
+        if !self.declared.contains(&(line, at)) {
             return Vec::new();
         }
+        let Some(others) = others else {
+            return Vec::new();
+        };
         let places: Option<Vec<usize>> = (0..signature.params.len())
             .map(|parameter| self.context.declared_place(signature, parameter))
             .collect();
@@ -130,6 +133,15 @@ impl signs::Places for Said<'_, '_> {
                         && self.context.size_of(&signature.params[parameter].1) == Some(1) =>
                 {
                     self.byte(low)
+                }
+                _ if self
+                    .context
+                    .refers_to_object(&signature.params[parameter].1) =>
+                {
+                    match self.object(text) {
+                        Some(object) => Own::Object(object),
+                        None => self.own(text, *ty),
+                    }
                 }
                 _ => self.own(text, *ty),
             };
@@ -146,8 +158,10 @@ impl signs::Places for Said<'_, '_> {
         else {
             return Vec::new();
         };
+        let Some(chosen) = (self.context).conversions_to_choose(signature, others, &given) else {
+            return Vec::new();
+        };
         self.decided.borrow_mut().insert((line, at));
-        let chosen = (self.context).conversions_to_choose(signature, others, &given);
         (places.into_iter().zip(chosen))
             .filter_map(|(place, conversion)| Some((place, conversion?)))
             .collect()
@@ -155,6 +169,36 @@ impl signs::Places for Said<'_, '_> {
 }
 
 impl Said<'_, '_> {
+    /// The type of the object `text` is: `*o`, `*(const struct item *)v1`,
+    /// `p->at`, `value` of a `const struct rec &value`. None for a pointer
+    /// or a number, and where the types do not say.
+    fn object(&self, text: &str) -> Option<Ty> {
+        let text = text.trim();
+        let single = |text: &str| {
+            operand::code(text)
+                .is_some_and(|code| operand::operators(&code, 0, code.len()).is_empty())
+        };
+        if !single(text) {
+            return None;
+        }
+        if let Some(pointer) = text.strip_prefix('*') {
+            let ty = match self.context.converted_to(pointer) {
+                Some(ty) => ty,
+                None => self.typed(pointer)?,
+            };
+            return match self.context.decayed(&ty) {
+                Ty::Pointer {
+                    to,
+                    reference: false,
+                    ..
+                } => self.context.aggregate(&to).map(|_| *to),
+                _ => None,
+            };
+        }
+        let ty = object(self.typed(text)?);
+        self.context.aggregate(&ty).map(|_| ty)
+    }
+
     /// What `text`, the low byte of an argument, is.
     fn byte(&self, text: &str) -> Own {
         if let Some(ty) = self.typed(text) {
@@ -609,8 +653,8 @@ impl Context<'_> {
                 .or_insert(Some(callee));
             if let Some(signature) = self.callee_signature(callee) {
                 let at = (index - header - 1, open);
-                let others = self.namesakes(callee, signature.params.len());
-                if !others.is_empty() {
+                let others = self.overloads(callee, &signature);
+                if others.as_ref().is_none_or(|others| !others.is_empty()) {
                     said.others.insert(at, others);
                 }
                 if declared(index, open, &signature) {
@@ -619,7 +663,9 @@ impl Context<'_> {
                 said.calls.insert(at, signature);
             }
         }
-        // The virtual functions, by the entry of the table each call loads.
+        // The virtual functions, by the entry of the table each call loads:
+        // those of a name of several, and those listed as they are declared.
+        let mut virtual_calls = HashSet::new();
         for (index, line) in lines.iter().enumerate().skip(header + 1) {
             let calls = self.overloaded_entries.get(&line.text);
             for (open, called) in calls.into_iter().flatten() {
@@ -630,12 +676,21 @@ impl Context<'_> {
                     continue;
                 };
                 let at = (index - header - 1, end);
-                if declared(index, end, &called.signature) {
-                    said.declared.insert(at);
-                } else if called.others.is_empty() {
+                let overloaded = called
+                    .others
+                    .as_ref()
+                    .is_none_or(|others| !others.is_empty());
+                if !declared(index, end, &called.signature)
+                    || called.signature.variadic
+                    || !overloaded && !self.lists_otherwise(&called.signature)
+                {
                     continue;
                 }
-                said.others.insert(at, called.others.clone());
+                said.declared.insert(at);
+                if overloaded {
+                    said.others.insert(at, called.others.clone());
+                    virtual_calls.insert(at);
+                }
                 said.calls.insert(at, called.signature.clone());
             }
         }
@@ -678,15 +733,31 @@ impl Context<'_> {
             used,
             wrapping: signed.keys().map(|&name| name.to_owned()).collect(),
         };
-        let (written, restated) = signs::settle(&text, &said);
-        for at in &said.declared {
-            if said.others.get(at).is_some_and(|others| !others.is_empty())
-                && !said.decided.borrow().contains(at)
-                && self.lists_otherwise(&said.calls[at])
-            {
-                undecided.insert(lines[header + 1 + at.0].text.clone());
+        let (written, restated) = loop {
+            said.decided.borrow_mut().clear();
+            let settled = signs::settle(&text, &said);
+            let open: Vec<(usize, usize)> = (said.declared.iter())
+                .filter(|at| said.others.contains_key(at) && !said.decided.borrow().contains(at))
+                .copied()
+                .collect();
+            for at in &open {
+                if self.lists_otherwise(&said.calls[at]) {
+                    undecided.insert(lines[header + 1 + at.0].text.clone());
+                }
             }
-        }
+            // Such a call reads as if nothing were known of its order.
+            let again = !open.is_empty();
+            for at in open {
+                said.others.remove(&at);
+                said.declared.remove(&at);
+                if virtual_calls.contains(&at) {
+                    said.calls.remove(&at);
+                }
+            }
+            if !again {
+                break settled;
+            }
+        };
         for (index, new) in written {
             out.insert(text.lines[index].to_owned(), new);
         }

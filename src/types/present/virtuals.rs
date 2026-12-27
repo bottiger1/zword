@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::bases::is_base;
 use super::references::Shown;
-use super::{Context, LineEdit, PathStep, fields, members, own};
+use super::{Context, LineEdit, PathStep, fields, globals, members, own};
 use crate::annotations::inferred_names::{group, identifiers};
 use crate::decompile::SourceLine;
 use crate::types::flow;
@@ -27,22 +27,22 @@ pub(super) const TABLE: &str = "__vftable";
 struct Entry {
     offset: i64,
     function: Virtual,
-    /// What the other functions of its name in the table take that have as
-    /// many parameters.
-    others: Vec<Signature>,
+    /// What the other functions of its name take that the call may be of too;
+    /// None where that is not known.
+    others: Option<Vec<Signature>>,
 }
 
-/// The calls of virtual functions that have a namesake, or whose arguments the
-/// text lists otherwise than they are declared, by the stored line:
-/// where the callee opens, and what it and the others take. None for a call
-/// that is one of two functions.
+/// The calls of virtual functions by the stored line: where the callee opens,
+/// and what it and the others of its name take. None for a call that is one
+/// of two functions.
 pub(super) type Overloaded = HashMap<String, Vec<(usize, Option<Called>)>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Called {
     pub(super) name: String,
     pub(super) signature: Signature,
-    pub(super) others: Vec<Signature>,
+    /// [`Entry::others`].
+    pub(super) others: Option<Vec<Signature>>,
 }
 
 impl Called {
@@ -59,6 +59,13 @@ impl Called {
         let called = format!("->{}(", self.name);
         let found = now.text[from..].find(&called)?;
         Some(from + found + called.len() - 1)
+    }
+}
+
+/// Names the object a virtual function of `signature` is called of.
+fn of_object(signature: &mut Signature) {
+    if let Some((name, _)) = signature.params.first_mut() {
+        "this".clone_into(name);
     }
 }
 
@@ -272,16 +279,7 @@ impl Context<'_> {
         let Ty::Pointer { to, .. } = self.strip(pointer) else {
             return None;
         };
-        // An override differs in `this` only.
-        let taken = &function.signature.params;
-        let mut others = self.virtuals_named(&to, &function.name);
-        others.retain(|other| {
-            let same = other.params.len() == taken.len()
-                && (taken.iter().zip(&other.params).skip(1)).all(|((_, one), (_, other))| {
-                    self.canonical(one, 0) == self.canonical(other, 0)
-                });
-            !same && (other.params.len() >= taken.len() || other.variadic)
-        });
+        let others = self.other_virtuals(&to, &function);
         Some(Entry {
             offset,
             function,
@@ -289,16 +287,67 @@ impl Context<'_> {
         })
     }
 
+    /// What the other functions of the name of `function` take that a call of
+    /// it by an object of the class `to` may be of; None where that is not
+    /// known. The table has the virtual ones; the class may have more.
+    fn other_virtuals(&self, to: &Ty, function: &Virtual) -> Option<Vec<Signature>> {
+        let mut others = self.virtuals_named(to, &function.name);
+        others.iter_mut().for_each(of_object);
+        let mut classes: Vec<String> = Vec::new();
+        for signature in others.iter().chain([&function.signature]) {
+            let (_, this) = signature.params.first()?;
+            let Ty::Pointer { to, .. } = self.strip(this) else {
+                return None;
+            };
+            let Ty::Named { name, .. } = self.strip(&to) else {
+                return None;
+            };
+            if !classes.contains(&name) {
+                classes.push(name);
+            }
+        }
+        for class in classes {
+            let name = format!("{class}::{}", function.name);
+            for address in globals::all_named(self.set, &name) {
+                others.push(self.callee_signature(address)?);
+            }
+        }
+        // An override differs in `this` only.
+        let mut taken = function.signature.clone();
+        of_object(&mut taken);
+        let own = |signature: &Signature| Signature {
+            params: signature.params[1..].to_vec(),
+            ..signature.clone()
+        };
+        let member = |signature: &Signature| {
+            (signature.params.first()).is_some_and(|(name, _)| name == "this")
+        };
+        let same = |other: &Signature| {
+            member(other)
+                && self.takes_alike(&own(&taken), &own(other))
+                && self.of_constant(&taken) == self.of_constant(other)
+        };
+        others.retain(|other| !same(other));
+        self.may_take(&taken, &mut others);
+        Some(others)
+    }
+
+    /// Whether the object a member function is called of is `const`.
+    fn of_constant(&self, signature: &Signature) -> Option<(bool, bool)> {
+        match self.strip(&signature.params.first()?.1) {
+            Ty::Pointer { to, .. } => self.qualifiers(&to),
+            _ => None,
+        }
+    }
+
     /// Keeps which of several functions of a name the call at `open` of
     /// `text` is of ([`Overloaded`]).
     fn note_overloaded(&mut self, text: &str, open: usize, entry: &Entry) {
-        let signature = &entry.function.signature;
-        if signature.variadic || entry.others.is_empty() && !self.lists_otherwise(signature) {
-            return;
-        }
+        let mut signature = entry.function.signature.clone();
+        of_object(&mut signature);
         let called = Called {
             name: crate::ident::display(&entry.function.name).into_owned(),
-            signature: entry.function.signature.clone(),
+            signature,
             others: entry.others.clone(),
         };
         let calls = (self.overloaded_entries)

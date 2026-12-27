@@ -6,9 +6,9 @@ runtime. Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `order.dll` | `2f644449e8e658cc35f2f2639e42482dd2ab14c1c59e777eeafa6038d2f83415` |
-| `order.pdb` | `fc08cf4757cb99a9769526869b1d3ef1aef27ee8b0ae0c15ec07401f2403ca7b` |
-| `order.so` | `8669540f35ef6a994779f75bf76d710ffe645549f0e0aa730ee9e8b238f1f06c` |
+| `order.dll` | `06061424d32a4cd2f22ca8021c65960ad19ec7ceaa76928e5c2bb38fff89b7e3` |
+| `order.pdb` | `60a4b66ac2779276d5b9b6a653b9ab0750a42ac4bb5514b875a0930929def91c` |
+| `order.so` | `81a5777e4536b51fd7a4601a67336b48abf85d5753a71e66fc6f4220b780ff59` |
 
 Functions that take numbers and integers in turn. System V passes them in registers of their own, and
 only the prototype says how they are mixed. Read by the test

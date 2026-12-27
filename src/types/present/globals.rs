@@ -156,6 +156,8 @@ pub(super) struct Names {
     /// The names of several functions or variables, and where each is:
     /// overloads, and statics of one name.
     shared: HashMap<String, Vec<u64>>,
+    /// The names of templates of which the image has an instance.
+    templates: HashSet<String>,
     /// The names that end in a number, in lower case: the lookup of a name
     /// may ignore its case.
     numbered: HashSet<String>,
@@ -229,6 +231,9 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
                 (places[0].0.clone(), addresses.collect())
             })
             .collect();
+        let templates = (all.iter())
+            .filter_map(|(name, _)| template_of(name).map(str::to_owned))
+            .collect();
         let numbered = all
             .iter()
             .filter(|(name, _)| numbered(name))
@@ -249,9 +254,50 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
             globals,
             functions,
             shared,
+            templates,
             numbered,
         }
     })
+}
+
+/// The template `name` is an instance of: `list<int>::add` of
+/// `list<int>::add<long>`.
+fn template_of(name: &str) -> Option<&str> {
+    let mut depth = 0;
+    let open = name
+        .ends_with('>')
+        .then(|| {
+            name.char_indices().rev().find(|&(_, c)| {
+                depth += i32::from(c == '>') - i32::from(c == '<');
+                depth == 0
+            })
+        })??
+        .0;
+    let name = name[..open].trim_end();
+    (!name.is_empty() && !name.ends_with("operator")).then_some(name)
+}
+
+/// Whether the function at `address` is an instance of a template, or has
+/// the name of one.
+pub(super) fn is_template(set: &AnnotationSet, address: u64) -> bool {
+    let known = names_by_entry(set);
+    let names = names(set);
+    let name = match (known.get(&address), names.functions.get(&address)) {
+        (Some((name, _)), _) => store::in_text::shown(set, name),
+        (None, Some(named)) => named.name.clone(),
+        (None, None) => return false,
+    };
+    template_of(&name).is_some() || names.templates.contains(&name)
+}
+
+/// Whether the set names a variable at `address`.
+pub(super) fn is_variable(set: &AnnotationSet, address: u64) -> bool {
+    names(set).globals.contains_key(&address)
+}
+
+/// Where the functions of `name` are, if there are several.
+pub(super) fn all_named(set: &AnnotationSet, name: &str) -> Vec<u64> {
+    names(set).shared.get(name).cloned().unwrap_or_default()
 }
 
 /// Where the other functions and variables are that have the name of the

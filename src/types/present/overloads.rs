@@ -5,9 +5,15 @@
 //! where there is one. Here the C++ type of an argument is ranked against
 //! what the callee and the other functions of its name take, and the
 //! argument is converted where another is as near or nearer:
-//! `set((int64_t)s->count)`. Pointers are [`steps`](super::steps)' part.
+//! `set((int64_t)s->count)`.
+//!
+//! A call is written so or it is left as it is: one argument that is not
+//! known to fit, or one parameter of which the types do not say what it
+//! takes, in any of the functions of the name, and nothing of the call is
+//! decided ([`Context::conversions_to_choose`]).
 
 use super::{Context, DefKind, Encoding, Signature, Ty, c};
+use super::{globals, steps::Base};
 use crate::decompile::guesses::{byte_merge, commentable};
 use crate::types::operand;
 use crate::types::signs::{Conversion, How, Type};
@@ -38,25 +44,32 @@ pub(super) enum Own {
     Zero(Number),
     /// Of what type, where that is known.
     Pointer(Option<Ty>),
+    /// An object of a class, of this type with its `const`.
+    Object(Ty),
     Unknown,
 }
 
 /// What a parameter takes.
 enum Takes {
     Number(Number),
-    /// A reference that is not to a constant.
-    Place,
     Pointer,
-    Class,
+    /// A reference to an object of this class.
+    Class(Ty),
+    /// A reference to a number or a pointer, a structure by value, a pointer
+    /// to a function or to a member, `nullptr_t`, or a type that is not known.
+    Unknown,
 }
 
-/// How far a conversion goes: none, a promotion, another one, one of a
-/// pointer to `bool`, one a class has.
+/// How far a conversion goes: none, one that adds `const`, a promotion,
+/// another one, one of a pointer to `void *`, one of a pointer to `bool`,
+/// one a class may have.
 const EXACT: u8 = 0;
-const PROMOTED: u8 = 1;
-const CONVERTED: u8 = 2;
-const TRUTH: u8 = 3;
-const BY_CLASS: u8 = 4;
+const QUALIFIED: u8 = 1;
+const PROMOTED: u8 = 2;
+const CONVERTED: u8 = 3;
+const TO_VOID: u8 = 4;
+const TRUTH: u8 = 5;
+const BY_CLASS: u8 = 6;
 
 /// How a parameter takes an argument.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,12 +81,16 @@ enum Fit {
     Open,
 }
 
-/// How near two functions are to one argument.
+/// What an argument says of two functions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Nearer {
     Callee,
+    /// The other one, or that is not known.
     Other,
+    /// C++ takes both conversions for as good.
     Neither,
+    /// The other function cannot take it.
+    Never,
 }
 
 /// The rank of the conversion from `own` to `to`; None where C++ has none.
@@ -129,6 +146,25 @@ fn is_float(number: &Number) -> bool {
     matches!(number, Number::Float | Number::Double)
 }
 
+/// The type of the constant `code` that has no suffix and at most 32 bits.
+fn constant(code: &str) -> Option<Number> {
+    let code = code.trim();
+    if !code.ends_with(|last: char| last.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = code.starts_with("0x");
+    match operand::number(code)? {
+        0..=0x7fff_ffff => Some(Number::Int(true)),
+        0x8000_0000..=0xffff_ffff if hex => Some(Number::Int(false)),
+        _ => None,
+    }
+}
+
+/// The number `text` is a constant of, of any type.
+fn constant_number(text: &str) -> Option<u64> {
+    operand::number(operand::code(text)?.trim())
+}
+
 /// Whether `code` is a constant 0.
 pub(super) fn is_zero(code: &str) -> bool {
     let digits = code.trim().trim_end_matches(['u', 'U', 'l', 'L']);
@@ -182,26 +218,85 @@ impl Context<'_> {
     }
 
     fn takes(&self, ty: &Ty) -> Takes {
-        let stripped = self.strip(ty);
-        if let Ty::Pointer {
-            to,
-            reference: true,
-            ..
-        } = &stripped
-        {
-            return match self.number_type(to) {
-                Some(number) if self.qualifiers(to).is_some_and(|has| has.0) => {
-                    Takes::Number(number)
-                }
-                Some(_) => Takes::Place,
-                None => Takes::Class,
+        if let Some(number) = self.number_type(ty) {
+            let null = matches!(self.strip(ty), Ty::Base { name, .. } if name.contains("nullptr"));
+            let known = !null && self.size_of(ty).is_some_and(|size| size <= 8);
+            return match known {
+                true => Takes::Number(number),
+                false => Takes::Unknown,
             };
         }
-        match (self.number_type(ty), stripped) {
-            (Some(number), _) => Takes::Number(number),
-            (None, Ty::Pointer { .. } | Ty::Array { .. } | Ty::Function(_)) => Takes::Pointer,
-            _ => Takes::Class,
+        match self.strip(ty) {
+            Ty::Pointer {
+                to,
+                reference: true,
+                ..
+            } if self.aggregate(&to).is_some() && self.qualifiers(&to).is_some() => {
+                Takes::Class(*to)
+            }
+            // cl's `nullptr_t` is a `void *` of another size.
+            Ty::Pointer {
+                to,
+                reference: false,
+                size,
+            } if size == self.abi.pointer_size
+                && !matches!(self.strip(&to), Ty::Function(_))
+                && self.qualifiers(&to).is_some() =>
+            {
+                Takes::Pointer
+            }
+            _ => Takes::Unknown,
         }
+    }
+
+    /// Whether two parameters take the same: their types without the `const`
+    /// of the parameter itself, but with that of what it points to.
+    pub(super) fn alike(&self, one: &Ty, two: &Ty) -> bool {
+        let (mut one, mut two) = (self.strip(one), self.strip(two));
+        for _ in 0..8 {
+            match (&one, &two) {
+                (
+                    Ty::Pointer {
+                        to: from,
+                        size,
+                        reference,
+                    },
+                    Ty::Pointer {
+                        to: into,
+                        size: other,
+                        reference: referred,
+                    },
+                ) => {
+                    if (size, reference) != (other, referred)
+                        || self.qualifiers(from) != self.qualifiers(into)
+                    {
+                        return false;
+                    }
+                    (one, two) = (self.strip(from), self.strip(into));
+                }
+                _ => {
+                    return match (self.number_type(&one), self.number_type(&two)) {
+                        (Some(one), Some(two)) => one == two,
+                        _ => self.canonical(&one, 0) == self.canonical(&two, 0),
+                    };
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether two functions take the same.
+    pub(super) fn takes_alike(&self, one: &Signature, two: &Signature) -> bool {
+        one.variadic == two.variadic
+            && one.params.len() == two.params.len()
+            && (one.params.iter().zip(&two.params)).all(|((name, one), (other, two))| {
+                (name == "this") == (other == "this") && self.alike(one, two)
+            })
+    }
+
+    /// Whether a parameter of type `ty` is a reference to an object.
+    pub(super) fn refers_to_object(&self, ty: &Ty) -> bool {
+        matches!(self.takes(ty), Takes::Class(_))
     }
 
     fn to_function(&self, ty: &Ty) -> bool {
@@ -209,7 +304,7 @@ impl Context<'_> {
     }
 
     /// The type of `(T)x`, all of `code`.
-    fn converted_to(&self, code: &str) -> Option<Ty> {
+    pub(super) fn converted_to(&self, code: &str) -> Option<Ty> {
         let code = code.trim();
         if !operand::operators(code, 0, code.len()).is_empty() {
             return None;
@@ -231,6 +326,13 @@ impl Context<'_> {
         };
         if is_truth(&code) || matches!(code.trim(), "true" | "false") {
             return Own::Number(Number::Bool);
+        }
+        // What C++ takes a constant for, whatever it is given to.
+        if let Some(number) = constant(&code) {
+            return match is_zero(&code) {
+                true => Own::Zero(number),
+                false => Own::Number(number),
+            };
         }
         let windows = self.abi.name == "win64";
         // The bits of a number, not the number.
@@ -274,7 +376,7 @@ impl Context<'_> {
             }
             Type::Float | Type::Other => match typed.map(|ty| (self.takes(ty), ty)) {
                 Some((Takes::Number(number), _)) => Own::Number(number),
-                Some((Takes::Pointer, ty)) => Own::Pointer(Some(ty.clone())),
+                Some((Takes::Pointer, ty)) => Own::Pointer(Some(self.decayed(ty))),
                 _ if (code.trim().trim_start_matches('-'))
                     .starts_with(|first: char| first.is_ascii_digit())
                     && operand::operators(&code, 0, code.len()).is_empty() =>
@@ -289,45 +391,73 @@ impl Context<'_> {
         }
     }
 
-    /// Whether C++ gives a pointer `own` to a parameter `to`, both pointers,
-    /// without a cast. True where the types do not say.
-    fn converts(&self, own: &Ty, to: &Ty) -> bool {
-        let (own, to) = (self.decayed(own), self.decayed(to));
+    /// How a parameter of type `to` takes a pointer `own`, both pointers.
+    fn pointer_fit(&self, own: &Ty, to: &Ty) -> Fit {
+        let (own, to) = (self.decayed(own), self.strip(to));
         let (Ty::Pointer { to: from, .. }, Ty::Pointer { to: into, .. }) = (&own, &to) else {
-            return true;
+            return Fit::Open;
         };
-        let has = self.qualifiers(from).unwrap_or_default();
-        let gets = self.qualifiers(into).unwrap_or_default();
-        if has.0 && !gets.0 || has.1 && !gets.1 {
-            return false;
+        if self.alike(&own, &to) {
+            return Fit::Rank(EXACT);
         }
-        let pointee = self.canonical(into, 0);
-        pointee == self.canonical(from, 0)
-            || pointee == Ty::Void && !self.to_function(&own)
-            || self.derives(&own, &to)
+        let (Some(has), Some(gets)) = (self.qualifiers(from), self.qualifiers(into)) else {
+            return Fit::Open;
+        };
+        if has.0 && !gets.0 || has.1 && !gets.1 {
+            return Fit::Never;
+        }
+        let bare = |ty: &Ty| self.pointer_to(self.strip(ty));
+        if self.alike(&bare(from), &bare(into)) {
+            return Fit::Rank(QUALIFIED);
+        }
+        let (from, into) = (self.canonical(from, 0), self.canonical(into, 0));
+        if into == Ty::Void {
+            return match self.to_function(&own) {
+                true => Fit::Never,
+                false => Fit::Rank(TO_VOID),
+            };
+        }
+        // One has a `const` further in.
+        if from == into {
+            return Fit::Open;
+        }
+        match (self.aggregate(&from), self.aggregate(&into)) {
+            (Some(_), Some(_)) => match self.base(&own, &to) {
+                Base::Begins | Base::Behind => Fit::Rank(CONVERTED),
+                Base::Hidden => Fit::Open,
+                Base::Not => Fit::Never,
+            },
+            // A class of which only the name is known.
+            _ if [&from, &into]
+                .iter()
+                .any(|ty| matches!(ty, Ty::Named { .. })) =>
+            {
+                Fit::Open
+            }
+            _ => Fit::Never,
+        }
     }
 
     /// How a parameter of type `ty` takes the argument `own`.
     fn fit(&self, own: &Own, ty: &Ty) -> Fit {
         let known = |rank: Option<u8>| rank.map_or(Fit::Never, Fit::Rank);
         match (own, self.takes(ty)) {
+            (_, Takes::Unknown) | (Own::Unknown, _) => Fit::Open,
             (Own::Number(own) | Own::Zero(own), Takes::Number(to)) => known(rank(own, &to)),
             (Own::Zero(_), Takes::Pointer) => Fit::Rank(CONVERTED),
             (Own::Number(_), Takes::Pointer) => Fit::Never,
             (Own::Pointer(_), Takes::Number(Number::Bool)) => Fit::Rank(TRUTH),
             (Own::Pointer(_), Takes::Number(_)) => Fit::Never,
-            (Own::Pointer(Some(own)), Takes::Pointer) => match self.converts(own, ty) {
-                true if self.canonical(own, 0) == self.canonical(ty, 0) => Fit::Rank(EXACT),
-                true => Fit::Open,
-                false => Fit::Never,
-            },
-            (Own::Pointer(None) | Own::Unknown, Takes::Pointer) => Fit::Open,
-            // The text has the address of the object.
-            (Own::Pointer(_) | Own::Number(_), Takes::Class) if self.object_of(ty).is_some() => {
-                Fit::Never
+            (Own::Pointer(Some(own)), Takes::Pointer) => self.pointer_fit(own, ty),
+            (Own::Pointer(None), Takes::Pointer) => Fit::Open,
+            (Own::Object(own), Takes::Class(to)) => {
+                match self.pointer_fit(&self.pointer_to(own.clone()), &self.pointer_to(to)) {
+                    // Its constructor may take the other.
+                    Fit::Never => Fit::Rank(BY_CLASS),
+                    fit => fit,
+                }
             }
-            (Own::Unknown, _) | (_, Takes::Place) => Fit::Open,
-            (_, Takes::Class) => Fit::Rank(BY_CLASS),
+            (Own::Object(_), _) | (_, Takes::Class(_)) => Fit::Rank(BY_CLASS),
         }
     }
 
@@ -335,166 +465,328 @@ impl Context<'_> {
         matches!(self.strip(ty), Ty::Pointer { to, .. } if self.aggregate(&to).is_some())
     }
 
-    /// The class a parameter is a reference to.
-    fn object_of(&self, ty: &Ty) -> Option<Ty> {
-        match self.strip(ty) {
-            Ty::Pointer {
-                to,
-                reference: true,
-                ..
-            } if self.aggregate(&to).is_some() => Some(*to),
-            _ => None,
+    /// What the functions take that C++ may take for a call of the one at
+    /// `callee`, which has `signature`: those of its name but for copies of
+    /// itself, with as many parameters, or more, of which each may have a
+    /// default that no debug information says. None where that is not known.
+    /// One without code of its own (inlined everywhere, or only declared) is
+    /// not known here.
+    pub(super) fn overloads(&self, callee: u64, signature: &Signature) -> Option<Vec<Signature>> {
+        let folded = self.folded(callee);
+        let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
+        let mut found = Vec::new();
+        for other in globals::namesakes(self.set, callee) {
+            if globals::is_variable(self.set, other) {
+                continue;
+            }
+            found.push(self.callee_signature(other)?);
+        }
+        self.may_take(signature, &mut found);
+        // A template of the name takes what is not known.
+        let known = found.is_empty() || !folded;
+        (known && !globals::is_template(self.set, callee)).then_some(found)
+    }
+
+    /// Keeps those of `others` that a call of `signature` may be of too.
+    pub(super) fn may_take(&self, signature: &Signature, others: &mut Vec<Signature>) {
+        let count = signature.params.len();
+        others.retain(|other| {
+            (other.params.len() >= count || other.variadic) && !self.takes_alike(signature, other)
+        });
+    }
+
+    /// What the argument `own` says of `one`, a parameter of the callee, and
+    /// `two`, the one of another function there.
+    fn nearer(&self, own: &Own, one: &Ty, two: &Ty) -> Nearer {
+        if self.alike(one, two) {
+            return Nearer::Neither;
+        }
+        let Fit::Rank(rank) = self.fit(own, one) else {
+            return Nearer::Other;
+        };
+        let there = match self.fit(own, two) {
+            Fit::Never => return Nearer::Never,
+            _ if rank == EXACT => return Nearer::Callee,
+            Fit::Open => return Nearer::Other,
+            Fit::Rank(there) => there,
+        };
+        // The type an enum is stored as is nearer to it than others.
+        let own_way = matches!(own, Own::Number(Number::Enum(_) | Number::Named(_)));
+        // A 0 for a pointer or for another number: one conversion as well.
+        let alike = match (self.takes(one), self.takes(two)) {
+            (Takes::Number(_), Takes::Number(_)) => true,
+            (Takes::Pointer, Takes::Number(other)) => other != Number::Bool,
+            (Takes::Number(one), Takes::Pointer) => one != Number::Bool,
+            _ => false,
+        };
+        match rank.cmp(&there) {
+            _ if own_way => Nearer::Other,
+            std::cmp::Ordering::Less => Nearer::Callee,
+            std::cmp::Ordering::Equal if alike => Nearer::Neither,
+            std::cmp::Ordering::Equal if self.first_of(one, two) => Nearer::Callee,
+            _ => Nearer::Other,
         }
     }
 
-    /// Which of `callee` and `other` the argument `index`, `own`, is nearer
-    /// to; None where `other` cannot take it.
-    fn nearer(
-        &self,
-        (callee, other): (&Signature, &Signature),
-        index: usize,
-        own: &Own,
-    ) -> Option<Nearer> {
-        let (name, one) = &callee.params[index];
-        let Some((_, two)) = other.params.get(index) else {
-            return Some(Nearer::Callee);
+    /// Whether a pointer or reference that converts as far to `one` as to
+    /// `two` goes to `one`: the same class with less `const`, or one derived
+    /// from the other.
+    fn first_of(&self, one: &Ty, two: &Ty) -> bool {
+        let (Ty::Pointer { to: one, .. }, Ty::Pointer { to: two, .. }) =
+            (self.strip(one), self.strip(two))
+        else {
+            return false;
         };
-        if name == "this" || self.canonical(one, 0) == self.canonical(two, 0) {
-            return Some(Nearer::Neither);
-        }
-        let null = matches!(own, Own::Zero(_));
-        let (takes, there) = (self.takes(one), self.takes(two));
-        // What is not known is no address that is given as a number.
-        let mixed = matches!(
-            (&takes, &there),
-            (Takes::Number(_), Takes::Pointer) | (Takes::Pointer, Takes::Number(_))
+        let (Some(has), Some(other)) = (self.qualifiers(&one), self.qualifiers(&two)) else {
+            return false;
+        };
+        let (one, two) = (
+            self.pointer_to(self.strip(&one)),
+            self.pointer_to(self.strip(&two)),
         );
-        // No pointer to a function converts to another pointer.
-        let functions = matches!((&takes, &there), (Takes::Pointer, Takes::Pointer))
-            && (self.to_function(one) || self.to_function(two));
-        if mixed && matches!(own, Own::Unknown) && !matches!(takes, Takes::Pointer)
-            || functions && !null
-        {
-            return None;
+        match self.alike(&one, &two) {
+            true => has != other && has.0 <= other.0 && has.1 <= other.1,
+            false => has == other && matches!(self.base(&one, &two), Base::Begins | Base::Behind),
         }
-        // An object given for a class C++ may make from a number.
-        let there = match (own, self.fit(own, two)) {
-            (_, Fit::Never) if matches!(there, Takes::Class) => Fit::Rank(BY_CLASS),
-            (_, there) => there,
-        };
-        Some(match (self.fit(own, one), there) {
-            (_, Fit::Never) => return None,
-            (Fit::Never, _) => Nearer::Other,
-            (Fit::Rank(one), Fit::Rank(two)) => match one.cmp(&two) {
-                std::cmp::Ordering::Less => Nearer::Callee,
-                std::cmp::Ordering::Equal => Nearer::Neither,
-                std::cmp::Ordering::Greater => Nearer::Other,
-            },
-            (Fit::Rank(EXACT), Fit::Open) if matches!(takes, Takes::Pointer) => Nearer::Callee,
-            // What is not known may be another pointer, or an address as a
-            // number, which that function takes.
-            (Fit::Open, _)
-                if matches!(
-                    (&takes, self.takes(two)),
-                    (Takes::Pointer, Takes::Number(_))
-                ) =>
-            {
-                Nearer::Other
-            }
-            // A number of a type not known here: another function may take
-            // just that one.
-            _ if matches!(own, Own::Unknown)
-                && matches!(takes, Takes::Number(ref to)
-                    if !matches!(to, Number::Float | Number::Double))
-                && !matches!(self.takes(two), Takes::Class) =>
-            {
-                Nearer::Other
-            }
-            _ => Nearer::Neither,
-        })
     }
 
-    /// The conversions the arguments of a call of `callee` need, or C++ need
-    /// not take `callee` but may take one of `others`, which take as many
-    /// arguments: of the text each parameter is given, and what that is. One
-    /// conversion for each that `others` are nearer to, and where they are
-    /// as near by all of them one for the first.
+    /// The conversions with which C++ takes `callee`, and none of `others`,
+    /// for what each parameter is `given`: the text, and what that is. One
+    /// for each argument that does not fit its parameter or that another
+    /// function is nearer to. None where C++ might still take another, or
+    /// where that is not known: the call is to stay as it is.
     pub(super) fn conversions_to_choose(
         &self,
         callee: &Signature,
         others: &[Signature],
         given: &[(&str, Own)],
-    ) -> Vec<Option<Conversion>> {
+    ) -> Option<Vec<Option<Conversion>>> {
         let params = &callee.params;
+        if given.len() != params.len() || callee.variadic {
+            return None;
+        }
+        let member = |signature: &Signature| {
+            (signature.params.first()).is_some_and(|(name, _)| name == "this")
+        };
+        // What is passed for `this` is no argument.
+        let first = usize::from(member(callee));
+        let unknown = |signature: &Signature| {
+            (signature.params.iter().skip(first)).any(|(_, ty)| {
+                matches!(self.takes(ty), Takes::Unknown) || self.qualifiers(ty).is_none()
+            })
+        };
+        // Which is nearer to the object it is called of is not asked here.
+        let (of_this, qualified) = (
+            |signature: &Signature| signature.params[0].1.clone(),
+            |ty: &Ty| match self.strip(ty) {
+                Ty::Pointer { to, .. } => self.qualifiers(&to),
+                _ => None,
+            },
+        );
+        let elsewhere = |other: &Signature| {
+            member(other) != member(callee)
+                || first == 1 && {
+                    let (one, two) = (of_this(callee), of_this(other));
+                    qualified(&one).is_none()
+                        || qualified(&one) != qualified(&two)
+                        // It hides those of its bases.
+                        || self.base(&two, &one) != Base::Not
+                }
+        };
+        // `T &&` reads as `T &`, and takes no object that has a name.
+        let moves = (params.iter().skip(first)).any(|(_, ty)| {
+            matches!(self.takes(ty), Takes::Class(to)
+                if self.qualifiers(&to).is_none_or(|has| !has.0))
+        });
+        if moves
+            || unknown(callee)
+            || others
+                .iter()
+                .any(|other| unknown(other) || elsewhere(other))
+        {
+            return None;
+        }
         let mut own: Vec<Own> = given.iter().map(|(_, own)| own.clone()).collect();
         let mut out: Vec<Option<Conversion>> = vec![None; params.len()];
-        if own.len() != params.len() {
-            return out;
-        }
-        let convert = |index: usize, own: &mut [Own], out: &mut [Option<Conversion>]| {
-            let ty = &params[index].1;
-            let conversion = (out[index].is_none())
-                .then(|| self.conversion((given[index].0, &own[index]), ty))
-                .flatten();
-            let Some(conversion) = conversion else {
-                return false;
-            };
-            own[index] = match (self.number_type(ty), self.takes(ty)) {
-                (Some(number), _) => Own::Number(number),
-                (None, Takes::Pointer) => Own::Pointer(Some(ty.clone())),
-                _ => Own::Unknown,
-            };
-            out[index] = Some(conversion);
-            true
-        };
-        for index in 0..params.len() {
-            let ty = &params[index].1;
-            // An address as a number, and the bits of a floating-point one:
-            // C++ converts neither to what it stands for.
-            let stands = matches!(own[index], Own::Pointer(_)) && self.object_of(ty).is_some()
-                || matches!(own[index], Own::Number(ref number) if !is_float(number))
-                    && match self.takes(ty) {
-                        Takes::Pointer => params[index].0 != "this",
-                        Takes::Number(number) => is_float(&number),
-                        Takes::Class => true,
-                        Takes::Place => false,
-                    };
-            if stands || self.reads_low_byte(given[index].0, &own[index], ty) {
-                convert(index, &mut own, &mut out);
+        for index in first..params.len() {
+            let (text, ty) = (given[index].0, &params[index].1);
+            if self.is_enumerator(text, ty) {
+                own[index] = Own::Number(self.number_type(ty)?);
+            }
+            match (self.takes(ty), &own[index]) {
+                (_, Own::Unknown) => return None,
+                // The address of an object, and no object.
+                (Takes::Class(_), Own::Number(_) | Own::Zero(_)) => return None,
+                (_, Own::Pointer(None))
+                    if (others.iter()).all(|other| {
+                        (other.params.get(index)).is_none_or(|(_, two)| self.alike(ty, two))
+                    }) =>
+                {
+                    return None;
+                }
+                // C++ would give the address of the base.
+                (Takes::Pointer, Own::Pointer(Some(own)))
+                    if self.base(&self.decayed(own), ty) == Base::Behind =>
+                {
+                    return None;
+                }
+                (Takes::Class(to), Own::Object(own))
+                    if self.base(&self.pointer_to(own.clone()), &self.pointer_to(to.clone()))
+                        == Base::Behind =>
+                {
+                    return None;
+                }
+                // C++ would convert the number, where the code passes its bits.
+                (Takes::Number(to), Own::Number(number))
+                    if constant_number(text).is_none()
+                        && (is_float(number) && *number != to
+                            || is_float(&to)
+                                && !is_float(number)
+                                && !matches!(
+                                    self.conversion((text, &own[index]), ty)?.how,
+                                    How::Bits(_)
+                                )) =>
+                {
+                    return None;
+                }
+                (Takes::Pointer, Own::Number(number))
+                    if constant_number(text).is_none()
+                        && !matches!(number, Number::Long(_) | Number::LongLong(_)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            let bits = matches!((self.takes(ty), &own[index]), (Takes::Number(to), Own::Number(number))
+                if is_float(&to) && !is_float(number) && constant_number(text).is_none());
+            if bits
+                || !matches!(self.fit(&own[index], ty), Fit::Rank(..BY_CLASS))
+                || self.reads_low_byte(text, &own[index], ty)
+            {
+                self.convert((text, ty), &mut own[index], &mut out[index])?;
             }
         }
-        loop {
-            let mut changed = false;
+        'again: loop {
             for other in others {
-                let near: Option<Vec<Nearer>> = (0..params.len())
-                    .map(|index| self.nearer((callee, other), index, &own[index]))
+                let near: Vec<Nearer> = (first..params.len())
+                    .map(|index| match other.params.get(index) {
+                        Some((_, two)) => self.nearer(&own[index], &params[index].1, two),
+                        None => Nearer::Callee,
+                    })
                     .collect();
-                let Some(near) = near else {
+                if near.contains(&Nearer::Never) {
                     continue;
-                };
-                if near.contains(&Nearer::Other) {
-                    for index in (0..params.len()).filter(|&at| near[at] == Nearer::Other) {
-                        changed |= convert(index, &mut own, &mut out);
-                    }
-                } else if !near.contains(&Nearer::Callee) {
-                    // Which of two pointers is nearer to one the arguments'
-                    // own conversions say already (`steps`).
-                    let differs = |&index: &usize| {
-                        let pointer = matches!(self.takes(&params[index].1), Takes::Pointer)
-                            && !matches!(own[index], Own::Zero(_));
-                        !pointer
-                            && other.params.get(index).is_some_and(|(_, two)| {
-                                self.canonical(&params[index].1, 0) != self.canonical(two, 0)
-                            })
-                    };
-                    let open: Vec<usize> = (0..params.len()).filter(differs).collect();
-                    changed |= (open.into_iter()).any(|index| convert(index, &mut own, &mut out));
+                }
+                let further: Vec<usize> = (first..params.len())
+                    .filter(|&index| near[index - first] == Nearer::Other)
+                    .collect();
+                for &index in &further {
+                    let (text, ty) = (given[index].0, &params[index].1);
+                    self.convert((text, ty), &mut own[index], &mut out[index])?;
+                }
+                if !further.is_empty() {
+                    continue 'again;
+                }
+                if !near.contains(&Nearer::Callee) {
+                    let index = (first..params.len()).find(|&index| {
+                        let ty = &params[index].1;
+                        self.fit(&own[index], ty) != Fit::Rank(EXACT)
+                            && (other.params.get(index))
+                                .is_some_and(|(_, two)| !self.alike(ty, two))
+                    })?;
+                    let (text, ty) = (given[index].0, &params[index].1);
+                    self.convert((text, ty), &mut own[index], &mut out[index])?;
+                    continue 'again;
                 }
             }
-            if !changed {
-                return out;
-            }
+            let fits = |index: usize| {
+                matches!(
+                    self.fit(&own[index], &params[index].1),
+                    Fit::Rank(..BY_CLASS)
+                )
+            };
+            return (first..params.len()).all(fits).then_some(out);
         }
+    }
+
+    /// Converts the argument `text`, `own`, to a parameter of type `ty`,
+    /// more plainly each time. None where nothing is left to write.
+    fn convert(
+        &self,
+        (text, ty): (&str, &Ty),
+        own: &mut Own,
+        out: &mut Option<Conversion>,
+    ) -> Option<()> {
+        let Takes::Class(class) = self.takes(ty) else {
+            if out.is_some() {
+                return None;
+            }
+            *out = Some(self.conversion((text, own), ty)?);
+            *own = match self.takes(ty) {
+                Takes::Number(number) => Own::Number(number),
+                _ => Own::Pointer(Some(self.strip(ty))),
+            };
+            return Some(());
+        };
+        let text = text.trim();
+        let single = |text: &str| {
+            operand::code(text)
+                .is_some_and(|code| operand::operators(&code, 0, code.len()).is_empty())
+        };
+        let object = |low: Option<String>| Conversion {
+            to: c::render(&self.pointer_to(class.clone()), ""),
+            how: How::Object,
+            low,
+        };
+        *out = Some(match &*own {
+            // `&p->at` of the object itself.
+            Own::Pointer(Some(of))
+                if let Ty::Pointer { to, .. } = self.strip(of)
+                    && self.canonical(&to, 0) == self.canonical(&class, 0)
+                    && self.qualifiers(&to).is_some()
+                    && let Some(place) = text.strip_prefix('&')
+                    && single(place) =>
+            {
+                let place = Conversion {
+                    to: String::new(),
+                    how: How::Place,
+                    low: Some(place.to_owned()),
+                };
+                *own = Own::Object(*to);
+                *out = Some(place);
+                return Some(());
+            }
+            Own::Pointer(_) => object(None),
+            Own::Object(_)
+                if matches!(
+                    out,
+                    Some(Conversion {
+                        how: How::Place,
+                        ..
+                    })
+                ) =>
+            {
+                object(None)
+            }
+            Own::Object(_) if out.is_none() => match text.strip_prefix('*') {
+                Some(pointer) if single(pointer) => object(Some(pointer.trim().to_owned())),
+                None if single(text) && !text.ends_with(')') => object(Some(format!("&{text}"))),
+                _ => return None,
+            },
+            _ => return None,
+        });
+        *own = Own::Object(class.clone());
+        Some(())
+    }
+
+    /// Whether `text` is an enumerator of the enum `ty`.
+    fn is_enumerator(&self, text: &str, ty: &Ty) -> bool {
+        self.enum_of_type(ty).is_some_and(|values| {
+            operand::code(text).is_some_and(|code| {
+                (values.enumerators.iter())
+                    .any(|(name, _)| crate::ident::display(name) == code.trim())
+            })
+        })
     }
 
     /// Whether a `bool` is given a wider number: the callee reads the low
@@ -522,43 +814,6 @@ impl Context<'_> {
     /// The conversion of the argument `text`, `own`, to a parameter of type
     /// `ty`; None where it has the type, or none is known to keep its value.
     fn conversion(&self, (text, own): (&str, &Own), ty: &Ty) -> Option<Conversion> {
-        if let Some(object) = self.object_of(ty) {
-            let integer = matches!(own, Own::Number(number) if !is_float(number));
-            // `&p->at` of the object itself.
-            if let Own::Pointer(Some(of)) = own
-                && let Ty::Pointer { to, .. } = self.strip(of)
-                && self.canonical(&to, 0) == self.canonical(&object, 0)
-                && let Some(place) = text.trim().strip_prefix('&')
-            {
-                return Some(Conversion {
-                    to: String::new(),
-                    how: How::Place,
-                    low: Some(place.to_owned()),
-                });
-            }
-            return (integer || matches!(own, Own::Pointer(_))).then(|| Conversion {
-                to: c::render(&self.pointer_to(object), ""),
-                how: How::Object,
-                low: None,
-            });
-        }
-        if matches!(
-            self.strip(ty),
-            Ty::Pointer {
-                reference: true,
-                ..
-            }
-        ) {
-            return None;
-        }
-        // An enumerator has the type of its enum.
-        if let Some(values) = self.enum_of_type(ty)
-            && let Some(code) = operand::code(text)
-            && (values.enumerators.iter())
-                .any(|(name, _)| crate::ident::display(name) == code.trim())
-        {
-            return None;
-        }
         let (low, byte) = self.low_byte(text, own, ty);
         let takes = self.takes(ty);
         let how = match (&takes, own) {
