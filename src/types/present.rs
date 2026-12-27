@@ -1831,6 +1831,7 @@ fn apply_under(
             .is_some_and(|(_, _, source)| stated_source(source));
     // Only the return type of the stored header replaced.
     let mut return_shown = false;
+    let whole = if function.is_empty() { lines } else { function };
     let mut header_line = None;
     let readable = neighbours.is_some_and(|neighbours| neighbours.readable());
     let mut wide_stores = Vec::new();
@@ -1864,7 +1865,7 @@ fn apply_under(
                 && !return_shown
                 && let Some((_, sig, source)) = &signature
                 && stated_source(source)
-                && let Some(edit) = context.return_type(line, sig)
+                && let Some(edit) = context.return_type(line, sig, whole)
             {
                 return_shown = true;
                 context.bool_result = context.bool_result(sig);
@@ -5421,11 +5422,20 @@ impl Context<'_> {
     /// stored header's, where the stored parameters stay ([`Self::header`]
     /// declined): an integer, `bool`, enum or pointer the function returns
     /// in RAX under an x86-64 convention, where the stored header returns
-    /// an integer at least as wide (what the code is seen to leave in RAX),
-    /// not marked unknown, and no function identical code folding merged
-    /// with this one returns another type. The parameters are another
+    /// an integer at least as wide (what the code is seen to leave in RAX)
+    /// and no function identical code folding merged with this one returns
+    /// another type. Where the stored header does not know whether anything
+    /// is returned (`/*?*/ uint64_t`), a PDB does ([`Self::proven_return`]):
+    /// its type is shown unless `whole`, the function's text, leaves the
+    /// result out ([`Self::result_missing`]) or returns more than the byte
+    /// of a `bool` ([`Self::returns_low_byte`]). The parameters are another
     /// question: which registers the function reads.
-    fn return_type(&mut self, line: &SourceLine, sig: &Signature) -> Option<LineEdit> {
+    fn return_type(
+        &mut self,
+        line: &SourceLine,
+        sig: &Signature,
+        whole: &[SourceLine],
+    ) -> Option<LineEdit> {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64")
             || line.text.trim_start().starts_with("//")
             || !line.text.trim_end().ends_with(") {")
@@ -5493,6 +5503,18 @@ impl Context<'_> {
                 return None;
             }
         } else {
+            let stored = match stored.strip_prefix("/*?*/ ") {
+                Some(stored)
+                    if self.stated_result
+                        && self.returns_in_rax(sig) == Some(true)
+                        && self.result_missing(sig, whole).is_none()
+                        && (!self.bool_result(sig)
+                            || whole.iter().all(|line| self.returns_low_byte(line))) =>
+                {
+                    stored
+                }
+                _ => stored,
+            };
             let stored_bytes = cast_size(stored).filter(|_| stored.contains("int"))?;
             if bytes == 0 || bytes > stored_bytes {
                 return None;
@@ -6546,6 +6568,39 @@ impl Context<'_> {
                         ..
                     }
                 )
+            })
+    }
+
+    /// Whether each value `line` returns can be shown as the byte in AL that
+    /// a function returning `bool` leaves: [`Self::bool_return`] narrows
+    /// it, or it is what a function that returns `bool` itself gives.
+    fn returns_low_byte(&self, line: &SourceLine) -> bool {
+        if line.text.trim_start().starts_with("//") {
+            return true;
+        }
+        let Some(code) = operand::code(&line.text) else {
+            return !line.text.contains("return");
+        };
+        let returns = code
+            .match_indices("return ")
+            .filter(|(at, _)| {
+                !code[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .count();
+        if returns == 0 {
+            return true;
+        }
+        let Some(at) = returned(&line.text).filter(|_| returns == 1) else {
+            return false;
+        };
+        let value = &line.text[at..];
+        let at = at + (value.len() - value.strip_prefix("/*?*/ ").unwrap_or(value).len());
+        line.text.trim_end().ends_with(';')
+            || line.tokens.iter().any(|token| {
+                token.start as usize == at
+                    && called(token)
+                        .and_then(|callee| self.callee_signature(callee))
+                        .is_some_and(|signature| self.bool_result(&signature))
             })
     }
 

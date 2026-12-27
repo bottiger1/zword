@@ -2912,7 +2912,7 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
         // The callee, what stands before the call and what after it.
         for (name, callee, before, after) in [
             // `Item` is 32 bytes: `b` at 8, `c` at 12, `next` at 24.
-            ("member", "pick", "return /*?*/ (uint32_t)", ".b;"),
+            ("member", "pick", "return (uint32_t)", ".b;"),
             ("chain", "pick", "*(uint32_t*)((uint64_t)", ".next + 8)"),
             ("address", "pick", "return (uint64_t)&", " + 8;"),
             ("element", "slot", "*(uint64_t*)((uint64_t)&", " + 8)"),
@@ -2920,13 +2920,15 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
             ("scaled", "pick", "*(uint16_t*)((uint64_t)&", " + "),
             ("byte", "octet", "*(uint8_t*)((uint64_t)&", " + 3)"),
             ("distance", "slot", "return (uint64_t)&", " - "),
-            ("method", "Box::at", "return /*?*/ (uint32_t)", ".b;"),
+            ("method", "Box::at", "return (uint32_t)", ".b;"),
             // No arithmetic: the pointer is the address.
             ("first", "pick", "return (uint64_t)", ".a + 1;"),
             ("passed", "pick", passed.0, passed.1),
             ("plain", "pick", "return &", ";"),
         ] {
             let text = text(name).replace(" /* arguments inferred */", "");
+            // Only the PDB says that each returns something.
+            let text = text.replace("return /*?*/ ", "return ");
             let call = format!("{before}{callee}(");
             let Some(at) = text.find(&call) else {
                 panic!("{name}: no `{call}` in\n{text}");
