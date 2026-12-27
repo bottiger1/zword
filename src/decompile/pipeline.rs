@@ -4885,6 +4885,21 @@ pub(crate) fn native(
             });
         }
         if calls_pass {
+            let convention = if sysv_float {
+                crate::ir::CallConvention::SysvAmd64
+            } else {
+                crate::ir::CallConvention::MicrosoftX64
+            };
+            let to = destinations(ir, side);
+            sites.carried =
+                super::xmm_results::carried(ir, float_abi, &sites.read_integers, |at| {
+                    match to.get(&at) {
+                        Some(&Destination::Function(address)) => {
+                            calls::passed_over(address, convention, callees)
+                        }
+                        _ => 0,
+                    }
+                });
             let mut tail_jumps =
                 side.map_or_else(BTreeMap::new, |side| tail_jump_destinations(ir, side));
             // A transfer through a loader-bound slot (a PLT entry's jump)
