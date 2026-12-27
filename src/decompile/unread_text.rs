@@ -12,6 +12,8 @@
 //! unless the values that reach the return reach no reader: those go, and the
 //! comment with them ([`drop_unreached`]).
 //! Nothing is changed where a line is not one of the forms read here.
+//! What of the unread values reads memory and may go all the same is told by
+//! [`super::unread_tables`].
 
 use std::collections::HashMap;
 
@@ -20,6 +22,7 @@ use super::guesses::{
     identifier_places, in_code, returns, without_notes,
 };
 use super::text_flow::{Flow, Step};
+use super::unread_tables::{address_only, unpointed, unread_tables};
 
 /// Values followed to their readers in one body.
 const MAX_FOLLOWED: usize = 256;
@@ -345,7 +348,8 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
             byte_merge(value)
                 .is_some_and(|(upper, low)| pure(upper) && pure(low) && !loads(value, own))
         };
-        (numbered(name) && (copy || number(value) || merged())).then(|| name.to_owned())
+        (numbered(name) && (copy || number(value) || merged() || address_only(value, own)))
+            .then(|| name.to_owned())
     };
     let copies: Vec<(usize, String)> = body
         .iter()
@@ -921,6 +925,10 @@ fn drop_marked_values(lines: &mut Vec<String>) {
     }
     if !code_behind(&lines[at + 2 + end..]) {
         changed |= drop_unread_calls(&mut body);
+        for at in unread_tables(&body, &own).into_iter().rev() {
+            changed = true;
+            undeclare_or_remove(&mut body, at, &own);
+        }
     }
     let unread = never_read(&body, &own);
     if !unread.is_empty() {
@@ -932,6 +940,23 @@ fn drop_marked_values(lines: &mut Vec<String>) {
             lines[at] = header;
         }
         lines.splice(at + 1..at + 1 + end, body);
+    }
+}
+
+/// Remove the statement `body[at]`, `v3 = x;` or `T *v3 = x;`, and leave the
+/// declaration where another line names the variable.
+fn undeclare_or_remove(body: &mut Vec<String>, at: usize, own: &[String]) {
+    let line = &body[at];
+    let declared = line.split_once(" = ").and_then(|(place, _)| {
+        let name = place.rsplit([' ', '*']).next()?;
+        let declares = place.trim_start() != name;
+        let named =
+            (body.iter().enumerate()).any(|(other, line)| other != at && mentions(line, name));
+        (declares && named).then(|| format!("{place};"))
+    });
+    match declared {
+        Some(line) => body[at] = line,
+        None => remove_statement(body, at, own),
     }
 }
 
@@ -1324,8 +1349,10 @@ fn never_read(body: &[String], own: &[String]) -> Vec<String> {
                 // A call is made without its result; a helper's (`_mm_`,
                 // `__`) says what the register holds.
                 Use::Assigned { value, .. } => {
-                    (computes(&value)
-                        && (!loads(&value, own) || jump_target(body, at, &value, own)))
+                    address_only(&value, own)
+                        || (computes(bare_value(&value))
+                            && (!loads(bare_value(&value), own)
+                                || jump_target(body, at, &value, own)))
                         || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
                 }
             })
@@ -1518,8 +1545,10 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
                 Use::Assigned {
                     condition, value, ..
                 } => {
-                    let only = uncast(value);
-                    ((computes(only) && (!loads(value, own) || jump_target(body, *at, value, own)))
+                    let only = bare_value(value);
+                    (address_only(value, own)
+                        || (computes(only)
+                            && (!loads(only, own) || jump_target(body, *at, value, own)))
                         || single_call(only))
                         && (condition.is_empty() || guard(condition))
                 }
@@ -1542,8 +1571,8 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
                 Use::Assigned {
                     condition, value, ..
                 } => {
-                    let value = uncast(&value);
-                    if computes(value) {
+                    let value = bare_value(&value);
+                    if address_only(value, own) || computes(value) {
                         if condition.is_empty() || idle(&condition["if ".len()..], own) {
                             remove_statement(body, at, own);
                         } else {
@@ -1620,6 +1649,12 @@ fn remove_statement(body: &mut Vec<String>, at: usize, own: &[String]) {
 /// `condition` false: `a != b` for `a == b` and the other way round, which
 /// holds for floating-point operands and NaNs too.
 pub(super) fn negated(condition: &str) -> String {
+    if identifier(condition) {
+        return format!("!{condition}");
+    }
+    if let Some(name) = condition.strip_prefix('!').filter(|name| identifier(name)) {
+        return name.to_owned();
+    }
     let ranges = code_ranges(condition);
     if condition.starts_with("!(") && closing(condition, 1, &ranges) == Some(condition.len() - 1) {
         return condition[2..condition.len() - 1].to_owned();
@@ -1844,6 +1879,19 @@ fn uncast(text: &str) -> &str {
         text = rest;
     }
     text
+}
+
+/// `text` without the casts in front, those to pointers of any type too:
+/// `(struct Node<int,2> *)&v1->next` is `&v1->next`.
+fn bare_value(text: &str) -> &str {
+    let mut text = text;
+    loop {
+        let less = uncast(unpointed(text));
+        if less.len() == text.len() {
+            return less;
+        }
+        text = less;
+    }
 }
 
 fn identifier(text: &str) -> bool {
