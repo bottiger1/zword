@@ -2146,7 +2146,7 @@ fn constant(expression: &str) -> bool {
 
 /// Whether `expression` may move into a comment: it calls nothing, writes
 /// nothing and holds no comment.
-pub(super) fn commentable(expression: &str) -> bool {
+pub(crate) fn commentable(expression: &str) -> bool {
     let bytes = expression.as_bytes();
     let calls = bytes.iter().enumerate().any(|(at, &byte)| {
         byte == b'(' && at > 0 && (ident_byte(bytes[at - 1]) || bytes[at - 1] == b')')
