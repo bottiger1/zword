@@ -464,7 +464,7 @@ fn table_stored(function: &[SourceLine], at: i64) -> bool {
 
 /// The offset of `rsp - 0x28` or of the variable `&local_28`, where that is
 /// all of the argument.
-fn stack_address(argument: &str) -> Option<i64> {
+pub(super) fn stack_address(argument: &str) -> Option<i64> {
     let argument = argument.trim();
     let value = match argument.strip_prefix("&local_") {
         Some(digits) => u64::from_str_radix(digits, 16).ok()?,

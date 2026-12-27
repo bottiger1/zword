@@ -5,11 +5,15 @@
 //! `(struct Tag *)d` all do. The code of the text adds nothing there, or the
 //! text would show the sum, so the pointer goes through a `void *`:
 //! `feed((struct Tag *)(void *)d)`.
+//!
+//! Of several functions of one name C++ takes the one whose parameters are
+//! nearest to the arguments. Where that need not be the callee, the pointer
+//! is converted to what the callee takes: `feed((struct Animal *)d)`.
 
 use super::references::{Shown, shown};
 use super::{
-    Context, DefKind, INTEGER_CAST, LineEdit, SourceLine, Ty, TypeDef, call_arguments, called,
-    in_name, name_end, name_start, unary_star,
+    Context, DefKind, INTEGER_CAST, LineEdit, Signature, SourceLine, Ty, TypeDef, call_arguments,
+    called, globals, in_name, name_end, name_start, stack, unary_star,
 };
 use crate::types::c::{self, Resolver};
 use crate::types::operand;
@@ -37,8 +41,18 @@ enum Base {
     Not,
 }
 
-/// A span of the text that is given to a place of the type.
-type Given = (usize, usize, Ty);
+/// How a pointer is given to a parameter: as it is, as one to a base, as a
+/// `void *`.
+#[derive(Clone, Copy)]
+enum Taken {
+    Same,
+    Base,
+    Void,
+}
+
+/// A span of the text that is given to a place of the type, and what other
+/// functions of the callee's name take there.
+type Given = (usize, usize, Ty, Vec<Ty>);
 
 impl Context<'_> {
     /// Puts the conversions that keep an address in `line`. `result` is what
@@ -66,16 +80,16 @@ impl Context<'_> {
             };
             let left = before.rfind(" = ").map_or(left, |last| left + last + 3);
             if let Some(ty) = self.stored_as(&code, left, at, &calls) {
-                given.push((at + 3, to, ty));
+                given.push((at + 3, to, ty, Vec::new()));
             }
         }
         if let Some(ty) = result
             && let Some((from, to)) = super::references::returned_value(&code)
         {
-            given.push((from, to, ty.clone()));
+            given.push((from, to, ty.clone(), Vec::new()));
         }
         let mut changes: Vec<(usize, String)> = Vec::new();
-        for (from, to, ty) in given {
+        for (from, to, ty, others) in given {
             let arms = arms(&code, from, to);
             // Beside an integer C++ converts no pointer.
             if arms.len() > 1
@@ -107,8 +121,17 @@ impl Context<'_> {
                             changes.push((from, format!("*{cast}&")));
                         }
                     }
-                } else if own.is_some_and(|own| self.moved(&own, &ty)) {
-                    let cast = format!("({})(void *)", c::render(&self.strip(&ty), ""));
+                } else if let Some(own) = own {
+                    let to_type = format!("({})", c::render(&self.strip(&ty), ""));
+                    let cast = if self.moved(&own, &ty) {
+                        to_type + "(void *)"
+                    } else if !code[from..to].starts_with(&to_type)
+                        && (others.iter()).any(|other| self.may_choose(&own, &ty, other))
+                    {
+                        to_type
+                    } else {
+                        continue;
+                    };
                     if operand::operators(&code, from, to).is_empty() {
                         changes.push((from, cast));
                     } else {
@@ -142,7 +165,10 @@ impl Context<'_> {
     ) -> (Vec<Call>, Vec<Given>) {
         let (mut calls, mut given) = (Vec::new(), Vec::new());
         for token in &line.tokens {
-            let Some(signature) = called(token).and_then(|at| self.callee_signature(at)) else {
+            let Some(callee) = called(token) else {
+                continue;
+            };
+            let Some(signature) = self.callee_signature(callee) else {
                 continue;
             };
             let after = token.start as usize + usize::from(token.len);
@@ -161,6 +187,7 @@ impl Context<'_> {
             let Some(spans) = call_arguments(&line.text, after) else {
                 continue;
             };
+            let namesakes = self.namesakes(callee, signature.params.len());
             for (index, (_, ty)) in signature.params.iter().enumerate() {
                 if let Some(&(from, to)) = self
                     .printed_position(&signature, index)
@@ -169,11 +196,88 @@ impl Context<'_> {
                     && let Some(to) = shown.place(to, line)
                     && from < to
                 {
-                    given.push((from, to, ty.clone()));
+                    let others = namesakes.iter().map(|other| other.params[index].1.clone());
+                    given.push((from, to, ty.clone(), others.collect()));
                 }
             }
         }
         (calls, given)
+    }
+
+    /// The other functions of the callee's name that take `count` parameters.
+    /// One without code of its own (inlined everywhere, or only declared) is
+    /// not known here.
+    fn namesakes(&self, callee: u64, count: usize) -> Vec<Signature> {
+        let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
+        (globals::namesakes(self.set, callee).into_iter())
+            .filter_map(|other| self.callee_signature(other))
+            .filter(|other| other.params.len() == count)
+            .collect()
+    }
+
+    /// Whether C++ may give a pointer `own` to a function that takes `other`
+    /// and not to one that takes `ty`, by this argument: it takes `own` too,
+    /// and `ty` is not nearer to it.
+    fn may_choose(&self, own: &Ty, ty: &Ty, other: &Ty) -> bool {
+        let Ty::Pointer { to: from, .. } = self.decayed(own) else {
+            return false;
+        };
+        let own = self.pointer_to(*from.clone());
+        // What it converts to, how, and how many of `const` and `volatile`
+        // that adds.
+        let taken = |ty: &Ty| {
+            let Ty::Pointer {
+                to,
+                reference: false,
+                ..
+            } = self.decayed(ty)
+            else {
+                return None;
+            };
+            let has = self.qualifiers(&from).unwrap_or_default();
+            let gets = self.qualifiers(&to).unwrap_or_default();
+            if has.0 && !gets.0 || has.1 && !gets.1 {
+                return None;
+            }
+            let added = usize::from(has.0 != gets.0) + usize::from(has.1 != gets.1);
+            let pointee = self.canonical(&to, 0);
+            let to = self.pointer_to(*to);
+            let how = if pointee == self.canonical(&from, 0) {
+                Taken::Same
+            } else if pointee == Ty::Void {
+                Taken::Void
+            } else if matches!(self.base(&own, &to), Base::Begins | Base::Behind) {
+                Taken::Base
+            } else {
+                return None;
+            };
+            Some((how, pointee, added, to))
+        };
+        let Some((how, other, added, other_pointer)) = taken(other) else {
+            return false;
+        };
+        let Some((how_ty, ty, added_ty, pointer)) = taken(ty) else {
+            return true;
+        };
+        if other == ty {
+            return added < added_ty;
+        }
+        match (how_ty, how) {
+            (Taken::Same, _) | (Taken::Base, Taken::Void) => false,
+            (Taken::Base, Taken::Base) => !matches!(
+                self.base(&pointer, &other_pointer),
+                Base::Begins | Base::Behind
+            ),
+            _ => true,
+        }
+    }
+
+    /// The pointer an array is given as, or the type itself.
+    fn decayed(&self, ty: &Ty) -> Ty {
+        match self.strip(ty) {
+            Ty::Array { of, .. } => self.pointer_to(*of),
+            ty => ty,
+        }
     }
 
     /// The type of the place `code[from..to]` that a statement stores to, by
@@ -208,6 +312,13 @@ impl Context<'_> {
         let text = &code[from..to];
         if text.is_empty() {
             return None;
+        }
+        // `rsp - 0x18` of a local that begins there is shown as `&d` later.
+        if let Some(slot) = stack::stack_address(text).and_then(|at| self.slots.get(&at)) {
+            return Some(match self.strip(&slot.ty) {
+                array @ Ty::Array { .. } => array,
+                _ => self.pointer_to(slot.ty.clone()),
+            });
         }
         if let Some(first) = operand::operators(code, from, to).first() {
             // `p + 1` points to the same, and `a = b` is what `a` is.

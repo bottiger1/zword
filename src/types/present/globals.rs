@@ -150,9 +150,9 @@ pub(super) type NameIndex = HashMap<u64, Named>;
 pub(super) struct Names {
     globals: NameIndex,
     functions: NameIndex,
-    /// The names of several functions or variables, and of how many:
+    /// The names of several functions or variables, and where each is:
     /// overloads, and statics of one name.
-    shared: HashMap<String, usize>,
+    shared: HashMap<String, Vec<u64>>,
     /// The names that end in a number, in lower case: the lookup of a name
     /// may ignore its case.
     numbered: HashSet<String>,
@@ -221,7 +221,10 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
         let shared = all
             .chunk_by(|one, other| one.0 == other.0)
             .filter(|places| places.len() > 1)
-            .map(|places| (places[0].0.clone(), places.len()))
+            .map(|places| {
+                let addresses = places.iter().map(|(_, address)| *address);
+                (places[0].0.clone(), addresses.collect())
+            })
             .collect();
         let numbered = all
             .iter()
@@ -246,6 +249,21 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
             numbered,
         }
     })
+}
+
+/// Where the other functions and variables are that have the name of the
+/// function at `address`: overloads, and statics of other files.
+pub(super) fn namesakes(set: &AnnotationSet, address: u64) -> Vec<u64> {
+    let known = names_by_entry(set);
+    let names = names(set);
+    let name = match (known.get(&address), names.functions.get(&address)) {
+        (Some((name, _)), _) => crate::ident::display(name),
+        (None, Some(named)) => named.name.as_str().into(),
+        (None, None) => return Vec::new(),
+    };
+    let places = names.shared.get(name.as_ref());
+    let others = places.into_iter().flatten().copied();
+    others.filter(|other| *other != address).collect()
 }
 
 /// What a text says that has `&name` of data only a public symbol names.
@@ -592,7 +610,7 @@ impl Context<'_> {
         let index = names(self.set);
         let name = self.name_at(start, &index)?;
         let label = self.global_label(start)?;
-        let shared = index.shared.get(&name);
+        let shared = index.shared.get(&name).map(Vec::len);
         let named = index.globals.get(&start);
         let owner = named.and_then(|named| named.owner.as_ref());
         let ends = self.ends.borrow().get(&start).cloned();

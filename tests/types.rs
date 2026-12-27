@@ -2493,6 +2493,57 @@ fn an_object_of_a_derived_class_is_given_as_its_base() {
     }
 }
 
+/// `typed_nearest`: of the functions of one name C++ takes the one whose
+/// parameter is nearest to the pointer, so the pointer is converted where that
+/// is not the one the code calls: a base of its class, `const`, `void *`. It
+/// stays bare where no other function takes it as well.
+#[test]
+fn a_pointer_is_given_to_the_function_the_code_calls() {
+    let scratch = fixtures::Scratch::new("types-nearest");
+    let [msvc, gcc] = both_images_as(&scratch.0, "nearest", true);
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("a0", "feed((struct Ani *)d)"),
+            ("a1", "feed(d)"),
+            ("a2", "feed((const struct Dog *)d)"),
+            // `Dog *` is nearer than `Ani *` and `const Dog *`.
+            ("a3", "feed(d)"),
+            ("a4", "feed((struct Ani *)d)"),
+            ("a5", "look((const int *)p)"),
+            ("a6", "look(p)"),
+            // `hold` has no other function.
+            ("a7", "hold(d)"),
+            ("a8", "(struct Ani *)d, 2.0f)"),
+            ("b1", "(b->cd)"),
+            ("b1", "((struct Ani *)b->cd)"),
+            ("b4", "tagged((struct Tag *)(void *)m)"),
+            // What `this` is converted to chooses as well.
+            ("b9", "Pen::at((const struct Pen *)p, i)"),
+            ("c0", "Pen::at(p, i)"),
+            // Locals and globals.
+            ("d0", "feed((struct Ani *)&d)"),
+            ("d1", "look((const int *)v)"),
+            ("d2", "tagged((struct Tag *)(void *)&m)"),
+            ("d7", "feed((struct Ani *)d)"),
+            // The other functions take another number of arguments, or none
+            // of this class.
+            ("e0", "wide(d, 3)"),
+            ("e1", "wide(d)"),
+            ("e2", "any((void *)d)"),
+            ("e3", "any(d)"),
+            ("e4", "any(d)"),
+            // Two bases, none nearer: C++ would refuse it.
+            ("e5", "wide((struct Ani *)m)"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    }
+    // The other image reaches its globals through a table.
+    let text = msvc("d4");
+    assert!(text.contains("feed((struct Ani *)&gd)"), "{text}");
+}
+
 /// `typed_constness`: a `const T &` is given an object that is not `const`
 /// through a cast where the address is that of an object around it too, or
 /// what a call returned: an overload for a `T &` would take it bare.
