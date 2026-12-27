@@ -83,9 +83,9 @@ fn component(path: &str) -> Option<(&str, String)> {
         let open = opening(path.as_bytes(), end - 1)?;
         (end, indexed) = (open, "[]");
     }
-    let start = path[..end]
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':')))
-        .map_or(0, |at| at + 1);
+    let start = crate::ident::after_last(&path[..end], |c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
+    });
     let name = &path[start..end];
     if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
         return None;

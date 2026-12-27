@@ -202,9 +202,7 @@ fn assigned(code: &str) -> (Vec<String>, bool) {
             _ => {}
         }
         let before = code[..end].trim_end();
-        let start = before
-            .rfind(|c: char| !word_char(c))
-            .map_or(0, |last| last + 1);
+        let start = crate::ident::after_last(before, |c: char| !word_char(c));
         let name = &before[start..];
         let head = before[..start].trim_end();
         // `v = `, `T v = `, `T *v = `, `(v = `; not `*v = ` or `p->x = `.

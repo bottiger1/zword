@@ -389,7 +389,7 @@ impl Context<'_> {
         // Shown as the same number by another name: the declaration's wins.
         let mut same = HashSet::new();
         for (name, ty) in signature.iter().flat_map(|signature| &signature.params) {
-            let name = crate::ident::display(name);
+            let name = crate::ident::display_in_text(name);
             let Some(parameter) = parameters.iter().find(|parameter| parameter.name == name) else {
                 continue;
             };
@@ -414,7 +414,7 @@ impl Context<'_> {
                 !(signature.iter())
                     .flat_map(|signature| &signature.params)
                     .any(|(name, ty)| {
-                        crate::ident::display(name) == parameter.name
+                        crate::ident::display_in_text(name) == parameter.name
                             && matches!(self.said(ty), Type::Int(_))
                     })
             })
@@ -439,7 +439,7 @@ impl Context<'_> {
                 let shown = self.integer(&parameter.ty).or_else(|| {
                     let (_, ty) = (signature.iter())
                         .flat_map(|signature| &signature.params)
-                        .find(|(name, _)| crate::ident::display(name) == parameter.name)?;
+                        .find(|(name, _)| crate::ident::display_in_text(name) == parameter.name)?;
                     match self.said(ty) {
                         Type::Int(int) => Some(int),
                         _ => None,
@@ -479,7 +479,7 @@ impl Context<'_> {
                     && let Some((_, ty)) = signature
                         .iter()
                         .flat_map(|signature| &signature.params)
-                        .find(|(name, _)| crate::ident::display(name) == parameter.name)
+                        .find(|(name, _)| crate::ident::display_in_text(name) == parameter.name)
                 {
                     let declared = c::render(ty, &parameter.name);
                     new.replace_range(parameter.from..parameter.to, &declared);

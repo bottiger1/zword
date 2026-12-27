@@ -1449,9 +1449,9 @@ fn float_results(lines: &mut Vec<String>) -> usize {
 /// Whether the identifier that ends at `at` is a keyword (`if (`, `while
 /// (`), not a called name.
 fn keyword_before(line: &str, at: usize) -> bool {
-    let start = line[..at]
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .map_or(0, |found| found + 1);
+    let start = crate::ident::after_last(&line[..at], |c: char| {
+        !c.is_ascii_alphanumeric() && c != '_'
+    });
     matches!(
         &line[start..at],
         "if" | "while" | "for" | "switch" | "return" | "sizeof"

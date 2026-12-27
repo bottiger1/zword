@@ -629,9 +629,9 @@ fn only_measured(line: &str, name: &str) -> bool {
             declared
                 || open.is_some_and(|open| {
                     let before = &line[..open];
-                    let start = before
-                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .map_or(0, |at| at + 1);
+                    let start = crate::ident::after_last(before, |c: char| {
+                        !(c.is_ascii_alphanumeric() || c == '_')
+                    });
                     call_argument(line, at, at + name.len())
                         && matches!(&before[start..], "memset" | "memcpy" | "memmove" | "memcmp")
                 })

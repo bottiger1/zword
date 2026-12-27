@@ -191,13 +191,13 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
                     Some((
                         address,
                         Named {
-                            name: crate::ident::display(name).into_owned(),
+                            name: crate::ident::display_in_text(name).into_owned(),
                             several: value["names"].as_u64().filter(|names| *names > 1),
                             owner: (value["static_of"]["address"].as_str())
                                 .and_then(annotations::parse_address_key)
                                 .and_then(|entry| {
                                     let name = value["static_of"]["name"].as_str()?;
-                                    Some((crate::ident::display(name).into_owned(), entry))
+                                    Some((crate::ident::display_in_text(name).into_owned(), entry))
                                 }),
                         },
                     ))
@@ -207,9 +207,9 @@ pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
         let (globals, functions): (NameIndex, NameIndex) =
             (index(store::GLOBAL), index(store::PUBLIC));
         let known = names_by_entry(set);
-        let signatures = known
-            .iter()
-            .map(|(address, (name, _))| (*address, crate::ident::display(name).into_owned()));
+        let signatures = known.iter().map(|(address, (name, _))| {
+            (*address, crate::ident::display_in_text(name).into_owned())
+        });
         let placed = globals.iter().chain(&functions);
         let placed = placed.map(|(address, named)| (*address, named.name.clone()));
         let mut all: Vec<(String, u64)> = signatures
@@ -257,7 +257,7 @@ pub(super) fn namesakes(set: &AnnotationSet, address: u64) -> Vec<u64> {
     let known = names_by_entry(set);
     let names = names(set);
     let name = match (known.get(&address), names.functions.get(&address)) {
-        (Some((name, _)), _) => crate::ident::display(name),
+        (Some((name, _)), _) => crate::ident::display_in_text(name),
         (None, Some(named)) => named.name.as_str().into(),
         (None, None) => return Vec::new(),
     };
@@ -375,9 +375,7 @@ fn noted(note: Option<String>) -> String {
 /// The last word of `name`: what [`names_of`] has of it.
 fn last_word(name: &str) -> &str {
     let name = name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-    let start = name
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .map_or(0, |at| at + 1);
+    let start = crate::ident::after_last(name, |c: char| !c.is_ascii_alphanumeric() && c != '_');
     &name[start..]
 }
 
@@ -530,7 +528,7 @@ impl Context<'_> {
         }
         // The names the variables are shown by: `plan_names` may have given
         // one a number for a global's sake.
-        let display = |name: &str| crate::ident::display(name).into_owned();
+        let display = |name: &str| crate::ident::display_in_text(name).into_owned();
         let moved: HashSet<String> = (self.parameter_names.keys())
             .map(|register| display(&self.stated_name(register)))
             .collect();
@@ -831,7 +829,7 @@ impl Context<'_> {
                         ScaledStep::Index { .. } => return None,
                         ScaledStep::Field(field) => {
                             out.push('.');
-                            out.push_str(&crate::ident::display(field));
+                            out.push_str(&crate::ident::display_in_text(field));
                         }
                     }
                 }

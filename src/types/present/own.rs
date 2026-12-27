@@ -347,7 +347,7 @@ impl EnumValues {
         for (name, bit) in self.bits() {
             if left & bit != 0 {
                 left &= !bit;
-                names.push(crate::ident::display(name).into_owned());
+                names.push(crate::ident::display_in_text(name).into_owned());
             }
         }
         (left == 0).then(|| names.join(" | "))
@@ -1610,7 +1610,7 @@ impl Context<'_> {
         }
         bits.iter()
             .find(|(_, bit)| *bit == value && value <= i32::MAX as u64)
-            .map(|(name, _)| crate::ident::display(name).into_owned())
+            .map(|(name, _)| crate::ident::display_in_text(name).into_owned())
             .or_else(|| values.flags(value).map(|names| format!("({names})")))
     }
 

@@ -232,6 +232,85 @@ pub fn display(name: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `name`, one of a type, member, parameter or local, as the text of a
+/// function has it: each character outside ASCII by its number, `gr_u00f6_u00dfe`
+/// for `größe`, as [`c_identifier`](crate::decompile) spells a called
+/// function. The passes over the text take ASCII words for names and count
+/// in bytes, and C reads the result as one name. The `…` of a name cut
+/// inside its template arguments and what [`hides_text`] stay, for
+/// [`display`] to read.
+pub fn in_text(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() + 8);
+    for c in name.chars() {
+        if c.is_ascii() || c == '…' || hides_text(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("_u{:04x}", u32::from(c)));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `name` for the code of a function's text: [`in_text`], and [`display`] for
+/// what is no part of an identifier in the result.
+pub fn display_in_text(name: &str) -> Cow<'_, str> {
+    match in_text(name) {
+        Cow::Borrowed(name) => display(name),
+        Cow::Owned(name) => Cow::Owned(display(&name).into_owned()),
+    }
+}
+
+/// The names [`in_text`] may write as `name`, but for `name` itself.
+pub fn before_text(name: &str) -> Vec<String> {
+    if !name.contains("_u") {
+        return Vec::new();
+    }
+    let read = |digits: std::ops::RangeInclusive<usize>| {
+        let mut out = String::with_capacity(name.len());
+        let mut rest = name;
+        while let Some(at) = rest.find("_u") {
+            out.push_str(&rest[..at]);
+            let number = &rest[at + 2..];
+            let found = digits.clone().rev().find_map(|count| {
+                let number = number.get(..count)?;
+                let plain = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+                let c = number.bytes().all(plain).then_some(number)?;
+                let c = char::from_u32(u32::from_str_radix(c, 16).ok()?)?;
+                (!c.is_ascii() && format!("{:04x}", u32::from(c)) == number).then_some((c, count))
+            });
+            match found {
+                Some((c, count)) => {
+                    out.push(c);
+                    rest = &number[count..];
+                }
+                None => {
+                    out.push_str("_u");
+                    rest = number;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    // `_u00e9e` is `é` and `e`; only a number past 0xffff has five digits.
+    let mut found = vec![read(4..=4), read(4..=6)];
+    found.dedup();
+    found.retain(|other| other != name);
+    found
+}
+
+/// Where the text after the last character of `text` that `other` takes
+/// begins: the word `text` ends with, where `other` takes what is no word.
+pub fn after_last(text: &str, other: impl Fn(char) -> bool) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|(_, c)| other(*c))
+        .map_or(0, |(at, c)| at + c.len_utf8())
+}
+
 /// Whether a character changes how the text around it reads instead of
 /// standing for itself: controls (line ends, NUL, ESC, NEL and the other
 /// C1 codes), the line and paragraph separators, bidirectional marks,
@@ -305,6 +384,40 @@ pub fn is_plain_annotation(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_word_begins_after_a_whole_character() {
+        let word = |text: &str| after_last(text, |c| !(c.is_ascii_alphanumeric() || c == '_'));
+        for (text, start) in [
+            ("a->b1", 3),
+            ("b1", 0),
+            ("\u{e4}b", 2),
+            ("a\u{e4}", 3),
+            ("", 0),
+        ] {
+            assert_eq!(word(text), start, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_the_text_is_one_ascii_word_and_leads_back() {
+        for (name, text) in [
+            ("gr\u{f6}\u{df}e", "gr_u00f6_u00dfe"),
+            ("\u{e9}", "_u00e9"),
+            ("\u{e9}e\u{e9}", "_u00e9e_u00e9"),
+            ("\u{540d}", "_u540d"),
+            ("a\u{20000}", "a_u20000"),
+            ("Pair<\u{e4},int>", "Pair<_u00e4,int>"),
+        ] {
+            assert_eq!(in_text(name), text);
+            assert!(before_text(text).contains(&name.to_owned()), "{text}");
+        }
+        assert_eq!(in_text("plain_u8"), "plain_u8");
+        // No number `in_text` writes: too few digits, ASCII, a surrogate.
+        for name in ["plain", "a_u8", "a_u0041", "a_ud800", "a_u00E9"] {
+            assert_eq!(before_text(name), Vec::<String>::new(), "{name}");
+        }
+    }
 
     #[test]
     fn plain_c_and_cpp_names_print_as_themselves() {
