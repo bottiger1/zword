@@ -542,6 +542,7 @@ fn a_removed_register_of_a_protected_call_is_no_value() {
                 spare: false,
                 elsewhere: false,
                 for_more: false,
+                carried: false,
                 copied: false,
             };
             let mut registers = vec![entry(ValueId::MAX)];
@@ -744,6 +745,7 @@ fn a_register_left_over_at_a_call_is_no_reader() {
             spare,
             elsewhere: false,
             for_more: false,
+            carried: false,
             copied: false,
         }];
         let call = s.place(Op::Call(site), 0, Class::Tuple);

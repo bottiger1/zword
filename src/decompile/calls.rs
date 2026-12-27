@@ -2142,6 +2142,24 @@ fn numbers_left_out(
         && vector_count(function, site).map_or(variadic, |count| usize::from(count) > shown)
 }
 
+/// The integer argument registers that a call of the function at `address` is
+/// shown neither to take nor to write, by position.
+pub(super) fn passed_over(
+    address: u64,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> u8 {
+    let kept = kept_arguments(callees.left_alone(address, convention), convention) & 0xff;
+    if kept == 0 {
+        return 0;
+    }
+    let uses = callees.argument_uses(address, convention);
+    // RDX may only be where the high half of a result goes.
+    let high = u32::from(uses.high_result) << 2;
+    let taken = uses.used & !high | uses.late | uses.listed;
+    (kept & (uses.unread | high) & !taken) as u8
+}
+
 /// The argument registers among `kept` (`CalleeSource::left_alone`), in the
 /// layout of `register_flow::AfterCalls`.
 fn kept_arguments(kept: u32, convention: CallConvention) -> u32 {
@@ -3568,6 +3586,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         let mut spare: Vec<VarId> = Vec::new();
         let mut elsewhere: Vec<VarId> = Vec::new();
         let mut for_more: Vec<VarId> = Vec::new();
+        let mut carried: Vec<VarId> = Vec::new();
         if let Some(sites) = side.map(|side| &side.float_sites) {
             let handed = sites.results.get(&address).copied().unwrap_or(0);
             let mask = sites.candidates(address) | handed;
@@ -3665,6 +3684,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             spare.extend(registers(&sites.read_integers));
             elsewhere.extend(registers(&sites.read_elsewhere));
             for_more.extend(registers(&sites.read_for_more));
+            carried.extend(registers(&sites.carried));
         }
         let args: Vec<Arg> = inputs
             .iter()
@@ -3682,6 +3702,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     spare: spare.contains(&var),
                     elsewhere: elsewhere.contains(&var),
                     for_more: for_more.contains(&var),
+                    carried: carried.contains(&var),
                     copied: false,
                 })
             })
@@ -4128,6 +4149,7 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                     spare: false,
                     elsewhere: false,
                     for_more: false,
+                    carried: false,
                     copied: false,
                 });
                 added += 1;
@@ -7180,9 +7202,11 @@ fn first_slot_offset(
 /// The last arguments of a call whose registers may only be left over from
 /// a read before it: how many the callee is proven not to use
 /// (`RecoveredCall::unread`), how many hold [`base_address`]
-/// (`RecoveredCall::bases`), and how many it is not known to use. One
-/// written for the call and read by nothing else is an argument, whatever the callee does with it, and so is
-/// everything before it. So are the function's own parameter handed on,
+/// (`RecoveredCall::bases`), and how many it is not known to use, without and
+/// with those it only hands on to code not known. One written for the call and
+/// read by nothing else is an argument, whatever the callee does with it, and so is
+/// everything before it, also where calls that leave the register alone stand
+/// between. So are the function's own parameter handed on,
 /// and the first argument: `if (p) p->empty();` reads `p` before it passes
 /// it to a member function that ignores its object.
 ///
@@ -7195,14 +7219,14 @@ fn leftovers(
     args: &[RecoveredArg],
     behind: bool,
     callees: &dyn CalleeSource,
-) -> (usize, usize, usize) {
+) -> (usize, usize, [usize; 2]) {
     let Some(convention) = site.convention.filter(|convention| {
         matches!(
             convention,
             CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
         )
     }) else {
-        return (0, 0, 0);
+        return (0, 0, [0; 2]);
     };
     // The position a Microsoft x64 XMM register passes.
     let number = |var: VarId| match &function.vars[usize::from(var)].variable {
@@ -7266,6 +7290,14 @@ fn leftovers(
     // Nothing is known of a function reached through a pointer: a value that
     // something on another path uses for itself may be left over from there.
     let used_elsewhere = |raw: &Arg| raw.for_more && matches!(site.target, Target::Indirect { .. });
+    // One written before calls that all leave the register alone was kept for
+    // this call.
+    let carried = |arg: &RecoveredArg| {
+        site.args.iter().any(|raw| {
+            raw.carried
+                && matches!(arg.place, ArgPlace::Register(var) if raw.loc == ArgLoc::Register(var))
+        })
+    };
     // The stack arguments the callee is not seen to load: the registers
     // before them are as doubtful as without them.
     let loaded = reads_address(function, site, convention)
@@ -7351,12 +7383,20 @@ fn leftovers(
             arg.float.is_none() && unread & (1 << index) != 0
         }),
         last(0, &|_, arg| base_address(function, arg.value).is_some()),
-        last(placed, &|index, arg| {
-            let bit = 1 << index;
-            // The callee hands it to a function not known, which may or may
-            // not take it; here one path never set it, or one before it.
-            let neither = handed & bit != 0 && index >= unset;
-            (used & bit == 0 || neither) && (arg.float.is_none() || numbers & bit == 0)
+        // The callee hands it to a function not known, which may or may not
+        // take it. A number is an argument unless one path never set it, or
+        // one before it. So is a constant before a stack slot stored for the
+        // call, which an earlier call may have taken as well.
+        [false, true].map(|any| {
+            last(placed, &|index, arg| {
+                let bit = 1 << index;
+                let kept = placed > 0 && matches!(function.value(arg.value).op, Op::Const(_));
+                let neither =
+                    handed & bit != 0 && (index >= unset || any && arg.float.is_none() && !kept);
+                (used & bit == 0 || neither)
+                    && (arg.float.is_none() || numbers & bit == 0)
+                    && !(any && carried(arg))
+            })
         }),
     )
 }
@@ -8672,7 +8712,7 @@ fn describe(
     if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {
         settle_open_places(function, site, prototype, &mut args, callees);
     }
-    let (unread, bases) =
+    let (unread, bases, noted) =
         if explicit_call_arguments && !hide_arguments && (prototype.is_none() || named.is_some()) {
             // System V passes numbers in registers of their own, listed last:
             // that a call has one says nothing about the integers before it.
@@ -8694,7 +8734,7 @@ fn describe(
             } else {
                 unread_arguments(function, site, &args[..integers], callees)
             };
-            let (unread, bases, doubtful) = leftovers(
+            let (unread, bases, [least, doubtful]) = leftovers(
                 function,
                 site,
                 &args[..integers],
@@ -8713,7 +8753,7 @@ fn describe(
             // (`/*?*/`), those the callee is proven not to use in its header.
             let (shown, listed) = (integers, integers - unread);
             if arity == Source::Heuristic {
-                let first = listed.min(shown - doubtful.max(ignored));
+                let first = listed.min(shown - doubtful.max(least).max(ignored));
                 let doubted = &mut args[first.max(named.unwrap_or(0)).min(listed)..listed];
                 // Behind a register the function set for other work a stack
                 // slot is as doubtful; not behind one it only received.
@@ -8724,9 +8764,16 @@ fn describe(
                     arg.confidence = Confidence::Low;
                 }
             }
-            (unread, bases)
+            // What the callee hands on stays in the list: it needs a value
+            // there where that code takes one.
+            let noted = if doubtful > least {
+                least.max(ignored)
+            } else {
+                usize::MAX
+            };
+            (unread, bases, noted)
         } else {
-            (0, 0)
+            (0, 0, usize::MAX)
         };
     if explicit_call_arguments && arity == Source::Heuristic && !hide_arguments {
         doubt_unreceived(function, site, &mut args, callees);
@@ -8752,6 +8799,7 @@ fn describe(
             .count(),
         _ => 0,
     };
+    possible[0] = possible[0].min(u8::try_from(noted).unwrap_or(u8::MAX));
     let waiting = [kept.integers.len() as u8, kept.numbers.len() as u8];
     possible[0] += waiting[0];
     possible[1] += waiting[1];
