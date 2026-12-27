@@ -98,6 +98,7 @@ pub mod limits;
 pub mod listing;
 pub mod literals;
 pub mod liveness;
+mod loop_blocks;
 mod loop_entry;
 mod loop_forms;
 mod loop_steps;
