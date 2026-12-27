@@ -179,3 +179,32 @@ fn a_slot_an_array_may_begin_in_leaves_the_list_open() {
         );
     }
 }
+
+/// `hand_on(to, 4)` after other work left its values in the next registers:
+/// the callee only passes them to a function not known, so the text cannot
+/// tell, and says so. An argument made for the call alone is not in doubt.
+#[test]
+fn what_a_callee_only_hands_on_is_in_doubt_where_other_work_left_it() {
+    for (image, call) in [
+        ("o1.dll", "hand_on(rdx, 4, /*?*/ v2, /*?*/ v1)"),
+        ("o2.dll", "hand_on(rdx, 4, /*?*/ v2, /*?*/ v1)"),
+        ("o2.so", "hand_on(rsi, 4, /*?*/ &sum /* 0x"),
+    ] {
+        let text = text(image, "spare_after");
+        assert!(text.contains(call), "{image} {text}");
+    }
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let text = text(image, "three_made");
+        let call = text
+            .lines()
+            .find(|line| line.contains("hand_on_three(") && !line.starts_with("//"));
+        let call = call.unwrap_or_else(|| panic!("{image} {text}"));
+        // The third is no guess; what is behind it may be left over.
+        let sure = call.split("/*?*/").next().unwrap();
+        assert!(sure.contains(", 4, r"), "{image} {call}");
+        assert!(
+            sure.trim_end_matches(", ").matches(", ").count() == 2,
+            "{image} {call}"
+        );
+    }
+}

@@ -7209,8 +7209,9 @@ fn first_slot_offset(
 /// The last arguments of a call whose registers may only be left over from
 /// a read before it: how many the callee is proven not to use
 /// (`RecoveredCall::unread`), how many hold [`base_address`]
-/// (`RecoveredCall::bases`), and how many it is not known to use. One
-/// written for the call and read by nothing else is an argument, whatever the callee does with it, and so is
+/// (`RecoveredCall::bases`), and how many it is not known to use, without and
+/// with those it only hands on to code not known. One written for the call and
+/// read by nothing else is an argument, whatever the callee does with it, and so is
 /// everything before it. So are the function's own parameter handed on,
 /// and the first argument: `if (p) p->empty();` reads `p` before it passes
 /// it to a member function that ignores its object.
@@ -7224,14 +7225,14 @@ fn leftovers(
     args: &[RecoveredArg],
     behind: bool,
     callees: &dyn CalleeSource,
-) -> (usize, usize, usize) {
+) -> (usize, usize, [usize; 2]) {
     let Some(convention) = site.convention.filter(|convention| {
         matches!(
             convention,
             CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
         )
     }) else {
-        return (0, 0, 0);
+        return (0, 0, [0; 2]);
     };
     // The position a Microsoft x64 XMM register passes.
     let number = |var: VarId| match &function.vars[usize::from(var)].variable {
@@ -7357,12 +7358,15 @@ fn leftovers(
     (
         last(&|index, arg| arg.float.is_none() && unread & (1 << index) != 0),
         last(&|_, arg| base_address(function, arg.value).is_some()),
-        last(&|index, arg| {
-            let bit = 1 << index;
-            // The callee hands it to a function not known, which may or may
-            // not take it; here one path never set it, or one before it.
-            let neither = handed & bit != 0 && index >= unset;
-            (used & bit == 0 || neither) && (arg.float.is_none() || numbers & bit == 0)
+        // The callee hands it to a function not known, which may or may not
+        // take it. A number is an argument unless one path never set it, or
+        // one before it.
+        [false, true].map(|any| {
+            last(&|index, arg| {
+                let bit = 1 << index;
+                let neither = handed & bit != 0 && (index >= unset || any && arg.float.is_none());
+                (used & bit == 0 || neither) && (arg.float.is_none() || numbers & bit == 0)
+            })
         }),
     )
 }
@@ -8690,7 +8694,7 @@ fn describe(
     if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {
         settle_open_places(function, site, prototype, &mut args, callees);
     }
-    let (unread, bases) =
+    let (unread, bases, noted) =
         if explicit_call_arguments && !hide_arguments && (prototype.is_none() || named.is_some()) {
             // System V passes numbers in registers of their own, listed last:
             // that a call has one says nothing about the integers before it.
@@ -8712,7 +8716,7 @@ fn describe(
             } else {
                 unread_arguments(function, site, &args[..integers], callees)
             };
-            let (unread, bases, doubtful) = leftovers(
+            let (unread, bases, [least, doubtful]) = leftovers(
                 function,
                 site,
                 &args[..integers],
@@ -8736,9 +8740,16 @@ fn describe(
                     arg.confidence = Confidence::Low;
                 }
             }
-            (unread, bases)
+            // What the callee hands on stays in the list: it needs a value
+            // there where that code takes one.
+            let noted = if doubtful > least {
+                least.max(ignored)
+            } else {
+                usize::MAX
+            };
+            (unread, bases, noted)
         } else {
-            (0, 0)
+            (0, 0, usize::MAX)
         };
     if explicit_call_arguments && arity == Source::Heuristic && !hide_arguments {
         doubt_unreceived(function, site, &mut args, callees);
@@ -8764,6 +8775,7 @@ fn describe(
             .count(),
         _ => 0,
     };
+    possible[0] = possible[0].min(u8::try_from(noted).unwrap_or(u8::MAX));
     let waiting = [kept.integers.len() as u8, kept.numbers.len() as u8];
     possible[0] += waiting[0];
     possible[1] += waiting[1];
