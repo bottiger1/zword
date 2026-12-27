@@ -56,6 +56,30 @@ impl Context<'_> {
         (position < 6 || floats <= 8).then_some(position)
     }
 
+    /// [`Self::printed_position`], also of a floating-point argument: behind
+    /// all integer ones for System V, where registers hold all of them.
+    pub(super) fn listed_position(&self, signature: &Signature, index: usize) -> Option<usize> {
+        let integer = |ty: &Ty| integer_class(ty, &self.abi, &self.resolvers, 0);
+        if self.abi.name != "sysv-x86_64" || integer(&signature.params.get(index)?.1) {
+            return self.printed_position(signature, index);
+        }
+        let mut floats = 0;
+        let mut integers = usize::from(self.hidden_return(signature).ok()?.is_some());
+        let mut position = None;
+        for (at, (_, ty)) in signature.params.iter().enumerate() {
+            if at == index {
+                position = Some(floats);
+            }
+            if integer(ty) {
+                integers += 1;
+            } else {
+                self.scalar(ty)?;
+                floats += 1;
+            }
+        }
+        (integers <= 6 && floats <= 8 && !signature.variadic).then_some(integers + position?)
+    }
+
     /// The types of the stack objects whose addresses the calls of the
     /// function pass, by their offset from the entry stack pointer.
     pub(super) fn stack_types(&self, function: &[SourceLine]) -> BTreeMap<i64, ObjectType> {
