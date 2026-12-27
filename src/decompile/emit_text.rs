@@ -4316,6 +4316,24 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether `call` was given an argument the text does not show
+    /// ([`RecoveredCall::unshown_floats`], [`RecoveredCall::unshown_stack`]),
+    /// and whether it stands past the shown `args`: under Microsoft x64 the
+    /// XMM register of a position the list fills with the integer register
+    /// is that argument or none, not a further one.
+    fn unshown_arguments(
+        &self,
+        call: &RecoveredCall,
+        args: &[super::calls::RecoveredArg],
+    ) -> Option<bool> {
+        if call.unshown_floats == 0 && !call.unshown_stack {
+            return None;
+        }
+        let past = call.convention != Some(crate::ir::CallConvention::MicrosoftX64)
+            || (args.len()..8).any(|register| call.unshown_floats & (1 << register) != 0);
+        Some(call.unshown_stack || past)
+    }
+
     /// Whether the header has every parameter the function's own symbols
     /// say it may take: no call hides another one.
     fn lists_own_parameters(&self) -> bool {
@@ -4792,10 +4810,35 @@ impl Printer<'_> {
             self.unknown_arguments(line, call, site_origin);
             listed = true;
         }
+        // What the call was given and the text does not show: `?` after the
+        // list, unless one stands there, and a note that names it.
+        let unshown = self.unshown_arguments(call, args);
+        if unshown.is_some_and(|further| further)
+            && !(unknown_arguments && integer_args == args.len())
+        {
+            if listed {
+                line.text.push_str(", ");
+            }
+            self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
+            listed = true;
+        }
         let kept = [(integer_args, call.kept[0]), (args.len(), call.kept[1])]
             .map(|(end, count)| end.saturating_sub(count.into())..end);
         self.possible_arguments(line, args, &noted, listed, &kept);
-        let has_arguments = !args.is_empty() || unknown_arguments;
+        if unshown.is_some() {
+            let mut places: Vec<String> = (0..8)
+                .filter(|register| call.unshown_floats & (1 << register) != 0)
+                .map(|register| format!("xmm{register}"))
+                .collect();
+            if call.unshown_stack && !unknown_arguments {
+                places.push("stack argument".to_owned());
+            }
+            if !places.is_empty() {
+                let _ = write!(line.text, " /* {} not shown */", places.join(", "));
+            }
+        }
+        let has_arguments =
+            !args.is_empty() || unknown_arguments || unshown.is_some_and(|further| further);
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
         if let Some(carried) = carried {

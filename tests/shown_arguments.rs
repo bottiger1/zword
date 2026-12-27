@@ -1,0 +1,110 @@
+//! What a call passes is shown at the call, or the call says what is not.
+//! The sources are in tests/fixtures/shown_arguments/shown.cpp, and what
+//! each test expects is what they pass there.
+
+use std::process::Command;
+
+/// The readable text of `function` in the image `shown-LEVEL`.
+fn text(image: &str, function: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/shown_arguments/shown-{image}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let name = format!("zword-shown-{}-{image}-{function}", std::process::id());
+    let store = std::env::temp_dir().canonicalize().unwrap().join(name);
+    let _ = std::fs::remove_dir_all(&store);
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .env("ZWORD_SYMBOL_PATH", "")
+        .args(["decompile", &path, function, "--store"])
+        .arg(&store)
+        .args(["--no-pdb", "--text", "--readable"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&store);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The variable `text` declares with the type `float` or `double`.
+fn number<'a>(text: &'a str, ty: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(ty)?.strip_prefix(' '))
+        .and_then(|rest| rest.split([';', ' ']).next())
+        .unwrap_or_else(|| panic!("no {ty}: {text}"))
+}
+
+/// The number is 1.0f, 2.5 or a loaded one on one path and what a call
+/// returned on the other: the last call passes it in XMM1, and the argument
+/// after it, whatever the call goes through.
+#[test]
+fn a_number_a_call_returned_on_one_path_is_passed_with_what_follows_it() {
+    for image in ["o1.dll", "o2.dll"] {
+        for (function, ty, open, close) in [
+            ("merged_virtual", "float", "(rcx, r8, /*float*/ ", ", r9);"),
+            ("merged_pointer", "float", "(rdx, /*float*/ ", ", r8);"),
+            ("merged_tail", "float", "(rdx, /*float*/ ", ", ?)"),
+            ("merged_wide", "double", "(rdx, /*double*/ ", ", r8);"),
+            ("merged_loaded", "float", "(rdx, /*float*/ ", ", r8);"),
+            ("merged_loop", "float", "(rdx, /*float*/ ", ", r8);"),
+            ("merged_known", "float", "(rdx, /*float*/ ", ", r8);"),
+        ] {
+            let text = text(image, function);
+            let body = text.split_once(") {\n").unwrap().1;
+            let call = format!("{open}{}{close}", number(body, ty));
+            assert!(body.contains(&call), "{image} {call} {text}");
+            assert!(!text.contains("// partial"), "{image} {text}");
+            assert!(!text.contains("not shown */"), "{image} {text}");
+        }
+        // Zero of either width: no type, but the register and its value.
+        let text = text(image, "merged_zero_wide");
+        assert!(text.contains("(rdx, /*xmm1*/ v1, r8);"), "{image} {text}");
+        assert!(!text.contains("float "), "{image} {text}");
+    }
+}
+
+/// `sink->lead(amount, from)`: the object is the first argument, the number
+/// the second.
+#[test]
+fn a_number_in_the_second_position_is_passed_beside_the_object() {
+    for image in ["o1.dll", "o2.dll"] {
+        let text = text(image, "merged_first");
+        assert!(text.contains("(rcx, /*float*/ v1, r8);"), "{image} {text}");
+    }
+}
+
+/// A number that was only computed with stays out of the calls after it.
+#[test]
+fn a_number_used_before_the_call_is_no_argument() {
+    for image in ["o1.dll", "o2.dll"] {
+        for function in ["not_passed", "known_takes_none"] {
+            let text = text(image, function);
+            assert!(text.contains("(rdx, 4);"), "{image} {text}");
+            assert!(!text.contains("not shown */"), "{image} {text}");
+        }
+    }
+}
+
+/// System V keeps the number in XMM0, where the first call left it on one
+/// path. It is not shown, and the call that takes it says so.
+#[test]
+fn a_call_names_the_number_it_does_not_show() {
+    for image in ["o1.so", "o2.so"] {
+        for (function, arguments) in [
+            ("merged_virtual", "(rdi, rdx, rcx, "),
+            ("merged_pointer", "(rsi, rdx, "),
+            ("merged_tail", "(rsi, rdx, "),
+        ] {
+            let text = text(image, function);
+            let shown = format!("{arguments}/*float*/ ");
+            let said = format!("{arguments}? /* xmm0 not shown */)");
+            assert!(
+                text.contains(&shown) || text.contains(&said),
+                "{image} {text}"
+            );
+        }
+    }
+}

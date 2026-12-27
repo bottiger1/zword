@@ -2438,7 +2438,8 @@ fn byte_arguments(lines: &mut [String]) -> usize {
             // among them): no prototype. `if (`, `while (` and the like are
             // neither.
             let shown = arguments(line, open, close, &ranges);
-            if !line[close + 1..].starts_with(INFERRED) && !shown.contains(&"?") {
+            let unknown = |argument: &&str| without_notes(argument).trim() == "?";
+            if !line[close + 1..].starts_with(INFERRED) && !shown.iter().any(unknown) {
                 continue;
             }
             for argument in shown {

@@ -1790,13 +1790,43 @@ fn float_held(function: &Function, arg: &Arg) -> Held {
     result
 }
 
-/// Whether the XMM argument register `arg` holds, as the function moved it
-/// there, what a call or an instruction the IR does not model left in
-/// another register.
-fn moved_unknown(function: &Function, arg: &Arg) -> bool {
+/// The lane of the XMM argument register `arg` where the function moved into
+/// it what a call or an instruction the IR does not model left in another
+/// register, on every path or on some of them (`f(p, q ? g(q) : 1.0f)`):
+/// the scalar lane the other paths agree on, which is the type of the one
+/// variable the paths fill, or the whole register. `None` where nothing
+/// such is moved, or where a path leaves a vector or this register as a
+/// call left it.
+fn moved_unknown(function: &Function, arg: &Arg) -> Option<FloatLane> {
     let ArgLoc::Register(var) = arg.loc;
-    arg.written
-        && matches!(function.value(arg.value).op, Op::Unknown { var: source, .. } if source != var)
+    if !arg.written {
+        return None;
+    }
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![arg.value];
+    let mut unknown = false;
+    let mut lane = FloatLane::Register;
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return None;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Unknown { var: source, .. } if *source != var => unknown = true,
+            Op::Unknown { .. } => return None,
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => match written_lane(function, id, 0)? {
+                FloatLane::Register => {}
+                here if lane == FloatLane::Register || lane == here => lane = here,
+                // Two scalar widths: no one lane says what is passed.
+                _ => return None,
+            },
+        }
+    }
+    unknown.then_some(lane)
 }
 
 /// The XMM argument registers of a Microsoft x64 call (bit N for XMM N)
@@ -2845,7 +2875,9 @@ fn float_arguments<'a>(
             // register the callee returned: its width is the callee's.
             // So does one the callee takes, whose content no width is known of.
             let (value, lane) = float_lane(function, arg.value).or_else(|| {
-                (takes || moved_unknown(function, arg)).then_some((arg.value, FloatLane::Register))
+                moved_unknown(function, arg)
+                    .or(takes.then_some(FloatLane::Register))
+                    .map(|lane| (arg.value, lane))
             })?;
             let (value, lane) = against_read(arg, value, lane, reads, index);
             let spare = arg.spare && !copied_on(function, site, state, index, arg);
@@ -2925,6 +2957,15 @@ pub struct RecoveredCall {
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
     pub(super) incomplete_arguments: bool,
+    /// The XMM argument registers (bit N for XMM N) this call was given a
+    /// value in that the text does not show, and whether it was given a
+    /// stack argument the list does not show: what the function is partial
+    /// for (`pipeline::mark_unshown_floats`, `dropped_stack_arguments`). The
+    /// text says so at the call.
+    #[serde(skip)]
+    pub(crate) unshown_floats: u8,
+    #[serde(skip)]
+    pub(crate) unshown_stack: bool,
     /// XMM argument registers (bit N for XMM N) that hold a value the
     /// function computed and may equally be a temporary, at a position
     /// whose integer register may be the argument instead
@@ -8648,6 +8689,8 @@ fn describe(
             _ => None,
         }),
         incomplete_arguments,
+        unshown_floats: 0,
+        unshown_stack: false,
         hide_arguments,
         variadic: prototype.map(|prototype| prototype.variadic),
         prototyped: prototype.is_some() || declared_numbers.is_some(),

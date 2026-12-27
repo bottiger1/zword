@@ -2040,6 +2040,32 @@ fn register_var(function: &hir::Function, root: &str) -> Option<hir::VarId> {
         .map(|position| position as hir::VarId)
 }
 
+/// Marks the calls and tail calls that were given a value in an XMM argument
+/// register the text does not show (`left`: by the address of the call,
+/// `xmm_results::discharge`), so that the text says so at the call and not
+/// in the header alone. A register the text names beside the integer one
+/// (`RecoveredCall::rivals`) is marked there.
+fn mark_unshown_floats(function: &hir::Function, table: &mut CallTable, left: &BTreeMap<u64, u8>) {
+    if left.is_empty() {
+        return;
+    }
+    for call in &mut table.calls {
+        let Some(insn) = function.insns.get(call.instruction as usize) else {
+            continue;
+        };
+        let named = call.rivals.iter().fold(0_u8, |named, rival| {
+            let calls::ArgPlace::Register(var) = rival.place else {
+                return named;
+            };
+            named
+                | super::xmm_results::argument_register(&function.var_name(var))
+                    .and_then(|register| 1_u8.checked_shl(register.into()))
+                    .unwrap_or(0)
+        });
+        call.unshown_floats |= left.get(&insn.address).copied().unwrap_or(0) & !named;
+    }
+}
+
 /// A direct call whose callee takes a floating-point argument in an XMM
 /// register (`CalleeSource::argument_reads`: its code reads the entry
 /// value as a number, and under Microsoft x64 not the integer register of
@@ -2051,11 +2077,12 @@ fn register_var(function: &hir::Function, root: &str) -> Option<hir::VarId> {
 /// tail call, which hands on what the function received there.
 fn dropped_float_arguments(
     function: &mut hir::Function,
-    table: &CallTable,
+    table: &mut CallTable,
     callees: &dyn CalleeSource,
 ) {
     use super::callee_reads::FLOAT_READS_SHIFT;
     let mut flagged = Vec::new();
+    let mut unshown = Vec::new();
     // Calls in the blocks, and tail calls.
     let calls = function
         .blocks
@@ -2083,7 +2110,7 @@ fn dropped_float_arguments(
         let Some(mask) = callees.argument_reads(address, convention) else {
             continue;
         };
-        let missing = (0..registers).any(|index| {
+        let missing = (0..registers).filter(|&index| {
             let takes = mask >> FLOAT_READS_SHIFT & (1 << index) != 0
                 && (convention == CallConvention::SysvAmd64 || mask & (1 << index) == 0);
             if !takes {
@@ -2098,13 +2125,22 @@ fn dropped_float_arguments(
             });
             !shown
         });
-        if missing {
+        let missing = missing.fold(0_u8, |mask, index| mask | 1 << index);
+        if missing != 0 {
+            unshown.push((call.instruction, missing));
             flagged.push(
                 function
                     .insns
                     .get(call.instruction as usize)
                     .map(|insn| insn.address),
             );
+        }
+    }
+    for call in &mut table.calls {
+        for &(instruction, missing) in &unshown {
+            if instruction == call.instruction {
+                call.unshown_floats |= missing;
+            }
         }
     }
     not_rendered(function, IssueKind::FloatCallArgumentNotRendered, flagged);
@@ -2222,9 +2258,13 @@ fn tail_call_float_returns(
 /// the caller wrote only part of (`RecoveredCall::narrow_stack`).
 fn dropped_stack_arguments(
     function: &mut hir::Function,
-    table: &CallTable,
+    table: &mut CallTable,
     callees: &dyn CalleeSource,
 ) {
+    // The text says so at the call as well.
+    for call in &mut table.calls {
+        call.unshown_stack = call.narrow_stack || drops_stack_argument(call, callees);
+    }
     let tail_calls: Vec<&calls::RecoveredCall> = function
         .blocks
         .iter()
@@ -2243,7 +2283,7 @@ fn dropped_stack_arguments(
     ] {
         let flagged = calls
             .into_iter()
-            .filter(|call| call.narrow_stack || drops_stack_argument(call, callees))
+            .filter(|call| call.unshown_stack)
             .map(|call| {
                 function
                     .insns
@@ -5339,11 +5379,12 @@ pub(crate) fn native(
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
                 if renders_xmm_values || sysv_float {
-                    super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
+                    let left = super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
+                    mark_unshown_floats(&function, &mut table, &left);
                     handed_and_kept_returns(&mut function, &table, &xmm0_kept);
                     handed_and_kept_tail_calls(&mut function, &table, callees);
                     mixed_float_returns(&mut function);
-                    dropped_float_arguments(&mut function, &table, callees);
+                    dropped_float_arguments(&mut function, &mut table, callees);
                     unknown_float_returns(&mut function, &ir, &table, callees, &moved);
                     tail_call_float_returns(&mut function, &ir, &table, callees);
                     // A retpoline's return goes where the function sent it,
@@ -5360,7 +5401,7 @@ pub(crate) fn native(
                         stored.into_iter().map(Some).collect(),
                     );
                 }
-                dropped_stack_arguments(&mut function, &table, callees);
+                dropped_stack_arguments(&mut function, &mut table, callees);
                 let entry_xmm = super::xmm_results::entry_held_before(
                     &ir,
                     super::xmm_results::Abi::Microsoft,
