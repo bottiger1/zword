@@ -4475,6 +4475,24 @@ fn unplaced_stack_address(function: &Function, value: ValueId, sp: VarId) -> boo
     false
 }
 
+/// Whether `id` is a stack address plus parts that are never negative and
+/// constants: it lies at or above its `indexed_start`.
+fn counts_up(function: &Function, id: ValueId, sp: VarId, depth: usize) -> bool {
+    if entry_stack_offset(function, id, sp).is_some() {
+        return true;
+    }
+    let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
+    let part = |id| {
+        super::inferred_types::never_negative(function, id)
+            || depth < 16 && counts_up(function, id, sp, depth + 1)
+    };
+    match function.value(id).op {
+        Op::Bin(BinaryOp::Add, a, b) => (constant(a) || part(a)) && (constant(b) || part(b)),
+        Op::Bin(BinaryOp::Subtract, a, b) => constant(b) && part(a),
+        _ => false,
+    }
+}
+
 /// The entry-relative offset an address made of a stack address, parts that
 /// are not constants and constants has when the former are all zero. `None`
 /// for a stack address without a variable part or less one.
@@ -4528,6 +4546,11 @@ pub(crate) struct Frame {
     /// give (`indexed_start`). An array starts there, or above where the index
     /// is never zero (`text[c - '0']`).
     array: Option<i64>,
+    /// Those of `escaped` that are more than the part an index is added to.
+    fixed: BTreeSet<i64>,
+    /// The least offset an index is added at, whatever its sign, with the
+    /// constant after it: no array starts below it.
+    lowest: Option<i64>,
 }
 
 impl Frame {
@@ -4572,6 +4595,23 @@ impl Frame {
                 .is_some_and(|base| offset.saturating_add(bytes) > base)
     }
 
+    /// Whether an address of the slot is used as a value, or an array
+    /// starts at or below it: [`reached`](Self::reached) but for an index
+    /// that may be negative, which stays in its array.
+    fn reached_in_array(&self, offset: i64, bytes: i64) -> bool {
+        let end = offset.saturating_add(bytes);
+        self.fixed.range(offset..end).next().is_some()
+            || [self.array, self.lowest]
+                .iter()
+                .flatten()
+                .any(|&start| end > start)
+    }
+
+    /// Notes that an index is added at the entry-relative `start`.
+    fn arrays_from(&mut self, start: i64) {
+        self.lowest = Some(self.lowest.map_or(start, |least| least.min(start)));
+    }
+
     /// Notes that a variable part is added to the entry-relative `offset`.
     fn index_from(&mut self, offset: i64) {
         self.indexed = Some(self.indexed.map_or(offset, |base| base.min(offset)));
@@ -4604,12 +4644,15 @@ impl Frame {
             taken: BTreeSet::new(),
             indexed: None,
             array: None,
+            fixed: BTreeSet::new(),
+            lowest: None,
         };
         let escape = |frame: &mut Self, id: ValueId| {
             if let Some(offset) = entry_stack_offset(function, id, sp)
                 && !matches!(function.value(id).op, Op::LiveIn(_))
             {
                 frame.escaped.insert(offset);
+                frame.fixed.insert(offset);
                 frame.taken.insert(offset);
             }
         };
@@ -4619,11 +4662,13 @@ impl Frame {
                 && !matches!(function.value(id).op, Op::LiveIn(_))
             {
                 frame.escaped.insert(offset);
+                frame.fixed.insert(offset);
             }
         };
         let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
         // The sums of a stack address and an index that is not negative.
         let mut sums: Vec<(ValueId, i64)> = Vec::new();
+        let mut signed: Vec<(ValueId, i64)> = Vec::new();
         for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { mem, addr } if !ignored.contains(&(id as ValueId)) => {
@@ -4665,8 +4710,11 @@ impl Frame {
                                 continue;
                             }
                             frame.index_from(offset);
+                            if !matches!(function.value(operand).op, Op::LiveIn(_)) {
+                                frame.escaped.insert(offset);
+                            }
+                            signed.push((id as ValueId, offset));
                         }
-                        derive(&mut frame, operand);
                     }
                 }
                 // A stack address realigned (`and rsp, -16`) or lowered by
@@ -4694,6 +4742,10 @@ impl Frame {
             let start = offset.saturating_add(least_step(function, sum));
             frame.index_from(start);
             frame.escaped.insert(start);
+            frame.arrays_from(start);
+        }
+        for (sum, offset) in signed {
+            frame.arrays_from(offset.saturating_add(least_step(function, sum)));
         }
         frame
     }
@@ -4706,17 +4758,21 @@ impl Frame {
     /// owner's frame, a slot reused for the arguments of a later call) is
     /// no use of it.
     fn passes_only(&self, function: &Function, store: ValueId, offset: i64, bytes: i64) -> bool {
+        !self.reached(offset, bytes) && !self.loaded_after(function, store, offset, bytes)
+    }
+
+    /// Whether a load at a fixed offset may read what `store`, of the slot at
+    /// `offset`, wrote.
+    fn loaded_after(&self, function: &Function, store: ValueId, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
-        !self.reached(offset, bytes)
-            && !self
-                .loaded
-                .iter()
-                .zip(&self.load_states)
-                .any(|(&(start, width), &state)| {
-                    start < end
-                        && offset < start.saturating_add(width)
-                        && may_follow(function, self.sp, state, store, (start, width))
-                })
+        self.loaded
+            .iter()
+            .zip(&self.load_states)
+            .any(|(&(start, width), &state)| {
+                start < end
+                    && offset < start.saturating_add(width)
+                    && may_follow(function, self.sp, state, store, (start, width))
+            })
     }
 
     /// Whether this slot is free of loads and escapes.
@@ -6276,6 +6332,18 @@ fn ordered_arguments(
     }) else {
         return (args, source);
     };
+    // The slots a callee is only handed in place, below an array: they are
+    // arguments by their place alone.
+    let beneath = match reads_address(function, site, convention) {
+        Some(address) if callees.hands_on_stack(address, convention) => {
+            let reads = callees.stack_argument_reads(address, convention);
+            walked_slots(
+                function, site, frame, convention, wanted, tail, callees, declared,
+            )
+            .map_or(0, |walked| walked.below & !reads.unwrap_or(0))
+        }
+        _ => 0,
+    };
     let slot_bytes = stack_argument_slot_bytes(convention);
     for (index, slot) in slots.iter().enumerate() {
         let Some(value) = slot else {
@@ -6303,6 +6371,7 @@ fn ordered_arguments(
             // So is one written for a variadic callee since the last call.
             confidence: match source {
                 Source::Prototype => Confidence::Medium,
+                _ if beneath & (1 << index) != 0 => Confidence::Low,
                 _ if stack_reads & (1 << index) != 0 || told.saved != 0 => Confidence::Medium,
                 _ => Confidence::Low,
             },
@@ -6637,6 +6706,17 @@ fn further_argument_in_doubt(
     {
         return false;
     }
+    // Nothing is known of the callee: the list goes on where the stores do,
+    // as it does in a function without an array. Only a store an index may
+    // have written over, or a slot an array may begin in, leaves the next
+    // one open.
+    if walked.open {
+        return walked.indexed & (1 << (last + 1)) != 0
+            || usize::try_from(last + 1)
+                .ok()
+                .and_then(|next| walked.slots.get(next))
+                .is_some_and(Option::is_some);
+    }
     first_slot_offset(function, site, frame, convention, tail)
         .and_then(|first| first.checked_add(word * (last + 1)))
         .is_none_or(|end| !unwritten_from(function, site.mem, end, frame.sp))
@@ -6728,6 +6808,8 @@ struct Walked {
     indexed: u32,
     /// [`SlotWalk::below`].
     below: u32,
+    /// [`SlotWalk::open`].
+    open: bool,
 }
 
 /// [`stack_slots`], with the slots (a mask) that [`SlotWalk::indexed`] has.
@@ -6765,6 +6847,16 @@ fn walked_slots(
         }
         _ => declared,
     };
+    let x64 = matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    );
+    let callee = reads_address(function, site, convention).filter(|_| x64);
+    let open = x64
+        && callee.is_none_or(|address| {
+            callees.stack_argument_reads(address, convention).is_none()
+                || callees.hands_on_stack(address, convention)
+        });
     let mut walk = SlotWalk {
         function,
         frame,
@@ -6774,6 +6866,7 @@ fn walked_slots(
         budget: MAX_STORE_WALK,
         joins: Vec::new(),
         taken: &taken,
+        open,
         pops: convention == CallConvention::SysvAmd64
             && told_arguments(function, site, None, callees).saved != 0,
         indexed: 0,
@@ -6791,6 +6884,7 @@ fn walked_slots(
         slots,
         indexed: walk.indexed,
         below: walk.below,
+        open: walk.open,
     })
 }
 
@@ -7870,6 +7964,10 @@ struct SlotWalk<'a> {
     taken: &'a dyn Fn() -> u32,
     /// The call is of a variadic System V function.
     pops: bool,
+    /// Nothing is known of what the callee reads on the stack, or it leaves
+    /// its caller's arguments there for code not known
+    /// ([`CalleeSource::hands_on_stack`]).
+    open: bool,
     /// The slots, as a mask, a store wrote that nothing reads but, it may be,
     /// a load or a call through an address with an index in it.
     indexed: u32,
@@ -8057,6 +8155,17 @@ impl SlotWalk<'_> {
                                     offset,
                                     self.slot_bytes,
                                 )
+                            // The same where nothing is known of the callee:
+                            // a slot below every array, and never loaded.
+                            || self.open
+                                && !self.unplaced
+                                && !self.frame.reached_in_array(offset, self.slot_bytes)
+                                && !self.frame.loaded_after(
+                                    function,
+                                    memory,
+                                    offset,
+                                    self.slot_bytes,
+                                )
                             // GCC's code gives the slots of a variadic call
                             // back by popping them.
                             || self.pops
@@ -8100,7 +8209,7 @@ impl SlotWalk<'_> {
                 // between the arguments MSVC stores for one call. (Where the
                 // index may be negative, `Frame::indexed` has the slots
                 // below as well.)
-                self.unplaced = true;
+                self.unplaced |= !counts_up(function, *addr, self.frame.sp, 0);
                 let Some(start) = indexed_start(function, *addr, self.frame.sp, 0) else {
                     break;
                 };

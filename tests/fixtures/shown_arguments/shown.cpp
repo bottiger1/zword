@@ -38,6 +38,8 @@ SHARED void (*five)(int, int, int, int, int, int);
 SHARED int (*plain)(int *, int);
 SHARED float total;
 SHARED int size;
+SHARED long long sum;
+SHARED void (*three)(int *, int, int *);
 }
 
 // The value is 1.0f or what the call returned.
@@ -200,5 +202,56 @@ EXPORT void indexed_frame(Sink *sink, Source *s, int *in, unsigned at)
     other[2] = buffer[at & 7];
     buffer[(at >> 3) & 7] = plain(other, 3);
     sink->eight(buffer, buffer[at >> 29], other, in, in + 4, 0x123456789LL, s->low);
+    size++;
+}
+
+// The same array read from one below the computed place, so that the code adds
+// the index to an address beneath the array.
+EXPORT void indexed_below(Source *s, int i)
+{
+    int buffer[16];
+    plain(buffer, 16);
+    five(s->kind, 1, 2, 3, buffer[i], buffer[i - 1]);
+    size++;
+}
+
+// Hands on what it was given; its own code reads none of it.
+EXPORT NOINLINE void hand_on(int *a, int b)
+{
+    plain(a, b);
+}
+
+// Two arguments, and registers left over from work before them.
+EXPORT void spare_after(Source *s, int *to)
+{
+    int part = s->count * 3;
+    size = part + s->kind;
+    sum = (long long)(part ^ s->kind) * s->count;
+    hand_on(to, 4);
+    size++;
+}
+
+EXPORT NOINLINE void hand_on_three(int *a, int b, int *c)
+{
+    three(a, b, c);
+}
+
+// Three arguments, the last made for the call alone.
+EXPORT void three_made(Source *s, int *to)
+{
+    size = s->kind;
+    hand_on_three(to, 4, to + s->count);
+    size++;
+}
+
+// The stack arguments of a function that hands them on, beside an array with
+// a computed index.
+EXPORT void indexed_forward(Source *s, int *in, int at)
+{
+    int buffer[8];
+    for (int i = 0; i < 8; i++)
+        buffer[i] = in[i] * s->kind;
+    buffer[at] += 3;
+    forward(1, 2, 3, 4, buffer[at ^ 1], in[9]);
     size++;
 }

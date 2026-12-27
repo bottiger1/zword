@@ -130,3 +130,52 @@ fn stack_arguments_are_shown_however_many_calls_come_before() {
         assert!(!text.contains("not shown */"), "{image} {text}");
     }
 }
+
+/// An array indexed by a computed value does not take the stack arguments
+/// from a call through a virtual table: the source passes eight.
+#[test]
+fn a_call_keeps_its_stack_arguments_beside_an_indexed_array() {
+    for image in ["o1.dll", "o2.dll"] {
+        let text = text(image, "indexed_frame");
+        let call = text
+            .lines()
+            .find(|line| line.contains("(rcx, frame.arr_48, "))
+            .unwrap_or_else(|| panic!("{image} {text}"));
+        let shown = ", &frame.obj_58, /*?*/ r8, /*?*/ ";
+        assert!(call.contains(shown), "{image} {call}");
+        assert!(
+            call.contains(", /*?*/ 0x123456789, /*?*/ /*low 32*/ "),
+            "{image} {call}"
+        );
+        assert_eq!(call.matches("/*?*/").count(), 4, "{image} {call}");
+        assert!(!text.contains("// partial"), "{image} {text}");
+    }
+}
+
+/// The same for a function that only hands its stack arguments on, a jump
+/// through a pointer. The source passes the `int` `buffer[at ^ 1]` fifth; the
+/// unknown code may read its slot wider, and the sixth, so the list stays open.
+#[test]
+fn a_callee_that_hands_its_stack_arguments_on_keeps_them_too() {
+    for image in ["o1.dll", "o2.dll"] {
+        let text = text(image, "indexed_forward");
+        assert!(
+            text.contains(" forward(1, 2, 3, 4, /*?*/ /*low 32*/ v"),
+            "{image} {text}"
+        );
+        assert!(text.contains(", ?);"), "{image} {text}");
+    }
+}
+
+/// Read from `buffer[i - 1]` on, the array may begin in the slot of the sixth
+/// argument: the list says that one more may follow.
+#[test]
+fn a_slot_an_array_may_begin_in_leaves_the_list_open() {
+    for image in ["o1.dll", "o2.dll"] {
+        let text = text(image, "indexed_below");
+        assert!(
+            text.contains("(v2, 1, 2, 3, /*?*/ /*low 32*/ v3, ?);"),
+            "{image} {text}"
+        );
+    }
+}
