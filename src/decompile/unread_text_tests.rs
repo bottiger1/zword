@@ -733,3 +733,157 @@ fn a_divisor_whose_name_starts_like_a_number_is_no_constant() {
         assert!(divides(text), "{text}");
     }
 }
+
+/// What the readable view makes of a body with calls whose results are given
+/// to variables.
+fn dropped(text: &str, behind: &str) -> String {
+    let mut lines: Vec<String> = std::iter::once("void f(uint64_t rcx, uint64_t *rdx) {")
+        .chain(text.lines())
+        .chain(["}"])
+        .chain(behind.lines())
+        .map(str::to_owned)
+        .collect();
+    drop_unread_values(&mut lines);
+    let end = lines.iter().position(|line| line == "}").unwrap();
+    lines[1..end].join("\n")
+}
+
+#[test]
+fn a_call_whose_result_nothing_reads_is_a_statement() {
+    // `v4` has no reader; the notes behind the statements stay.
+    assert_eq!(
+        dropped(
+            "    uint64_t v4;
+    if (rcx != 0) {
+        v4 = ns::Merge_2(rcx, *rdx); /* ns::Merge_2: void ns::Merge(int) at 0x1000 */
+    } else {
+        v4 = ns::Other(*rdx, rcx);
+    }",
+            ""
+        ),
+        "    if (rcx != 0) {
+        ns::Merge_2(rcx, *rdx); /* ns::Merge_2: void ns::Merge(int) at 0x1000 */
+    } else {
+        ns::Other(*rdx, rcx);
+    }"
+    );
+    // Another value takes its place before the read; the variable is declared
+    // where it gets that.
+    assert_eq!(
+        dropped(
+            "    uint64_t v1 = f<a::B, 2>(rcx);
+    struct a::T *v2 = (struct a::T *)a::g(rcx);
+    v1 = (**(uint64_t*)(*rdx + 0x18))(rdx);  // virtual
+    if (rcx == 4) v1 = h(1);
+    v1 = h(rcx);
+    v2 = a::g(2);
+    if ((uint8_t)v1 != 0) k(v2);",
+            ""
+        ),
+        "    f<a::B, 2>(rcx);
+    a::g(rcx);
+    (**(uint64_t*)(*rdx + 0x18))(rdx);  // virtual
+    if (rcx == 4) h(1);
+    uint64_t v1 = h(rcx);
+    struct a::T *v2 = a::g(2);
+    if ((uint8_t)v1 != 0) k(v2);"
+    );
+}
+
+#[test]
+fn a_call_whose_result_something_may_read_stays_assigned() {
+    for (text, behind) in [
+        // The next pass of the loop reads it.
+        (
+            "    uint64_t v1 = 0;
+    do {
+        if (v1 == 3) h(0);
+        v1 = f(rcx);
+    } while (k(rcx));",
+            "",
+        ),
+        // One arm keeps it.
+        (
+            "    uint64_t v1 = f(rcx);
+    if (rcx == 2) {
+        v1 = f(3);
+    }
+    g(v1);",
+            "",
+        ),
+        (
+            "    uint64_t v1 = f(rcx);
+    if (rcx == 2) v1 = f(3);
+    g(v1);",
+            "",
+        ),
+        // So does a way through a label.
+        (
+            "    uint64_t v1;
+    v1 = f(rcx);
+    if (rcx == 2) goto L_1;
+    v1 = f(3);
+L_1:
+    g(v1);",
+            "",
+        ),
+        // It is read through its address, or by a note.
+        (
+            "    uint64_t v1;
+    uint64_t *v2 = &v1;
+    v1 = f(rcx);
+    g(*v2);",
+            "",
+        ),
+        (
+            "    uint64_t v1;
+    v1 = f(rcx);
+    return /*~ v1 */;",
+            "",
+        ),
+        // The register may be what a handler reads.
+        (
+            "    uint64_t v1;
+    v1 = f(rcx);
+    g(rcx);
+    v1 = f(2);
+    g(v1);",
+            "void landing_pad_1010() {\n    g(rbx);\n}",
+        ),
+        // No call alone: a helper of the text's own, a sum, a load.
+        (
+            "    uint64_t v1;
+    v1 = __result_rdx();
+    v1 = f(rcx) + *rdx;
+    v1 = *rdx;",
+            "",
+        ),
+    ] {
+        assert_eq!(dropped(text, behind), text);
+    }
+    // The variable is read in an inner block of the one it is declared in:
+    // the declaration cannot go there.
+    let text = "    uint64_t v1 = f(rcx);
+    if (rcx == 2) {
+        v1 = f(3);
+        g(v1);
+    }";
+    assert_eq!(dropped(text, ""), text);
+}
+
+#[test]
+fn a_function_pointer_in_brackets_is_no_cast() {
+    // `(v2)(rcx)` calls `v2`.
+    assert_eq!(
+        dropped(
+            "    uint64_t v1;
+    v1 = ((uint64_t (*)(uint64_t))rcx)(rcx);
+    v1 = (*v2)(rcx);
+    v1 = (uint32_t)(**(uint64_t*)rcx)(rcx);",
+            ""
+        ),
+        "    ((uint64_t (*)(uint64_t))rcx)(rcx);
+    (*v2)(rcx);
+    (**(uint64_t*)rcx)(rcx);"
+    );
+}
