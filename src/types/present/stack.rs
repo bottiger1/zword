@@ -56,8 +56,22 @@ impl Context<'_> {
         (position < 6 || floats <= 8).then_some(position)
     }
 
+    pub(super) fn in_integers(&self, ty: &Ty) -> bool {
+        integer_class(ty, &self.abi, &self.resolvers, 0)
+    }
+
+    /// Where a parameter stands in a text that lists the arguments as they
+    /// are declared.
+    pub(super) fn declared_place(&self, signature: &Signature, index: usize) -> Option<usize> {
+        let before = match self.hidden_return(signature).ok()? {
+            Some(at) if self.abi.name == "win64" => index >= at,
+            hidden => hidden.is_some(),
+        };
+        Some(index + usize::from(before))
+    }
+
     /// [`Self::printed_position`], also of a floating-point argument: behind
-    /// all integer ones for System V, where registers hold all of them.
+    /// all others for System V, where registers hold all of them.
     pub(super) fn listed_position(&self, signature: &Signature, index: usize) -> Option<usize> {
         let integer = |ty: &Ty| integer_class(ty, &self.abi, &self.resolvers, 0);
         if self.abi.name != "sysv-x86_64" || integer(&signature.params.get(index)?.1) {
@@ -77,7 +91,8 @@ impl Context<'_> {
                 floats += 1;
             }
         }
-        (integers <= 6 && floats <= 8 && !signature.variadic).then_some(integers + position?)
+        // The integers past the registers stand before them.
+        (floats <= 8 && !signature.variadic).then_some(integers + position?)
     }
 
     /// The types of the stack objects whose addresses the calls of the
