@@ -694,15 +694,20 @@ fn code(text: &str) -> String {
     out
 }
 
-/// The variables a line declares.
+/// The variables a line declares. Of the head of a `for` only what it starts
+/// with declares any: `i < v1` is no `i<..> v1`.
 pub(super) fn declared(text: &str) -> Vec<String> {
     let code = code(text);
+    if let Some(head) = code.trim_start().strip_prefix("for (") {
+        return declared_by(head.split(';').next().unwrap_or_default());
+    }
     code.split(';').flat_map(declared_by).collect()
 }
 
 fn declared_by(statement: &str) -> Vec<String> {
-    const STATEMENTS: [&str; 7] = [
-        "return", "goto", "break", "continue", "else", "case", "delete",
+    const STATEMENTS: [&str; 11] = [
+        "return", "goto", "break", "continue", "else", "case", "delete", "if", "while", "switch",
+        "for",
     ];
     let statement = statement.trim();
     let starts = |byte: u8| byte.is_ascii_alphabetic() || byte == b'_';
@@ -738,6 +743,10 @@ fn declared_by(statement: &str) -> Vec<String> {
     };
     let head = &statement[..end];
     let mut out = Vec::new();
+    // A comparison: `a < v1`.
+    if depth != 0 {
+        return out;
+    }
     if statement[end..].starts_with('(') {
         // `int (__cdecl *f)(int) = ...`
         let inner = statement[end + 1..].split(')').next().unwrap_or_default();
