@@ -90,6 +90,7 @@ limit argfwd.c linux O2 sf compile_error
 limit argfwd.c linux O2 sp2_d stop_every_input
 limit argfwd.c linux O2 sp2_i stop_every_input
 limit argfwd.c linux O2 sr compile_error
+limit argfwd.c windows O0 c_fv stop_every_input
 limit argfwd.c windows O0 c_local7 stop_every_input
 limit argfwd.c windows O0 c_only6 stop_every_input
 limit argfwd.c windows O0 c_reload stop_every_input
@@ -105,6 +106,7 @@ limit argfwd.c windows O0 fv compile_error
 limit argfwd.c windows O0 fv native_fault
 limit argfwd.c windows O0 fw compile_error
 limit argfwd.c windows O0 fw7 compile_error
+limit argfwd.c windows O1 c_fv stop_every_input
 limit argfwd.c windows O1 c_local7 stop_every_input
 limit argfwd.c windows O1 c_only6 stop_every_input
 limit argfwd.c windows O1 c_reload stop_every_input
@@ -123,6 +125,7 @@ limit argfwd.c windows O1 fw7 compile_error
 limit argfwd.c windows O1 i_d compile_error
 limit argfwd.c windows O1 i_d2 compile_error
 limit argfwd.c windows O1 i_dn compile_error
+limit argfwd.c windows O2 c_fv stop_every_input
 limit argfwd.c windows O2 c_local7 stop_every_input
 limit argfwd.c windows O2 c_only6 stop_every_input
 limit argfwd.c windows O2 c_reload stop_every_input
@@ -254,12 +257,18 @@ limit argslots.c windows O2 w_reuse stop_every_input
 limit argslots.c windows O2 w_reuse6 stop_every_input
 limit argtail.c windows O0 fw compile_error
 limit argtail.c windows O0 fwd compile_error
+limit argtail.c windows O0 g_fw stop_every_input
+limit argtail.c windows O0 g_fw0 stop_every_input
 limit argtail.c windows O0 g_fwd stop_every_input
 limit argtail.c windows O1 fw compile_error
 limit argtail.c windows O1 fwd compile_error
+limit argtail.c windows O1 g_fw stop_every_input
+limit argtail.c windows O1 g_fw0 stop_every_input
 limit argtail.c windows O1 g_fwd stop_every_input
 limit argtail.c windows O2 fw compile_error
 limit argtail.c windows O2 fwd compile_error
+limit argtail.c windows O2 g_fw stop_every_input
+limit argtail.c windows O2 g_fw0 stop_every_input
 limit argtail.c windows O2 g_fwd stop_every_input
 limit atomicuse.c linux O1 b_set16 stop_every_input
 limit atomicuse.c linux O2 b_set16 stop_every_input
@@ -448,7 +457,7 @@ outcome argfwd.c windows O0 c_fc complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_fch complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O0 c_fset complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O0 c_fv complete inputs=42 all-ok ce8f896109c4
+outcome argfwd.c windows O0 c_fv complete inputs=42 stop=42 c3167367d2c5
 outcome argfwd.c windows O0 c_local7 partial/partial inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O0 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O0 c_reload complete inputs=42 stop=42 1d6ab909a27e
@@ -480,7 +489,7 @@ outcome argfwd.c windows O1 c_fc complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_fch complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O1 c_fset complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O1 c_fv complete inputs=42 all-ok ce8f896109c4
+outcome argfwd.c windows O1 c_fv complete inputs=42 stop=42 c3167367d2c5
 outcome argfwd.c windows O1 c_local7 partial/partial inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O1 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O1 c_reload complete inputs=42 stop=42 1d6ab909a27e
@@ -512,7 +521,7 @@ outcome argfwd.c windows O2 c_fc complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_fch complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_fr complete inputs=42 all-ok ce8f896109c4
 outcome argfwd.c windows O2 c_fset complete inputs=42 all-ok ce8f896109c4
-outcome argfwd.c windows O2 c_fv complete inputs=42 all-ok ce8f896109c4
+outcome argfwd.c windows O2 c_fv complete inputs=42 stop=42 c3167367d2c5
 outcome argfwd.c windows O2 c_local7 partial/partial inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O2 c_only6 complete inputs=42 stop=42 1d6ab909a27e
 outcome argfwd.c windows O2 c_reload complete inputs=42 stop=42 1d6ab909a27e
@@ -785,25 +794,25 @@ outcome argslots.c windows O2 w_x_swap complete inputs=42 all-ok ce8f896109c4
 outcome argslots.c windows O2 w_x_under complete inputs=42 all-ok ce8f896109c4
 outcome argtail.c windows O0 fw partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O0 fwd partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
-outcome argtail.c windows O0 g_fw complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O0 g_fw0 complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O0 g_fwd partial/partial inputs=42 stop=42 9e714459e4fb
+outcome argtail.c windows O0 g_fw complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O0 g_fw0 complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O0 g_fwd complete inputs=42 stop=42 9e714459e4fb
 outcome argtail.c windows O0 g_kd complete inputs=42 all-ok ce8f896109c4
 outcome argtail.c windows O0 kd6 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O0 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O1 fw partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O1 fwd partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
-outcome argtail.c windows O1 g_fw complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O1 g_fw0 complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O1 g_fwd partial/partial inputs=42 stop=42 9e714459e4fb
+outcome argtail.c windows O1 g_fw complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O1 g_fw0 complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O1 g_fwd complete inputs=42 stop=42 9e714459e4fb
 outcome argtail.c windows O1 g_kd complete inputs=42 all-ok ce8f896109c4
 outcome argtail.c windows O1 kd6 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O1 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O2 fw partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O2 fwd partial/partial/not-run inputs=42 emulator_stopped=2 62a869268ed8
-outcome argtail.c windows O2 g_fw complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O2 g_fw0 complete inputs=42 all-ok ce8f896109c4
-outcome argtail.c windows O2 g_fwd partial/partial inputs=42 stop=42 9e714459e4fb
+outcome argtail.c windows O2 g_fw complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O2 g_fw0 complete inputs=42 stop=42 1d6ab909a27e
+outcome argtail.c windows O2 g_fwd complete inputs=42 stop=42 9e714459e4fb
 outcome argtail.c windows O2 g_kd complete inputs=42 all-ok ce8f896109c4
 outcome argtail.c windows O2 kd6 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argtail.c windows O2 kk6 complete inputs=42 emulator_stopped=2 62a869268ed8

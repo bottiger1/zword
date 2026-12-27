@@ -243,6 +243,15 @@ fn registers_past_the_prototype_go_only_with_proof() {
         assert_eq!(shown[1], "    one(rcx, rdx, 5);");
         assert_eq!(shown[2], "    return two(rcx, rdx);");
     }
+    // So does the `?` behind one that is not shown.
+    let open = [
+        "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+        "    sub_6000(rcx, rdx, 5, 6, ? /* stack argument not shown */);",
+        "}",
+    ];
+    let code = Code(&[(0x6000, 1, true)], true);
+    let open = shown(Abi::WIN64, prototypes, &code, &open);
+    assert_eq!(open[1], "    one(rcx);");
     // Code that was not read at all may read them itself.
     let shown = shown(Abi::WIN64, prototypes, &Code(&[], true), &texts);
     assert_eq!(shown[1], "    one(rcx, rdx, 5);");
@@ -675,6 +684,11 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
     assert_eq!(
         line(&all, &pdb, "    sub_6000(v4, /*?*/ rcx, v4, v4, v4);"),
         "step(v4, /*?*/ rcx, v4, v4, v4);"
+    );
+    // One only its place speaks for is none.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, /*?*/ rcx, v4, v4, /*?*/ v4);"),
+        "step(v4 /*~ also rdx, r8, r9, stack of step */);"
     );
     // A number of the caller's own in XMM1, and one in XMM2.
     assert_eq!(
