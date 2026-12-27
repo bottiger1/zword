@@ -78,6 +78,7 @@ pub(crate) use fold_loads::BIT_HELPERS;
 #[cfg(test)]
 mod fold_loads_tests;
 mod frame_lanes;
+mod global_copies;
 pub mod go_recovery;
 pub mod guesses;
 #[cfg(test)]
