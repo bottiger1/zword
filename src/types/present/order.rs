@@ -6,14 +6,42 @@
 //! it: `scale(m, 3, /*float*/ x)` of `scale(struct m *, float, int)` is
 //! `scale(m, /*float*/ x, 3)`.
 
+use std::collections::HashSet;
+
 use super::calls::numeric;
 use super::references::shown;
 use super::{Context, LineEdit, Signature, SourceLine, call_arguments, called, own_header};
 use crate::types::operand;
 
-/// Said of a function one of whose calls is written so.
-pub(super) const DECLARED_ORDER: &str =
+/// What a text whose calls list arguments as their prototypes do says of it.
+pub(super) struct Order {
+    /// The calls it holds for: all with a known prototype, or those of the
+    /// functions it names.
+    pub(super) clause: String,
+    /// No call lists floating-point arguments behind the others because
+    /// their positions are not known.
+    pub(super) known: bool,
+}
+
+const DECLARED_ORDER: &str =
     "a call with a known prototype lists its arguments as the prototype does";
+
+/// The arguments of `text` that are floating-point numbers ([`numeric`]).
+fn numerics(text: &str) -> usize {
+    text.char_indices()
+        .filter(|&(at, c)| {
+            c == '(' && numeric(&text[at + 1..]) || c == ',' && numeric(&text[at + 1..])
+        })
+        .count()
+}
+
+/// The name of what is called by the parenthesis at `open`.
+fn callee_name(text: &str, open: usize) -> &str {
+    let from = text[..open]
+        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '~' | ':')))
+        .map_or(0, |at| at + 1);
+    &text[from..open]
+}
 
 /// Whether `argument` is a `?`: what is passed is not known.
 fn missing(argument: &str) -> bool {
@@ -91,22 +119,32 @@ impl Context<'_> {
     }
 
     /// Lists the arguments of the calls of `lines` as their prototypes do.
-    /// Whether any were listed otherwise.
+    /// What that says of the text, where any were listed otherwise. A call
+    /// of one of several functions of a name stays as it is where its line
+    /// is one of `undecided`, or for None: C++ might take another function
+    /// for the arguments in their order, and no conversion is written.
     pub(super) fn order_arguments(
         &self,
         lines: &[SourceLine],
         edits: &mut [Vec<LineEdit>],
-    ) -> bool {
+        undecided: Option<HashSet<String>>,
+    ) -> Option<Order> {
         if self.abi.name != "sysv-x86_64" {
-            return false;
+            return None;
         }
-        let mut any = false;
+        let mut names: Vec<String> = Vec::new();
+        // Whether every call of a known prototype has that order, and the
+        // floating-point arguments of those that have and of all.
+        let (mut all, mut placed, mut count) = (true, 0, 0);
         for (line, edits) in lines.iter().zip(edits) {
-            if own_header(line, self.entry) || !line.text.contains("/*") {
+            if own_header(line, self.entry) || line.text.starts_with("//") {
                 continue;
             }
             let now = shown(line, edits);
-            let mut calls: Vec<(usize, Signature)> = Vec::new();
+            let open_choice = undecided
+                .as_ref()
+                .is_none_or(|lines| lines.contains(&line.text));
+            let mut calls: Vec<(usize, Signature, bool)> = Vec::new();
             for token in &line.tokens {
                 if let Some(callee) = called(token)
                     && let Some(from) = now.start(token.start as usize, line, edits)
@@ -114,7 +152,9 @@ impl Context<'_> {
                     && let Some(signature) = self.callee_signature(callee)
                     && !self.folded(callee)
                 {
-                    calls.push((from + open, signature));
+                    let kept =
+                        open_choice && !self.namesakes(callee, signature.params.len()).is_empty();
+                    calls.push((from + open, signature, kept));
                 }
             }
             let entries = self.overloaded_entries.get(&line.text);
@@ -122,28 +162,57 @@ impl Context<'_> {
                 if let Some(entry) = entry
                     && let Some(at) = entry.shown_at(&now, *open, line, edits)
                 {
-                    calls.push((at, entry.signature.clone()));
+                    let kept = open_choice && !entry.others.is_empty();
+                    calls.push((at, entry.signature.clone(), kept));
                 }
             }
             // The last first: a call in an argument moves with it, and the
             // text before it stays where it is.
-            calls.sort_by_key(|(open, _)| std::cmp::Reverse(*open));
-            calls.dedup_by_key(|(open, _)| *open);
+            calls.sort_by_key(|(open, ..)| std::cmp::Reverse(*open));
+            calls.dedup_by_key(|(open, ..)| *open);
             let mut text = now.text.clone();
-            for (open, signature) in calls {
-                if let Some(new) = self.ordered(&text, open, &signature) {
+            for (open, signature, kept) in calls {
+                let arguments = |text: &str| {
+                    let spans = call_arguments(text, open).unwrap_or_default();
+                    let all = spans.iter().map(|&(from, to)| text[from..to].to_owned());
+                    all.collect::<Vec<String>>()
+                };
+                if !kept && let Some(new) = self.ordered(&text, open, &signature) {
                     text = new;
+                    let name = callee_name(&text, open).to_owned();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                let now = arguments(&text);
+                let now: Vec<&str> = now.iter().map(String::as_str).collect();
+                match self.as_declared(&signature, &now) {
+                    true => placed += now.iter().filter(|argument| numeric(argument)).count(),
+                    false => all = false,
                 }
             }
+            count += numerics(&text);
             if text != now.text {
-                any = true;
                 for (from, to, new) in super::signed::changes(&now.text, &text).into_iter().rev() {
                     now.respell(line, edits, (from, to), &new);
                 }
                 edits.sort_by_key(|edit| (edit.start, edit.end));
             }
         }
-        any
+        if names.is_empty() {
+            return None;
+        }
+        let clause = match all {
+            true => DECLARED_ORDER.to_owned(),
+            false => format!(
+                "the calls of {} list their arguments as the prototype does",
+                names.join(", ")
+            ),
+        };
+        Some(Order {
+            clause,
+            known: placed >= count,
+        })
     }
 
     /// `text` with the arguments of the call that opens at `open` in the

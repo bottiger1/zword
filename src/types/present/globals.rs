@@ -67,6 +67,9 @@ pub(super) struct Naming {
     /// What lines read as with the conversions of their integers
     /// ([`Context::settle_signs`]).
     pub(super) signs: HashMap<String, String>,
+    /// The lines whose calls keep the order of the registers
+    /// ([`Context::order_arguments`]).
+    pub(super) undecided: HashSet<String>,
 }
 
 impl Naming {
@@ -696,6 +699,7 @@ impl Context<'_> {
             .collect();
         Naming {
             signs: HashMap::new(),
+            undecided: HashSet::new(),
             labels,
             externs,
             notes,
