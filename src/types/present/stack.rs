@@ -219,6 +219,7 @@ impl Context<'_> {
                 own = format!("{name}_{number}");
             }
             object.settled = true;
+            object.fixed = self.qualifiers(&var.ty) != Some((false, false));
             object.variable = Some((own.clone(), c::render(&ty, &own)));
             objects.insert(offset, object);
         }
@@ -236,6 +237,7 @@ impl Context<'_> {
             settled: false,
             variable: None,
             counted: false,
+            fixed: false,
         };
         match ty {
             Ty::Array { .. } => self.object_member(ty, 0, ("", false), 0, &mut out),
@@ -303,6 +305,10 @@ impl Context<'_> {
                 bytes: i64::try_from(self.size_of(&ty)?).ok()?,
                 enumeration,
                 qualified: held,
+                constants: self
+                    .enum_of_type(&ty)
+                    .map(|values| values.enumerators.into())
+                    .unwrap_or_default(),
             })
         };
         let found = match &ty {

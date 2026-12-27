@@ -663,6 +663,7 @@ fn the_only_object_has_its_type_where_no_second_one_fits() {
         settled: true,
         variable: None,
         counted: false,
+        fixed: false,
     };
     let text = "void f() {\n\
          \x20   fill(rsp - 0x28);\n\

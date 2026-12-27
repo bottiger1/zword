@@ -1365,6 +1365,7 @@ fn array(
                         bytes,
                         enumeration: false,
                         qualified: false,
+                        constants: Default::default(),
                     },
                 )
             })
@@ -1377,6 +1378,7 @@ fn array(
             format!("{spelled}{space}{name}[{}]", hex(count)),
         )),
         counted: true,
+        fixed: false,
     };
     Some(Array {
         start,

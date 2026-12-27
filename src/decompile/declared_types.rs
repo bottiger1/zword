@@ -5,7 +5,7 @@ use std::collections::HashMap;
 /// What the declaration of a function and its body in `lines` say of each
 /// name they declare: the type as [`plain`] spells it. None where two say
 /// different things, and for an array or what else is no type and a name.
-pub(super) fn declared_types(lines: &[String]) -> HashMap<String, Option<String>> {
+pub(crate) fn declared_types(lines: &[String]) -> HashMap<String, Option<String>> {
     let mut out = HashMap::new();
     let Some(header) = super::guesses::declaration(lines) else {
         return out;

@@ -101,7 +101,7 @@ mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use mirrors::READ_IN_PLACE;
-pub(crate) use own::{STATED_VOID, caller_reads};
+pub(crate) use own::{STATED_VOID, caller_reads, float_literal};
 mod declared_widths;
 mod elements;
 mod globals;
@@ -2033,8 +2033,11 @@ fn apply_under(
         context.enum_conversions(line, labels, edits);
         context.byte_conversions(line, edits);
     }
-    for (index, wide) in &wide_stores {
-        wide::show(wide, &lines[*index].text, &mut edits[*index]);
+    if !wide_stores.is_empty() {
+        let taken = context.taken_names(lines);
+        for (index, wide) in &wide_stores {
+            wide::show(wide, &lines[*index].text, &taken, &mut edits[*index]);
+        }
     }
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so,

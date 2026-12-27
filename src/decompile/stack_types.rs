@@ -11,6 +11,7 @@
 //! access that is not one whole member of its own type stays a cast.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use super::stack_locals::Storage;
 
@@ -38,6 +39,9 @@ pub struct ObjectType {
     /// An array whose elements are the ones the function's own indices take
     /// (`super::stack_arrays`); a callee it is given to may know more.
     pub counted: bool,
+    /// The variable is `const` or `volatile` itself, or that is not known. A
+    /// PDB gives the type of a variable without either: false there.
+    pub fixed: bool,
 }
 
 /// The bytes of an object's place that the alignment of the frame can leave
@@ -56,6 +60,39 @@ pub struct Scalar {
     /// `const` or `volatile`, by itself or as a part of what is, or that is
     /// not known.
     pub qualified: bool,
+    /// The constants of the enumeration.
+    pub constants: Arc<[(String, i64)]>,
+}
+
+impl Scalar {
+    /// The constant C gives this member to leave `bits` in it. None where
+    /// none does: another pointer than null, a NaN or a subnormal, whose
+    /// digits are no literal here, and a byte that is no `bool`. `free` says
+    /// whether a name means nothing else in the text.
+    fn constant(&self, bits: u64, free: impl Fn(&str) -> bool) -> Option<String> {
+        if self.enumeration {
+            let size = 8 * u32::try_from(self.bytes).ok()?;
+            let mask = u64::MAX.checked_shr(64 - size)?;
+            let named = (self.constants.iter()).find(|(_, value)| *value as u64 & mask == bits);
+            if let Some((name, _)) = named {
+                let name = crate::ident::display(name);
+                if free(&name) {
+                    return Some(name.into_owned());
+                }
+            }
+            // More may be no value of its type.
+            return (bits < 1 << (size - 1).min(31))
+                .then(|| format!("({}){}", self.spelled, spelled(bits.into())));
+        }
+        match self.spelled.as_str() {
+            "float" | "double" => {
+                crate::types::present::float_literal(bits, u64::try_from(self.bytes).ok()?)
+            }
+            "bool" if bits > 1 => None,
+            ty if bits != 0 && ty != "bool" && !super::stack_locals::integral(ty) => None,
+            _ => Some(spelled(bits.into())),
+        }
+    }
 }
 
 /// The objects of `given` (offset from the entry stack pointer, type) that a
@@ -259,12 +296,27 @@ pub(super) fn retype_locals(
 const LINE: usize = 100;
 
 /// One member a constant is stored to: the place as an assignment names it,
-/// the bits it takes, and whether it is a pointer, to which C assigns no
-/// value but a zero written there.
+/// the constant it takes, and whether that is a zero every number can take
+/// from the next: a pointer takes no value but a zero written there.
 struct Part {
     place: String,
-    value: u128,
-    pointer: bool,
+    constant: String,
+    zero: bool,
+    /// The type of the member, where members of one type may share a
+    /// statement.
+    ty: String,
+    /// What is `const`, `volatile` or of a union, or may be.
+    fixed: bool,
+}
+
+/// How a constant is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// As each member's type has it, also where the member is the only one.
+    Typed,
+    /// As a number, and an enumeration as its bytes: where a place of the
+    /// statement is `const` or `volatile`, or may be.
+    Number,
 }
 
 /// Shows a constant stored to several members of one of `objects` at once
@@ -272,14 +324,23 @@ struct Part {
 /// given, `frame.obj_38.x = frame.obj_38.y = 0;`. Only where the bytes are
 /// whole members and nothing else: with padding, a bit-field or a union among
 /// them the store stays as the code has it. So does one that would take many
-/// statements, or clears a part of a string.
+/// statements, or clears a part of a string. One member alone takes the
+/// constant as its own type has it: `frame.obj_38.x = 1.0f;` for
+/// `*(uint32_t*)&frame.obj_38.x = 0x3f800000;`. Where a place of the statement
+/// is not known to be free of `const`, `volatile` and unions, [`Form::Number`]
+/// is used.
 pub(super) fn split_constants(lines: &mut Vec<String>, objects: &[(String, ObjectType)]) {
     if objects.is_empty() {
         return;
     }
     let mut out = Vec::with_capacity(lines.len());
+    let types = super::declared_types::declared_types(lines);
+    let free = |name: &str| !types.contains_key(name);
+    let open = |target: &str| open_place(target, objects, &types);
     for line in lines.drain(..) {
-        match split_constant(&line, objects) {
+        let split = split_constant(&line, objects, (&free, &open), Form::Typed)
+            .or_else(|| split_constant(&line, objects, (&free, &open), Form::Number));
+        match split {
             Some(statements) => out.extend(statements),
             None => out.push(line),
         }
@@ -287,8 +348,14 @@ pub(super) fn split_constants(lines: &mut Vec<String>, objects: &[(String, Objec
     *lines = out;
 }
 
-/// The statements that take the place of `line`.
-fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<String>> {
+/// The statements that take the place of `line`. None too where `form` is not
+/// the one for its members.
+fn split_constant(
+    line: &str,
+    objects: &[(String, ObjectType)],
+    (free, open): (&impl Fn(&str) -> bool, &impl Fn(&str) -> bool),
+    form: Form,
+) -> Option<Vec<String>> {
     if !line.contains("*)&") || line.trim_start().starts_with("//") {
         return None;
     }
@@ -302,20 +369,24 @@ fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<St
     let (head, statement) = (line.get(..start)?, line.get(start..)?);
     let mut targets: Vec<&str> = statement.strip_suffix(';')?.split(" = ").collect();
     let value = literal(targets.pop()?)?;
-    if targets.is_empty() || value != 0 && targets.len() > 1 {
+    if targets.is_empty() || form == Form::Number && value != 0 && targets.len() > 1 {
         return None;
     }
+    // What is no member may take only a part of a number.
+    let alone = targets.len() == 1;
     let mut changed = false;
     let mut parts = Vec::new();
     for target in targets {
-        if let Some(members) = members_stored(target, value, objects) {
+        if let Some(members) = members_stored(target, value, objects, free, form) {
             changed = true;
             parts.extend(members);
-        } else if place(target) {
+        } else if place(target) && (value == 0 || alone) {
             parts.push(Part {
                 place: target.to_owned(),
-                value,
-                pointer: false,
+                constant: spelled(value),
+                zero: value == 0,
+                ty: String::new(),
+                fixed: value == 0 && !open(target),
             });
         } else {
             return None;
@@ -324,16 +395,34 @@ fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<St
     if !changed {
         return None;
     }
+    if form == Form::Typed && parts.iter().any(|part| part.fixed) {
+        return None;
+    }
     let mut statements: Vec<String> = Vec::new();
     let mut open = String::new();
+    let mut last: Option<&Part> = None;
     for part in &parts {
-        if part.pointer || part.value != 0 || value != 0 {
-            statements.push(format!("{} = {};", part.place, spelled(part.value)));
+        if !part.zero || value != 0 {
+            // Members of one type that take the same.
+            if value != 0
+                && let (Some(before), Some(statement)) = (last, statements.last_mut())
+                && before.ty == part.ty
+                && before.constant == part.constant
+                && !part.ty.is_empty()
+                && head.len() + statement.len() + part.place.len() + 3 <= LINE
+            {
+                let value = statement.len() - part.constant.len() - 1;
+                statement.insert_str(value, &format!("{} = ", part.place));
+                continue;
+            }
+            last = Some(part);
+            statements.push(format!("{} = {};", part.place, part.constant));
             continue;
         }
         if !open.is_empty() && head.len() + open.len() + part.place.len() + 7 > LINE {
             statements.push(format!("{open} = 0;"));
             open.clear();
+            last = None;
         }
         if !open.is_empty() {
             open.push_str(" = ");
@@ -493,12 +582,42 @@ fn place(text: &str) -> bool {
         && !text.is_empty()
 }
 
+/// Whether `target`, shown by its name, is known to be neither `const` nor
+/// `volatile` nor a member of a union: a member of one of `objects`, a slot of
+/// the frame or a variable `types` has as a number, a `bool` or a pointer.
+fn open_place(
+    target: &str,
+    objects: &[(String, ObjectType)],
+    types: &HashMap<String, Option<String>>,
+) -> bool {
+    if let Some(Some(ty)) = types.get(target) {
+        return super::declared_types::is_integer(ty)
+            || matches!(ty.as_str(), "float" | "double" | "bool")
+            || ty.ends_with('*');
+    }
+    let slot = target.strip_prefix("frame.slot_");
+    slot.is_some_and(|slot| slot.bytes().all(|b| b.is_ascii_hexdigit()))
+        || objects.iter().any(|(path, object)| {
+            !object.fixed
+                && target.strip_prefix(path.as_str()).is_some_and(|rest| {
+                    object.scalars.iter().any(|(&at, scalar)| {
+                        let shared = |&(from, to): &(i64, i64)| from < at + scalar.bytes && at < to;
+                        !scalar.qualified
+                            && member("", &scalar.path) == rest
+                            && !object.shared.iter().any(shared)
+                    })
+                })
+        })
+}
+
 /// What each member gets where `target`, `*(uint64_t*)&frame.obj_38.x`,
 /// takes `value`.
 fn members_stored(
     target: &str,
     value: u128,
     objects: &[(String, ObjectType)],
+    free: &impl Fn(&str) -> bool,
+    form: Form,
 ) -> Option<Vec<Part>> {
     let (spelling, name) = target.strip_prefix("*(")?.split_once("*)&")?;
     if !super::stack_locals::integral(spelling) {
@@ -539,24 +658,48 @@ fn members_stored(
         }
         characters += usize::from(scalar.bytes == 1 && scalar.path.ends_with(']'));
         let bits = value >> ((at - start) * 8) & ((1u128 << (scalar.bytes * 8)) - 1);
-        let mut place = member(path, &scalar.path);
-        let pointer = !super::stack_locals::integral(&scalar.spelled)
-            && !matches!(scalar.spelled.as_str(), "float" | "double" | "bool");
-        if scalar.enumeration {
-            place = format!("*(uint{}_t*)&{place}", scalar.bytes * 8);
-        } else if (pointer || matches!(scalar.spelled.as_str(), "float" | "double")) && bits != 0
-            || scalar.spelled == "bool" && bits > 1
-        {
+        if form == Form::Number && scalar.enumeration {
+            parts.push(Part {
+                place: format!(
+                    "*(uint{}_t*)&{}",
+                    scalar.bytes * 8,
+                    member(path, &scalar.path)
+                ),
+                constant: spelled(bits),
+                zero: bits == 0,
+                ty: String::new(),
+                fixed: true,
+            });
+            at += scalar.bytes;
+            continue;
+        }
+        let float = matches!(scalar.spelled.as_str(), "float" | "double");
+        if form == Form::Number && float && bits != 0 {
             return None;
         }
+        let constant = scalar.constant(u64::try_from(bits).ok()?, free)?;
+        let number =
+            super::stack_locals::integral(&scalar.spelled) || float || scalar.spelled == "bool";
         parts.push(Part {
-            place,
-            value: bits,
-            pointer: pointer && !scalar.enumeration,
+            place: member(path, &scalar.path),
+            constant: match value {
+                0 if number => "0".to_owned(),
+                _ => constant,
+            },
+            zero: number && bits == 0,
+            ty: match form {
+                Form::Typed => scalar.spelled.clone(),
+                Form::Number => String::new(),
+            },
+            fixed: scalar.qualified || object.fixed,
         });
         at += scalar.bytes;
     }
-    if characters > 3 || value != 0 && parts.len() > 2 {
+    let most = match form {
+        Form::Typed => 4 - characters.min(2),
+        Form::Number => 2,
+    };
+    if characters > 3 || value != 0 && parts.len() > most {
         return None;
     }
     Some(parts)

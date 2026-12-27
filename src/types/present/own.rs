@@ -2136,7 +2136,7 @@ impl Context<'_> {
 
 /// The C literal of the number whose bits an integer literal gives: a zero
 /// or a normal number, which its shortest digits read back to.
-pub(super) fn float_literal(bits: u64, size: u64) -> Option<String> {
+pub(crate) fn float_literal(bits: u64, size: u64) -> Option<String> {
     if size == 4 {
         let number = f32::from_bits(u32::try_from(bits).ok()?);
         (number == 0.0 || number.is_normal()).then(|| format!("{number:?}f"))

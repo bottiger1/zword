@@ -3528,11 +3528,43 @@ fn a_constant_over_several_members_is_given_to_each() {
         for (name, expected) in cases {
             assert_eq!(stores(name), expected, "{image} {name}");
         }
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "one_and_number",
+                &["t->length = 1.0f;", "t->count = 0x3f800000;"],
+            ),
+            ("no_mode", &["t->now = MODE_OFF;", "t->count = 0;"]),
+            // No name for it.
+            ("odd_mode", &["t->now = t->count = 0x11;"]),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(stores(name), expected, "{image} {name}");
+        }
         // g++ tests one byte: `test byte ptr [rdi + 0x21], 0x40`.
         let flagged = text("flagged");
         assert!(
             flagged.contains("(j->flags & 0x4000)"),
             "{image}:\n{flagged}"
+        );
+    }
+    // g++ loads these numbers from its constants.
+    let cases: [(&str, &str); 5] = [
+        ("unset_times", "t->started = t->length = -1.0f;"),
+        ("same_modes", "t->now = t->after = MODE_FAST;"),
+        ("both_flags", "t->on = t->done = 1;"),
+        // The name is the parameter's.
+        ("named_alike", "MODE_FAST->now = MODE_FAST->after = 3;"),
+        // No assignment to a `const` member.
+        (
+            "fixed_too",
+            "*(uint32_t*)&t->length = *(uint32_t*)&t->fixed = 0x3f800000;",
+        ),
+    ];
+    for (name, expected) in cases {
+        let text = msvc(name);
+        assert!(
+            text.contains(&format!("    {expected}\n")),
+            "{name}: {text}"
         );
     }
     // g++ clears both pointers with one register, each has its statement.
@@ -3546,6 +3578,91 @@ fn a_constant_over_several_members_is_given_to_each() {
         table.contains("    tables[2].from = tables[2].to = 0;"),
         "{table}"
     );
+}
+
+/// `typed_held` and `typed_unions`, the readable view: the store of a constant
+/// to a `const` or `volatile` member, or to one of a union, stays as it was.
+#[test]
+fn a_constant_keeps_its_bytes_in_const_volatile_and_union_members() {
+    let scratch = fixtures::Scratch::new("types-held");
+    let [msvc, gcc] = both_images_as(&scratch.0, "held", true);
+    let [msvc_unions, gcc_unions] = both_images_as(&scratch.0, "unions", true);
+    type Text<'t> = &'t dyn Fn(&str) -> String;
+    let cases: [(&str, Text, &str, &[&str]); 21] = [
+        // `const Lev m`, `const Lev lv; int z`.
+        ("msvc", &msvc, "k7", &["*(uint32_t*)&p->m = 0;"]),
+        ("gcc", &gcc, "k7", &["*(uint32_t*)&p->m = 0;"]),
+        ("msvc", &msvc, "k8", &["*(uint32_t*)&p->lv = p->z = 0;"]),
+        ("gcc", &gcc, "k8", &["*(uint32_t*)&p->lv = p->z = 0;"]),
+        ("gcc", &gcc, "k9", &["*(uint32_t*)&p->lv = 5;"]),
+        ("gcc", &gcc, "k6", &["*(uint32_t*)&p->m = 5;"]),
+        // `const In in`; `typedef const Lev Set`.
+        ("gcc", &gcc, "k12", &["*(uint32_t*)&p->in.lv = 5;"]),
+        ("gcc", &gcc, "k15", &["*(uint32_t*)&p->l = 5;"]),
+        // In the frame: `volatile Lev lv; volatile float f`, then `const
+        // float a; float b; const Lev m`.
+        ("msvc", &msvc, "k2", &["*(uint32_t*)&t.lv = t.f = 0;"]),
+        (
+            "msvc",
+            &msvc,
+            "k3",
+            &[
+                "*(uint32_t*)&t.a = 0x3f800000;",
+                "t.b = 2.0f;",
+                "*(uint32_t*)&t.m = 5;",
+            ],
+        ),
+        // `const In t`, `volatile In t`: the PDB has neither word.
+        (
+            "gcc",
+            &gcc,
+            "k16",
+            &["*(uint64_t*)&t.lv = 0x3f80000000000005;"],
+        ),
+        ("gcc", &gcc, "k17", &["*(uint32_t*)&t.lv = 5;"]),
+        // Neither.
+        ("gcc", &gcc, "k18", &["p->lv = LEV_MID;", "p->f = 1.0f;"]),
+        ("msvc", &msvc, "k21", &["open_.f = 1.0f;"]),
+        // A union with a name, the last with its neighbour in one store.
+        ("msvc", &msvc_unions, "k1", &["*(uint32_t*)&p->u.l[1] = 5;"]),
+        ("gcc", &gcc_unions, "k1", &["*(uint32_t*)&p->u.l[1] = 5;"]),
+        ("gcc", &gcc_unions, "k5", &["*(uint32_t*)&p->u.l = 5;"]),
+        (
+            "msvc",
+            &msvc_unions,
+            "k2",
+            &["*(uint32_t*)&p->u.f[1] = *(uint32_t*)&p->u.f[2] = *(uint32_t*)&p->g = 0x3f800000;"],
+        ),
+        // A structure in one.
+        (
+            "gcc",
+            &gcc_unions,
+            "k24",
+            &["*(uint64_t*)&p->u.s = 0x3f80000000000005;"],
+        ),
+        // None. `i` and `count` are enumerators.
+        (
+            "gcc",
+            &gcc_unions,
+            "k25",
+            &["p->l = LEV_MID;", "p->f = 1.0f;"],
+        ),
+        (
+            "msvc",
+            &msvc_unions,
+            "k10",
+            &["e.f = 1.0f;", "e.a = i;", "e.b = count;"],
+        ),
+    ];
+    for (image, text, name, expected) in cases {
+        let text = text(name);
+        for line in expected {
+            assert!(
+                text.contains(&format!("    {line}\n")),
+                "{image} {name}: {line}\n{text}"
+            );
+        }
+    }
 }
 
 /// `typed_loads`: a value loaded from a member is of the type the member is

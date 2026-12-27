@@ -124,3 +124,66 @@ API int unflagged(job *j) {
         passed++;
     return passed;
 }
+
+enum mode { MODE_OFF, MODE_FAST = 3, MODE_ANY = -1 };
+
+struct timer {
+    void *owner;
+    float started;
+    float length;
+    mode now;
+    mode after;
+    int count;
+    bool on;
+    bool done;
+    const float fixed;
+};
+
+API void unset_times(timer *t) {
+    t->started = -1.0f;
+    t->length = -1.0f;
+}
+
+API void set_modes(timer *t) {
+    t->now = MODE_FAST;
+    t->after = MODE_ANY;
+}
+
+API void same_modes(timer *t) {
+    t->now = MODE_FAST;
+    t->after = MODE_FAST;
+}
+
+// 0x3f800000 is 1.0f and a number.
+API void one_and_number(timer *t) {
+    t->length = 1.0f;
+    t->count = 0x3f800000;
+}
+
+API void no_mode(timer *t) {
+    t->now = MODE_OFF;
+    t->count = 0;
+}
+
+API void both_flags(timer *t) {
+    t->on = true;
+    t->done = true;
+}
+
+API void odd_mode(timer *t) {
+    t->now = (mode)17;
+    t->count = 17;
+}
+
+// The constant's name is another thing's here.
+API void named_alike(timer *MODE_FAST) {
+    MODE_FAST->now = (mode)3;
+    MODE_FAST->after = (mode)3;
+    passed = MODE_FAST->count;
+}
+
+// No assignment to `fixed` compiles.
+API void fixed_too(timer *t) {
+    t->length = 1.0f;
+    const_cast<float &>(t->fixed) = 1.0f;
+}
