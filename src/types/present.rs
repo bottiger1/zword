@@ -108,6 +108,7 @@ mod globals;
 mod members;
 mod mirrors;
 mod once;
+mod overloads;
 mod own;
 mod parked;
 mod references;
@@ -619,6 +620,8 @@ struct Context<'a> {
     no_bools: std::cell::RefCell<BTreeSet<String>>,
     /// The virtual functions the text calls, and whether each returns `bool`.
     virtual_bools: BTreeMap<String, bool>,
+    /// The virtual functions with a namesake the lines call.
+    overloaded_entries: virtuals::Overloaded,
     /// The pointers that step by one byte shown as such on the line at
     /// hand, where the text computes with their addresses.
     plain: std::cell::RefCell<Vec<value::Pointer>>,
@@ -1534,6 +1537,7 @@ fn apply_under(
         bools: std::cell::RefCell::new(Vec::new()),
         no_bools: std::cell::RefCell::default(),
         virtual_bools: BTreeMap::new(),
+        overloaded_entries: HashMap::new(),
         plain: std::cell::RefCell::new(Vec::new()),
         float_reads: std::cell::RefCell::new(Vec::new()),
         places: std::cell::RefCell::new(Vec::new()),
