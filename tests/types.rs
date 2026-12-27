@@ -2417,7 +2417,9 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("fed_inside", "feed(*(const struct Animal *)&p->dog)"),
             ("fed_ref", "feed(*(const struct Animal *)&d)"),
         ] {
-            let text = text(name).replace(" /* arguments inferred */", "");
+            let text = text(name)
+                .replace(" /* arguments inferred */", "")
+                .replace("(long long int)", "(int64_t)");
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
         }
     }
@@ -4420,13 +4422,17 @@ fn an_integer_goes_to_a_virtual_function_as_it_is_declared() {
             // `wide((unsigned)m->count)` is another number than `m->count`.
             ("b0", "->wide(m, (uint32_t)m->count)"),
             ("b1", "->wide(m, m->count)"),
-            ("b2", "->pick(m, (uint32_t)m->count)"),
-            ("b4", "->only(m, (uint32_t)m->count)"),
+            // Beside `pick(int)`: the source's own conversion chooses.
+            ("b2", "->pick(m, (int64_t)(uint32_t)m->count)"),
+            // The other function of the name takes two.
+            ("b4", "->only(m, m->count)"),
             ("b5", ", (uint32_t)m->count"),
             ("b6", "->set(m, m->small)"),
             ("b7", "->set(m, *(uint16_t*)&m->count)"),
         ] {
-            let text = text(name).replace(" /* arguments inferred */", "");
+            let text = text(name)
+                .replace(" /* arguments inferred */", "")
+                .replace("(long long int)", "(int64_t)");
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
         }
     }
@@ -7638,6 +7644,88 @@ fn a_letter_outside_ascii_never_makes_the_name_of_another() {
         if image == "spelled.dll" {
             let text = text(&store, binary, "g0", &["--readable"]);
             assert!(text.contains(&spelled("return gé - g_u00e9 * 3")), "{text}");
+        }
+    }
+}
+
+/// `pick((long long)r->count)` beside `pick(int)`: without the conversion C++
+/// takes the other function. The expected calls are the source's; where the
+/// argument already has the parameter's type, or no other function of the
+/// name takes as many arguments, nothing is added.
+#[test]
+fn a_number_goes_to_the_function_of_a_name_the_code_calls() {
+    let scratch = fixtures::Scratch::new("types-numbers");
+    for (image, debug, long, ulong) in [
+        (
+            "numbers.so",
+            None,
+            "long long int",
+            "long long unsigned int",
+        ),
+        ("numbers.dll", Some("numbers.pdb"), "int64_t", "uint64_t"),
+    ] {
+        let input = scratch.0.join("input");
+        let file = |name: &str| fixture(&format!("../typed_numbers/{name}"), &input);
+        let binary = file(image);
+        let binary = binary.to_str().unwrap();
+        let debug = debug.map(|name| file(name).to_str().unwrap().to_owned());
+        let store = scratch.0.join(image);
+        let mut load = vec!["types-load", binary];
+        load.extend(debug.as_deref());
+        run(&store, &load);
+        for (function, wanted) in [
+            ("a0", "pick((LONG)r->count)"),
+            ("a1", "pick(r->count)"),
+            ("a2", "pick(r->flags)"),
+            ("a3", "pick((int32_t)r->flags)"),
+            ("a4", "pick((LONG)r->small)"),
+            ("a5", "pick(r->big)"),
+            ("a6", "pick((LONG)7)"),
+            ("a7", "pick(7)"),
+            ("b0", "wide((ULONG)r->flags)"),
+            ("c1", "part((int32_t)r->part)"),
+            ("d2", "yes((int32_t)(r->count > 4))"),
+            ("e0", "kind(r->kind)"),
+            ("e2", "kind((enum Kind)"),
+            ("f0", "text((const char *)0)"),
+            ("f1", "text(0)"),
+            ("g0", "letter(r->letter)"),
+            ("g1", "letter((int32_t)r->letter)"),
+            ("g2", "letter(r->byte)"),
+            // `lone(const char *, int)` takes two.
+            ("h0", "lone(r->count)"),
+            ("h1", "two(\"some\", r->count)"),
+            ("m0", "set(m, (LONG)r->count)"),
+            ("m1", "set(m, r->count)"),
+            ("n0", "put(m, (LONG)r->count)"),
+            ("n1", "put(m, r->count)"),
+            ("n2", "put(m, *(int16_t*)&r->count)"),
+            ("n3", "put(m, (int32_t)r->small)"),
+            // `think(int, float)` is further from a `float`, whatever 0 is.
+            ("o0", "think(r->part, 0)"),
+            ("o1", "think(r->part + 1.5f, 0)"),
+            // `both(int, int)` is nearer to a 0.
+            ("o3", "both((const char *)0, r->part)"),
+            ("o4", "ring(bell, 0)"),
+            ("o5", "ring(r, 0)"),
+        ] {
+            let text = text(&store, binary, function, &["--readable"]);
+            // The text lists a `float` behind the others for System V.
+            let wanted = match (image, function) {
+                ("numbers.so", "o0") => "think((const char *)0, /*float*/ r->part)",
+                ("numbers.so", "o1") => "think((const char *)0, /*float*/ 1.5f + r->part)",
+                // The address in the table of the image's own functions.
+                ("numbers.so", "o4") => ", 0) + 1",
+                _ => wanted,
+            };
+            let wanted = wanted.replace("ULONG", ulong).replace("LONG", long);
+            let text = text
+                .replace("(int16_t)*(uint16_t*)&", "*(int16_t*)&")
+                .replace(" /* inferred function start */", "");
+            assert!(
+                text.contains(&wanted),
+                "{image} {function} {wanted}: {text}"
+            );
         }
     }
 }
