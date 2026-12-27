@@ -132,7 +132,33 @@ impl Context<'_> {
         if self.abi.name != "sysv-x86_64" {
             return None;
         }
+        let before = edits.to_vec();
+        // What is said of the calls of a name holds for all of them, or none
+        // is written anew.
+        let mut left = HashSet::new();
+        loop {
+            match self.order_but(lines, edits, undecided.as_ref(), &left) {
+                Ok(order) => return order,
+                Err(more) => {
+                    left.extend(more);
+                    edits.clone_from_slice(&before);
+                }
+            }
+        }
+    }
+
+    /// [`Self::order_arguments`] but for the calls of the functions of the
+    /// names `left`. The names a call of which has another order than one
+    /// written here come as an error.
+    fn order_but(
+        &self,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+        undecided: Option<&HashSet<String>>,
+        left: &HashSet<String>,
+    ) -> Result<Option<Order>, HashSet<String>> {
         let mut names: Vec<String> = Vec::new();
+        let mut otherwise: HashSet<String> = HashSet::new();
         // Whether every call of a known prototype has that order, and the
         // floating-point arguments of those that have and of all.
         let (mut all, mut placed, mut count) = (true, 0, 0);
@@ -141,19 +167,18 @@ impl Context<'_> {
                 continue;
             }
             let now = shown(line, edits);
-            let open_choice = undecided
-                .as_ref()
-                .is_none_or(|lines| lines.contains(&line.text));
+            let open_choice = undecided.is_none_or(|lines| lines.contains(&line.text));
             let mut calls: Vec<(usize, Signature, bool)> = Vec::new();
             for token in &line.tokens {
                 if let Some(callee) = called(token)
                     && let Some(from) = now.start(token.start as usize, line, edits)
                     && let Some(open) = now.text[from..].find('(')
                     && let Some(signature) = self.callee_signature(callee)
-                    && !self.folded(callee)
                 {
-                    let kept =
-                        open_choice && !self.namesakes(callee, signature.params.len()).is_empty();
+                    let kept = self.folded(callee)
+                        || open_choice
+                            && (self.overloads(callee, &signature))
+                                .is_none_or(|others| !others.is_empty());
                     calls.push((from + open, signature, kept));
                 }
             }
@@ -162,8 +187,14 @@ impl Context<'_> {
                 if let Some(entry) = entry
                     && let Some(at) = entry.shown_at(&now, *open, line, edits)
                 {
-                    let kept = open_choice && !entry.others.is_empty();
+                    let kept = open_choice
+                        && entry
+                            .others
+                            .as_ref()
+                            .is_none_or(|others| !others.is_empty());
                     calls.push((at, entry.signature.clone(), kept));
+                } else {
+                    all = false;
                 }
             }
             // The last first: a call in an argument moves with it, and the
@@ -177,9 +208,13 @@ impl Context<'_> {
                     let all = spans.iter().map(|&(from, to)| text[from..to].to_owned());
                     all.collect::<Vec<String>>()
                 };
-                if !kept && let Some(new) = self.ordered(&text, open, &signature) {
+                let name = callee_name(&text, open).to_owned();
+                let last = name.rsplit("::").next().unwrap_or_default().to_owned();
+                if !kept
+                    && !left.contains(&last)
+                    && let Some(new) = self.ordered(&text, open, &signature)
+                {
                     text = new;
-                    let name = callee_name(&text, open).to_owned();
                     if !names.contains(&name) {
                         names.push(name);
                     }
@@ -188,7 +223,10 @@ impl Context<'_> {
                 let now: Vec<&str> = now.iter().map(String::as_str).collect();
                 match self.as_declared(&signature, &now) {
                     true => placed += now.iter().filter(|argument| numeric(argument)).count(),
-                    false => all = false,
+                    false => {
+                        all = false;
+                        otherwise.insert(last);
+                    }
                 }
             }
             count += numerics(&text);
@@ -200,7 +238,15 @@ impl Context<'_> {
             }
         }
         if names.is_empty() {
-            return None;
+            return Ok(None);
+        }
+        // Numbers behind the others in a call that is not known here.
+        all &= placed >= count;
+        otherwise.retain(|last| {
+            (names.iter()).any(|name| name.rsplit("::").next() == Some(last.as_str()))
+        });
+        if !all && !otherwise.is_empty() {
+            return Err(otherwise);
         }
         let clause = match all {
             true => DECLARED_ORDER.to_owned(),
@@ -209,10 +255,10 @@ impl Context<'_> {
                 names.join(", ")
             ),
         };
-        Some(Order {
+        Ok(Some(Order {
             clause,
             known: placed >= count,
-        })
+        }))
     }
 
     /// `text` with the arguments of the call that opens at `open` in the
