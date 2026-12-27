@@ -149,6 +149,30 @@ pub(crate) trait Places {
         index: usize,
         count: usize,
     ) -> Option<Type>;
+    /// What the argument `index` of `arguments`, written `text` and read as
+    /// `ty`, must be converted to, or C++ would not take the callee named up
+    /// to `at` of the line `line` but another function of its name.
+    fn chosen(
+        &self,
+        _line: usize,
+        _at: usize,
+        _index: usize,
+        _arguments: &[(&str, Type)],
+        (_text, _ty): (&str, Type),
+    ) -> Option<Conversion> {
+        None
+    }
+}
+
+/// A conversion that chooses among functions of a name ([`Places::chosen`]).
+#[derive(Debug, Clone)]
+pub struct Conversion {
+    /// The type of the parameter.
+    pub to: String,
+    /// Only the low byte of the argument is given to it.
+    pub byte: bool,
+    /// What the low byte is written as, where that is a part of the text.
+    pub low: Option<String>,
 }
 
 /// How much of an expression's number its reader takes.
@@ -216,6 +240,8 @@ struct Out {
     casts: usize,
     /// How many of its parts are written otherwise than before.
     changes: usize,
+    /// It has a conversion that says which function of a name is called.
+    chooses: bool,
 }
 
 /// Where an expression of a line stands.
@@ -441,6 +467,8 @@ impl Reader<'_> {
                 // Nothing converts what is no integer, so it is no other
                 // text there: `((float)p->n - 0.1f /* 0x2000 */)`.
                 let called = self.nodes[first..].iter().any(|node| node.call.is_some())
+                    || matches!(&self.nodes[inner].kind, Kind::Path(parts)
+                        if parts.iter().any(|(_, argument)| argument.is_some()))
                     || matches!(self.nodes[inner].kind, Kind::Binary(..))
                         && matches!(self.nodes[inner].ty, Type::Other);
                 if self.text[from + 1..self.nodes[inner].from].contains("/*")
@@ -937,6 +965,7 @@ impl<'l> Writer<'l> {
             same: parts.iter().all(|(_, out)| out.same),
             casts: parts.iter().map(|(_, out)| out.casts).sum(),
             changes: parts.iter().map(|(_, out)| out.changes).sum(),
+            chooses: parts.iter().any(|(_, out)| out.chooses),
         }
     }
 
@@ -953,6 +982,7 @@ impl<'l> Writer<'l> {
             same,
             casts: out.casts + 1,
             changes: out.changes + usize::from(!before),
+            chooses: out.chooses,
         }
     }
 
@@ -1012,7 +1042,7 @@ impl<'l> Writer<'l> {
                 }
                 let mut written = Vec::new();
                 for (part, argument) in &parts {
-                    let out = match argument {
+                    let mut out = match argument {
                         None => self.write(*part, Need::Same)?,
                         Some(argument) => {
                             let from = self.node(node).from;
@@ -1020,7 +1050,40 @@ impl<'l> Writer<'l> {
                         }
                     };
                     let from = self.node(*part);
-                    let out = ungrouped(out, &from.kind);
+                    out = ungrouped(out, &from.kind);
+                    if let &Some((at, index, _)) = argument {
+                        let list: Vec<(&str, Type)> = (parts.iter())
+                            .filter(|(_, other)| other.is_some_and(|other| other.0 == at))
+                            .map(|(part, _)| (self.text(*part), self.node(*part).ty))
+                            .collect();
+                        let now = (out.text.as_str(), out.ty);
+                        if let Some(Conversion { to, byte, low }) = (self.places)
+                            .chosen(self.index, at, index, &list, now)
+                            // `(long)v1` says it already.
+                            .filter(|chosen| {
+                                !(out.tight && out.text.starts_with(&format!("({})", chosen.to)))
+                            })
+                        {
+                            let tight = low.as_ref().map_or(out.tight, |low| {
+                                operand::operators(low, 0, low.len()).is_empty()
+                            });
+                            let text = low.as_ref().unwrap_or(&out.text);
+                            let byte = if byte { "(uint8_t)" } else { "" };
+                            out = Out {
+                                text: match tight {
+                                    true => format!("({to}){byte}{text}"),
+                                    false => format!("({to}){byte}({text})"),
+                                },
+                                ty: spelled(&to),
+                                tight: true,
+                                group: false,
+                                casts: out.casts + 1,
+                                changes: out.changes + 1,
+                                chooses: true,
+                                ..out
+                            };
+                        }
+                    }
                     written.push((*part, out));
                 }
                 let parts: Vec<(usize, &Out)> =
@@ -1699,6 +1762,7 @@ impl<'l> Writer<'l> {
             whole.text.push_str(&out.text);
             whole.casts += out.casts;
             whole.changes += out.changes;
+            whole.chooses |= out.chooses;
             at = to;
         }
         whole.text.push_str(&self.line.text[at..]);
@@ -1914,6 +1978,7 @@ pub(crate) fn settle(
         if let Some(Some(new)) = write(index, &now, &stated)
             && new.text != *was
             && (new.casts <= conversions_of(&lines[index]) && new.changes > 0
+                || new.chooses
                 || having_changed(&codes[index], &now)
                 || calls(index)
                 || wraps(index, &now, &stated))
