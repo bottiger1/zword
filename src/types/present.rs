@@ -1813,7 +1813,8 @@ fn apply_under(
         context.plan_void_results(function, void);
         context.plan_float_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
-            neighbours.keep_stack_types(entry, context.stack_types(function));
+            let objects = context.stack_types(function, &travelled.solved);
+            neighbours.keep_stack_types(entry, objects);
         }
     }
     context.plan_sums(function);
