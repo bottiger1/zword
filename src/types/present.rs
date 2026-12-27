@@ -108,6 +108,7 @@ mod globals;
 mod members;
 mod mirrors;
 mod once;
+mod order;
 mod overloads;
 mod own;
 mod parked;
@@ -2223,6 +2224,10 @@ fn apply_under(
         false => naming.clone(),
     };
     naming.apply(lines, &mut edits);
+    // Behind all that finds an argument by its place in the stored text.
+    if context.order_arguments(lines, &mut edits) {
+        assume(&mut edits, order::DECLARED_ORDER.to_owned());
+    }
     let mut settled = None;
     // The readable view alone converts no more than the numbers need.
     if neighbours.is_some_and(|neighbours| neighbours.readable()) {
@@ -16218,7 +16223,7 @@ mod tests {
                     "    return sub_2600(rdi, /*xmm0*/ xmm0) + 1;",
                     "}",
                 ],
-                &["    return q_fb(b, /*xmm0*/ f) + 1;", "}"],
+                &["    return q_fb(/*xmm0*/ f, b) + 1;", "}"],
             )],
         );
     }

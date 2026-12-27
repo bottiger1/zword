@@ -1,0 +1,56 @@
+// Calls that pass numbers and integers in turn. See README.md.
+#ifdef _MSC_VER
+#define API extern "C" __declspec(dllexport)
+#define KEPT __declspec(noinline)
+extern "C" int _fltused = 0;
+#else
+#define API extern "C" __attribute__((visibility("default")))
+#define KEPT __attribute__((noinline, noipa))
+#endif
+volatile int sink;
+struct Rec { int count; float part; double whole; const char *name; int more[8]; float parts[10]; };
+struct Pair { float a, b; };
+struct Big { long long v[4]; };
+KEPT int one(float x, int n) { return sink = (int)(x * 2) - n; }
+KEPT int one(int n, double x) { return sink = (int)(x * 3) + n; }
+KEPT int mid(int a, float x, int b) { return sink = a * 5 + (int)x - b; }
+KEPT int turn(double x, const char *s, float y, long long n) { return sink = (int)(x + y) + s[n]; }
+KEPT int last(int n, const char *s, float x) { return sink = n + s[1] + (int)x; }
+KEPT int many(int a, float x, int b, int c, int d, int e, int f, int g, int h) { return sink = a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + (int)x; }
+KEPT int floats(float a, int n, float b, float c, float d, float e, float f, float g, float h, float i) { return sink = n + (int)(a - b * 2 + c * 3 + d - e * 5 + f - g * 7 + h - i * 9); }
+KEPT int pair(Pair p, int n, float x) { return sink = (int)(p.a - p.b * 2 + x) + n; }
+KEPT Big big(float x, int n) { Big b; b.v[0] = n; b.v[1] = (int)x; b.v[2] = sink; b.v[3] = 1; return b; }
+KEPT int any(const char *s, ...) { return sink = s[0]; }
+enum Kind { KIND_ONE = 1, KIND_FEW = 4 };
+KEPT int two(float x, Kind k) { return sink = (int)(x * 8) - k; }
+KEPT int two(long long n, unsigned k) { return sink = (int)n * 9 + k; }
+struct Meter {
+    int at;
+    KEPT int set(float x, int n) { return sink = at + (int)(x * 4) - n; }
+    virtual int put(float x, int n);
+    virtual int put(int n, float x);
+    virtual int cut(double x, const char *s);
+};
+int Meter::put(float x, int n) { return sink = (int)(x * 6) - n; }
+int Meter::put(int n, float x) { return sink = (int)(x * 7) + n; }
+int Meter::cut(double x, const char *s) { return sink = (int)x + s[0]; }
+API int a0(Rec *r) { return one(r->part, r->count) + 1; }
+API int a1(Rec *r) { return one(r->count, r->whole) + 1; }
+API int a2(Rec *r) { return mid(r->count, r->part, 7) + 1; }
+API int a3(Rec *r) { return turn(r->whole, r->name, r->part, r->count) + 1; }
+API int a4(Rec *r) { return last(r->count, "text", r->part) + 1; }
+API int a5(Rec *r) { return one(r->part, one(r->parts[1], r->more[1])) + 1; }
+API int a6(Rec *r) { return many(1, r->part, 2, 3, 4, 5, 6, 7, r->count) + 1; }
+API int a7(Rec *r) { return floats(r->parts[0], r->count, r->parts[1], r->parts[2], r->parts[3], r->parts[4], r->parts[5], r->parts[6], r->parts[7], r->parts[8]) + 1; }
+API int a8(Rec *r, Pair *p) { return pair(*p, r->count, r->part) + 1; }
+API int a9(Rec *r, Big *b) { *b = big(r->part, r->count); return 1; }
+API int b0(Rec *r) { return any("%f %d", r->whole, r->count) + 1; }
+API int c0(Meter *m, Rec *r) { return m->set(r->part, r->count) + 1; }
+API int c1(Meter *m, Rec *r) { return m->put(r->part, r->count) + 1; }
+API int c2(Meter *m, Rec *r) { return m->put(r->count, r->part) + 1; }
+API int c3(Meter *m, Rec *r) { return m->cut(r->whole, r->name) + 1; }
+API int d0(int n, Rec *r) { return one(r->part, n) + one(r->parts[2], 3); }
+API int d1(Rec *r) { if (one(r->part, 4) > 3) return mid(1, r->parts[3], r->count); return 2; }
+API int e0(Rec *r) { return two(r->part, (Kind)r->count) + 1; }
+API int e1(Rec *r) { return two(r->part, KIND_FEW) + 1; }
+API void make(void *at) { static Meter one; *(Meter **)at = &one; }
