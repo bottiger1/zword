@@ -3691,7 +3691,18 @@ fn a_result_that_points_to_numbers_has_the_declared_type() {
             ("scale_octet", &["(uint32_t)by"], &[]),
         ] {
             let text = text(name);
+            // The PDB has the name; the source calls it that.
+            let named = match name {
+                "show_label" | "show_member" | "label_or_none" => "label",
+                "log_or_default" => "marks",
+                "plain_number" => "value",
+                _ => "v1",
+            };
             for holds in holds {
+                let holds = match image {
+                    "msvc" => &holds.replace("v1", named),
+                    _ => *holds,
+                };
                 assert!(text.contains(holds), "{image} {name}: {holds}:\n{text}");
             }
             for never in never {
@@ -3702,14 +3713,16 @@ fn a_result_that_points_to_numbers_has_the_declared_type() {
         let sum = text("add_to_choice");
         assert!(!sum.contains("&g_marks) +"), "{image}:\n{sum}");
         assert!(
-            !sum.contains(": v1) +") || sum.contains("uint64_t v1"),
+            !(sum.contains(": v1) +") || sum.contains(": marks) +"))
+                || sum.contains("uint64_t v1")
+                || sum.contains("uint64_t marks"),
             "{image}:\n{sum}"
         );
     }
     // An argument of a call through the table.
     let renamed = msvc("rename_sink");
     assert!(
-        renamed.contains("const char *v1 = t->label;") && renamed.contains(": \"none\")"),
+        renamed.contains("const char *label = t->label;") && renamed.contains(": \"none\")"),
         "{renamed}"
     );
     // A virtual function, `int *Marks()`.
