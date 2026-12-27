@@ -178,7 +178,8 @@ fn an_argument_in_its_float_s_place_needs_no_note() {
         win("/*double*/ 1.5, /*double*/ 2.5"),
         "scale(1, /*double*/ 1.5, /*double*/ 2.5);"
     );
-    // System V lists it after the integers, wherever the prototype has it.
+    // System V has it after the integers, and the prototype says where it
+    // belongs.
     let sysv = |prototype: &str| {
         call(
             Abi::SYSV_X86_64,
@@ -189,7 +190,7 @@ fn an_argument_in_its_float_s_place_needs_no_note() {
     assert_eq!(sysv("void f(int a, int b, float c)"), "f(1, 2, 1.5f);");
     assert_eq!(
         sysv("void f(int a, float c, int b)"),
-        "f(1, 2, /*float*/ 1.5f);"
+        "f(1, /*float*/ 1.5f, 2);"
     );
 }
 
