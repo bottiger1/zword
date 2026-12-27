@@ -11895,7 +11895,12 @@ impl flow::Stated for Context<'_> {
             };
             let mut over = def.fields.iter().filter(|field| {
                 let size = self.size_of(&field.ty).unwrap_or(0);
-                field.offset < at + bytes && at < field.offset + size
+                // A base class without members has no bytes of its own: it
+                // is where the first member is.
+                let empty = field.name.starts_with("__base_")
+                    && size == 1
+                    && (self.aggregate(&field.ty)).is_some_and(|base| base.fields.is_empty());
+                field.offset < at + bytes && at < field.offset + size && !empty
             });
             let (Some(field), None) = (over.next(), over.next()) else {
                 return true;

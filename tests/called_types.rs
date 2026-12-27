@@ -139,3 +139,109 @@ fn a_decorated_name_does_not_say_what_the_text_does_not_have() {
         assert!(!wide || !image.header("ready").starts_with("bool "));
     }
 }
+
+fn based() -> impl Iterator<Item = Image> {
+    [
+        ("based-o1.dll", "based-o1.pdb"),
+        ("based-o2.dll", "based-o2.pdb"),
+        ("based-o1.so", "based-o1.so"),
+        ("based-o2.so", "based-o2.so"),
+        ("based-os.so", "based-os.so"),
+    ]
+    .into_iter()
+    .map(|(image, types)| Image::new("typed_based", image, types))
+}
+
+/// The types `text` declares the variables with that get what `take` and
+/// `grow` return.
+fn memory(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some((place, _)) = [" = take(", " = grow("]
+            .iter()
+            .find_map(|call| line.split_once(call))
+        else {
+            continue;
+        };
+        let place = place.trim();
+        let name = place.rsplit([' ', '*']).next().unwrap();
+        let declares = |code: &str| {
+            let kind = code.trim().strip_suffix(name)?;
+            kind.ends_with([' ', '*']).then(|| kind.trim().to_owned())
+        };
+        let kind = declares(place).or_else(|| {
+            text.lines()
+                .filter_map(|line| line.trim().strip_suffix(';'))
+                .find_map(|code| {
+                    declares(code).or_else(|| {
+                        let (kind, names) = code.split_once(' ')?;
+                        (kind.starts_with("uint") && names.split(", ").any(|one| one == name))
+                            .then(|| kind.to_owned())
+                    })
+                })
+        });
+        found.push(kind.unwrap_or_else(|| panic!("{place} {text}")));
+    }
+    assert!(!found.is_empty(), "{text}");
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The class of the member has a base without members, which is where the
+/// first member is: the memory is what that one member says. g++ -O2 steps
+/// through it in bytes, and there it stays a number.
+#[test]
+fn an_empty_base_does_not_share_the_member_memory_is_kept_in() {
+    for (at, image) in based().enumerate() {
+        let text = image.text("fill_ints");
+        if [2, 3].contains(&at) {
+            assert!(!text.contains("uint32_t *v"), "{text}");
+            continue;
+        }
+        assert_eq!(memory(&text), ["int *"], "{text}");
+        assert!(text.contains("] = "), "{text}");
+        assert!(!text.contains("*(uint32_t*)("), "{text}");
+    }
+}
+
+/// The name of the class has the type of a function in it, which is no
+/// declarator of one: `struct Pair<int,bool (__cdecl*)(int,int)> *v1`.
+#[test]
+fn a_class_named_with_a_function_type_is_declared() {
+    for image in based() {
+        for function in ["grow_entries", "fill_entries"] {
+            let text = image.text(function);
+            for kind in memory(&text) {
+                assert!(
+                    kind == "Entry *"
+                        || kind.starts_with("struct Pair<int,") && kind.ends_with('*'),
+                    "{kind} {text}"
+                );
+            }
+        }
+        let text = image.text("fill_entries");
+        assert!(text.contains("].second = "), "{text}");
+        assert!(!text.contains(" *)v"), "{text}");
+    }
+}
+
+/// A union, `void *`, two members that disagree, a store on one path and
+/// memory read as numbers of another width do not say what the memory is.
+#[test]
+fn a_member_that_does_not_say_what_the_memory_is_gives_no_type() {
+    for image in based() {
+        for function in [
+            "grow_both",
+            "grow_any",
+            "keep_apart",
+            "keep_some",
+            "keep_shorts",
+        ] {
+            let text = image.text(function);
+            assert_eq!(memory(&text), ["uint64_t"], "{function} {text}");
+        }
+        let text = image.text("keep_shorts");
+        assert_eq!(text.matches("*(uint16_t*)(").count(), 2, "{text}");
+    }
+}
