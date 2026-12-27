@@ -925,6 +925,8 @@ impl StringSections {
 
 /// A name as a C-like identifier: characters of C identifiers, `::` between
 /// the parts of a qualified name and `~` that starts a destructor's part.
+/// A letter or digit outside ASCII is written by its number, `caché` as
+/// `cach_u00e9`: dropped, it left the name of another function.
 /// Every other character becomes one `_`, so a name from the image can
 /// neither end a comment nor start another token. A name longer than
 /// [`MAX_NAME_BYTES`] is cut and ends in `_h` and eight hexadecimal digits
@@ -999,6 +1001,19 @@ pub fn c_identifier(name: &str) -> String {
             index += 1;
         } else if byte == b'~' && !skipped && (out.is_empty() || out.ends_with("::")) {
             out.push('~');
+        } else if let Some(letter) = name
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .filter(|c| c.is_alphanumeric())
+        {
+            let spelled = format!("_u{:04x}", u32::from(letter));
+            if out.len() + spelled.len() > MAX_NAME_BYTES {
+                break;
+            }
+            skipped = false;
+            out.push_str(&spelled);
+            index += letter.len_utf8();
+            continue;
         } else {
             skipped = true;
         }

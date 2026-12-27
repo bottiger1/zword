@@ -41,6 +41,24 @@ fn printed_names_are_c_identifiers() {
     assert_eq!(c_identifier(&short), short);
 }
 
+/// A letter outside ASCII is a part of the name: `caché` is not `cach`.
+#[test]
+fn printed_names_keep_letters_outside_ascii() {
+    assert_eq!(c_identifier("caché"), "cach_u00e9");
+    assert_eq!(c_identifier("été"), "_u00e9t_u00e9");
+    assert_eq!(c_identifier("Crème::pâte"), "Cr_u00e8me::p_u00e2te");
+    assert_eq!(c_identifier("名::f"), "_u540d::f");
+    assert_eq!(c_identifier("a名<int*>"), "a_u540d_int_ptr");
+    // What is no letter stands for nothing.
+    assert_eq!(c_identifier("a→b"), "a_b");
+    let long = "é".repeat(MAX_NAME_BYTES);
+    let shown = c_identifier(&long);
+    assert!(
+        shown.len() <= MAX_NAME_BYTES && shown.contains("_h"),
+        "{shown}"
+    );
+}
+
 /// Operator functions keep which operator they are (the Itanium ABI's
 /// code), and a scope inside template arguments is no scope of the name.
 #[test]

@@ -2493,6 +2493,45 @@ fn an_object_of_a_derived_class_is_given_as_its_base() {
     }
 }
 
+/// `typed_letters`: a call through the PLT names the whole function, with the
+/// letters outside ASCII (`caché` is not `cach`), and has its prototype, a
+/// template's instance too.
+#[test]
+fn a_call_through_the_plt_names_the_whole_function() {
+    let scratch = fixtures::Scratch::new("types-letters");
+    let store = scratch.0.join("store");
+    let library = fixture("../typed_letters/letters.so", &scratch.0.join("in"));
+    let library = library.to_str().unwrap();
+    let text = |id: &str, name: &str| {
+        let answer = run(&store, &["decompile", id, name, "--readable"]);
+        answer["pseudocode"].as_str().unwrap_or_default().to_owned()
+    };
+    for (name, holds) in [
+        ("e0", ")cach_u00e9(rdi)"),
+        ("e1", ")_u00e9t_u00e9(rdi + 2)"),
+        ("e2", ")Cr_u00e8me::p_u00e2te(rdi, 3)"),
+        ("e3", ")cach(rdi)"),
+        ("e4", ")read_as_Tag(rdi, "),
+    ] {
+        let text = text(library, name);
+        assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+    }
+    let loaded = run(&store, &["types-load", library]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap();
+    for (name, holds) in [
+        ("e0", " cach_u00e9(t)"),
+        ("e1", " _u00e9t_u00e9(k + 2"),
+        ("e2", " Cr_u00e8me::p_u00e2te(c, 3)"),
+        ("e3", " cach(d)"),
+        // Where the float stands among the arguments, the prototype says.
+        ("e4", " read_as_Tag(t, /*xmm0*/ by)"),
+    ] {
+        let text = text(id, name);
+        assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+    }
+}
+
 /// `typed_nearest`: of the functions of one name C++ takes the one whose
 /// parameter is nearest to the pointer, so the pointer is converted where that
 /// is not the one the code calls: a base of its class, `const`, `void *`. It

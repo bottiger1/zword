@@ -87,7 +87,9 @@ use crate::{
     annotations::{self, AnnotationSet},
     classes::fields,
     decompile::{
-        SourceLine, argument_losses, guesses,
+        SourceLine, argument_losses,
+        callees::c_identifier,
+        guesses,
         scan::{in_name, name_end, name_start},
         tokens::{EntityRef, TokenKind},
     },
@@ -3918,6 +3920,10 @@ impl Context<'_> {
                     .iter()
                     .filter_map(|name| name.as_str())
                     .any(|name| name == symbol || crate::ident::display(name) == symbol)
+                    // `read_as_Tag`, `cach_u00e9`: as the stored text spells it.
+                    || value["name"]
+                        .as_str()
+                        .is_some_and(|name| c_identifier(name) == symbol)
             })
     }
 
