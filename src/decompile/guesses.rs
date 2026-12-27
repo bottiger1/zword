@@ -498,6 +498,9 @@ pub fn apply_framed_with(
         guesses.add(Candidate::PrototypeArguments, count);
         guesses.bounded_callees = callees;
         super::unread_text::drop_unread_values(lines);
+        if super::known_flags::apply(lines) {
+            super::unread_text::drop_unread_values(lines);
+        }
         super::unread_text::drop_last_return(lines);
         super::switch_text::as_written(lines);
         // The header says it.
@@ -534,6 +537,9 @@ pub fn apply_framed_with(
         let before = marks(lines);
         super::tail_copies::apply(lines);
         guesses.written_again = marks(lines).saturating_sub(before);
+        if super::known_flags::apply(lines) {
+            super::unread_text::drop_unread_values(lines);
+        }
         super::truth::apply(lines, &prior.bools);
         super::comment_only::apply(lines);
         super::switch_text::bare_selectors(lines);

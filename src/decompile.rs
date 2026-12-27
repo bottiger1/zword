@@ -89,6 +89,7 @@ mod inline_copy;
 pub(crate) mod insert_demand;
 mod joined_tests;
 mod jump_tests;
+mod known_flags;
 #[cfg(test)]
 mod layout_tests;
 mod left_over;
