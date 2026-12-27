@@ -575,7 +575,8 @@ fn only_set(list: &[Item], flag: &Flag) -> bool {
 
 /// Whether `text` names the variable, in a comment too.
 fn names(text: &str, flag: &Flag) -> bool {
-    !identifier_places(text, &flag.name, &[0..text.len()]).is_empty()
+    let all = 0..text.len();
+    !identifier_places(text, &flag.name, std::slice::from_ref(&all)).is_empty()
 }
 
 /// Whether `text` is `v = 1;`, `bool v = 1;` or `v = v & 1;`.
