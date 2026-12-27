@@ -51,11 +51,35 @@ fn a_block_goes_back_to_the_end_of_its_loop() {
     assert_eq!(left(LOOP), now);
 }
 
-/// A `goto` over the block would take the place of the one it saves.
+/// What follows the label is not skipped, and no jump passes the value `v1`
+/// starts with.
 #[test]
-fn a_block_before_the_rest_of_the_body_moves_where_nothing_runs_into_it() {
+fn a_block_before_the_rest_of_the_body_is_jumped_over() {
     let was = LOOP.replace("L_1000:\n", "L_1000:\n        sub_1400(i);\n");
-    stays(&was);
+    let now = "    uint32_t i;
+    uint64_t v1;
+    for (i = 0; i < 9; i++) {
+        if (rcx == i) goto L_2000;
+        if (sub_1000(i) != 0) {
+            sub_1100(i);
+            goto L_2000;
+        }
+        goto L_1000;
+    L_2000:
+        v1 = sub_1200(i);
+        if (v1 != 0) {
+            sub_1300(v1);
+        }
+    L_1000:
+        sub_1400(i);
+    }
+    return;";
+    assert_eq!(left(&was), now);
+    let more = was.replace(
+        "    uint32_t i;\n",
+        "    uint32_t i;\n    uint64_t v8, v9;\n",
+    );
+    assert!(left(&more).contains("    uint64_t v8, v9, v1;\n    for"));
     let was = was.replace("    L_1000:\n", "        return;\n    L_1000:\n");
     let now = left(&was);
     assert!(
@@ -66,6 +90,35 @@ fn a_block_before_the_rest_of_the_body_moves_where_nothing_runs_into_it() {
         now.ends_with("        }\n        sub_1400(i);\n    }\n    return;"),
         "{now}"
     );
+}
+
+/// A declaration that is not the same without its value stays, and the block.
+#[test]
+fn a_value_that_makes_the_variable_keeps_the_block() {
+    let was = LOOP.replace("L_1000:\n", "L_1000:\n        sub_1400(i);\n");
+    for ty in [
+        "const uint64_t v1",
+        "uint64_t &v1",
+        "struct obj v1",
+        "uint64_t v1[2]",
+        "uint64_t size",
+        "auto v1",
+    ] {
+        stays(
+            &was.replace("uint64_t v1", ty)
+                .replace("v1 != 0", "rcx != 0")
+                .replace("sub_1300(v1)", "sub_1300(rcx)"),
+        );
+    }
+    for ty in [
+        "struct obj *v1",
+        "const char *v1",
+        "ns::obj **v1",
+        "float v1",
+    ] {
+        let now = left(&was.replace("uint64_t v1", ty));
+        assert!(now.contains(&format!("    {ty};\n    for")), "{now}");
+    }
 }
 
 /// `continue;` goes on where the end of the body does.
@@ -101,7 +154,9 @@ fn a_block_goes_to_the_end_of_every_kind_of_loop() {
     ] {
         stays(&LOOP.replace(last, end));
     }
-    stays(&LOOP.replace(last, "    L_1000:\n        sub_1400(i);\n    }\n"));
+    let now = left(&LOOP.replace(last, "    L_1000:\n        sub_1400(i);\n    }\n"));
+    assert!(!now.contains("continue;"), "{now}");
+    assert!(now.contains("goto L_1000;\n"), "{now}");
 }
 
 #[test]
@@ -156,15 +211,18 @@ fn a_block_with_a_loop_of_its_own_moves() {
 #[test]
 fn no_jump_past_a_value_is_made() {
     // `if (rcx == i) goto L_2000;` passes `v2` at the new place.
-    stays(&LOOP.replace(
+    let now = left(&LOOP.replace(
         "        if (sub_1000(i) != 0) {",
         "        uint64_t v2 = i;\n        if (v2 != 0) {",
     ));
+    assert!(now.contains("    uint64_t v2;\n    for"), "{now}");
+    assert!(now.contains("\n        v2 = i;\n"), "{now}");
     // `goto L_1000;` passes `v1` there.
-    stays(&LOOP.replace(
+    let now = left(&LOOP.replace(
         "        if (rcx == i) goto L_2000;\n",
         "        if (rcx == i) goto L_2000;\n        if (rcx == 9) goto L_1000;\n",
     ));
+    assert!(now.contains("    uint64_t v1;\n    for"), "{now}");
     // Without a value nothing is passed.
     let plain = (LOOP.replace("uint64_t v1 = sub", "v1 = sub"))
         .replace("uint32_t i;", "uint32_t i;\n    uint64_t v1;")

@@ -16,18 +16,20 @@
 //! ```
 //!
 //! [`apply`] moves it to where its closing `goto` goes. The lines before that
-//! place get a `continue;` where the loop's body ends there and nothing where
-//! they do not fall through. The block moves where the line before it does not
-//! fall through, all jumps to it stand in that loop and in the arm of it the
-//! block comes to, and the text has fewer `goto`s then.
+//! place get a `continue;` where the loop's body ends there, a `goto` over the
+//! block where another line follows, and nothing where they do not fall
+//! through. The block moves where the line before it does not fall through,
+//! all jumps to it stand in that loop and in the arm of it the block comes to,
+//! and the text has no more `goto`s then.
 //!
-//! C++ refuses a jump past what a variable of an open block starts with: a move
-//! that would make one is not made.
+//! C++ refuses a jump past what a variable of an open block starts with. A
+//! variable a jump would pass at the new place is declared above, `uint16_t
+//! v3;`, and gets its value where it did.
 
 use std::collections::HashSet;
 
 use super::guesses::{declaration, ident_byte};
-use super::tail_copies::declared;
+use super::tail_copies::{declared, numbered};
 use super::text_flow::{Flow, code};
 use super::unread_text::{code_behind, mentions, parameters};
 
@@ -154,14 +156,96 @@ fn skipped_values(body: &[String]) -> Vec<(String, String)> {
     out
 }
 
-/// Whether a jump of `new` passes a value that none passes in `old`, what
-/// [`skipped_values`] told of the text before.
-fn skips_more(new: &[String], old: &[(String, String)]) -> bool {
-    let new = skipped_values(new);
-    let count = |of: &[(String, String)], pair: &(String, String)| {
-        of.iter().filter(|other| *other == pair).count()
+/// The type a declaration `T v3 = x;` gives the variable, where `T v3;` and
+/// `v3 = x;` do the same. Other types than these: none.
+fn plain_type<'l>(line: &'l str, name: &str) -> Option<&'l str> {
+    const TYPES: [&str; 14] = [
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "bool",
+        "float",
+        "double",
+        "int",
+        "unsigned int",
+        "char",
+    ];
+    let (left, _) = line.trim_start().split_once(" = ")?;
+    let ty = left.strip_suffix(name)?;
+    let simple = |byte: u8| ident_byte(byte) || matches!(byte, b' ' | b':');
+    let plain = match ty.trim_end_matches('*') {
+        of if of.len() < ty.len() => of.ends_with(' ') && of.bytes().all(simple),
+        of => TYPES.contains(&of.trim_end()),
     };
-    new.iter().any(|pair| count(&new, pair) > count(old, pair))
+    plain.then_some(ty)
+}
+
+/// `body` with the variable line `at` declares declared above all statements.
+fn above(body: &[String], at: usize, own: &[String]) -> Option<Vec<String>> {
+    let [name] = <[String; 1]>::try_from(made_by(&body[at])).ok()?;
+    let once = (body.iter().flat_map(|line| made_by(line))).filter(|other| *other == name);
+    if !numbered(&name) || own.contains(&name) || once.count() != 1 {
+        return None;
+    }
+    let ty = plain_type(&body[at], &name)?.to_owned();
+    let mut out = body.to_vec();
+    let indent = indent(&body[at]);
+    out[at] = format!("{}{}", " ".repeat(indent), &body[at][indent + ty.len()..]);
+    let bare = |line: &String| {
+        let text = code(line);
+        text.starts_with("extern ")
+            || !text.contains('=')
+                && text.ends_with(';')
+                && (text.starts_with("struct ") || !made_by(line).is_empty())
+    };
+    let first = body.iter().position(|line| !bare(line))?;
+    if first > at {
+        return None;
+    }
+    let same = |line: &String| {
+        (line
+            .strip_prefix("    ")
+            .and_then(|line| line.strip_prefix(&ty)))
+        .and_then(|names| names.strip_suffix(';'))
+        .is_some_and(|names| names.split(", ").all(numbered))
+    };
+    match out[..first].iter().position(same) {
+        Some(line) if !ty.ends_with('*') => {
+            out[line].pop();
+            out[line].push_str(&format!(", {name};"));
+        }
+        _ => out.insert(first, format!("    {ty}{name};")),
+    }
+    Some(out)
+}
+
+/// `new` with every variable declared above that a jump passes there and none
+/// in `old`, what [`skipped_values`] told of the text before.
+fn declared_above(
+    mut new: Vec<String>,
+    old: &[(String, String)],
+    own: &[String],
+) -> Option<Vec<String>> {
+    fn count(of: &[(String, String)], pair: &(String, String)) -> usize {
+        of.iter().filter(|other| *other == pair).count()
+    }
+    for _ in 0..=new.len() {
+        let skipped = skipped_values(&new);
+        let Some((_, value)) = (skipped.iter())
+            .find(|&pair| count(&skipped, pair) > count(old, pair))
+            .cloned()
+        else {
+            return Some(new);
+        };
+        let at = new.iter().position(|line| code(line) == value)?;
+        new = above(&new, at, own)?;
+    }
+    None
 }
 
 fn gotos(body: &[String]) -> usize {
@@ -254,7 +338,12 @@ fn step(body: &[String], own: &[String]) -> Option<Vec<String>> {
                 over,
             },
         );
-        if gotos(&new) < gotos(body) && !skips_more(&new, &skipped) && Flow::of(&new).is_some() {
+        if gotos(&new) > gotos(body) {
+            continue;
+        }
+        if let Some(new) = declared_above(new, &skipped, own)
+            && Flow::of(&new).is_some()
+        {
             return Some(new);
         }
     }
