@@ -34,6 +34,22 @@ struct Meter {
 int Meter::put(float x, int n) { return sink = (int)(x * 6) - n; }
 int Meter::put(int n, float x) { return sink = (int)(x * 7) + n; }
 int Meter::cut(double x, const char *s) { return sink = (int)x + s[0]; }
+KEPT int pick(int n, float x, const int *p) { return sink = n + (int)x + *p; }
+KEPT int pick(int n, float x, bool p) { return sink = n - (int)x + p; }
+KEPT int look(const Pair &p, float x) { return sink = (int)(p.b * 2 + x); }
+KEPT int look(int n, float x) { return sink = (int)(n * 2 + x); }
+KEPT int far(int a, int b, int c, int d, double x) { return sink = a + b * 2 + c * 3 + d * 4 + (int)x; }
+KEPT int far(int a, int b, int c, int d, long long n) { return sink = a + b * 2 + c * 3 + d * 5 + (int)n; }
+KEPT int some(float x, int n, ...) { return sink = (int)x + n; }
+struct Gauge {
+    int at;
+    Pair pair;
+    virtual int tie(unsigned a, unsigned b);
+    virtual int tie(float a, float b);
+};
+struct Dial : Gauge { int extra; };
+int Gauge::tie(unsigned a, unsigned b) { return sink = a ^ b * 3; }
+int Gauge::tie(float a, float b) { return sink = (int)a ^ (int)b * 5; }
 API int a0(Rec *r) { return one(r->part, r->count) + 1; }
 API int a1(Rec *r) { return one(r->count, r->whole) + 1; }
 API int a2(Rec *r) { return mid(r->count, r->part, 7) + 1; }
@@ -53,4 +69,10 @@ API int d0(int n, Rec *r) { return one(r->part, n) + one(r->parts[2], 3); }
 API int d1(Rec *r) { if (one(r->part, 4) > 3) return mid(1, r->parts[3], r->count); return 2; }
 API int e0(Rec *r) { return two(r->part, (Kind)r->count) + 1; }
 API int e1(Rec *r) { return two(r->part, KIND_FEW) + 1; }
-API void make(void *at) { static Meter one; *(Meter **)at = &one; }
+API int f0(Rec *r, Dial *s) { return pick(r->count, r->part, &s->at) + 1; }
+API int f1(Rec *r) { return pick(r->count, r->part, r->more[1] > 3) + 1; }
+API int f2(Rec *r, Dial *s) { return look(s->pair, r->part) + 1; }
+API int f3(Rec *r) { return far(1, 2, 3, r->count, r->whole) + 1; }
+API int f4(Gauge *g, Rec *r) { return g->tie((unsigned)r->count, (unsigned)r->more[1]) + 1; }
+API int f5(Rec *r) { int n = some(r->part, r->count, 5); return mid(r->count, r->part, 3) + n; }
+API void make(void *at) { static Meter one; static Gauge two; *(Meter **)at = &one; ((Gauge **)at)[1] = &two; }

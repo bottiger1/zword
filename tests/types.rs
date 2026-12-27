@@ -7808,13 +7808,15 @@ fn a_number_goes_to_the_function_of_a_name_the_code_calls() {
 }
 
 /// Numbers and integers in turn: the calls list them as the source does,
-/// also behind the sixth integer and in the view that is not readable. Where
-/// the prototype does not say it, a structure by value or `...`, the text
-/// stays as the registers are listed.
+/// also behind the sixth integer and, but for one of several functions of a
+/// name, in the view that is not readable: C++ might take another function
+/// there, for no conversion says which. Where the prototype does not say it,
+/// a structure by value or `...`, the text stays as the registers are listed.
 #[test]
 fn a_call_lists_its_arguments_as_the_prototype_does() {
     let scratch = fixtures::Scratch::new("types-order");
     const CLAUSE: &str = "a call with a known prototype lists its arguments as the prototype does";
+    const LAST: &str = "floating-point arguments are listed after integer arguments";
     for (image, debug) in [("order.so", None), ("order.dll", Some("order.pdb"))] {
         let input = scratch.0.join("input");
         let file = |name: &str| fixture(&format!("../typed_order/{name}"), &input);
@@ -7855,16 +7857,25 @@ fn a_call_lists_its_arguments_as_the_prototype_does() {
                     true => &wanted.replace("(enum Kind)", ""),
                     false => wanted,
                 };
+                let kept = view.is_empty()
+                    && image == "order.so"
+                    && moved
+                    && (["one(", "put(", "two("].iter()).any(|name| wanted.starts_with(name));
                 assert!(
-                    shown.contains(wanted)
+                    shown.contains(wanted) != kept
                         // cl keeps one in a variable, and the text of the other
                         // goes on into the callee it jumps to.
                         || image == "order.dll"
                             && (view.is_empty() || function.starts_with('d')),
                     "{image} {function} {view:?} {wanted}: {text}"
                 );
-                let says = image == "order.so" && moved;
+                // `mid` stands beside a call of `one`.
+                let beside = view.is_empty() && function == "d1";
+                let says = image == "order.so" && moved && !kept && !beside;
                 assert_eq!(text.contains(CLAUSE), says, "{image} {function}: {text}");
+                if says {
+                    assert!(!text.contains(LAST), "{image} {function}: {text}");
+                }
             }
         }
         if image == "order.so" {
@@ -7878,6 +7889,43 @@ fn a_call_lists_its_arguments_as_the_prototype_does() {
                 let text = text(&store, binary, function, &["--readable"]);
                 assert!(text.contains(wanted), "{function} {wanted}: {text}");
             }
+        }
+        // An address as a number converts to `bool`, not to a pointer, one of
+        // an object to `int`; the bits of a `double` on the stack are no
+        // number.
+        for (function, wanted) in [
+            ("f0", &["(const int *)((uint64_t)s + 8))", "&s->at)"][..]),
+            ("f1", &["(bool)(r->more[1] > 3))", "r->more[1] > 3)"]),
+            (
+                "f2",
+                &[
+                    "look(*(const struct Pair *)((uint64_t)s + 0xc), ",
+                    "look(s->pair, ",
+                ],
+            ),
+            ("f3", &["__double_from_bits(", ", r->whole)"]),
+            // One of the two decides.
+            ("f4", &["tie(g, (uint32_t)r->count, r->more[1])"]),
+        ] {
+            let text = text(&store, binary, function, &["--readable"]);
+            let shown = text.replace("/*float*/ ", "").replace("/*double*/ ", "");
+            assert!(
+                wanted.iter().any(|wanted| shown.contains(wanted)),
+                "{image} {function}: {text}"
+            );
+        }
+        if image == "order.so" {
+            // `some(float, int, ...)` has the order of the registers.
+            let text = text(&store, binary, "f5", &["--readable"]);
+            for part in [
+                "some((uint32_t)r->count, 5, /*float*/ r->part)",
+                "mid(r->count, /*float*/ r->part, 3)",
+                "the calls of mid list their arguments as the prototype does",
+                LAST,
+            ] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert!(!text.contains(CLAUSE), "{text}");
         }
         let few_text = text(&store, binary, "e1", &["--readable"]);
         let few = ["(enum Kind)4", "KIND_FEW"].map(|few| format!("r->part, {few})"));

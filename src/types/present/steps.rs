@@ -275,7 +275,7 @@ impl Context<'_> {
     }
 
     /// The pointer an array is given as, or the type itself.
-    fn decayed(&self, ty: &Ty) -> Ty {
+    pub(super) fn decayed(&self, ty: &Ty) -> Ty {
         match self.strip(ty) {
             Ty::Array { of, .. } => self.pointer_to(*of),
             ty => ty,
@@ -393,7 +393,7 @@ impl Context<'_> {
         }
     }
 
-    fn pointer_to(&self, ty: Ty) -> Ty {
+    pub(super) fn pointer_to(&self, ty: Ty) -> Ty {
         Ty::Pointer {
             to: Box::new(ty),
             size: self.abi.pointer_size,
@@ -559,6 +559,12 @@ impl Context<'_> {
     /// cast back to the class takes off the offset of the base.
     fn moved(&self, from: &Ty, to: &Ty) -> bool {
         self.steps(from, to) || self.base(to, from) == Base::Behind
+    }
+
+    /// Whether C++ may make a pointer `to` of `from`, one to a class of
+    /// which that is, or may be, a base.
+    pub(super) fn derives(&self, from: &Ty, to: &Ty) -> bool {
+        self.base(from, to) != Base::Not
     }
 
     /// What the class `to` points to is to the one `from` points to.
