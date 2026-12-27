@@ -1614,7 +1614,7 @@ pub(super) fn divides(text: &str) -> bool {
 }
 
 /// Remove the statement `body[at]`, and the arm it was alone in.
-fn remove_statement(body: &mut Vec<String>, at: usize, own: &[String]) {
+pub(super) fn remove_statement(body: &mut Vec<String>, at: usize, own: &[String]) {
     body.remove(at);
     let Some(open) = at.checked_sub(1) else {
         return;
