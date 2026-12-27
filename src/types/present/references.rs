@@ -854,7 +854,7 @@ impl Context<'_> {
         if let Some(field) = def
             .fields
             .iter()
-            .find(|field| crate::ident::display_in_text(&field.name) == name)
+            .find(|field| crate::ident::display(&field.name) == name)
         {
             return field.bits.is_none().then(|| field.ty.clone());
         }

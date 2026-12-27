@@ -255,7 +255,7 @@ pub(crate) fn places_named(set: &AnnotationSet, name: &str) -> Vec<NamedPlace> {
             if ![stated, linkage]
                 .into_iter()
                 .flatten()
-                .any(|stated| stated == name || crate::ident::display_in_text(stated) == name)
+                .any(|stated| stated == name || store::in_text::shown(set, stated) == name)
             {
                 continue;
             }
@@ -342,7 +342,7 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
         let value = store::unpack(&entry.value);
         let (Some(address), Ok(ty)) = (
             annotations::parse_address_key(key),
-            store::in_text::ty_from_json(&value["type"]),
+            store::in_text::ty_from_json(set, &value["type"]),
         ) else {
             continue;
         };
@@ -385,7 +385,7 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
                 // A name of the debug file or of a caller: printed as code.
                 name: entry.value["name"]
                     .as_str()
-                    .map(|name| crate::ident::display_in_text(name).into_owned()),
+                    .map(|name| store::in_text::shown(set, name)),
                 ty,
                 size,
                 whole,
@@ -3086,7 +3086,7 @@ impl Context<'_> {
         if value["clone"] == true || self.clones.contains(&self.entry) {
             return None;
         }
-        let signature = store::in_text::signature_from_json(&value).ok()?;
+        let signature = store::in_text::signature_from_json(self.set, &value).ok()?;
         // Parameter records the reader could not pair with the prototype's
         // positions: its names and types are not known to be the
         // registers'.
@@ -3136,8 +3136,8 @@ impl Context<'_> {
         for slot in value["slots"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(offset), Some(name), Ok(ty)) = (
                 slot["offset"].as_i64(),
-                slot["name"].as_str().map(crate::ident::in_text),
-                store::in_text::ty_from_json(&slot["type"]),
+                (slot["name"].as_str()).map(|name| store::in_text::spelled(self.set, name)),
+                store::in_text::ty_from_json(self.set, &slot["type"]),
             ) else {
                 continue;
             };
@@ -3719,7 +3719,7 @@ impl Context<'_> {
             {
                 continue;
             }
-            let Ok(ty) = store::in_text::ty_from_json(&entry.value["type"]) else {
+            let Ok(ty) = store::in_text::ty_from_json(self.set, &entry.value["type"]) else {
                 continue;
             };
             let variable = &key[prefix.len()..];
@@ -3727,7 +3727,7 @@ impl Context<'_> {
                 // Printed as code in place of an identifier: see crate::ident.
                 name: entry.value["name"]
                     .as_str()
-                    .map(|name| crate::ident::display_in_text(name).into_owned()),
+                    .map(|name| store::in_text::shown(self.set, name)),
                 ty,
                 source: store::provenance(self.set, &entry.value).to_owned(),
             };
@@ -3898,7 +3898,7 @@ impl Context<'_> {
                 })
                 .and_then(|entry| entry.value["name"].as_str())
         {
-            return crate::ident::display_in_text(name).into_owned();
+            return store::in_text::shown(self.set, name);
         }
         self.vars
             .get(ident)
@@ -3920,7 +3920,7 @@ impl Context<'_> {
                 [&value["name"], &value["linkage_name"]]
                     .iter()
                     .filter_map(|name| name.as_str())
-                    .any(|name| name == symbol || crate::ident::display_in_text(name) == symbol)
+                    .any(|name| name == symbol || store::in_text::shown(self.set, name) == symbol)
                     // `read_as_Tag`, `cach_u00e9`: as the stored text spells it.
                     || value["name"]
                         .as_str()
@@ -3945,7 +3945,7 @@ impl Context<'_> {
         let names = names_by_entry(self.set);
         // Replaces a call-site token: one identifier, never other code.
         match names.get(&address) {
-            Some((name, copy)) => Some((crate::ident::display_in_text(name).into_owned(), *copy)),
+            Some((name, copy)) => Some((store::in_text::shown(self.set, name), *copy)),
             None => Some((globals::public_function(self.set, address)?, false)),
         }
     }
@@ -4082,7 +4082,7 @@ impl Context<'_> {
             .set
             .function_name(self.entry)
             .or(name)
-            .map(|name| crate::ident::display_in_text(name).into_owned())
+            .map(|name| store::in_text::shown(self.set, name))
             .unwrap_or_else(|| original.to_owned());
         // Parameter names as the body shows them.
         let mut shown_sig = sig.clone();
@@ -4711,7 +4711,7 @@ impl EnumValues {
             .iter()
             .find(|(_, enumerator)| matches(*enumerator))
         {
-            return Some(crate::ident::display_in_text(name).into_owned());
+            return Some(crate::ident::display(name).into_owned());
         }
         if let Some(names) = self.flags(value) {
             return Some(format!("({names})"));
@@ -5387,7 +5387,7 @@ impl Context<'_> {
             let name = if name.is_empty() {
                 number
             } else {
-                crate::ident::display_in_text(name).into_owned()
+                crate::ident::display(name).into_owned()
             };
             let edit = LineEdit {
                 start: from,
@@ -11520,7 +11520,7 @@ impl Context<'_> {
                     // The call is written another way.
                     Some(_) => continue,
                     None => match self.set.function_name(address) {
-                        Some(name) => crate::ident::display_in_text(name).into_owned(),
+                        Some(name) => store::in_text::shown(self.set, name),
                         None => line.text.get(start..end).unwrap_or_default().to_owned(),
                     },
                 };
@@ -11583,7 +11583,7 @@ impl Context<'_> {
             if store::stack_slot(variable, self.stack_pointer).is_some() {
                 continue;
             }
-            if let Ok(ty) = store::in_text::ty_from_json(&value.value["type"]) {
+            if let Ok(ty) = store::in_text::ty_from_json(self.set, &value.value["type"]) {
                 out.insert(variable.to_owned(), ty);
             }
         }
@@ -11618,7 +11618,7 @@ impl flow::Stated for Context<'_> {
         if callee && (value["clone"] == true || value["folded_params_differ"] == true) {
             return None;
         }
-        store::in_text::signature_from_json(&value).ok()
+        store::in_text::signature_from_json(self.set, &value).ok()
     }
 
     fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
@@ -12452,7 +12452,7 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
         if words {
             name.to_owned()
         } else {
-            crate::ident::display_in_text(name).into_owned()
+            crate::ident::display(name).into_owned()
         }
     }
     fn safe_ty(ty: &Ty) -> Ty {
@@ -12468,7 +12468,7 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
             },
             Ty::Named { kind, name } => Ty::Named {
                 kind: *kind,
-                name: crate::ident::display_in_text(name).into_owned(),
+                name: crate::ident::display(name).into_owned(),
             },
             Ty::Pointer {
                 to,
@@ -12504,14 +12504,14 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
     safe.ret = sig.ret.as_ref().map(safe_ty);
     for (name, ty) in &mut safe.params {
         if !name.is_empty() {
-            *name = crate::ident::display_in_text(name).into_owned();
+            *name = crate::ident::display(name).into_owned();
         }
         *ty = safe_ty(ty);
     }
     safe.calling_convention = sig
         .calling_convention
         .as_deref()
-        .map(|convention| crate::ident::display_in_text(convention).into_owned());
+        .map(|convention| crate::ident::display(convention).into_owned());
     safe
 }
 
@@ -12560,7 +12560,7 @@ fn path_text(base: &str, path: &[PathStep], arrow: bool) -> String {
             PathStep::Field(name) => {
                 out.push_str(if first && arrow { "->" } else { "." });
                 // A member name of a type definition: one identifier.
-                out.push_str(&crate::ident::display_in_text(name));
+                out.push_str(&crate::ident::display(name));
             }
             PathStep::Index(index) => {
                 if first && arrow {

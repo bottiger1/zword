@@ -7596,3 +7596,48 @@ fn a_name_outside_ascii_is_one_name_of_the_text() {
         }
     }
 }
+
+/// `é` is printed as `_u00e9`, but not where another name of the image reads
+/// so already: that one stays, and `é` gets a spelling no name has. Two names
+/// of the source never become one, or `m->é - m->_u00e9` would be 0.
+#[test]
+fn a_letter_outside_ascii_never_makes_the_name_of_another() {
+    let spelled = |text: &str| text.replace('é', "_uu00e9").replace('ä', "_uu00e4");
+    let spelled = |text: &str| spelled(text).replace('É', "_uu00c9");
+    let scratch = fixtures::Scratch::new("types-spelled");
+    for (image, debug) in [("spelled.so", None), ("spelled.dll", Some("spelled.pdb"))] {
+        let input = scratch.0.join("input");
+        let file = |name: &str| fixture(&format!("../typed_spelled/{name}"), &input);
+        let binary = file(image);
+        let binary = binary.to_str().unwrap();
+        let debug = debug.map(|name| file(name).to_str().unwrap().to_owned());
+        let store = scratch.0.join(image);
+        let mut load = vec!["types-load", binary];
+        load.extend(debug.as_deref());
+        run(&store, &load);
+        for (function, wanted) in [
+            ("m0", &["m->cé1 - m->c_u00e91 * 2"][..]),
+            ("m1", &["m->cé1 = k;", "m->c_u00e91;"]),
+            ("e0", &["] = mäx;", " + 2] = m_u00e4x;"]),
+            (
+                "t0",
+                &["(struct TÉ *p, struct T_u00c9 *q)", "p->b + q->z * 2"],
+            ),
+            ("v0", &["(struct TÉ *p)", "->é(p, 3"]),
+            ("v1", &["(struct TÉ *p)", "->_u00e9(p, 4"]),
+            ("v2", &["(struct T_u00c9 *q)", "->dos(q, 5"]),
+            ("p0", &["(int aéb, int a_u00e9b)"]),
+        ] {
+            let text = text(&store, binary, function, &["--readable"]);
+            for part in wanted {
+                let part = spelled(part);
+                assert!(text.contains(&part), "{image} {function} {part}: {text}");
+            }
+        }
+        // g++ reads the globals through its table of addresses.
+        if image == "spelled.dll" {
+            let text = text(&store, binary, "g0", &["--readable"]);
+            assert!(text.contains(&spelled("return gé - g_u00e9 * 3")), "{text}");
+        }
+    }
+}

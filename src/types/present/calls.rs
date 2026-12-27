@@ -1159,7 +1159,7 @@ impl Context<'_> {
         {
             return None;
         }
-        let stated = store::in_text::signature_from_json(&value).ok()?;
+        let stated = store::in_text::signature_from_json(self.set, &value).ok()?;
         if stated.ret.is_some() || !stated.params.is_empty() {
             return None;
         }
@@ -1222,7 +1222,7 @@ impl Context<'_> {
             .get(store::PUBLIC, &annotations::address_key(callee))
             .filter(|_| self.abi.name == "win64")?;
         let value = store::unpack(&entry.value);
-        store::in_text::signature_from_json(value.get("signature")?).ok()
+        store::in_text::signature_from_json(self.set, value.get("signature")?).ok()
     }
 
     /// Names the constants a call of the constructor `callee` passes for
@@ -2177,7 +2177,7 @@ impl Context<'_> {
         let value = match self.set.get(store::SIGNATURE, &key) {
             Some(entry) => {
                 let value = store::unpack(&entry.value);
-                let stated = store::in_text::signature_from_json(&value).ok()?;
+                let stated = store::in_text::signature_from_json(self.set, &value).ok()?;
                 (value["source"] == store::DEBUG_INFO
                     && value["assembly"] == true
                     && stated.ret.is_none()
@@ -2365,7 +2365,7 @@ impl Context<'_> {
                             && values
                                 .enumerators
                                 .iter()
-                                .any(|(name, _)| crate::ident::display_in_text(name) == edit.text)
+                                .any(|(name, _)| crate::ident::display(name) == edit.text)
                     })
             });
         if named {

@@ -258,7 +258,8 @@ fn variable_names(set: &AnnotationSet, entry: u64) -> HashSet<String> {
         names.extend(entry.value["name"].as_str().map(str::to_owned));
     }
     if let Some(entry) = set.get(store::SIGNATURE, &super::address_key(entry))
-        && let Ok(signature) = store::in_text::signature_from_json(&store::unpack(&entry.value))
+        && let Ok(signature) =
+            store::in_text::signature_from_json(set, &store::unpack(&entry.value))
     {
         names.extend(signature.params.into_iter().map(|(name, _)| name));
     }

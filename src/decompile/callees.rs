@@ -1006,7 +1006,7 @@ pub fn c_identifier(name: &str) -> String {
             .and_then(|rest| rest.chars().next())
             .filter(|c| c.is_alphanumeric())
         {
-            let spelled = format!("_u{:04x}", u32::from(letter));
+            let spelled = format!("_u{}", crate::ident::letter_number(letter));
             if out.len() + spelled.len() > MAX_NAME_BYTES {
                 break;
             }

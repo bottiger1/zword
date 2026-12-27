@@ -19,6 +19,7 @@ use super::{
     model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, Signature, Ty, TypeDef},
 };
 use crate::annotations::AnnotationSet;
+use crate::ident::Letters;
 
 pub const STRUCT: &str = "type.struct";
 pub const UNION: &str = "type.union";
@@ -1191,64 +1192,107 @@ pub fn config_of(set: &AnnotationSet) -> Option<(Abi, Platform)> {
 }
 
 /// What the store holds, with its names as the text of a function has them
-/// ([`crate::ident::in_text`]).
+/// ([`Letters`]). ASCII names are those the store has.
 pub mod in_text {
-    use super::{Signature, Ty, TypeDef, Value};
-    use crate::ident;
+    use super::{AnnotationSet, Letters, Signature, Ty, TypeDef, Value, unpack};
+    use std::{borrow::Cow, sync::Arc};
 
-    fn name(name: &mut String) {
-        if !name.is_ascii() {
-            *name = ident::in_text(name).into_owned();
+    /// How the texts of the image that `set` is about spell its names; kept
+    /// with the set.
+    fn letters(set: &AnnotationSet) -> Arc<Letters> {
+        fn strings(value: &Value, each: &mut dyn FnMut(&str)) {
+            match value {
+                Value::String(text) => each(text),
+                Value::Array(items) => items.iter().for_each(|item| strings(item, each)),
+                Value::Object(items) => items.values().for_each(|item| strings(item, each)),
+                _ => {}
+            }
+        }
+        set.memo("types.letters", || {
+            Letters::of(|each| {
+                for (_, key, entry) in set.iter() {
+                    each(key);
+                    strings(&unpack(&entry.value), each);
+                }
+            })
+        })
+    }
+
+    /// `name`, as `set` holds it, for the code of a text.
+    pub fn shown(set: &AnnotationSet, name: &str) -> String {
+        crate::ident::display(&spelled(set, name)).into_owned()
+    }
+
+    /// [`shown`], where what is no part of an identifier is still to be
+    /// made visible.
+    pub fn spelled<'n>(set: &AnnotationSet, name: &'n str) -> Cow<'n, str> {
+        match name.is_ascii() {
+            true => Cow::Borrowed(name),
+            false => letters(set).in_text(name),
         }
     }
 
-    fn ty(of: &mut Ty) {
+    /// The name in `set` that [`spelled`] writes as `text`.
+    pub(super) fn before(set: &AnnotationSet, text: &str) -> Option<String> {
+        (text.contains("_u")).then(|| letters(set).before(text))?
+    }
+
+    fn name(set: &AnnotationSet, name: &mut String) {
+        if !name.is_ascii() {
+            *name = letters(set).in_text(name).into_owned();
+        }
+    }
+
+    fn ty(set: &AnnotationSet, of: &mut Ty) {
         match of {
             Ty::Void | Ty::Unknown { .. } => {}
-            Ty::Base { name: spelled, .. } | Ty::Named { name: spelled, .. } => name(spelled),
-            Ty::Pointer { to, .. } => ty(to),
-            Ty::Array { of, .. } => ty(of),
-            Ty::Function(function) => signature(function),
-            Ty::Qualified { ty: inner, .. } => ty(inner),
+            Ty::Base { name: spelled, .. } | Ty::Named { name: spelled, .. } => name(set, spelled),
+            Ty::Pointer { to, .. } => ty(set, to),
+            Ty::Array { of, .. } => ty(set, of),
+            Ty::Function(function) => signature(set, function),
+            Ty::Qualified { ty: inner, .. } => ty(set, inner),
         }
     }
 
-    fn signature(of: &mut Signature) {
-        of.ret.iter_mut().for_each(ty);
+    fn signature(set: &AnnotationSet, of: &mut Signature) {
+        of.ret.iter_mut().for_each(|of| ty(set, of));
         for (parameter, of) in &mut of.params {
-            name(parameter);
-            ty(of);
+            name(set, parameter);
+            ty(set, of);
         }
     }
 
-    pub(super) fn def(of: &mut TypeDef) {
-        name(&mut of.name);
+    pub(super) fn def(set: &AnnotationSet, of: &mut TypeDef) {
+        name(set, &mut of.name);
         for field in &mut of.fields {
-            name(&mut field.name);
-            ty(&mut field.ty);
+            name(set, &mut field.name);
+            ty(set, &mut field.ty);
         }
         for (enumerator, _) in &mut of.enumerators {
-            name(enumerator);
+            name(set, enumerator);
         }
         for function in &mut of.virtuals {
-            name(&mut function.name);
-            signature(&mut function.signature);
+            name(set, &mut function.name);
+            signature(set, &mut function.signature);
         }
-        of.other_names.iter_mut().flatten().for_each(name);
-        of.target.iter_mut().for_each(ty);
+        of.other_names
+            .iter_mut()
+            .flatten()
+            .for_each(|other| name(set, other));
+        of.target.iter_mut().for_each(|of| ty(set, of));
     }
 
     /// [`super::ty_from_json`].
-    pub fn ty_from_json(value: &Value) -> Result<Ty, String> {
+    pub fn ty_from_json(set: &AnnotationSet, value: &Value) -> Result<Ty, String> {
         let mut found = super::ty_from_json(value)?;
-        ty(&mut found);
+        ty(set, &mut found);
         Ok(found)
     }
 
     /// [`super::signature_from_json`].
-    pub fn signature_from_json(value: &Value) -> Result<Signature, String> {
+    pub fn signature_from_json(set: &AnnotationSet, value: &Value) -> Result<Signature, String> {
         let mut found = super::signature_from_json(value)?;
-        signature(&mut found);
+        signature(set, &mut found);
         Ok(found)
     }
 }
@@ -1280,8 +1324,7 @@ impl<'a> SetResolver<'a> {
         if has(name) {
             return Some(name.to_owned());
         }
-        let mut before = (self.in_text.then(|| crate::ident::before_text(name))).into_iter();
-        before.by_ref().flatten().find(|name| has(name))
+        (self.in_text.then(|| in_text::before(self.set, name))?).filter(|name| has(name))
     }
 
     /// The source label of a stored definition: [`provenance`], except that
@@ -1311,7 +1354,7 @@ impl Resolver for SetResolver<'_> {
                 def_from_json(kind, &name, &entry.value).ok()?
             };
             if self.in_text {
-                in_text::def(&mut def);
+                in_text::def(self.set, &mut def);
             }
             Some(def)
         });

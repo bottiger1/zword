@@ -232,74 +232,107 @@ pub fn display(name: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `name`, one of a type, member, parameter or local, as the text of a
-/// function has it: each character outside ASCII by its number, `gr_u00f6_u00dfe`
-/// for `größe`, as [`c_identifier`](crate::decompile) spells a called
-/// function. The passes over the text take ASCII words for names and count
-/// in bytes, and C reads the result as one name. The `…` of a name cut
-/// inside its template arguments and what [`hides_text`] stay, for
-/// [`display`] to read.
-pub fn in_text(name: &str) -> Cow<'_, str> {
-    if name.is_ascii() {
-        return Cow::Borrowed(name);
+/// The number that stands for a letter outside ASCII in a name of a text:
+/// four hexadecimal digits, or eight, so that a digit behind them is none
+/// of its own.
+pub fn letter_number(c: char) -> String {
+    match u32::from(c) {
+        number @ ..0x1_0000 => format!("{number:04x}"),
+        number => format!("{number:08x}"),
     }
-    let mut out = String::with_capacity(name.len() + 8);
-    for c in name.chars() {
-        if c.is_ascii() || c == '…' || hides_text(c) {
-            out.push(c);
-        } else {
-            out.push_str(&format!("_u{:04x}", u32::from(c)));
+}
+
+/// How the names of an image's types, members, parameters, locals,
+/// enumerators and virtual functions stand in the text of a function: each
+/// character outside ASCII by its number, `gr_u00f6_u00dfe` for `größe`, as
+/// [`c_identifier`](crate::decompile) spells a called function. The passes
+/// over the text take ASCII words for names and count in bytes, and C reads
+/// the result as one name. Names in ASCII are never changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Letters {
+    /// What a number stands behind: `_u`, or `_uu` and so on where a name of
+    /// the image has the `_u00e9` that another's `é` would become.
+    mark: String,
+}
+
+impl Letters {
+    /// The spelling for an image with the names that `names` hands on, one
+    /// by one; it is called twice.
+    pub fn of(names: impl Fn(&mut dyn FnMut(&str))) -> Self {
+        let mut used = std::collections::BTreeSet::new();
+        names(&mut |name| used.extend(name.chars().filter(|&c| spelled(c))));
+        let numbers: Vec<String> = used.into_iter().map(letter_number).collect();
+        // The marks no name may take: how many `u` stand before such a
+        // number, behind a `_`.
+        let mut taken = std::collections::BTreeSet::new();
+        names(&mut |name| {
+            for (at, _) in name.match_indices("_u") {
+                let rest = &name[at + 1..];
+                let count = rest.len() - rest.trim_start_matches('u').len();
+                if numbers
+                    .iter()
+                    .any(|number| rest[count..].starts_with(number.as_str()))
+                {
+                    taken.insert(count);
+                }
+            }
+        });
+        let count = (1..).find(|count| !taken.contains(count)).unwrap_or(1);
+        Self {
+            mark: format!("_{}", "u".repeat(count)),
         }
     }
-    Cow::Owned(out)
-}
 
-/// `name` for the code of a function's text: [`in_text`], and [`display`] for
-/// what is no part of an identifier in the result.
-pub fn display_in_text(name: &str) -> Cow<'_, str> {
-    match in_text(name) {
-        Cow::Borrowed(name) => display(name),
-        Cow::Owned(name) => Cow::Owned(display(&name).into_owned()),
+    /// `name` in the text. The `…` of a name cut inside its template
+    /// arguments and what [`hides_text`] stay, for [`display`] to read.
+    pub fn in_text<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        if name.is_ascii() {
+            return Cow::Borrowed(name);
+        }
+        let mut out = String::with_capacity(name.len() + 8);
+        for c in name.chars() {
+            if spelled(c) {
+                out.push_str(&self.mark);
+                out.push_str(&letter_number(c));
+            } else {
+                out.push(c);
+            }
+        }
+        Cow::Owned(out)
     }
-}
 
-/// The names [`in_text`] may write as `name`, but for `name` itself.
-pub fn before_text(name: &str) -> Vec<String> {
-    if !name.contains("_u") {
-        return Vec::new();
-    }
-    let read = |digits: std::ops::RangeInclusive<usize>| {
-        let mut out = String::with_capacity(name.len());
-        let mut rest = name;
-        while let Some(at) = rest.find("_u") {
-            out.push_str(&rest[..at]);
-            let number = &rest[at + 2..];
-            let found = digits.clone().rev().find_map(|count| {
-                let number = number.get(..count)?;
-                let plain = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-                let c = number.bytes().all(plain).then_some(number)?;
-                let c = char::from_u32(u32::from_str_radix(c, 16).ok()?)?;
-                (!c.is_ascii() && format!("{:04x}", u32::from(c)) == number).then_some((c, count))
+    /// The name that [`Self::in_text`] writes as `text`, if any but `text`
+    /// itself.
+    pub fn before(&self, text: &str) -> Option<String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(&self.mark) {
+            let number = &rest[at + self.mark.len()..];
+            let letter = [4, 8].into_iter().find_map(|count| {
+                let digits = number.get(..count)?;
+                let c = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+                (spelled(c) && letter_number(c) == digits).then_some((c, count))
             });
-            match found {
+            match letter {
                 Some((c, count)) => {
+                    out.push_str(&rest[..at]);
                     out.push(c);
                     rest = &number[count..];
                 }
                 None => {
-                    out.push_str("_u");
-                    rest = number;
+                    out.push_str(&rest[..at + 1]);
+                    rest = &rest[at + 1..];
                 }
             }
         }
         out.push_str(rest);
-        out
-    };
-    // `_u00e9e` is `é` and `e`; only a number past 0xffff has five digits.
-    let mut found = vec![read(4..=4), read(4..=6)];
-    found.dedup();
-    found.retain(|other| other != name);
-    found
+        (out != text).then_some(out)
+    }
+}
+
+/// Whether [`Letters::in_text`] writes `c` by its number.
+fn spelled(c: char) -> bool {
+    !c.is_ascii() && c != '…' && !hides_text(c)
 }
 
 /// Where the text after the last character of `text` that `other` takes
@@ -399,23 +432,54 @@ mod tests {
         }
     }
 
+    fn letters(names: &[&str]) -> Letters {
+        Letters::of(|each| names.iter().for_each(|name| each(name)))
+    }
+
     #[test]
     fn a_name_of_the_text_is_one_ascii_word_and_leads_back() {
+        let plain = letters(&["gr\u{f6}\u{df}e", "x_u8", "a_u0041", "\u{e9}", "b_u00f1"]);
         for (name, text) in [
             ("gr\u{f6}\u{df}e", "gr_u00f6_u00dfe"),
             ("\u{e9}", "_u00e9"),
-            ("\u{e9}e\u{e9}", "_u00e9e_u00e9"),
-            ("\u{540d}", "_u540d"),
-            ("a\u{20000}", "a_u20000"),
+            ("_\u{e9}e\u{e9}", "__u00e9e_u00e9"),
+            ("\u{540d}1", "_u540d1"),
+            // A digit behind the number, of a name with both lengths.
+            ("\u{2c80}a\u{20000}1", "_u2c80a_u000200001"),
             ("Pair<\u{e4},int>", "Pair<_u00e4,int>"),
         ] {
-            assert_eq!(in_text(name), text);
-            assert!(before_text(text).contains(&name.to_owned()), "{text}");
+            assert_eq!(plain.in_text(name), text);
+            assert_eq!(plain.before(text).as_deref(), Some(name), "{text}");
         }
-        assert_eq!(in_text("plain_u8"), "plain_u8");
+        assert_eq!(plain.in_text("plain_u8"), "plain_u8");
         // No number `in_text` writes: too few digits, ASCII, a surrogate.
         for name in ["plain", "a_u8", "a_u0041", "a_ud800", "a_u00E9"] {
-            assert_eq!(before_text(name), Vec::<String>::new(), "{name}");
+            assert_eq!(plain.before(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_letter_never_makes_the_name_of_another() {
+        for (names, text) in [
+            (&["\u{e9}", "_u00e8"][..], "_u00e9"),
+            (&["\u{e9}", "_u00e9"], "_uu00e9"),
+            (&["\u{e9}", "x_u00e9y"], "_uu00e9"),
+            (&["\u{e9}", "_u00e9", "_uu00e9"], "_uuu00e9"),
+            (&["\u{e9}", "_uu00e9"], "_u00e9"),
+            // A name with a letter that spells another out.
+            (&["\u{e9}", "\u{e9}_u00e9"], "_uu00e9"),
+        ] {
+            let letters = letters(names);
+            assert_eq!(letters.in_text("\u{e9}"), text, "{names:?}");
+            assert_eq!(letters.before(text).as_deref(), Some("\u{e9}"));
+            let shown: std::collections::BTreeSet<_> =
+                names.iter().map(|name| letters.in_text(name)).collect();
+            assert_eq!(shown.len(), names.len(), "{shown:?}");
+            for name in names.iter().filter(|name| name.is_ascii()) {
+                assert_eq!(letters.in_text(name), *name);
+                let other = letters.before(name);
+                assert!(other.is_none_or(|other| !names.contains(&other.as_str())));
+            }
         }
     }
 
