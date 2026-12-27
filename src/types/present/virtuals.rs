@@ -11,7 +11,7 @@ use crate::annotations::inferred_names::{group, identifiers};
 use crate::decompile::SourceLine;
 use crate::types::flow;
 use crate::types::layout;
-use crate::types::model::{DefKind, Ty, TypeDef, Virtual};
+use crate::types::model::{DefKind, Signature, Ty, TypeDef, Virtual};
 
 /// The most classes looked at for one table.
 const MAX_CLASSES: usize = 64;
@@ -110,12 +110,19 @@ impl Context<'_> {
     /// What the virtual functions called `name` of the table an object of
     /// the class `ty` begins with return.
     pub(super) fn virtual_results(&self, ty: &Ty, name: &str) -> Vec<Ty> {
+        let named = self.virtuals_named(ty, name);
+        named.iter().map(Signature::ret).collect()
+    }
+
+    /// The prototypes of the virtual functions called `name` of the table an
+    /// object of the class `ty` begins with.
+    pub(super) fn virtuals_named(&self, ty: &Ty, name: &str) -> Vec<Signature> {
         (self.table_at_start(ty, &mut { MAX_CLASSES }))
             .into_iter()
             .flatten()
             .flat_map(|class| class.virtuals)
             .filter(|function| function.name == name)
-            .map(|function| function.signature.ret())
+            .map(|function| function.signature)
             .collect()
     }
 

@@ -3,6 +3,8 @@
 //! globals and calls of the text shown, and the changes written back as
 //! edits of the stored lines.
 
+use std::cell::RefCell;
+
 use super::{
     references::{Shown, shown},
     *,
@@ -23,6 +25,9 @@ struct Said<'c, 'a> {
     callees: HashMap<String, Option<u64>>,
     /// The calls of the lines by the end of the callee's name.
     calls: HashMap<(usize, usize), Signature>,
+    /// What the virtual functions called so far take, by the callee's text
+    /// ([`Said::virtual_parameters`]).
+    tables: RefCell<HashMap<String, Option<Vec<Type>>>>,
 }
 
 impl signs::Places for Said<'_, '_> {
@@ -56,8 +61,22 @@ impl signs::Places for Said<'_, '_> {
         })
     }
 
-    fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type> {
-        let signature = self.calls.get(&(line, at))?;
+    fn argument(
+        &self,
+        callee: &str,
+        line: usize,
+        at: usize,
+        index: usize,
+        count: usize,
+    ) -> Option<Type> {
+        let Some(signature) = self.calls.get(&(line, at)) else {
+            let mut tables = self.tables.borrow_mut();
+            let taken = tables
+                .entry(callee.to_owned())
+                .or_insert_with(|| self.virtual_parameters(callee))
+                .as_ref()?;
+            return (taken.len() == count).then(|| taken[index]);
+        };
         let position = |index| self.context.printed_position(signature, index);
         let last = signature.params.len().checked_sub(1)?;
         // Not where more or fewer are printed than the prototype has.
@@ -72,6 +91,27 @@ impl signs::Places for Said<'_, '_> {
 }
 
 impl Said<'_, '_> {
+    /// What `p->__vftable->name` takes, by the place each argument has in
+    /// the text, where every function of the name in the table takes the
+    /// same.
+    fn virtual_parameters(&self, callee: &str) -> Option<Vec<Type>> {
+        let table = format!("{}->", virtuals::TABLE);
+        let (path, name) = callee.rsplit_once(table.as_str())?;
+        let functions = self.context.virtuals_named(&self.class(path)?, name);
+        let mut taken = functions.iter().map(|signature| {
+            let known = !signature.variadic && self.context.hidden_return(signature) == Ok(None);
+            let types = signature.params.iter().enumerate().map(|(index, (_, ty))| {
+                (self.context.printed_position(signature, index) == Some(index))
+                    .then(|| self.context.said(ty))
+            });
+            known.then(|| types.collect::<Option<Vec<Type>>>())?
+        });
+        let first = taken.next()??;
+        taken
+            .all(|other| other.as_ref() == Some(&first))
+            .then_some(first)
+    }
+
     /// The type of `p->a[i].b`, `g.a`, `f(x)->a`, `((struct s *)v1)->a`,
     /// `p->hook(x)`, `(*hook)(x)` and `p->__vftable->name(p, x)`.
     fn typed(&self, text: &str) -> Option<Ty> {
@@ -338,6 +378,7 @@ impl Context<'_> {
             roots: HashMap::new(),
             callees: HashMap::new(),
             calls: HashMap::new(),
+            tables: RefCell::default(),
         };
         for (start, label) in self.labelled() {
             if let Some(global) = self.globals.get(&start) {

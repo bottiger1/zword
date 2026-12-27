@@ -4402,6 +4402,36 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
     }
 }
 
+/// `typed_taken`: a virtual function takes what its class declares, so an
+/// integer declared so is given to it bare. What changes the number stays,
+/// and so does every conversion where two functions of the name take
+/// different things, or it takes any number of arguments.
+#[test]
+fn an_integer_goes_to_a_virtual_function_as_it_is_declared() {
+    let scratch = fixtures::Scratch::new("types-taken");
+    let [msvc, gcc] = both_images_as(&scratch.0, "taken", true);
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("a0", "->set(m, m->count)"),
+            ("a1", ", o->count)"),
+            ("a2", "->set(c, c->hour)"),
+            ("a3", "->set(m, k"),
+            ("a4", "->mix(m, m->count, m->flags, m->big, "),
+            // `wide((unsigned)m->count)` is another number than `m->count`.
+            ("b0", "->wide(m, (uint32_t)m->count)"),
+            ("b1", "->wide(m, m->count)"),
+            ("b2", "->pick(m, (uint32_t)m->count)"),
+            ("b4", "->only(m, (uint32_t)m->count)"),
+            ("b5", ", (uint32_t)m->count"),
+            ("b6", "->set(m, m->small)"),
+            ("b7", "->set(m, *(uint16_t*)&m->count)"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    }
+}
+
 /// A call through the table an object begins with, by the classes' own
 /// declarations: which function of the class has the entry, and what the
 /// prototype says of what is passed and returned.

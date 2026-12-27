@@ -139,9 +139,16 @@ pub(crate) trait Places {
     fn overloaded(&self, _text: &str) -> bool {
         false
     }
-    /// The type the callee named up to `at` of the line `line` takes the
-    /// argument `index` of `count` as.
-    fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type>;
+    /// The type the callee named up to `at` of the line `line`, as `callee`
+    /// spells it, takes the argument `index` of `count` as.
+    fn argument(
+        &self,
+        callee: &str,
+        line: usize,
+        at: usize,
+        index: usize,
+        count: usize,
+    ) -> Option<Type>;
 }
 
 /// How much of an expression's number its reader takes.
@@ -1007,7 +1014,10 @@ impl<'l> Writer<'l> {
                 for (part, argument) in &parts {
                     let out = match argument {
                         None => self.write(*part, Need::Same)?,
-                        Some(argument) => self.argument(*part, *argument)?,
+                        Some(argument) => {
+                            let from = self.node(node).from;
+                            self.argument(*part, from, *argument)?
+                        }
                     };
                     let from = self.node(*part);
                     let out = ungrouped(out, &from.kind);
@@ -1562,7 +1572,13 @@ impl<'l> Writer<'l> {
         Self::best(found)
     }
 
-    fn argument(&mut self, node: usize, (at, index, count): (usize, usize, usize)) -> Option<Out> {
+    /// The argument `node` of the call that begins at `from`.
+    fn argument(
+        &mut self,
+        node: usize,
+        from: usize,
+        (at, index, count): (usize, usize, usize),
+    ) -> Option<Out> {
         // `(uint32_t)(((uint64_t)v1 & 0xffffffffffffff00) | 1)`: without the
         // conversion the readable view would take the byte alone for the
         // argument, which is a guess (`guesses::byte_merge`).
@@ -1571,7 +1587,8 @@ impl<'l> Writer<'l> {
             let known = words(&self.line.text[from..to]).any(|name| self.now.contains_key(name));
             return (!known).then(|| self.with(node, &[], ty, false));
         }
-        let need = match self.places.argument(self.index, at, index, count) {
+        let callee = &self.line.text[from..at];
+        let need = match (self.places).argument(callee, self.index, at, index, count) {
             Some(Type::Int(to)) => self.taken(node, to, true),
             _ => self.kept(node),
         };
@@ -1943,7 +1960,14 @@ mod tests {
             }
         }
 
-        fn argument(&self, _line: usize, _at: usize, index: usize, count: usize) -> Option<Type> {
+        fn argument(
+            &self,
+            _callee: &str,
+            _line: usize,
+            _at: usize,
+            index: usize,
+            count: usize,
+        ) -> Option<Type> {
             let types = [(32, true), (32, false), (64, true)];
             let (bits, signed) = *types.get(index)?;
             (count == 3).then_some(Type::Int(Int { bits, signed }))
@@ -2680,7 +2704,7 @@ mod tests {
                             let known = self.line.text.trim().starts_with("f(");
                             for (index, (part, _)) in parts.iter().enumerate() {
                                 let own = int(self.line.nodes[*part].ty);
-                                let to = Set.argument(0, 0, index, 3).and_then(Type::int);
+                                let to = Set.argument("f", 0, 0, index, 3).and_then(Type::int);
                                 out.push(match to.filter(|_| known) {
                                     Some(to) => (self.given(*part, to)?, None),
                                     None => (self.of(*part)?, own.map(Int::promoted)),
