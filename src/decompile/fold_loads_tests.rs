@@ -1,7 +1,7 @@
 //! Loads and slots used once (`fold_loads`): the expected texts are the
 //! source's expressions.
 
-use super::fold_loads::apply;
+use super::fold_loads::{addressed, apply};
 
 const HEAD: [&str; 17] = [
     "struct s_1000_1 {",
@@ -1145,4 +1145,12 @@ fn a_store_in_a_frame_nothing_knows_changes_no_other_memory() {
         ];
         assert_eq!(folded_in(&head, &body, true), body);
     }
+}
+
+#[test]
+fn an_address_is_looked_for_beside_a_shortened_name() {
+    // The end of `v1234` from `f` is inside the `…`.
+    assert!(!addressed("f<a…>(v1);", "v1234"));
+    assert!(addressed("f<a…>(&v1234);", "v1234"));
+    assert!(!addressed("f<a…>(&v1234[2], &v1234->x, v1234);", "v1234"));
 }

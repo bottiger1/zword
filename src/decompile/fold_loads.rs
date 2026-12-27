@@ -273,13 +273,12 @@ fn calls_nothing(code: &str) -> bool {
 /// Whether `code` takes the address of the variable `name`: `&rcx->field_8`
 /// and `&rcx[1]` are ones of what it points at.
 pub(super) fn addressed(code: &str, name: &str) -> bool {
-    words(code).any(|(at, found)| {
-        let after = &code[at + name.len().min(code.len() - at)..];
-        found == name
-            && code[..at].ends_with('&')
-            && !after.starts_with("->")
-            && !after.starts_with('[')
-    })
+    words(code)
+        .filter(|&(_, found)| found == name)
+        .any(|(at, _)| {
+            let after = &code[at + name.len()..];
+            code[..at].ends_with('&') && !after.starts_with("->") && !after.starts_with('[')
+        })
 }
 
 /// The pointer a store in `rcx->field_8` or `rcx[3]` goes through.
