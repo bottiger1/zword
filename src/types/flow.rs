@@ -147,6 +147,9 @@ pub(crate) enum Write {
     Global { at: u64, address: bool },
     /// `v = 0;`
     Null,
+    /// `v = w != 0 ? w : (uint64_t)&g_5000;`: `w`, or a constant's address
+    /// for its null.
+    Chosen(String),
     /// Any other value.
     Value,
     /// `v++`, `v += n`, `&v`: changed in place or through its address.
@@ -1315,6 +1318,15 @@ impl Body {
         if let Some(at) = line.loaded_global(&range, pointer_bytes) {
             return Write::Global { at, address: false };
         }
+        if text[range.clone()].contains(" ? ")
+            && let Some(code) = operand::code(text)
+            && let Some(name) = operand::null_default(&code[range.clone()])
+            && (0..line.tokens.len()).any(|index| {
+                line.variable(index) && line.span(index) == (range.start..range.start + name.len())
+            })
+        {
+            return Write::Chosen(name.to_owned());
+        }
         // One variable, accessed: the whole value.
         let mut inside = (0..line.tokens.len())
             .filter(|&index| line.variable(index) && range.contains(&line.span(index).start));
@@ -1553,6 +1565,11 @@ pub(crate) trait Facts {
     ) -> Option<Fact>;
     /// The result of `callee`.
     fn callee_return(&mut self, callee: u64) -> Option<Fact>;
+    /// Whether the debug information or a user states what the function
+    /// returns, and no function merged with it returns something else.
+    fn states_result(&self, _callee: u64) -> bool {
+        false
+    }
     /// The member of `bytes` bytes at `offset` through a pointer of type
     /// `pointer`: its type and its name.
     fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
@@ -1591,6 +1608,11 @@ pub(crate) trait Facts {
     }
     /// Whether `ty` is a pointer to a number, a pointer or `void`.
     fn to_number(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// Whether `ty` points to a number whose type, as it is spelled, the
+    /// signs of the text are read by: not `u8 *` of a typedef.
+    fn to_plain_number(&self, _ty: &Ty) -> bool {
         false
     }
     /// Whether two types are the same type.
@@ -1698,8 +1720,9 @@ pub struct Solved {
     pub made: BTreeMap<String, Fact>,
     /// Variables with no type in `facts` that hold a pointer to a number, to
     /// a pointer or to nothing known (`char *`, `int *`, `void *`), by what
-    /// is written to them alone: every write loads one of that type, copies
-    /// such a variable or is null. What takes the variable says nothing, as
+    /// is written to them alone: every write loads one of that type, is the
+    /// result of a function that returns one, copies such a variable or is
+    /// null. What takes the variable says nothing, as
     /// any of these converts to `void *`.
     pub numbers: BTreeMap<String, Fact>,
 }
@@ -1908,6 +1931,36 @@ impl Solver<'_, '_> {
             .then(|| (ty, pointer.then("is called".to_owned())))
     }
 
+    /// The pointer to a number that the function called is stated to return,
+    /// while those are looked for.
+    fn number_result(&mut self, call: usize, found: &Found, line: usize) -> Option<Fact> {
+        self.numbers.as_ref()?;
+        let fact = match &self.body.calls[call].callee {
+            Callee::At(callee) => {
+                let callee = *callee;
+                (self.facts.states_result(callee)).then_some(())?;
+                (self.facts.callee_return(callee)?)
+                    .then(format!("holds the result of 0x{callee:x}"))
+            }
+            Callee::Pointer(_) => return None,
+            slot @ Callee::Slot { table, offset } => {
+                let object = self.body.object(table)?;
+                let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
+                    return None;
+                };
+                let ty = self.facts.virtual_return(&object.ty, *offset)?;
+                Fact {
+                    ty,
+                    chain: object
+                        .then(format!("holds the result of {}", slot.spelled()))
+                        .chain,
+                }
+            }
+        };
+        // `void *` is what a member it is kept in says ([`Self::kept_as`]).
+        self.facts.to_plain_number(&fact.ty).then_some(fact)
+    }
+
     fn result(&mut self, call: usize, found: &Found, line: usize) -> Option<Fact> {
         if let Some(known) = self.callee_returns.get(&call) {
             return known.clone();
@@ -2059,6 +2112,17 @@ impl Solver<'_, '_> {
                 Some(fact) => Evaluated::Typed(fact.then(format!("copy of {source}"))),
                 None => Evaluated::Unknown,
             },
+            // The constant's own type is not looked at: only a pointer to a
+            // number is one whatever it points to.
+            Write::Chosen(source) if self.numbers.is_some() => {
+                match self.known(source, found, line) {
+                    Some(fact) if self.facts.to_plain_number(&fact.ty) => {
+                        Evaluated::Typed(fact.then(format!("{source} or a constant for its null")))
+                    }
+                    _ => Evaluated::Unknown,
+                }
+            }
+            Write::Chosen(_) => Evaluated::Unknown,
             Write::Load { base, offset } => {
                 let Some(fact) = self.known(base, found, line) else {
                     // Through a variable that holds a sum.
@@ -2166,7 +2230,9 @@ impl Solver<'_, '_> {
                     chain: fact.then(step.to_owned()).chain,
                 })
             }
-            Write::Result(call) => match self.result(*call, found, line) {
+            Write::Result(call) => match (self.result(*call, found, line))
+                .or_else(|| self.number_result(*call, found, line))
+            {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
@@ -2705,11 +2771,10 @@ impl Solver<'_, '_> {
                     continue;
                 }
                 let mut one: Option<Fact> = None;
-                let every = var.writes.iter().all(|write| {
-                    if matches!(write, Write::Result(_)) {
-                        return false;
-                    }
-                    match self.evaluate(write, found, 0) {
+                let every = var
+                    .writes
+                    .iter()
+                    .all(|write| match self.evaluate(write, found, 0) {
                         Evaluated::Null => true,
                         Evaluated::Typed(fact) if self.facts.to_number(&fact.ty) => match &one {
                             Some(known) => self.facts.same(&known.ty, &fact.ty),
@@ -2719,8 +2784,7 @@ impl Solver<'_, '_> {
                             }
                         },
                         _ => false,
-                    }
-                });
+                    });
                 if every && one.is_some() {
                     added.extend(one.map(|fact| ((*name).clone(), fact)));
                 } else if let Some(fact) = self.kept_as(name, var, found) {
@@ -3408,6 +3472,10 @@ pub(crate) trait Stated {
     ) -> Option<Ty> {
         None
     }
+    /// See [`Facts::states_result`].
+    fn states_result(&self, _callee: u64) -> bool {
+        false
+    }
     fn travels(&self, ty: &Ty) -> bool;
     /// Whether more than one member has bytes of the `bytes` at `offset` of
     /// what `pointer` points to.
@@ -3430,6 +3498,10 @@ pub(crate) trait Stated {
     }
     /// Whether `ty` is a pointer to a number, a pointer or `void`.
     fn to_number(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// See [`Facts::to_plain_number`].
+    fn to_plain_number(&self, _ty: &Ty) -> bool {
         false
     }
     fn same(&self, a: &Ty, b: &Ty) -> bool;
@@ -3790,6 +3862,10 @@ impl Facts for Function<'_, '_> {
         self.propagator.stated.begins(outer, inner)
     }
 
+    fn states_result(&self, callee: u64) -> bool {
+        self.propagator.stated.states_result(callee)
+    }
+
     fn travels(&self, ty: &Ty) -> bool {
         self.propagator.stated.travels(ty)
     }
@@ -3812,6 +3888,10 @@ impl Facts for Function<'_, '_> {
 
     fn to_number(&self, ty: &Ty) -> bool {
         self.propagator.stated.to_number(ty)
+    }
+
+    fn to_plain_number(&self, ty: &Ty) -> bool {
+        self.propagator.stated.to_plain_number(ty)
     }
 
     fn same(&self, a: &Ty, b: &Ty) -> bool {

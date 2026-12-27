@@ -8085,7 +8085,7 @@ impl Context<'_> {
                     .iter()
                     .any(|update| after.starts_with(update));
         }
-        let shown_as_integer = |term: &str| {
+        let whole = |term: &str| {
             if operand::number(term).is_some() {
                 return true;
             }
@@ -8105,6 +8105,28 @@ impl Context<'_> {
                 // `v1` is declared by the text and keeps its declaration.
                 None => term.starts_with('v') && self.integer_vars.contains(term),
             }
+        };
+        // `(v2 + (uint64_t)n * 4)`: a sum of integers.
+        let shown_as_integer = |term: &str| {
+            let sum = |inner: &str| {
+                let operators = operand::operators(inner, 0, inner.len());
+                let mut from = 0;
+                !operators.is_empty()
+                    && operators
+                        .iter()
+                        .map(|operator| (operator.at, operator.end(), operator.text))
+                        .chain([(inner.len(), inner.len(), "+")])
+                        .all(|(at, end, text)| {
+                            let part = inner[from..at].trim();
+                            from = end;
+                            // A conversion of part of the sum only.
+                            matches!(text, "+" | "-" | "*") && whole(part)
+                        })
+            };
+            whole(term)
+                || (term.strip_prefix('('))
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(sum)
         };
         operand::code(text).is_some_and(|code| {
             operand::pointer_stands(
@@ -11766,6 +11788,10 @@ impl flow::Stated for Context<'_> {
         false
     }
 
+    fn states_result(&self, callee: u64) -> bool {
+        !self.result_differs(callee) && self.result_stated(callee)
+    }
+
     fn travels(&self, ty: &Ty) -> bool {
         let Ty::Pointer { to, .. } = self.strip(ty) else {
             return false;
@@ -11855,6 +11881,10 @@ impl flow::Stated for Context<'_> {
             Ty::Named { kind, .. } => kind == DefKind::Enum,
             _ => false,
         }
+    }
+
+    fn to_plain_number(&self, ty: &Ty) -> bool {
+        self.points_to_plain_number(ty)
     }
 
     fn same(&self, a: &Ty, b: &Ty) -> bool {

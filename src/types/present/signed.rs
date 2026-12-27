@@ -306,6 +306,36 @@ impl Context<'_> {
         }
     }
 
+    /// Whether [`signs`] reads what `ty` points to as the number it is. Of
+    /// a typedef, an enumeration or a `bool` it knows only that it is none
+    /// it reads, and `*p * k` of an `int k` says nothing of wrapping then.
+    pub(super) fn points_to_plain_number(&self, ty: &Ty) -> bool {
+        let Ty::Pointer {
+            to,
+            reference: false,
+            ..
+        } = ty
+        else {
+            return false;
+        };
+        let element = match &**to {
+            Ty::Qualified {
+                is_volatile: false,
+                ty,
+                ..
+            } => ty,
+            _ => to,
+        };
+        let Ty::Base { name, .. } = &**element else {
+            return false;
+        };
+        match self.said(element) {
+            Type::Int(int) => signs::int(name) == Some(int),
+            Type::Float => true,
+            _ => false,
+        }
+    }
+
     /// The integer type `spelling` names, its words in any order.
     fn integer(&self, spelling: &str) -> Option<Int> {
         signs::int(spelling).or_else(|| {

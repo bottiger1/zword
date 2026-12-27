@@ -178,6 +178,35 @@ pub(super) fn conversion(code: &str, at: usize) -> Option<(usize, &str)> {
     Some((open, inner[open + 1..].trim()))
 }
 
+/// Whether `value` of [`code`] is the address of a constant or a variable
+/// with a name, or a string literal, as a number or not: `(uint64_t)&g_5000`,
+/// `&name[2].size`, `(uint64_t)"none"`.
+pub(super) fn constant_address(value: &str) -> bool {
+    let value = value.strip_prefix("(uint64_t)").unwrap_or(value);
+    let place = value.strip_prefix('&').is_some_and(|place| {
+        place.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && (place.chars()).all(|c| c.is_ascii_alphanumeric() || "_.:[]".contains(c))
+    });
+    // `code` blanks what a literal has between its quotes.
+    let literal = (value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"')))
+    .is_some_and(|inside| !inside.contains('"'));
+    place || literal
+}
+
+/// The value `v1` of `v1 != 0 ? v1 : constant` or `v1 == 0 ? constant : v1`,
+/// by [`constant_address`].
+pub(super) fn null_default(value: &str) -> Option<&str> {
+    let (test, arms) = value.split_once(" ? ")?;
+    let (first, second) = arms.split_once(" : ")?;
+    let (name, chosen, constant) = match test.strip_suffix(" != 0") {
+        Some(name) => (name, first, second),
+        None => (test.strip_suffix(" == 0")?, second, first),
+    };
+    (name == chosen.trim() && constant_address(constant.trim())).then_some(name)
+}
+
 /// The bytes of the integer type `spelling` names.
 pub(super) fn integer(spelling: &str) -> Option<u64> {
     super::present::cast_size(spelling).filter(|_| spelling.contains("int"))
@@ -557,5 +586,35 @@ pub(super) fn number(text: &str) -> Option<u64> {
     match text.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
         None => text.parse().ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the variable that is tested may be the other arm, and only an
+    /// address the text spells out stands for its null.
+    #[test]
+    fn a_conditional_is_the_variable_or_a_constant_for_its_null() {
+        for (value, name) in [
+            ("v1 != 0 ? v1 : (uint64_t)&g_5000", Some("v1")),
+            ("v1 == 0 ? (uint64_t)&g_5000 : v1", Some("v1")),
+            ("v1 == 0 ? (uint64_t)\"none\" : v1", Some("v1")),
+            ("v1 != 0 ? v1 : (uint64_t)&items[2].name", Some("v1")),
+            // The other way round, another variable, a number, a sum, a
+            // place read, two conditionals and a comparison of the low half.
+            ("v1 == 0 ? v1 : (uint64_t)&g_5000", None),
+            ("v2 != 0 ? v1 : (uint64_t)&g_5000", None),
+            ("v1 != 0 ? v1 : 7", None),
+            ("v1 != 0 ? v1 : (uint64_t)&g_5000 + 8", None),
+            ("v1 != 0 ? v1 : *(uint64_t*)&g_5000", None),
+            ("v1 != 0 ? v1 : v2 != 0 ? v2 : (uint64_t)&g_5000", None),
+            ("(uint32_t)v1 != 0 ? v1 : (uint64_t)&g_5000", None),
+            ("v1 != 0 ? v1 : (uint32_t)&g_5000", None),
+            ("v1 != 0 ? v1 : (uint64_t)&v2->name", None),
+        ] {
+            assert_eq!(null_default(&code(value).unwrap()), name, "{value}");
+        }
     }
 }

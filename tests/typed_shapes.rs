@@ -206,8 +206,8 @@ fn a_char_pointer_alone_is_no_literal() {
 }
 
 /// What stands for a null string is an address, which may be an array's end,
-/// with the literal the PDB has there in a comment where a `char *` takes it,
-/// not where a `void *` does.
+/// with the literal the PDB has there in a comment where a `char *` takes it
+/// or it stands for one.
 #[test]
 fn what_stands_for_a_null_string_is_an_address() {
     for (test, typed) in [("default", true), ("default-untyped", false)] {
@@ -216,7 +216,11 @@ fn what_stands_for_a_null_string_is_an_address() {
             let text = library.text("default_string", readable);
             assert!(!text.contains(": (uint64_t)\"\""), "{text}");
             let noted = text.matches(" /* \"\" */").count();
-            assert_eq!(noted, usize::from(typed && readable), "{text}");
+            // Both are in place of a `const char *`, which the function called
+            // returns: `keep(other ? other : "", 1)`.
+            assert_eq!(noted, 2 * usize::from(typed && readable), "{text}");
+            let declared = text.matches("const char *v").count();
+            assert_eq!(declared, 2 * usize::from(typed), "{text}");
         }
     }
 }
