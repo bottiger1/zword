@@ -1,9 +1,15 @@
-//! Signed 16-bit variables in the readable view: a `uint16_t` variable every
-//! reader of which takes as signed, `(int16_t)v2`, is an `int16_t` one, and a
-//! `uint16_t *` whose elements are read so, `(int16_t)v2[3]`, points to
-//! `int16_t`. What is stored is the same 16 bits.
+//! Two spellings of numbers in the readable view that say what the code says
+//! with fewer signs.
+//!
+//! * [`complements`]: `v1 ^ 0xffffffff` of a `uint32_t v1` is `~v1`, and so
+//!   for `uint64_t` and 64 ones. An `int32_t` keeps the long form: `~` gives
+//!   an `int` there, which `>>`, `/` and `<` take otherwise.
+//! * [`apply`]: a `uint16_t` variable every reader of which takes as signed,
+//!   `(int16_t)v2`, is an `int16_t` one, and a `uint16_t *` whose elements are
+//!   read so, `(int16_t)v2[3]`, points to `int16_t`. What is stored is the
+//!   same 16 bits.
 
-use super::guesses::declaration;
+use super::guesses::{code_ranges, declaration, in_code};
 use super::tail_copies::{declared, numbered};
 use super::unread_text::places;
 
@@ -28,6 +34,97 @@ fn declared_as<'t>(lines: &'t [String], name: &str) -> Option<(usize, &'t str)> 
     }
     let first = places(line, declared(line).first()?).first().copied()?;
     Some((at, line[..first].trim_start()))
+}
+
+/// Whether a `(` behind `before` only groups what is in it, as a `(`, an
+/// operator, `return` or a conversion to a number before it says. After
+/// anything else, `f`, `(*g_5000)`, `(**(uint64_t*)(v2 + 8))`, `v3[1]`, `if`,
+/// it may be the list of a call or belong to the statement.
+fn groups(before: &str) -> bool {
+    const NUMBERS: [&str; 11] = [
+        "(uint8_t)",
+        "(uint16_t)",
+        "(uint32_t)",
+        "(uint64_t)",
+        "(int8_t)",
+        "(int16_t)",
+        "(int32_t)",
+        "(int64_t)",
+        "(bool)",
+        "(float)",
+        "(double)",
+    ];
+    let mut before = before;
+    while let Some(shorter) = NUMBERS.iter().find_map(|cast| before.strip_suffix(cast)) {
+        // `sizeof(uint32_t)(..)`, `(*f)(uint32_t)(..)`: no conversion.
+        if shorter.ends_with(|c: char| c.is_alphanumeric() || "_)]>\"".contains(c))
+            && !NUMBERS.iter().any(|cast| shorter.ends_with(cast))
+        {
+            return false;
+        }
+        before = shorter;
+        if before.ends_with([' ', '!', '~', '-', '*', '&']) || before.is_empty() {
+            return true;
+        }
+    }
+    before.ends_with(['(', '['])
+        || [" = ", "return ", " + ", " - ", " & ", " | ", " * ", ", "]
+            .iter()
+            .any(|sign| before.ends_with(sign))
+}
+
+/// `~x` for `x ^ 0xffffffff`.
+pub(super) fn complements(lines: &mut [String]) {
+    const ONES: [(&str, &str); 2] = [
+        (" ^ 0xffffffff", "uint32_t"),
+        (" ^ 0xffffffffffffffff", "uint64_t"),
+    ];
+    let Some((from, to)) = body(lines) else {
+        return;
+    };
+    for at in from..to {
+        if !lines[at].contains(" ^ 0xffffffff") || lines[at].trim_start().starts_with("//") {
+            continue;
+        }
+        for (ones, kind) in ONES {
+            let mut search = 0;
+            while let Some(sign) = lines[at][search..].find(ones).map(|found| found + search) {
+                search = sign + 1;
+                let line = &lines[at];
+                let end = sign + ones.len();
+                let start = line[..sign]
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map_or(0, |at| at + 1);
+                let name = &line[start..sign];
+                let (before, after) = (&line[..start], &line[end..]);
+                // Nothing on either side takes a part of it.
+                let alone = ["(", ", ", " = ", "return ", " ? ", " : ", " && ", " || "]
+                    .iter()
+                    .any(|open| before.ends_with(open))
+                    && [")", ",", ";", "]", " ? ", " : ", " && ", " || "]
+                        .iter()
+                        .any(|close| after.starts_with(close));
+                if !alone || !in_code(&code_ranges(line), sign) || !numbered(name) {
+                    continue;
+                }
+                let own = declared_as(&lines[from..to], name).is_some_and(|(_, text)| {
+                    text.strip_suffix(' ') == Some(kind) && !lines[from - 1].contains(name)
+                });
+                if !own {
+                    continue;
+                }
+                let name = name.to_owned();
+                let wrapped = before.strip_suffix('(').is_some_and(groups)
+                    && after.starts_with(')')
+                    && !after[1..].starts_with(['[', '(', '.', '-']);
+                let range = match wrapped {
+                    true => start - 1..end + 1,
+                    false => start..end,
+                };
+                lines[at].replace_range(range, &format!("~{name}"));
+            }
+        }
+    }
 }
 
 /// How a line names a variable: the casts to leave out, or `None` where a
