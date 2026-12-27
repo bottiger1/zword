@@ -61,7 +61,7 @@ mod darwin_stack_check;
 pub mod dce;
 #[cfg(test)]
 mod declaration_order_tests;
-mod declared_types;
+pub(crate) mod declared_types;
 pub mod dom;
 mod early_outs;
 pub mod emit;

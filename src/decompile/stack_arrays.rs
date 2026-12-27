@@ -1365,6 +1365,7 @@ fn array(
                         bytes,
                         enumeration: false,
                         qualified: false,
+                        constants: Default::default(),
                     },
                 )
             })

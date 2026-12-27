@@ -1,13 +1,18 @@
 //! One store of a constant over several members (`*(uint64_t*)&p->x = 0;`,
-//! two `int`s) as what each member is given: `p->x = p->y = 0;`.
+//! two `int`s) as what each member is given: `p->x = p->y = 0;`. A `float` or
+//! an enumeration alone is given its own constant too: `p->scale = 1.0f;` for
+//! `*(uint32_t*)&p->scale = 0x3f800000;`.
 //!
 //! Only where the bytes are whole members and nothing else: with padding, a
 //! bit-field, a union or a part of a member among them, or bytes behind the
 //! last one, the store stays as the code has it.
 
+use std::collections::HashSet;
+
 use super::own::float_literal;
 use super::{Context, LineEdit, PathStep, fields, path_text};
 use crate::decompile::SourceLine;
+use crate::decompile::declared_types::declared_types;
 use crate::decompile::tokens::TokenKind;
 use crate::types::model::{DefKind, Encoding, Ty};
 use crate::types::operand;
@@ -30,6 +35,9 @@ struct Leaf {
     ty: Ty,
     offset: u64,
     size: u64,
+    /// `const` or `volatile`, by itself or as a part of what is, or that is
+    /// not known.
+    qualified: bool,
 }
 
 /// What a member is given.
@@ -39,6 +47,8 @@ struct Part {
     value: u64,
     /// `value` as the member's type has it.
     shown: String,
+    /// The type of the member.
+    ty: Ty,
     size: u64,
     kind: Kind,
 }
@@ -49,6 +59,29 @@ enum Kind {
     Float,
     Bool,
     Pointer,
+    Enum,
+}
+
+/// The `place` of `size` bytes as an unsigned number.
+fn as_bits(place: &str, size: u64) -> String {
+    format!("*(uint{}_t*)&{place}", size * 8)
+}
+
+impl Part {
+    /// Whether one number is this member's and that of `next`, which stands
+    /// before it in the statement.
+    fn takes_from(&self, next: &Part) -> bool {
+        self.value == next.value
+            && self.size == next.size
+            && self.kind == next.kind
+            && self.kind != Kind::Pointer
+            && (self.kind == Kind::Integer || self.ty == next.ty)
+    }
+
+    /// Whether the cast the store has is on this member alone for its type.
+    fn converted(&self) -> bool {
+        matches!(self.kind, Kind::Float | Kind::Enum | Kind::Pointer)
+    }
 }
 
 /// A place the statement stores to, in the stored line.
@@ -56,7 +89,7 @@ enum Kind {
 struct Target {
     start: usize,
     end: usize,
-    /// The members it is, where it is several, or a pointer.
+    /// The members it is, where it is several, or one the store has as bits.
     parts: Option<Vec<Part>>,
 }
 
@@ -100,23 +133,34 @@ impl Context<'_> {
             at += part.len() + " = ".len();
         }
         let value_at = places.pop()?;
-        if places.is_empty() || value != 0 && places.len() > 1 {
+        if places.is_empty() {
             return None;
         }
+        let chained = value != 0 && places.len() > 1;
         let mut targets = Vec::new();
         for (start, end) in places {
             if !one_place(&code[start..end]) {
                 return None;
             }
-            targets.push(Target {
-                start,
-                end,
-                parts: self.wide_target(line, start, end, value),
-            });
+            let mut parts = self.wide_target(line, start, end, value);
+            // What is not known may take only a part of a number.
+            if chained && parts.is_none() {
+                return None;
+            }
+            // One number is shown as itself already. A pointer's own
+            // statement keeps the other places' number out of it.
+            parts = parts.filter(|parts| chained || parts.len() > 1 || parts[0].converted());
+            targets.push(Target { start, end, parts });
         }
+        let worth = |parts: &Vec<Part>| {
+            parts.len() > 1
+                || parts[0].kind == Kind::Float
+                // No name for the number: it is shown as itself already.
+                || parts[0].kind == Kind::Enum && !parts[0].shown.starts_with("(enum ")
+        };
         targets
             .iter()
-            .any(|target| target.parts.as_ref().is_some_and(|parts| parts.len() > 1))
+            .any(|target| target.parts.as_ref().is_some_and(worth))
             .then_some(Wide {
                 start,
                 end,
@@ -128,7 +172,7 @@ impl Context<'_> {
     }
 
     /// The members the place at `start..end` is, and what each takes of
-    /// `value`; None where it is one, or not known to be several whole ones.
+    /// `value`; None where it is not known to be whole ones.
     fn wide_target(
         &mut self,
         line: &SourceLine,
@@ -152,7 +196,7 @@ impl Context<'_> {
         } else {
             self.wide_pointer(text, (start, end), at, ident)?
         };
-        if !(2..=16).contains(&size) || size < 16 && value >> (size * 8) != 0 {
+        if !(1..=16).contains(&size) || size < 16 && value >> (size * 8) != 0 {
             return None;
         }
         let mut leaves = Vec::new();
@@ -186,6 +230,10 @@ impl Context<'_> {
         {
             return None;
         }
+        let alone = leaves.len() == 1;
+        if alone && leaves[0].qualified {
+            return None;
+        }
         let parts = leaves
             .into_iter()
             .map(|leaf| {
@@ -197,11 +245,6 @@ impl Context<'_> {
                 self.part(path_text(&base, &path, arrow), &leaf.ty, leaf.size, bits)
             })
             .collect::<Option<Vec<Part>>>()?;
-        // One member is shown as itself already. A pointer's own statement
-        // keeps the other places' number out of it.
-        if parts.len() == 1 && parts[0].kind != Kind::Pointer {
-            return None;
-        }
         self.note_type(&ty);
         Some(parts)
     }
@@ -339,7 +382,13 @@ impl Context<'_> {
                     if named {
                         path.push(PathStep::Field(field.name.clone()));
                     }
+                    let from = out.len();
                     self.cover(&field.ty, start, range, whole, path, out, steps)?;
+                    if self.qualifiers(&field.ty) != Some((false, false)) {
+                        out[from..]
+                            .iter_mut()
+                            .for_each(|leaf| leaf.qualified = true);
+                    }
                     if named {
                         path.pop();
                     }
@@ -373,6 +422,7 @@ impl Context<'_> {
                     ty,
                     offset: at,
                     size,
+                    qualified: false,
                 });
                 Some(())
             }
@@ -467,7 +517,8 @@ impl Context<'_> {
             return None;
         }
         let number = plain_number(value);
-        let (kind, place, shown) = match ty {
+        let mut place = place;
+        let (kind, shown) = match ty {
             Ty::Base { encoding, .. } => match encoding {
                 Encoding::Signed | Encoding::SignedChar => {
                     let unused = 64 - size * 8;
@@ -476,40 +527,44 @@ impl Context<'_> {
                         -0xffff..0 => signed.to_string(),
                         _ => number,
                     };
-                    (Kind::Integer, place, shown)
+                    (Kind::Integer, shown)
                 }
-                Encoding::Unsigned | Encoding::UnsignedChar => (Kind::Integer, place, number),
-                Encoding::Bool if size == 1 && value < 2 => (Kind::Bool, place, number),
+                Encoding::Unsigned | Encoding::UnsignedChar => (Kind::Integer, number),
+                Encoding::Bool if size == 1 && value < 2 => (Kind::Bool, number),
                 Encoding::Float if matches!(size, 4 | 8) => {
-                    (Kind::Float, place, float_literal(value, size)?)
+                    (Kind::Float, float_literal(value, size)?)
                 }
                 _ => return None,
             },
             Ty::Pointer {
                 reference: false, ..
-            } if value == 0 => (Kind::Pointer, place, number),
+            } if value == 0 => (Kind::Pointer, number),
             Ty::Named {
                 kind: DefKind::Enum,
                 ..
-            } => (
-                Kind::Integer,
-                format!("*(uint{}_t*)&{place}", size * 8),
-                number,
-            ),
+            } => match (self.enum_of_type(ty)).and_then(|values| values.name(value, Some(size))) {
+                Some(name) => (Kind::Enum, name),
+                None => {
+                    place = as_bits(&place, size);
+                    (Kind::Integer, number)
+                }
+            },
             _ => return None,
         };
         Some(Part {
             place,
             value,
             shown,
+            ty: ty.clone(),
             size,
             kind,
         })
     }
 }
 
-/// Shows `wide` in the line its other `edits` have changed the rest of.
-pub(super) fn show(wide: &Wide, text: &str, edits: &mut Vec<LineEdit>) {
+/// Shows `wide` in the line its other `edits` have changed the rest of. The
+/// names in `taken` mean something else in the function.
+pub(super) fn show(wide: &Wide, text: &str, taken: &HashSet<String>, edits: &mut Vec<LineEdit>) {
     let touched = |edit: &LineEdit| edit.start < wide.end && wide.start < edit.end;
     let whole = |edit: &&LineEdit| {
         wide.targets
@@ -534,6 +589,20 @@ pub(super) fn show(wide: &Wide, text: &str, edits: &mut Vec<LineEdit>) {
     else {
         return;
     };
+    // The number alone says no less than such a name.
+    let enumerators = places.iter().any(|place| match place {
+        Err(parts) => parts
+            .iter()
+            .any(|part| part.kind == Kind::Enum && taken.contains(&part.shown)),
+        Ok(_) => false,
+    });
+    let others = places.iter().any(|place| match place {
+        Err(parts) => parts.len() > 1 || parts[0].kind == Kind::Float,
+        Ok(_) => false,
+    });
+    if enumerators && !others {
+        return;
+    }
     let indent = text.len() - text.trim_start().len();
     let mut statements: Vec<String> = Vec::new();
     let mut chain: Vec<String> = Vec::new();
@@ -548,6 +617,8 @@ pub(super) fn show(wide: &Wide, text: &str, edits: &mut Vec<LineEdit>) {
         format!("{places} = {};", zero.take().unwrap_or("0".to_owned()))
     };
     let mut width = indent;
+    let alone = matches!(places.as_slice(), [Err(parts)] if parts.len() == 1);
+    let mut last: Option<Part> = None;
     for place in places {
         let parts = match place {
             Ok(place) => {
@@ -558,28 +629,37 @@ pub(super) fn show(wide: &Wide, text: &str, edits: &mut Vec<LineEdit>) {
             }
             Err(parts) => parts,
         };
-        let alike = parts.windows(2).all(|two| {
-            two[0].value == two[1].value
-                && two[0].size == two[1].size
-                && two[0].kind == Kind::Integer
-                && two[1].kind == Kind::Integer
-        });
-        if !wide.zero && alike {
-            let places: Vec<&str> = parts.iter().map(|part| part.place.as_str()).collect();
-            let value = parts
-                .iter()
-                .find(|part| part.shown.starts_with('-'))
-                .unwrap_or(&parts[0]);
-            statements.push(format!("{} = {};", places.join(" = "), value.shown));
-            continue;
-        }
         for part in parts {
-            if !wide.zero || part.kind == Kind::Pointer {
-                statements.push(format!("{} = {};", part.place, part.shown));
+            let mut part = part.clone();
+            // Under a condition there is one statement, and its number is
+            // every place's.
+            if part.kind == Kind::Enum && (taken.contains(&part.shown) || wide.under && !alone) {
+                part.place = as_bits(&part.place, part.size);
+                part.shown = plain_number(part.value);
+                part.kind = Kind::Integer;
+            }
+            if !wide.zero || matches!(part.kind, Kind::Pointer | Kind::Enum) {
+                if let (Some(before), Some(statement)) = (&last, statements.last_mut())
+                    && before.takes_from(&part)
+                    && (wide.under || indent + statement.len() + part.place.len() + 3 <= MAX_WIDTH)
+                {
+                    let shown = match part.shown.starts_with('-') {
+                        true => part.shown.clone(),
+                        false => before.shown.clone(),
+                    };
+                    let places = statement.len() - before.shown.len() - 1;
+                    statement.truncate(places);
+                    statement.push_str(&format!("{} = {shown};", part.place));
+                    part.shown = shown;
+                } else {
+                    statements.push(format!("{} = {};", part.place, part.shown));
+                }
+                last = Some(part);
                 continue;
             }
             if !chain.is_empty() && width + part.place.len() + 3 > MAX_WIDTH && !wide.under {
                 statements.push(ended(&mut chain, &mut zero));
+                last = None;
                 width = indent;
             }
             width += part.place.len() + 3;
@@ -625,12 +705,15 @@ fn shown(text: &str, target: &Target, edits: &[LineEdit]) -> Option<String> {
 
 /// Puts each statement of a line [`show`] wrote on its own one.
 pub(crate) fn own_lines(lines: &mut Vec<String>) {
-    if !lines.iter().any(|line| several(line).is_some()) {
+    if !lines.iter().any(|line| several(line, &|_| true).is_some()) {
         return;
     }
+    // The name of a variable is no constant's.
+    let variables = declared_types(lines);
+    let free = |name: &str| !variables.contains_key(name);
     let mut out = Vec::with_capacity(lines.len());
     for line in lines.drain(..) {
-        match several(&line) {
+        match several(&line, &free) {
             Some(statements) => out.extend(statements),
             None => out.push(line),
         }
@@ -639,7 +722,8 @@ pub(crate) fn own_lines(lines: &mut Vec<String>) {
 }
 
 /// The statements of a line of nothing but constant stores.
-fn several(line: &str) -> Option<Vec<String>> {
+/// `free` says of a name that it is no variable's.
+fn several(line: &str, free: &impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let indent = line.len() - line.trim_start().len();
     let (indent, statements) = line.split_at(indent);
     let statements = statements.strip_suffix(';')?;
@@ -650,15 +734,32 @@ fn several(line: &str) -> Option<Vec<String>> {
         .split("; ")
         .map(|statement| {
             let (places, value) = statement.rsplit_once(" = ")?;
-            let value = value.strip_prefix('-').unwrap_or(value);
-            (value.starts_with(|c: char| c.is_ascii_digit())
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                && places.split(" = ").all(one_place))
-            .then(|| format!("{indent}{statement};"))
+            (constant(value) && free(value) && places.split(" = ").all(one_place))
+                .then(|| format!("{indent}{statement};"))
         })
         .collect()
+}
+
+/// Whether `value` is a constant as [`show`] writes one: a number, an
+/// enumerator, flags or a number cast to the enumeration.
+fn constant(value: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | ':');
+    if value.starts_with('(') {
+        let depth = value.chars().try_fold(0i32, |depth, c| match c {
+            '(' => Some(depth + 1),
+            ')' => (depth > 0).then_some(depth - 1),
+            _ => (word(c) || matches!(c, ' ' | '|' | '<' | '>' | ',' | '`' | '\'' | '-' | '*'))
+                .then_some(depth),
+        });
+        return depth == Some(0);
+    }
+    let value = value.strip_prefix('-').unwrap_or(value);
+    if value.starts_with(|c: char| c.is_ascii_digit()) {
+        return value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    }
+    !value.is_empty() && value.chars().all(word)
 }
 
 fn plain_number(value: u64) -> String {

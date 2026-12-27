@@ -8,6 +8,7 @@ fn hit() -> ObjectType {
         bytes,
         enumeration: false,
         qualified: false,
+        constants: Default::default(),
     };
     ObjectType {
         spelled: "struct Hit".to_owned(),
@@ -300,6 +301,12 @@ fn mix() -> ObjectType {
                     bytes,
                     enumeration: spelled.starts_with("enum"),
                     qualified: false,
+                    constants: match spelled {
+                        "enum Kind" => [("KIND_UNSET", -1), ("KIND_ONE", 1), ("v1", 2)]
+                            .map(|(name, value)| (name.to_owned(), value))
+                            .into(),
+                        _ => Default::default(),
+                    },
                 };
                 (at, scalar)
             })
@@ -363,6 +370,69 @@ fn a_constant_over_members_is_stored_to_each() {
     }
 }
 
+/// A constant that is no zero is written as each member has it, also where
+/// it is the only one. The name `v1` of the enumeration is a variable's too.
+#[test]
+fn a_constant_is_written_as_its_member_has_it() {
+    for (stored, expected) in [
+        (
+            "uint64_t*)&frame.obj_40.n = 0x3f80000000000000",
+            &["n = 0", "at = 1.0f"][..],
+        ),
+        (
+            "uint64_t*)&frame.obj_40.n = 0xbf0000000000000c",
+            &["n = 0xc", "at = -0.5f"],
+        ),
+        ("uint32_t*)&frame.obj_40.at = 0x3f266666", &["at = 0.65f"]),
+        ("uint32_t*)&frame.obj_40.at = 0x80000000", &["at = -0.0f"]),
+        (
+            "uint32_t*)&frame.obj_40.a = 0x10001",
+            &["a = 1", "b = 0", "c = 1", "d = 0"],
+        ),
+        (
+            "uint8_t*)&frame.obj_40.a = *(uint8_t*)&frame.obj_40.c = 1",
+            &["a = frame.obj_40.c = 1"],
+        ),
+        (
+            "uint16_t*)&frame.obj_40.c = 0x101",
+            &["c = frame.obj_40.d = 1"],
+        ),
+        (
+            "uint32_t*)&frame.obj_40.at = *(uint32_t*)&frame.obj_40.kind = 1",
+            &[],
+        ),
+        ("uint32_t*)&frame.obj_40.kind = 1", &["kind = KIND_ONE"]),
+        (
+            "uint32_t*)&frame.obj_40.kind = 0xffffffff",
+            &["kind = KIND_UNSET"],
+        ),
+        ("uint32_t*)&frame.obj_40.kind = 2", &["kind = (enum Kind)2"]),
+        ("uint32_t*)&frame.obj_40.kind = 0", &["kind = (enum Kind)0"]),
+    ] {
+        let mut lines = vec![
+            "uint64_t f(uint64_t rcx) {".to_owned(),
+            "    uint32_t v1 = 0;".to_owned(),
+            format!("    *({stored};"),
+        ];
+        split_constants(&mut lines, &[("frame.obj_40".to_owned(), mix())]);
+        let mut expected: Vec<String> = (expected.iter())
+            .map(|part| format!("    frame.obj_40.{part};"))
+            .collect();
+        // 1 is the bits of no `float` written here.
+        if expected.is_empty() {
+            expected.push(format!("    *({stored};"));
+        }
+        assert_eq!(lines[2..], expected, "{stored}");
+    }
+    // What is `volatile`, or may be, is not written twice.
+    let mut object = mix();
+    object.scalars.get_mut(&4).unwrap().qualified = true;
+    let line = "    *(uint64_t*)&frame.obj_40.n = 0x3f80000000000000;";
+    let mut lines = vec![line.to_owned()];
+    split_constants(&mut lines, &[("frame.obj_40".to_owned(), object)]);
+    assert_eq!(lines, [line]);
+}
+
 /// Padding, a part of a member, bits that are no number of the member's type,
 /// a value that is no constant, and two statements where one stands.
 #[test]
@@ -373,9 +443,13 @@ fn a_store_that_is_no_whole_members_stays() {
         "    *(uint64_t*)&frame.obj_40.last = 0;",
         "    *(uint16_t*)&frame.obj_40.n = 0;",
         "    *(uint32_t*)&frame.obj_40.a = 2;",
-        "    *(uint64_t*)&frame.obj_40.n = 0x3f80000000000000;",
+        // The slot may be narrower than the number.
+        "    *(uint8_t*)&frame.obj_40.a = frame.slot_8 = 1;",
+        // A NaN and a subnormal.
+        "    *(uint32_t*)&frame.obj_40.at = 0x7fc00000;",
+        "    *(uint64_t*)&frame.obj_40.n = 0x100000000;",
         "    *(uint64_t*)&frame.obj_40.p = 0x10;",
-        "    *(uint32_t*)&frame.obj_40.kind = 0;",
+        "    *(uint32_t*)&frame.obj_40.kind = 0x80000000;",
         "    *(uint64_t*)&frame.obj_40.n = v1;",
         "    *(uint64_t*)&frame.obj_40.n += 0;",
         "    *(uint64_t*)&frame.obj_40.n = v1 = v2 + 0;",
@@ -424,13 +498,14 @@ fn a_store_over_many_characters_stays() {
             bytes: 1,
             enumeration: false,
             qualified: false,
+            constants: Default::default(),
         };
         object.scalars.insert(48 + at, scalar);
     }
     for (line, stays) in [
         ("    *(uint64_t*)&frame.obj_40.text[0] = 0;", true),
         ("    *(uint32_t*)&frame.obj_40.text[0] = 0x64636261;", true),
-        ("    *(uint32_t*)&frame.obj_40.a = 0x1000100;", true),
+        ("    *(uint32_t*)&frame.obj_40.a = 0x1000100;", false),
         ("    *(uint16_t*)&frame.obj_40.text[0] = 0;", false),
     ] {
         let mut lines = vec![line.to_owned()];

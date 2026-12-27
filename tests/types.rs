@@ -3526,11 +3526,43 @@ fn a_constant_over_several_members_is_given_to_each() {
         for (name, expected) in cases {
             assert_eq!(stores(name), expected, "{image} {name}");
         }
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "one_and_number",
+                &["t->length = 1.0f;", "t->count = 0x3f800000;"],
+            ),
+            ("no_mode", &["t->now = MODE_OFF;", "t->count = 0;"]),
+            // No name for it.
+            ("odd_mode", &["t->now = t->count = 0x11;"]),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(stores(name), expected, "{image} {name}");
+        }
         // g++ tests one byte: `test byte ptr [rdi + 0x21], 0x40`.
         let flagged = text("flagged");
         assert!(
             flagged.contains("(j->flags & 0x4000)"),
             "{image}:\n{flagged}"
+        );
+    }
+    // g++ loads these numbers from its constants.
+    let cases: [(&str, &str); 5] = [
+        ("unset_times", "t->started = t->length = -1.0f;"),
+        ("same_modes", "t->now = t->after = MODE_FAST;"),
+        ("both_flags", "t->on = t->done = 1;"),
+        // The name is the parameter's.
+        ("named_alike", "MODE_FAST->now = MODE_FAST->after = 3;"),
+        // No assignment to a `const` member.
+        (
+            "fixed_too",
+            "*(uint32_t*)&t->length = *(uint32_t*)&t->fixed = 0x3f800000;",
+        ),
+    ];
+    for (name, expected) in cases {
+        let text = msvc(name);
+        assert!(
+            text.contains(&format!("    {expected}\n")),
+            "{name}: {text}"
         );
     }
     // g++ clears both pointers with one register, each has its statement.

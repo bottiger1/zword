@@ -213,8 +213,8 @@ fn a_store_over_several_members_clears_each() {
         let line = format!("\n    record.{pointer} = 0;\n");
         assert!(body.contains(&line), "{pointer}:\n{text}");
     }
-    assert_eq!(body.matches("*)&record").count(), 1, "{text}");
-    assert!(body.contains("*(uint32_t*)&record.level = 0;"), "{text}");
+    assert!(!body.contains("*)&record"), "{text}");
+    assert!(body.contains("    record.level = LEVEL_LOW;\n"), "{text}");
 }
 
 /// A store to one member of a union stays one store, whatever the other

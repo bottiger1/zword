@@ -303,6 +303,10 @@ impl Context<'_> {
                 bytes: i64::try_from(self.size_of(&ty)?).ok()?,
                 enumeration,
                 qualified: held,
+                constants: self
+                    .enum_of_type(&ty)
+                    .map(|values| values.enumerators.into())
+                    .unwrap_or_default(),
             })
         };
         let found = match &ty {
