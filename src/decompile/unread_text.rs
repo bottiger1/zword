@@ -698,6 +698,38 @@ fn plain_types(line: &str) -> String {
     without_template_arguments(if named { line } else { bare }).replace("::", "__")
 }
 
+/// How `line` names the variable `name`; `None` where it gives it a value in
+/// another way than a statement of its own, `(v1 = f()) != 0`.
+pub(super) fn sort_of(line: &str, name: &str) -> Option<super::value_groups::Sort> {
+    use super::value_groups::Sort;
+    let line = plain_types(line);
+    match use_of(&line, name) {
+        Use::Declared => Some(Sort::Declares),
+        Use::Assigned { condition, .. } => Some(Sort::Sets {
+            always: condition.is_empty(),
+        }),
+        Use::Noted => Some(Sort::Reads),
+        Use::Read if own_step(&line, name).is_some() => Some(Sort::Steps),
+        Use::Read => {
+            let given = places(&line, name).into_iter().any(|at| {
+                let after = &line[at + name.len()..];
+                let operator = after.trim_start().split(' ').next().unwrap_or_default();
+                let sets =
+                    operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=");
+                sets || operator.starts_with("++")
+                    || operator.starts_with("--")
+                    || line[..at].ends_with("++")
+                    || line[..at].ends_with("--")
+            });
+            (!given
+                && !super::tail_copies::declared(&line)
+                    .iter()
+                    .any(|other| other == name))
+            .then_some(Sort::Reads)
+        }
+    }
+}
+
 /// `line` without the notes behind its statement.
 fn without_last_note(line: &str) -> &str {
     let end = (code_ranges(line).into_iter().rev())

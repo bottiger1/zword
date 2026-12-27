@@ -540,7 +540,9 @@ pub fn apply_framed_with(
         if super::known_flags::apply(lines) {
             super::unread_text::drop_unread_values(lines);
         }
+        super::value_groups::split(lines, &prior.bools);
         super::truth::apply(lines, &prior.bools);
+        super::value_groups::settle(lines);
         super::comment_only::apply(lines);
         super::switch_text::bare_selectors(lines);
         if !prior.signed {

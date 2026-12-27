@@ -78,7 +78,7 @@ fn results_declared_bool_are_conditions() {
             "if (warm(l, n)) note(1);",
             "if (!warm(l, 2)) note(2);",
             "if (wide(l, v1) != 0) note(3);",
-            "if ((uint8_t)v2 != 0) return;",
+            "if (v2 != 0) return;",
         ],
     );
     let through = text(&store.0, DLL, "virtuals", true);
@@ -88,7 +88,7 @@ fn results_declared_bool_are_conditions() {
             "if (l->__vftable->lit(l, n)) note(1);",
             "if (!l->__vftable->lit(l, 3)) note(2);",
             "if (l->__vftable->level(l, v1) != 0) note(3);",
-            "if ((uint8_t)v2 != 0) return;",
+            "if (v2 != 0) return;",
         ],
     );
 }
