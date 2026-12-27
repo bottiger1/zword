@@ -6409,12 +6409,27 @@ fn narrow_stack_argument(
             low.push((position, bits));
         } else if widths
             .is_some_and(|widths| super::callee_reads::stack_slot_seen_within(widths, index, bits))
-            && reads_address(function, site, convention)
-                .and_then(|address| callees.stack_argument_reads(address, convention))
-                .is_some_and(|reads| index < 32 && reads & (1 << index) != 0)
+            && reads_address(function, site, convention).is_some_and(|address| {
+                callees
+                    .stack_argument_reads(address, convention)
+                    .is_some_and(|reads| index < 32 && reads & (1 << index) != 0)
+                    // Nothing seen loads it, and code not known is handed it.
+                    || callees.hands_on_stack(address, convention)
+            })
         {
             low.push((position, bits));
             in_doubt = true;
+            // Its place alone says that it is an argument: a local variable
+            // may lie there as well.
+            if prototype.is_none()
+                && reads_address(function, site, convention).is_some_and(|address| {
+                    callees
+                        .stack_argument_reads(address, convention)
+                        .is_none_or(|reads| index >= 32 || reads & (1 << index) == 0)
+                })
+            {
+                arg.confidence = Confidence::Low;
+            }
         } else {
             return (Some(position), low, in_doubt);
         }
@@ -7676,9 +7691,9 @@ fn passes_no_stack_argument(
 /// may hold a value this function stored there for an earlier call: a
 /// callee that hands its stack argument slots on to a destination not
 /// known (`CalleeSource::hands_on_stack`) may pass it on as an argument.
-/// Every slot where the walk passes its bounds. Walking back from the call
-/// through stores, joins and calls, each earlier direct call's own stored
-/// slots (`stack_slots`) are compared with this call's: a compiler that
+/// Every slot the stores leave unknown where the walk passes its bounds.
+/// Walking back from the call through stores, joins and calls, each earlier
+/// direct call's own stored slots (`stack_slots`) are compared with this call's: a compiler that
 /// knows that callee's code may rely on it leaving them as they were.
 fn stale_stack_slots(
     function: &Function,
@@ -7692,7 +7707,6 @@ fn stale_stack_slots(
     /// either, a slot may hold anything.
     const MAX_STATES: usize = 4096;
     const MAX_CALLS: usize = 16;
-    const ALL: u32 = (1 << MAX_STACK_ARGUMENTS) - 1;
     let Some(frame) = frame else {
         return 0;
     };
@@ -7711,6 +7725,11 @@ fn stale_stack_slots(
     ) else {
         return 0;
     };
+    // Past a bound a slot may hold anything, but not one this call's own
+    // stores fill.
+    let open = (0..MAX_STACK_ARGUMENTS)
+        .filter(|&slot| slots.get(slot).is_none_or(Option::is_none))
+        .fold(0_u32, |mask, slot| mask | 1 << slot);
     let slot_bytes = stack_argument_slot_bytes(convention);
     let mut seen: HashSet<ValueId> = HashSet::new();
     let mut calls = 0;
@@ -7721,7 +7740,7 @@ fn stale_stack_slots(
             continue;
         }
         if seen.len() > MAX_STATES {
-            return ALL;
+            return open;
         }
         let Some(value) = function.values.get(id as usize) else {
             continue;
@@ -7738,7 +7757,7 @@ fn stale_stack_slots(
             Op::Call(earlier) => {
                 calls += 1;
                 if calls > MAX_CALLS {
-                    return ALL;
+                    return open;
                 }
                 let (Some(there), Some(stored)) = (
                     first_slot_offset(function, earlier, frame, convention, false),
@@ -7753,7 +7772,7 @@ fn stale_stack_slots(
                         0,
                     ),
                 ) else {
-                    return ALL;
+                    return open;
                 };
                 let known = stored.iter().take_while(|slot| slot.is_some()).count();
                 for slot in 0..known {

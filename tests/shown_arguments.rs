@@ -108,3 +108,25 @@ fn a_call_names_the_number_it_does_not_show() {
         }
     }
 }
+
+/// Nineteen calls that each store both stack arguments: every call shows its
+/// own, and none of an earlier call's.
+#[test]
+fn stack_arguments_are_shown_however_many_calls_come_before() {
+    let slots = (40..50).zip(50..60).chain((60..69).zip(70..79));
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let text = text(image, "many_forwards");
+        let calls: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("forward("))
+            .collect();
+        assert_eq!(calls.len(), 19, "{image} {text}");
+        for (call, (fifth, sixth)) in calls.iter().zip(slots.clone()) {
+            let call = call.replace("/*?*/ ", "").replace("/*low 32*/ ", "");
+            let shown = format!(", 1, 2, 3, {fifth:#x}, {sixth:#x}");
+            assert!(call.contains(&shown), "{image} {call}");
+        }
+        assert!(!text.contains("is not rendered"), "{image} {text}");
+        assert!(!text.contains("not shown */"), "{image} {text}");
+    }
+}

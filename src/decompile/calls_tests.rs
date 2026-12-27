@@ -2741,6 +2741,13 @@ fn a_slot_only_unknown_code_may_read_whole_is_shown_and_in_doubt() {
         "{printed}"
     );
     assert_eq!(partial, (false, true), "{printed}");
+    // Nothing seen loads either slot: whatever does is code not known.
+    let (printed, partial) = shown(0, 0);
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, /*?*/ /*low 32*/ 6, ?)"),
+        "{printed}"
+    );
+    assert_eq!(partial, (true, false), "{printed}");
 }
 
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,
