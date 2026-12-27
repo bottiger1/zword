@@ -230,6 +230,31 @@ impl Context<'_> {
         }
     }
 
+    /// Whether an object of `ty` begins with the address of a table.
+    pub(super) fn starts_with_table(&self, ty: &Ty) -> bool {
+        self.table_at_start(ty, &mut { MAX_CLASSES }).is_some()
+    }
+
+    /// Where the callee that opens at `open` of `text` ends, and the
+    /// prototype of the virtual function it is.
+    pub(super) fn virtual_signature(
+        &mut self,
+        text: &str,
+        open: usize,
+    ) -> Option<(usize, Signature)> {
+        let (end, _, entry) = self.virtual_call(text, open)?;
+        let function = entry?.function;
+        if function.name.starts_with('~') {
+            return None;
+        }
+        let mut signature = function.signature;
+        // A PDB has no name for the object.
+        if let Some((name, _)) = signature.params.first_mut() {
+            *name = "this".to_owned();
+        }
+        Some((end, signature))
+    }
+
     /// What of the arguments of the virtual call of `function`, whose callee
     /// ends at `after` in `text`, reads as its prototype says in the
     /// readable view: the parameters the function hands on as it received

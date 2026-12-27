@@ -3665,6 +3665,52 @@ fn a_constant_keeps_its_bytes_in_const_volatile_and_union_members() {
     }
 }
 
+/// `typed_temps`, the readable view: an object the debug information has no
+/// variable for is of the class whose table is stored in it, of the structure
+/// the virtual function called takes, or the one the callee returns in memory.
+/// A place two classes use has neither type.
+#[test]
+fn an_object_without_a_variable_has_the_type_its_calls_and_tables_say() {
+    let scratch = fixtures::Scratch::new("types-temps");
+    let [msvc, gcc] = both_images_as(&scratch.0, "temps", true);
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        let holds = |name: &str, parts: &[&str]| {
+            let text = text(name);
+            for part in parts {
+                assert!(
+                    text.contains(part),
+                    "{image} {name}: no `{part}` in\n{text}"
+                );
+            }
+        };
+        // The compilers call the constructor of `Filter` alone.
+        holds(
+            "to_one",
+            &["Filter::Filter(", "struct OneFilter ", ".only = id;"],
+        );
+        holds("to_any", &["struct Filter "]);
+        let either = text("to_either");
+        for class in ["struct OneFilter ", "struct FarFilter ", ".only", ".reach"] {
+            assert!(!either.contains(class), "{image}: `{class}` in\n{either}");
+        }
+    }
+    // g++ calls through a pointer it compares first.
+    let ray = msvc("first_thing");
+    for part in [
+        "struct Ray ",
+        ".kind = 5;",
+        ".pad = 0;",
+        ".straight = 1;",
+        ".moves = 0;",
+    ] {
+        assert!(ray.contains(part), "no `{part}` in\n{ray}");
+    }
+    // Microsoft x64 returns 12 bytes in memory of the caller, System V in
+    // two registers. Both results are in one place.
+    let points = msvc("spread");
+    assert!(points.contains("    struct Point obj_"), "{points}");
+}
+
 /// `typed_loads`: a value loaded from a member is of the type the member is
 /// declared with, the member of a union the one the bytes are read as, and a
 /// computed address in a global array the element. Where the code reads

@@ -73,3 +73,53 @@ fn constants_are_named_by_the_decorated_name_of_a_constructor() {
         assert!(!text.contains("M_ON"), "{name} {call}: {text}");
     }
 }
+
+/// Two objects in turn may have one place: what the function stores there
+/// itself, by its address or as a variable, is not what a callee returns.
+#[test]
+fn a_place_the_function_writes_is_found() {
+    let stores = |text: &str| written([text].into_iter(), -0x28..-0x20);
+    for text in [
+        "    *(uint64_t*)(rsp - 0x28) = rcx;",
+        "    *(uint128_t*)(rsp - 0x30) = v1;",
+        "    uint64_t local_28 = v1;",
+        "    local_28.field_0 = v1;",
+        "    local_30.field_8 = v1;",
+        "    local_30[v2] = v1;",
+        "    v3 = *(uint32_t*)(rsp - 0x24) = v1;",
+    ] {
+        assert!(stores(text), "{text}");
+    }
+    for text in [
+        "    v1 = *(uint64_t*)(rsp - 0x28);",
+        "    *(uint64_t*)(rsp - 0x20) = v1;",
+        "    *(uint32_t*)(rsp - 0x2c) = v1;",
+        "    local_28.field_8 = v1;",
+        "    f(&local_28);",
+        "    // local_28 = v1;",
+    ] {
+        assert!(!stores(text), "{text}");
+    }
+}
+
+/// A function's address, but not its result or another number.
+#[test]
+fn a_stored_function_is_found() {
+    let sub = "(uint64_t)sub_5000 /* inferred function start */;";
+    let place = |text: String| function_stored(&text);
+    assert_eq!(
+        place(format!("    *(uint64_t*)(rsp - 0x28) = {sub}")),
+        Some(-0x28)
+    );
+    assert_eq!(place(format!("    local_28.field_0 = {sub}")), Some(-0x28));
+    assert_eq!(place(format!("    *(uint64_t*)(rcx + 8) = {sub}")), None);
+    for value in [
+        "(uint64_t)&g_5000",
+        "(uint64_t)v1",
+        "0x18005000",
+        "sub_5000(rcx)",
+        "rcx",
+    ] {
+        assert_eq!(place(format!("    local_28 = {value};")), None, "{value}");
+    }
+}
