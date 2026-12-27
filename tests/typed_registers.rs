@@ -254,6 +254,16 @@ fn a_register_that_holds_another_value_of_the_variable_names_nothing() {
     assert!(bytes.contains(" = (uint8_t)v1;"), "{bytes}");
 }
 
+/// `chosen = &all[i]` is one instruction, of which the variable has the
+/// product alone where the text reads `all + v1`.
+#[test]
+fn a_part_of_what_an_instruction_computes_has_no_name() {
+    let text = library("picked").text("picked");
+    assert!(text.contains(" & 3) * 0x18;"), "{text}");
+    assert!(text.contains("last_node((uint64_t)all + v1);"), "{text}");
+    lacks(&text, &["chosen"]);
+}
+
 /// `part` and `seen` of a function inlined into `inlined`, which has a `seen`
 /// of its own.
 #[test]
