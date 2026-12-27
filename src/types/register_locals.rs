@@ -1082,6 +1082,8 @@ struct Shape {
     cast: bool,
     numbers: Vec<u64>,
     scaled: bool,
+    /// What a sum adds, brackets taken as one.
+    terms: usize,
 }
 
 fn shape(text: &str) -> Option<Shape> {
@@ -1164,7 +1166,45 @@ fn shape(text: &str) -> Option<Shape> {
         cast,
         numbers,
         scaled: code.contains(" * ") || code.contains(" << "),
+        terms: terms(code),
     })
+}
+
+/// How many terms the sum `code` has outside every bracket.
+fn terms(code: &str) -> usize {
+    let mut depth = 0usize;
+    let mut terms = 1;
+    for (at, byte) in code.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => {
+                terms +=
+                    usize::from(code[at..].starts_with(" + ") || code[at..].starts_with(" - "));
+            }
+            _ => {}
+        }
+    }
+    terms
+}
+
+/// Whether a `lea` with a register in it computes the whole of `shape` and
+/// nothing more. One instruction is a product and a sum or two: where the
+/// text adds `all` only when it reads `i * 0x18`, a variable has the product
+/// alone, and the register the address.
+fn whole(instruction: &Instruction, shape: &Shape) -> bool {
+    let (base, scaled) = (instruction.memory_base(), instruction.memory_index());
+    let more = instruction.memory_displacement64() != 0;
+    let times = instruction.memory_index_scale() > 1;
+    match shape.kind {
+        Kind::Product | Kind::Left => !more && (base == Register::None || base == scaled),
+        Kind::Sum => {
+            let two = base != Register::None && scaled != Register::None && base != scaled;
+            // `x + 16` of `[all + x + 16]` may itself read `a + b + 16`.
+            shape.terms > usize::from(two) + usize::from(more) && (times || !two || !more)
+        }
+        _ => false,
+    }
 }
 
 /// The bracket that closes the one `code` starts with.
@@ -1268,7 +1308,7 @@ fn computes(instruction: &Instruction, shape: &Shape) -> bool {
             if instruction.is_ip_rel_memory_operand() {
                 return address;
             }
-            matches!(kind, Kind::Sum | Kind::Product | Kind::Left)
+            whole(instruction, shape)
                 && named(instruction.memory_displacement64() as i64)
                 && (instruction.memory_index_scale() == 1 || shape.scaled)
         }
@@ -1735,5 +1775,27 @@ mod tests {
             let known = binary(&format!("v1 {operator} v2"));
             assert_eq!(known, Some(Some(Kind::Compared)), "{operator}");
         }
+    }
+
+    /// `[rdi+rax*8]` and the like are the values of whole expressions only.
+    #[test]
+    fn a_lea_is_no_part_of_what_it_computes() {
+        let fits = |bytes: &[u8], text: &str| {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+            computes(&decoder.decode(), &shape(text).unwrap())
+        };
+        let all_scaled = [0x48, 0x8d, 0x1c, 0xc7]; // lea rbx, [rdi + rax * 8]
+        assert!(fits(&all_scaled, "all + (uint64_t)v1 * 8"));
+        assert!(!fits(&all_scaled, "(uint64_t)(v[v1] & 3) * 0x18"));
+        assert!(!fits(&all_scaled, "v1 << 3"));
+        let three = [0x48, 0x8d, 0x04, 0x40]; // lea rax, [rax + rax * 2]
+        assert!(fits(&three, "v1 * 3") && fits(&three, "v1 * 2 + v1"));
+        let member = [0x48, 0x8d, 0x5c, 0xc7, 0x10]; // lea rbx, [rdi + rax * 8 + 16]
+        assert!(fits(&member, "all + v1 * 8 + 0x10"));
+        assert!(!fits(&member, "v1 * 8 + 0x10") && !fits(&member, "v1 * 8"));
+        let sum = [0x48, 0x8d, 0x5c, 0x07, 0x10]; // lea rbx, [rdi + rax + 16]
+        assert!(!fits(&sum, "v1 + v2 + 0x10"));
+        let next = [0x48, 0x8d, 0x5f, 0x10]; // lea rbx, [rdi + 16]
+        assert!(fits(&next, "all + 0x10") && !fits(&next, "all * 0x10"));
     }
 }

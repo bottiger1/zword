@@ -18,6 +18,7 @@ APART int next(int a) { last = a; return last * 3 + 1; }
 APART void sink(int a) { last = a; }
 APART void both(int a, int b) { last = a; last = b; }
 APART node *find(int a) { last = a; return (node *)(__int64)last; }
+APART void last_node(node *at) { last = at->value; }
 APART void change(int *at) { *at = last; }
 APART int step(int a) { last = a; return last + 2; }
 }
@@ -260,4 +261,30 @@ API int bytes(node *p) {
     p->value = more & whole;
     sink(2);
     return low + whole;
+}
+
+// The register of `chosen` has the address; the text adds `all` to a product
+// where it reads it.
+API int picked(node *all, int *v, int c, int d) {
+    sink(7);
+    node *chosen = &all[v[v[c & 15] & 15] & 3];
+    int same = c;
+    sink(1);
+    last_node(all);
+    if (-1 >= same * -1 + c) {
+        do {
+            if (chosen->value > d % 7) sink(d);
+            else chosen = &all[v[d & 15] & 3];
+            v[c & 15] = 100;
+        } while (v[d & 15] != 3);
+        if (v[c & 15] != 4) {
+            chosen = chosen->link;
+            last_node(chosen);
+        }
+    } else {
+        sink(2);
+        last_node(chosen);
+    }
+    sink(3);
+    return same + c + same;
 }
