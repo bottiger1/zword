@@ -263,6 +263,14 @@ impl Context<'_> {
         ) {
             return None;
         }
+        // An enumerator has the type of its enum.
+        if let Some(values) = self.enum_of_type(ty)
+            && let Some(code) = operand::code(text)
+            && (values.enumerators.iter())
+                .any(|(name, _)| crate::ident::display(name) == code.trim())
+        {
+            return None;
+        }
         let to = self.takes(ty);
         let how = |takes: &Takes| match (own, takes) {
             (Own::Pointer, Takes::Number(Number::Bool)) => Some(CONVERTED),
@@ -283,12 +291,6 @@ impl Context<'_> {
         if far == Some(0) {
             return None;
         }
-        let ordered = (0..callee.params.len())
-            .try_fold(0, |least, at| {
-                let position = self.listed_position(callee, at)?;
-                (position >= least).then_some(position)
-            })
-            .is_some();
         let nearer = others.iter().any(|other| {
             let Some((_, there)) = other.params.get(index) else {
                 return false;
@@ -299,7 +301,6 @@ impl Context<'_> {
             // Another argument the other function cannot take, or one it is
             // further from: as near as each other here, C++ takes `callee`.
             // An argument it is nearer to has its own conversion.
-            // Not where the text lists them in another order.
             let mut surer = false;
             for (at, ((_, one), (_, other))) in callee.params.iter().zip(&other.params).enumerate()
             {
@@ -334,11 +335,23 @@ impl Context<'_> {
                     _ => {}
                 }
             }
-            how(&self.takes(there)).is_some_and(|there| {
-                far.is_none_or(|far| there < far || there == far && !(surer && ordered))
-            })
+            how(&self.takes(there))
+                .is_some_and(|there| far.is_none_or(|far| there < far || there == far && !surer))
         });
-        if !nearer {
+        // The callee reads the low byte of what it is given, and a
+        // conversion to `bool` asks whether any bit is set.
+        let one_byte = self.size_of(ty) == Some(1);
+        let low = byte_merge(text).filter(|(upper, _)| one_byte && commentable(upper));
+        let shown = low.map_or(text, |(_, low)| low);
+        let number = operand::code(shown).and_then(|code| operand::number(code.trim()));
+        let byte = !matches!(
+            own,
+            Own::Number(Number::Bool | Number::Char(_)) | Own::Zero(_)
+        ) && !low.is_some_and(|(_, low)| is_truth(low))
+            && number.is_none_or(|number| number > 0xff)
+            && matches!(self.takes(ty), Takes::Number(Number::Bool));
+        // `v1` whose upper bytes are another's is true whatever the low is.
+        if !nearer && !(byte && matches!(own, Own::Number(_))) {
             return None;
         }
         let to = match self.said(ty) {
@@ -350,20 +363,9 @@ impl Context<'_> {
             }
             _ => c::render(&self.strip(ty), ""),
         };
-        // The callee reads the low byte of what it is given, and a
-        // conversion to `bool` asks whether any bit is set.
-        let one_byte = self.size_of(ty) == Some(1);
-        let low = byte_merge(text).filter(|(upper, _)| one_byte && commentable(upper));
-        let truth = matches!(
-            own,
-            Own::Number(Number::Bool | Number::Char(_)) | Own::Zero(_)
-        ) || low.is_some_and(|(_, low)| is_truth(low));
-        let one = operand::code(text).and_then(|code| operand::number(code.trim()));
         Some(Conversion {
             to,
-            byte: !truth
-                && one.is_none_or(|number| number > 0xff)
-                && matches!(self.takes(ty), Takes::Number(Number::Bool)),
+            byte,
             low: low.map(|(_, low)| low.to_owned()),
         })
     }
