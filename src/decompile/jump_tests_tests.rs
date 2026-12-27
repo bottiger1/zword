@@ -208,6 +208,12 @@ fn a_statement_others_read_stays_an_assignment() {
     return v3;
 ",
     );
+    // Declared with a value: that line stays.
+    becomes(
+        &inner("v2 = g(b);", "v2 == 0").replace("v1, v2;", "v1;\n    uint32_t v2 = a;"),
+        &joined("v1", "", "a == 0 && (v2 = g(b)) != 0")
+            .replace("v1;\n    v1", "v1;\n    uint32_t v2 = a;\n    v1"),
+    );
     // A remark names it.
     becomes(
         &inner("v2 = g(b);", "v2 == 0").replace("r(1);", "r(1 /* rdx=v2? */);"),

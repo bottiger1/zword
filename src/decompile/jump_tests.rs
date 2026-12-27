@@ -273,8 +273,10 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
             let Item::Line(text) = &list_at(tree, &at)[line] else {
                 return None;
             };
-            let kind = listed(text)?.0.to_owned();
-            (kind, mentioned == 3)
+            let (kind, names) = listed(text)?;
+            // (`T v = e;` declares it with a value, and stays.)
+            let bare = *text == format!("{kind} {};", names.join(", "));
+            (kind.to_owned(), mentioned == 3 && bare)
         } else {
             (kind.trim_end().to_owned(), mentioned == 2)
         };

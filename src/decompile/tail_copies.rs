@@ -175,7 +175,7 @@ fn without_jumps_to_next(header: &str, lines: &[String]) -> Option<Vec<String>> 
 }
 
 /// The body `lines` of a function as a tree that prints as the same lines.
-fn tree_of(header: &str, lines: &[String]) -> Option<Vec<Item>> {
+pub(super) fn tree_of(header: &str, lines: &[String]) -> Option<Vec<Item>> {
     if !header.ends_with('{') || lines.last()? != "}" {
         return None;
     }
@@ -597,7 +597,7 @@ fn point(tree: &Vec<Item>, path: &[(usize, usize)], index: usize) -> Point {
 }
 
 /// Whether control never runs on behind `list`.
-fn leaves(list: &[Item]) -> bool {
+pub(super) fn leaves(list: &[Item]) -> bool {
     match list.iter().rfind(|item| !remark(item)) {
         Some(Item::Line(text)) => {
             word(text, "return")
