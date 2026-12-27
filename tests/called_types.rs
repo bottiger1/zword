@@ -245,3 +245,75 @@ fn a_member_that_does_not_say_what_the_memory_is_gives_no_type() {
         assert_eq!(text.matches("*(uint16_t*)(").count(), 2, "{text}");
     }
 }
+
+fn newed() -> impl Iterator<Item = Image> {
+    [
+        ("newed-o1.dll", "newed-o1.pdb"),
+        ("newed-o2.dll", "newed-o2.pdb"),
+        ("newed-o1.so", "newed-o1.so"),
+        ("newed-o2.so", "newed-o2.so"),
+        ("newed-os.so", "newed-os.so"),
+    ]
+    .into_iter()
+    .map(|(image, types)| Image::new("typed_newed", image, types))
+}
+
+/// How MSVC's and g++'s names of `operator new` are shown.
+const NEW: [&str; 2] = ["= operator new(", "= operator_nw("];
+const NEW_ARRAY: [&str; 2] = ["= operator new[](", "= operator_na("];
+
+/// The memory is what the constructor called on it makes, also where MSVC
+/// goes on with the result of the constructor, or null, and where the
+/// variable had the member's value before. In g++'s images the member it is
+/// stored in says it.
+#[test]
+fn new_memory_is_what_its_constructor_makes() {
+    for (at, image) in newed().enumerate() {
+        let msvc = at < 2;
+        for (function, class) in [
+            ("keep_part", "Part"),
+            ("keep_any", "Part"),
+            ("read_part", "Part"),
+            ("lazy_counted", "Counted"),
+        ] {
+            if !msvc && function != "keep_part" {
+                continue;
+            }
+            let text = image.text(function);
+            assert!(text.contains(NEW[0]) || text.contains(NEW[1]), "{text}");
+            assert!(
+                text.contains(&format!("struct {class} *v1")),
+                "{function} {text}"
+            );
+            assert!(!text.contains("uint64_t v1"), "{function} {text}");
+            assert!(!text.contains(" *)v1)->"), "{function} {text}");
+        }
+        if msvc {
+            let text = image.text("keep_any");
+            assert!(text.contains("->count = 4;"), "{text}");
+        }
+    }
+}
+
+/// In these functions the block is used as more than the constructor makes:
+/// behind a base, or as the count before the elements of an array. The size of
+/// the block alone does not keep the type away.
+#[test]
+fn new_memory_used_as_more_than_the_constructor_makes_is_not_its_class() {
+    for image in newed() {
+        for (function, class, new) in [
+            ("keep_tail", "Part", NEW),
+            ("keep_square", "Shape", NEW),
+            ("keep_ended", "Ended", NEW_ARRAY),
+        ] {
+            let text = image.text(function);
+            let block = text
+                .lines()
+                .find(|line| new.iter().any(|new| line.contains(new)))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(!block.contains(class), "{function} {text}");
+            assert!(!text.contains("v1[1]."), "{function} {text}");
+            assert!(!text.contains("v1->"), "{function} {text}");
+        }
+    }
+}
