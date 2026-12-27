@@ -183,6 +183,7 @@ pub use truth::{BOOLS, Bools, keys as bool_keys};
 #[cfg(test)]
 mod truth_tests;
 mod unread_loads;
+mod unread_tables;
 pub(crate) mod unread_text;
 #[cfg(test)]
 mod unread_text_tests;

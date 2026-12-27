@@ -180,7 +180,8 @@ fn a_condition_turned_round_keeps_its_meaning() {
         ("a == 1 && b == 2", "!(a == 1 && b == 2)"),
         ("a == b == c", "!(a == b == c)"),
         ("a != 0 ? b : c", "!(a != 0 ? b : c)"),
-        ("v1", "!(v1)"),
+        ("v1", "!v1"),
+        ("!v1", "v1"),
     ] {
         let text = format!(
             "    uint64_t v9;\n    if ({condition}) {{\n        v9 = 1;\n    }} else {{\n        \
