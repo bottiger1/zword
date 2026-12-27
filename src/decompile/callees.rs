@@ -73,6 +73,8 @@ const WINDOW_OVERLAP: usize = 32;
 const MAX_CACHED_IMAGES: usize = 8;
 /// Longest printed name.
 const MAX_NAME_BYTES: usize = 160;
+/// Characters of a text that is no number by chance.
+const LONG_TEXT: usize = 8;
 
 /// Digest of everything that decides the answers besides the binary: the
 /// prototype database and the fork's revision.
@@ -2728,6 +2730,17 @@ impl super::literals::LiteralSource for CalleeNames {
                 }
                 break;
             }
+        }
+        // Strings stand beside numbers in these sections: `"settings"` right
+        // behind the last byte of a constant, `3f`, is a string where it
+        // starts. A few bytes of a number may read as text; so many do not.
+        // (MSVC aligns a string of that length.)
+        let run = window.bytes.iter().take_while(|&&byte| text(byte)).count();
+        if (!window.wide || address.is_multiple_of(4))
+            && run >= LONG_TEXT
+            && matches!(window.bytes.get(run), None | Some(0))
+        {
+            window.previous = Some(0);
         }
         Some(window)
     }
