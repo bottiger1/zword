@@ -2736,7 +2736,10 @@ fn a_slot_only_unknown_code_may_read_whole_is_shown_and_in_doubt() {
     assert_eq!(partial, (true, false), "{printed}");
     // One that loads the slot whole takes bytes nothing here wrote.
     let (printed, partial) = shown(0b11, 0b10);
-    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5) "), "{printed}");
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, ? /* stack argument not shown */)"),
+        "{printed}"
+    );
     assert_eq!(partial, (false, true), "{printed}");
 }
 
@@ -2796,7 +2799,10 @@ fn system_v_stack_arguments_the_callee_loads_are_not_marked() {
         registers: 0b111,
     };
     let printed = shown(sysv_stack_call(false), &three);
-    assert!(printed.contains("sub_9000(1, 2, 3)"), "{printed}");
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, ? /* stack argument not shown */)"),
+        "{printed}"
+    );
 }
 
 /// `sub_9000(1, 2, 3, 4, slot)` under Microsoft x64 after a branch whose

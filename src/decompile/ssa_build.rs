@@ -6105,16 +6105,18 @@ impl Sink for Builder<'_> {
                 });
                 continue;
             }
+            let position = float_registers.iter().position(|name| name == root);
             // A join that merges what the paths left in the register is
-            // not itself a write; call recovery looks through it.
+            // not itself a write; call recovery looks through it. One of
+            // another register was moved into this XMM register.
             let written = match self.stacks[usize::from(var)].last() {
                 None => false,
-                Some(Reach::Value(id)) => {
-                    !matches!(self.function.values[*id as usize].op, Op::Phi { .. })
-                }
+                Some(Reach::Value(id)) => match self.function.values[*id as usize].op {
+                    Op::Phi { var: of, .. } => position.is_some() && of != var,
+                    _ => true,
+                },
                 Some(_) => true,
             };
-            let position = float_registers.iter().position(|name| name == root);
             let integer = integers.iter().position(|name| name == root);
             let among = |mask: u8| {
                 integer.is_some_and(|index| mask.checked_shr(index as u32).unwrap_or(0) & 1 != 0)

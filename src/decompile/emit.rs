@@ -4253,6 +4253,8 @@ fn fixed_arguments(call: &super::calls::RecoveredCall) -> bool {
     };
     !(call.hide_arguments
         || call.incomplete_arguments
+        || call.unshown_floats != 0
+        || call.unshown_stack
         || call.stale_stack
         || matches!(
             call.arity,

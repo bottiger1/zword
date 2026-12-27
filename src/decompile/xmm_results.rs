@@ -2883,11 +2883,26 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
 
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
-/// from the same `ir`.
-pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTable, abi: Abi) {
+/// from the same `ir`. Returns the calls and jumps, by the address of the
+/// instruction, whose XMM argument registers (bit N for XMM N) stay out of
+/// the text.
+pub(crate) fn discharge(
+    ir: &FunctionIr,
+    function: &mut Function,
+    calls: &CallTable,
+    abi: Abi,
+) -> BTreeMap<u64, u8> {
     // Issues that did not fit were only counted: which ones is not known.
-    if function.omitted_issues > 0 {
-        return;
+    let counted = function.omitted_issues > 0;
+    if !counted
+        && !(function.issues.iter()).any(|issue| {
+            matches!(
+                issue.kind,
+                IssueKind::FloatReturnNotRendered | IssueKind::FloatCallArgumentNotRendered
+            )
+        })
+    {
+        return BTreeMap::new();
     }
     let shown = rendered(function, calls, abi);
     let masked = |mask: fn(&super::calls::RecoveredCall) -> u8| -> BTreeSet<(u64, u8)> {
@@ -2907,9 +2922,6 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // Nor one past the numbers its symbols say it takes.
     let past = masked(|call| call.float_past);
     let alone = function.rax_result == Some(super::return_type::RaxResult::Alone);
-    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone {
-        return;
-    }
     // A place the text shows needs nothing more. A register an
     // instruction read before the place may hold a temporary: it needs
     // nothing more either once the value is shown through what read it,
@@ -2923,8 +2935,8 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // A register call recovery found ambiguous (`calls::ambiguous_floats`)
     // keeps its issue: the text shows the integer register of its position.
     let withheld = masked(|call| call.float_withheld);
-    let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
-        .iter()
+    let remaining: Vec<Hidden> = hidden(ir, &Sites::NONE, abi)
+        .into_iter()
         .filter(|entry| match entry.kind {
             // Nor is a value the code read already a result where RAX is
             // set for the return alone.
@@ -2939,6 +2951,18 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
                         && !(entry.read && !still.contains(&(entry.site, entry.register))))
             }
         })
+        .collect();
+    let mut unshown = BTreeMap::new();
+    for entry in &remaining {
+        if entry.kind == IssueKind::FloatCallArgumentNotRendered {
+            *unshown.entry(entry.site).or_insert(0) |= 1 << entry.register;
+        }
+    }
+    if counted {
+        return unshown;
+    }
+    let remaining: Vec<Issue> = remaining
+        .iter()
         .map(|entry| Issue {
             kind: entry.kind,
             address: Some(entry.definition),
@@ -2950,6 +2974,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
             IssueKind::FloatReturnNotRendered | IssueKind::FloatCallArgumentNotRendered
         ) || remaining.contains(issue)
     });
+    unshown
 }
 
 /// The issues of a lifted Microsoft x64 function, sorted and without

@@ -549,10 +549,13 @@ fn a_value_that_cannot_be_placed_stays_partial_with_its_reason() {
     // call; movss xmm1, xmm6; call; ret: neither register of the first
     // position is known after the first call, so the second position
     // cannot be placed.
-    kept(
-        &block(&[CALL, &[0xf3, 0x0f, 0x10, 0xce], CALL, RET]),
-        (Argument, ENTRY + 5),
-    );
+    // The call says which register it is.
+    let graph = block(&[CALL, &[0xf3, 0x0f, 0x10, 0xce], CALL, RET]);
+    let after = run(&graph);
+    assert_eq!(after.float_issues(), [(Argument, ENTRY + 5)]);
+    assert_eq!(after.status(), DecompilationStatus::Partial);
+    let shown = after.text().matches("(? /* xmm1 not shown */)").count();
+    assert_eq!(shown, 1, "{}", after.text());
 }
 
 #[test]
