@@ -196,7 +196,8 @@ impl Context<'_> {
                     && let Some(to) = shown.place(to, line)
                     && from < to
                 {
-                    let others = namesakes.iter().map(|other| other.params[index].1.clone());
+                    let others = (namesakes.iter())
+                        .filter_map(|other| Some(other.params.get(index)?.1.clone()));
                     given.push((from, to, ty.clone(), others.collect()));
                 }
             }
@@ -204,14 +205,15 @@ impl Context<'_> {
         (calls, given)
     }
 
-    /// The other functions of the callee's name that take `count` parameters.
-    /// One without code of its own (inlined everywhere, or only declared) is
+    /// The other functions of the callee's name that take `count` arguments:
+    /// one with more parameters may have a default for each of the rest,
+    /// which no debug information says. One without code of its own (inlined everywhere, or only declared) is
     /// not known here.
-    fn namesakes(&self, callee: u64, count: usize) -> Vec<Signature> {
+    pub(super) fn namesakes(&self, callee: u64, count: usize) -> Vec<Signature> {
         let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
         (globals::namesakes(self.set, callee).into_iter())
             .filter_map(|other| self.callee_signature(other))
-            .filter(|other| other.params.len() == count)
+            .filter(|other| other.params.len() >= count || other.variadic)
             .collect()
     }
 
