@@ -1046,7 +1046,18 @@ fn leftover_arguments(
                 .iter()
                 .find(|(callee, _)| *callee == &line[start..open])
                 .map(|(_, registers)| registers);
-            let shown = arguments(line, open, close, &ranges);
+            let mut shown = arguments(line, open, close, &ranges);
+            // `? /* stack argument not shown */` stays behind the note.
+            let open_end = shown
+                .last()
+                .filter(|last| {
+                    let last = last.trim();
+                    last.starts_with("? /* ") && last.ends_with(" not shown */")
+                })
+                .map(|last| last.trim().to_owned());
+            if open_end.is_some() {
+                shown.pop();
+            }
             let last = |wanted: &dyn Fn(&str, &str, &str) -> bool| {
                 shown
                     .iter()
@@ -1097,9 +1108,10 @@ fn leftover_arguments(
             let list = shown[..kept].join(", ");
             let space = if list.is_empty() { "" } else { " " };
             let text = format!(
-                "{}({list}{space}/*~ {reason}: {} */{}",
+                "{}({list}{space}/*~ {reason}: {} */{}{}",
                 &line[..open],
                 moved.join(", "),
+                open_end.map_or(String::new(), |end| format!(", {end}")),
                 &line[close..]
             );
             *line = text;

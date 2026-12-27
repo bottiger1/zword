@@ -38,6 +38,10 @@ SHARED void (*five)(int, int, int, int, int, int);
 SHARED int (*plain)(int *, int);
 SHARED float total;
 SHARED int size;
+SHARED long long sum;
+SHARED void (*three)(int *, int, int *);
+SHARED void (*wide_six)(int, int, int, int, long long, long long);
+SHARED void (*numbered)(int, int, int, double, int);
 }
 
 // The value is 1.0f or what the call returned.
@@ -187,18 +191,88 @@ EXPORT void many_forwards(int *v)
     size++;
 }
 
-// An array on the stack read at a computed place, and a call through a
-// virtual table with arguments on the stack.
-EXPORT void indexed_frame(Sink *sink, Source *s, int *in, unsigned at)
+// Hands on what it was given; its own code reads none of it.
+EXPORT NOINLINE void hand_on(int *a, int b)
 {
-    int buffer[8];
-    int other[3];
-    for (int i = 0; i < 8; i++)
-        buffer[i] = in[i] * s->kind;
-    other[0] = in[9];
-    other[1] = in[10];
-    other[2] = buffer[at & 7];
-    buffer[(at >> 3) & 7] = plain(other, 3);
-    sink->eight(buffer, buffer[at >> 29], other, in, in + 4, 0x123456789LL, s->low);
+    plain(a, b);
+}
+
+// Two arguments, and registers left over from work before them.
+EXPORT void spare_after(Source *s, int *to)
+{
+    int part = s->count * 3;
+    size = part + s->kind;
+    sum = (long long)(part ^ s->kind) * s->count;
+    hand_on(to, 4);
+    size++;
+}
+
+EXPORT NOINLINE void hand_on_three(int *a, int b, int *c)
+{
+    three(a, b, c);
+}
+
+// Three arguments, the last made for the call alone.
+EXPORT void three_made(Source *s, int *to)
+{
+    size = s->kind;
+    hand_on_three(to, 4, to + s->count);
+    size++;
+}
+
+// The same with arguments that fill their slots, nineteen times.
+EXPORT NOINLINE void forward_wide(int a, int b, int c, int d, long long e, long long f)
+{
+    wide_six(a, b, c, d, e, f);
+}
+EXPORT void many_wide(int *p)
+{
+#define PAIR(n) forward_wide(*p, 1, 2, 3, 40 + n, 60 + n);
+    PAIR(0) PAIR(1) PAIR(2) PAIR(3) PAIR(4) PAIR(5) PAIR(6) PAIR(7) PAIR(8) PAIR(9)
+    PAIR(10) PAIR(11) PAIR(12) PAIR(13) PAIR(14) PAIR(15) PAIR(16) PAIR(17) PAIR(18)
+}
+
+// Two arguments, and a local variable at the bottom of the frame, where a
+// fifth one would lie.
+EXPORT int narrow_local(Source *s, int *to)
+{
+    volatile int seen[5];
+    seen[0] = 0;
+    size = s->kind;
+    hand_on(to, s->count);
+    return size;
+}
+EXPORT int wide_local(Source *s, int *to)
+{
+    volatile long long seen[5];
+    seen[0] = 0;
+    size = s->kind;
+    hand_on(to, s->count);
+    return size;
+}
+
+static NOINLINE void tick()
+{
+    size++;
+}
+static NOINLINE void weigh(int *a, int b, int *c)
+{
+    sum = *a * b + *c;
+}
+
+// Three arguments, which a compiler that sees tick() may set before it.
+EXPORT void made_before_tick(Source *s, int *to)
+{
+    size = s->kind;
+    tick();
+    hand_on_three(to, 4, (int *)16);
+    size++;
+}
+
+// Two arguments; the third register still holds what weigh() was given.
+EXPORT void left_by_weigh(int *to)
+{
+    weigh(to, 5, to + 3);
+    hand_on(to, 4);
     size++;
 }

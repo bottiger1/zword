@@ -4736,7 +4736,10 @@ type Selector = (EnumValues, Option<u64>);
 /// Whether `argument`, the last of a call's list, says that the callee may
 /// take more than the list shows.
 fn more(argument: &str) -> bool {
-    argument.trim() == "?"
+    // `? /* stack argument not shown */`
+    argument.trim().strip_prefix('?').is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(" /*") && rest.ends_with(" not shown */")
+    })
 }
 
 /// Whether `argument` is the address of a member of what a variable points

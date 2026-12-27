@@ -108,3 +108,69 @@ fn a_call_names_the_number_it_does_not_show() {
         }
     }
 }
+
+/// Nineteen calls that each store both stack arguments: every call shows its
+/// own, and none of an earlier call's. A slot written by a 32-bit store that
+/// nothing is seen to load may be a local variable: the call says that more
+/// may follow instead.
+#[test]
+fn stack_arguments_are_shown_however_many_calls_come_before() {
+    let lines = |image: &str, function: &str, callee: &str| {
+        let text = text(image, function);
+        let calls: Vec<String> = text
+            .lines()
+            .map(|line| line.trim().replace("/*?*/ ", ""))
+            .filter(|line| line.trim_start_matches("return ").starts_with(callee))
+            .collect();
+        assert_eq!(calls.len(), 19, "{image} {text}");
+        calls
+    };
+    let slots = (40..50).zip(50..60).chain((60..69).zip(70..79));
+    for image in ["o1.dll", "o2.dll", "o1.so", "o2.so"] {
+        let wide = lines(image, "many_wide", "forward_wide(");
+        for (call, at) in wide.iter().zip(0..) {
+            let shown = format!(", 1, 2, 3, {:#x}, {:#x}", 40 + at, 60 + at);
+            assert!(call.contains(&shown), "{image} {call}");
+        }
+        for (call, (fifth, sixth)) in lines(image, "many_forwards", "forward(")
+            .iter()
+            .zip(slots.clone())
+        {
+            let shown = format!(", 1, 2, 3, {fifth:#x}, {sixth:#x}");
+            let open = call.contains(", 1, 2, 3, ? /* stack argument not shown */);")
+                || call.contains(", 1, 2, 3, ?);");
+            assert!(open || call.contains(&shown), "{image} {call}");
+        }
+    }
+}
+
+/// hand_on(to, s->count) beside a local variable in the first slot past the
+/// home space: the slot is no argument for its place, and makes none of the
+/// registers before it one, of the call or of the function itself.
+#[test]
+fn a_local_variable_in_the_argument_area_makes_no_argument() {
+    for image in ["o1.dll", "o2.dll"] {
+        for function in ["narrow_local", "wide_local"] {
+            let text = text(image, function);
+            let line = |wanted: &str| {
+                text.lines()
+                    .find(|line| line.contains(wanted) && !line.starts_with("//"))
+                    .unwrap_or_else(|| panic!("{image} {text}"))
+            };
+            let head = line(&format!(" {function}("));
+            assert!(
+                !head.contains("r8") && !head.contains("r9"),
+                "{image} {head}"
+            );
+            let call = line("hand_on(");
+            // `? /* r9? */` names what may follow.
+            let listed = call.split(", ?").next().unwrap();
+            assert!(
+                !listed.contains("r9") && !listed.contains(", 0"),
+                "{image} {call}"
+            );
+            // Whether the slot is an argument the machine code leaves open.
+            assert!(call.contains(", ?"), "{image} {call}");
+        }
+    }
+}
