@@ -1722,7 +1722,7 @@ mod tests {
         ] {
             for before in ["", "if (v2 > 3) ", "} else ", "case 3: ", "v2 = 1; "] {
                 let line = format!("    {before}{step}");
-                assert_eq!(writes(&[line.clone()], "v1"), 1, "{line}");
+                assert_eq!(writes(std::slice::from_ref(&line), "v1"), 1, "{line}");
                 let text = format!("    int v1 = 0;\n{line}");
                 let named = text.replace("v1", "sum");
                 assert_eq!(shown(&text, &[("v1", "sum", 2)], &["sum"]), named);
@@ -1731,7 +1731,7 @@ mod tests {
         }
         for step in ["v1++", "v1--", "v1 += 4", "v1 >>= 1", "v1 = v1 + 1"] {
             let line = format!("    for (v1 = 0; v1 <= v2; {step}) {{");
-            assert_eq!(writes(&[line.clone()], "v1"), 2, "{line}");
+            assert_eq!(writes(std::slice::from_ref(&line), "v1"), 2, "{line}");
             assert_eq!(writes(&[line], "v2"), 0);
         }
     }
