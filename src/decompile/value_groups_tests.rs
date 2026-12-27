@@ -238,3 +238,26 @@ fn groups_in_a_shared_declaration_become_bools() {
     assert!(text.contains("        if (v2) use(v1);\n"), "{text}");
     assert!(text.contains("    } while (v2);\n"), "{text}");
 }
+
+/// The bound of a loop reads the variable: `i < v1` declares nothing.
+#[test]
+fn a_bound_of_a_loop_is_a_reader() {
+    let text = "
+    uint64_t v1;
+    uint32_t i;
+    v1 = same(a, b);
+    if ((uint32_t)v1 == 0) return 0;
+    v1 = next(a);
+    for (i = 0; i < v1; i++) {
+        use(i);
+    }";
+    let now = split_text(text);
+    assert!(
+        now.contains(" = same(a, b);\n    if ((uint32_t)v2 == 0)"),
+        "{now}"
+    );
+    assert!(
+        now.contains("v1 = next(a);\n    for (i = 0; i < v1; i++) {\n"),
+        "{now}"
+    );
+}
