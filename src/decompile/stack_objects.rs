@@ -324,6 +324,29 @@ fn constant_terms(rest: &str) -> Vec<(std::ops::Range<usize>, i64)> {
     found
 }
 
+/// Whether the operand at `start..end` is a whole argument with conversions
+/// to pointers before it: `(struct Tag *)(rsp - 0x18)`.
+fn converted_argument(line: &str, start: usize, end: usize) -> bool {
+    let Some(before) = (line[end..].starts_with(')'))
+        .then(|| line[..start].strip_suffix('('))
+        .flatten()
+    else {
+        return false;
+    };
+    let mut first = before;
+    while let Some(cast) = first.strip_suffix("*)") {
+        let Some((rest, spelling)) = cast.rsplit_once('(') else {
+            return false;
+        };
+        let word = |byte| ident_byte(byte) || b": *<>,".contains(&byte);
+        if !spelling.bytes().all(word) {
+            return false;
+        }
+        first = rest;
+    }
+    first.len() < before.len() && call_argument(line, first.len(), end + 1)
+}
+
 /// The uses of `rsp` in the code of `line`.
 pub(super) fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
     let ranges = code_ranges(line);
@@ -382,7 +405,8 @@ pub(super) fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
             out.push(register);
             continue;
         }
-        let argument = call_argument(line, start, stop);
+        // `(struct Tag *)(rsp - 0x18)` is given as `rsp - 0x18` is.
+        let argument = converted_argument(line, start, stop) || call_argument(line, start, stop);
         out.push(Occurrence {
             line: index,
             span: start..stop,
@@ -1485,9 +1509,15 @@ fn structure_of(
             }
             Kind::Register { .. } => format!("((uint64_t)&frame + {})", hex(relative(0))),
         };
-        edits
-            .replacements
-            .push((occurrence.line, occurrence.span.clone(), text));
+        // `(struct Tag *)&frame.obj_28`: one name needs no brackets.
+        let mut span = occurrence.span.clone();
+        if matches!(occurrence.kind, Kind::Address { argument: true, .. })
+            && !text.contains(' ')
+            && converted_argument(line, span.start, span.end)
+        {
+            span = span.start - 1..span.end + 1;
+        }
+        edits.replacements.push((occurrence.line, span, text));
     }
     if let Some(alone) = alone {
         alone.declare(&mut edits, found, lines);

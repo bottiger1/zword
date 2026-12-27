@@ -686,3 +686,37 @@ fn the_only_object_has_its_type_where_no_second_one_fits() {
     facts.stored.insert((-0x18, 8));
     assert!(with(text, &facts).contains("    struct Pair local_28 /*~*/;\n"));
 }
+
+#[test]
+fn an_address_converted_for_an_argument_is_one_of_an_object() {
+    let body = |argument: &str| {
+        let (text, _) = readable(&format!(
+            "void f(uint64_t rcx) {{\n\
+             \x20   *(uint64_t*)(rsp - 0x20) = rcx;\n\
+             \x20   *(uint64_t*)(rsp - 0x28) = 1;\n\
+             \x20   g({argument});\n\
+             \x20   h(rsp - 0x28);\n\
+             }}",
+        ));
+        text
+    };
+    let bare = body("rsp - 0x28");
+    assert!(bare.contains("g(&frame.obj_28);"), "{bare}");
+    for cast in [
+        "(struct T *)",
+        "(struct n::T<int, 1> *)(void *)",
+        "(const char *)",
+    ] {
+        let text = body(&format!("{cast}(rsp - 0x28)"));
+        assert_eq!(text, bare.replace("g(&", &format!("g({cast}&")), "{cast}");
+    }
+    // What is added to it, and an integer, are none.
+    for other in [
+        "(char *)(rsp - 0x28) + rcx",
+        "(uint64_t)(rsp - 0x28)",
+        "2 * (rsp - 0x28)",
+    ] {
+        let text = body(other);
+        assert!(text.contains("(uint64_t)&frame.obj_28"), "{text}");
+    }
+}
