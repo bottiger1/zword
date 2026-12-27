@@ -219,7 +219,14 @@ fn what_stands_for_a_null_string_is_an_address() {
             // Both are in place of a `const char *`, which the function called
             // returns: `keep(other ? other : "", 1)`.
             assert_eq!(noted, 2 * usize::from(typed && readable), "{text}");
-            let declared = text.matches("const char *v").count();
+            // The PDB has the names, the default view numbers them.
+            let names: &[&str] = match readable {
+                true => &["name", "other"],
+                false => &["v"],
+            };
+            let declared: usize = (names.iter())
+                .map(|name| text.matches(&format!("const char *{name}")).count())
+                .sum();
             assert_eq!(declared, 2 * usize::from(typed), "{text}");
         }
     }
