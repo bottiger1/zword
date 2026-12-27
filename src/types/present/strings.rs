@@ -505,7 +505,7 @@ impl Context<'_> {
     }
 
     /// Whether `ty` is a pointer to plain `char`, `const` or not.
-    fn points_to_char(&self, ty: &Ty) -> bool {
+    pub(super) fn points_to_char(&self, ty: &Ty) -> bool {
         let Ty::Pointer { to, .. } = self.strip(ty) else {
             return false;
         };

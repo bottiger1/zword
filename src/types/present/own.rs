@@ -579,6 +579,7 @@ impl Context<'_> {
                         .filter(|(line, ..)| !param || Some(*line) != entry)
                         .all(|&(line, start, end)| {
                             pointer_reads(&codes[line], start, end)
+                                || self.null_choice(&codes[line], start, end).is_some()
                                 || !param
                                     && null_moves(&codes[line])
                                         .iter()
@@ -984,7 +985,117 @@ impl Context<'_> {
             }
         }
         self.assigned_pointer(line, &code, &given, &places, edits);
+        self.chosen_pointers(text, &code, edits);
         self.declare(text, &code, &steps, edits);
+    }
+
+    /// The other arm of the conditional the variable `start..end` of `code` is
+    /// one arm of, `v1 != 0 ? v1 : (uint64_t)&g_5000`, where that arm is null,
+    /// the address of a constant or a string and nothing is computed with what the
+    /// conditional gives: it is an argument of a call, returned, or the value
+    /// of a variable or place of the pointer's width. With both arms pointers
+    /// it is the same value.
+    fn null_choice(&self, code: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+        let (mut from, mut to, argument) = segment(code, (start, end))?;
+        let mut whole = argument;
+        if !argument {
+            let step = moves(code)
+                .into_iter()
+                .find(|step| step.value.0 <= from && to <= step.value.1);
+            if let Some(step) = step {
+                let place = &code[step.place.0..step.place.1];
+                whole = place.starts_with("*(uint64_t*)")
+                    || (self.decls.get(place)).is_some_and(|decl| match &decl.declared {
+                        Some(fields::Declared::Integer(spelled)) => spelled == "uint64_t",
+                        Some(_) => true,
+                        None => false,
+                    });
+                (from, to) = step.value;
+            } else {
+                let keyword = return_keyword(code)?;
+                from = keyword + "return".len();
+                to = code.trim_end().strip_suffix(';')?.len();
+                whole = from <= start && end <= to;
+            }
+        }
+        // Parentheses around all of it.
+        let trimmed = |(from, to): (usize, usize)| {
+            let part = &code[from..to];
+            let from = from + part.len() - part.trim_start().len();
+            (from, from + part.trim().len())
+        };
+        (from, to) = trimmed((from, to));
+        while code[from..to].starts_with('(')
+            && let Ok(Some((_, close))) = operand::enclosing(code, from + 1, from + 1)
+            && close + 1 == to
+        {
+            (from, to) = trimmed((from + 1, to - 1));
+        }
+        let operators = operand::operators(code, from, to);
+        let choice: Vec<_> = (operators.iter())
+            .filter(|operator| matches!(operator.text, "?" | ":"))
+            .collect();
+        let [question, colon] = choice.as_slice() else {
+            return None;
+        };
+        if !whole
+            || question.text != "?"
+            || colon.text != ":"
+            || operators
+                .iter()
+                .any(|operator| operator.precedence() == operand::ASSIGN)
+        {
+            return None;
+        }
+        let arms = [
+            trimmed((question.end(), colon.at)),
+            trimmed((colon.end(), to)),
+        ];
+        let other = match arms {
+            [first, second] if first == (start, end) => second,
+            [first, second] if second == (start, end) => first,
+            _ => return None,
+        };
+        let value = &code[other.0..other.1];
+        (value == "0" || operand::constant_address(value)).then_some(other)
+    }
+
+    /// Converts the constant arm of [`Self::null_choice`] to the type of the
+    /// variable that is the other.
+    fn chosen_pointers(&self, text: &str, code: &str, edits: &mut Vec<LineEdit>) {
+        const CAST: &str = "(uint64_t)";
+        if !code.contains(" ? ") {
+            return;
+        }
+        for (start, end) in values(code) {
+            if let Some(Retyped {
+                own: Own::Pointer,
+                ty,
+            }) = self.retyped.get(&code[start..end])
+                && let Some((from, to)) = self.null_choice(code, start, end)
+                && &code[from..to] != "0"
+            {
+                let literal = code[..to].ends_with('"');
+                // A literal is a `char *` as it stands.
+                let cast = match literal && self.points_to_char(ty) {
+                    true => String::new(),
+                    false => format!("({})", c::render(ty, "")),
+                };
+                if code[from..to].starts_with(CAST) {
+                    replace(edits, text, from, from + CAST.len(), cast, "variable");
+                } else if !cast.is_empty() {
+                    let added = LineEdit {
+                        start: from,
+                        end: from,
+                        text: cast,
+                        kind: "variable",
+                        was: String::new(),
+                    };
+                    surround(edits, vec![added]);
+                    edits.sort_by_key(|edit| (edit.start, edit.end));
+                }
+            }
+        }
     }
 
     /// The bytes of the `float` or `double` element `from..to` of `code`
@@ -1245,6 +1356,15 @@ impl Context<'_> {
             let (mut from, to) = step.value;
             let value = code[from..to].trim();
             if literal_value(value) == Some(0) || self.has_type(line, code, (from, to), places, ty)
+            {
+                continue;
+            }
+            // `v1 != 0 ? v1 : "none"`: both arms are ([`Self::chosen_pointers`]).
+            if operand::null_default(value)
+                .and_then(|chosen| self.retyped.get(chosen))
+                .is_some_and(|chosen| {
+                    matches!(chosen.own, Own::Pointer) && flow::Stated::same(self, &chosen.ty, ty)
+                })
             {
                 continue;
             }
@@ -2363,6 +2483,54 @@ fn pointer_reads(code: &str, start: usize, end: usize) -> bool {
     !(before.ends_with(['?', ':']) || after.starts_with(':'))
 }
 
+/// What stands around `start..end` of `code` between brackets or commas, all
+/// the parentheses that hold nothing else included, and whether that is an
+/// argument of a call; else it is the statement, whole. None where it is
+/// neither.
+fn segment(code: &str, (start, end): (usize, usize)) -> Option<(usize, usize, bool)> {
+    let (mut start, mut end) = (start, end);
+    for _ in 0..8 {
+        let Some((open, close)) = operand::enclosing(code, start, end).ok()? else {
+            return Some((start, end, false));
+        };
+        if !code[open..].starts_with('(') {
+            return None;
+        }
+        // The commas at this level.
+        let (mut from, mut to) = (open + 1, close);
+        let mut depth = 0_i32;
+        for (at, byte) in code.bytes().enumerate().take(close).skip(open + 1) {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 && at < start => from = at + 1,
+                b',' if depth == 0 && at >= end && to == close => to = at,
+                _ => {}
+            }
+        }
+        let before = code[..open].trim_end();
+        let name = &before[before.trim_end_matches(|c: char| word_char(c)).len()..];
+        let called = before.ends_with([')', '>', ']'])
+            || !name.is_empty() && !matches!(name, "if" | "while" | "switch" | "for" | "return");
+        if called {
+            // `(uint32_t)(...)` converts, `(*v1)(...)` and
+            // `(**(uint64_t*)(*v1 + 8))(...)` call.
+            let converts = operand::conversion(code, open)
+                .is_some_and(|(_, spelling)| !spelling.starts_with('*'));
+            return (!converts).then_some((from, to, true));
+        }
+        if (from, to) != (open + 1, close) || matches!(name, "if" | "while" | "switch" | "for") {
+            return None;
+        }
+        (start, end) = (open, close + 1);
+    }
+    None
+}
+
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// The bytes the text reads or writes through the pointer `start..end` of
 /// `code`, at it or at a sum with it; 0 where it names a field. `element` is
 /// what `p[k]` and `*p` are of. None where the line does neither.
@@ -2472,6 +2640,37 @@ mod tests {
         assert!(!low("    return v1 / rsi << 0x20;"));
         assert!(!low("    return v1 | (rsi << 0x20 >> 3);"));
         assert!(!low("    return v1 | (rsi << v2);"));
+    }
+
+    /// The conditional is an argument of a call by a name or a pointer, or
+    /// the statement; not the operand of a conversion, a condition or an
+    /// index.
+    #[test]
+    fn a_conditional_is_an_argument_or_the_statement() {
+        for (text, around) in [
+            ("show((v1 != 0 ? v1 : 0), 1);", Some("(v1 != 0 ? v1 : 0)")),
+            (
+                "(**(uint64_t*)(*v4 + 8))(v4, (c ? v1 : 0), 2);",
+                Some("(c ? v1 : 0)"),
+            ),
+            ("(*v4[2])(v4, c ? v1 : 0);", Some("c ? v1 : 0")),
+            ("v2->Set(f(3, 4), c ? v1 : 0, f(5));", Some("c ? v1 : 0")),
+            ("show((uint32_t)(c ? v1 : 0), 1);", None),
+            ("if (c ? v1 : 0) return;", None),
+            ("v2 = v3[c ? v1 : 0];", None),
+        ] {
+            let start = text.find("v1 :").unwrap();
+            let found = segment(text, (start, start + 2));
+            assert_eq!(
+                found.map(|(from, to, _)| text[from..to].trim()),
+                around,
+                "{text}"
+            );
+        }
+        // Parentheses of a sum are no argument.
+        let text = "g_5000 = (c ? v1 : 0) + v3;";
+        let start = text.find("v1 :").unwrap();
+        assert!(!segment(text, (start, start + 2)).is_some_and(|(_, _, argument)| argument));
     }
 
     /// `(flags >> 25) & 1` of a 32-bit `flags` is the same whatever the

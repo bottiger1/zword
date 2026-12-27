@@ -3633,6 +3633,84 @@ fn loaded_values_have_the_declared_type() {
     }
 }
 
+/// `typed_number_results`: what a function returns as `char *`, `int *` or `float *`
+/// is kept in a variable of that type and read through it, also in place of a
+/// null: `label ? label : "none"`. A sum with the conditional is one of
+/// numbers, and a variable that holds two types stays a number.
+#[test]
+fn a_result_that_points_to_numbers_has_the_declared_type() {
+    let scratch = fixtures::Scratch::new("types-number-results");
+    let [msvc, gcc] = both_images_as(&scratch.0, "number_results", true);
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        for (name, holds, never) in [
+            (
+                "show_label",
+                &["const char *v1 = label_of(t);", "\"none\""][..],
+                &["uint64_t"][..],
+            ),
+            (
+                "show_member",
+                &["const char *v1 = t->label;", "\"none\""],
+                &["uint64_t"],
+            ),
+            (
+                "label_or_none",
+                &["const char *v1 = label_of(t);", "\"none\""],
+                &["uint64_t"],
+            ),
+            (
+                "log_or_default",
+                &["int *v1 = marks_of(t);", "(int *)&g_marks"],
+                &["uint64_t"],
+            ),
+            (
+                "show_twice",
+                &["const char *v2 = v1 ", "\"none\""],
+                &["uint64_t"],
+            ),
+            // `v1[2]`, not `v1 + 8`.
+            ("third_mark", &["int *v1 = marks_of(t);", "v1[2]"], &["0x"]),
+            (
+                "second_rate",
+                &["float *v1 = rates_of(t);", "v1[3]"],
+                &["0xc"],
+            ),
+            // `char *` or `int *`.
+            ("either", &["uint64_t v1;"], &["char *v", "int *v"]),
+            ("plain_number", &["uint64_t v1 = number_of(t);"], &["*v"]),
+            // The code wraps, `int` does not.
+            ("scale_octet", &["(uint32_t)by"], &[]),
+        ] {
+            let text = text(name);
+            for holds in holds {
+                assert!(text.contains(holds), "{image} {name}: {holds}:\n{text}");
+            }
+            for never in never {
+                assert!(!text.contains(never), "{image} {name}: {never}:\n{text}");
+            }
+        }
+        // `n` bytes further, not `n` marks.
+        let sum = text("add_to_choice");
+        assert!(!sum.contains("&g_marks) +"), "{image}:\n{sum}");
+        assert!(
+            !sum.contains(": v1) +") || sum.contains("uint64_t v1"),
+            "{image}:\n{sum}"
+        );
+    }
+    // An argument of a call through the table.
+    let renamed = msvc("rename_sink");
+    assert!(
+        renamed.contains("const char *v1 = t->label;") && renamed.contains(": \"none\")"),
+        "{renamed}"
+    );
+    // A virtual function, `int *Marks()`.
+    let set = msvc("set_marks");
+    assert!(
+        set.contains("int *v1 = ") && set.contains("v1[3] = mark + 1;"),
+        "{set}"
+    );
+}
+
 /// `typed_neighbours`: `g_grid[r * 4]` of `float`s right before an array of
 /// structures of 16 bytes is no element of that one, and an element of the
 /// structures is only named where nothing before or behind them can be read
