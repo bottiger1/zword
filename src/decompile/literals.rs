@@ -795,6 +795,16 @@ pub(crate) fn resolve_hooked(
         } else {
             (string, None)
         };
+        // Behind a number the bytes may be a string or the first member of a
+        // record, `{"settings", 2.5f}`: the address stays, and says what
+        // stands there.
+        let held = held.or_else(|| {
+            (string.is_none() && !uses.address && !uses.offset && !pointer && function_starts)
+                .then(|| source.string_window(address, FIRST_READ_BYTES))
+                .flatten()
+                .and_then(|window| behind_number(&window, address))
+                .filter(|_| source.data_symbol(address).is_none())
+        });
         if let Some(literal) = string {
             let text = if uses.value || uses.compare {
                 format!("(uint{bits}_t){}", literal.text)
@@ -1209,6 +1219,31 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
         text: format!("\"{body}\""),
         truncated: truncated.then_some(run.len()),
     })
+}
+
+/// Characters of a text that is no number by chance.
+const LONG_TEXT: usize = 8;
+
+/// What reads as a string right behind bytes that end none: compilers put
+/// `"settings"` behind the last byte of a constant, `3f`. A few bytes of a
+/// number may read as text; so many do not. They may still be the start of
+/// something larger, which no byte behind the NUL rules out, so this is what
+/// the bytes say and no literal.
+fn behind_number(window: &StringWindow, address: u64) -> Option<Literal> {
+    let text = |byte: u8| matches!(byte, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
+    let run = window.bytes.iter().take_while(|&&byte| text(byte)).count();
+    if window.pure
+        || window.previous.is_none_or(|byte| byte == 0)
+        || run < LONG_TEXT
+        || window.bytes.get(run) != Some(&0)
+    {
+        return None;
+    }
+    let window = StringWindow {
+        previous: Some(0),
+        ..window.clone()
+    };
+    string_literal(&window, address)
 }
 
 /// A character text holds: not a control character other than tab, line
