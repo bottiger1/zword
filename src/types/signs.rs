@@ -149,30 +149,45 @@ pub(crate) trait Places {
         index: usize,
         count: usize,
     ) -> Option<Type>;
-    /// What the argument `index` of `arguments`, written `text` and read as
-    /// `ty`, must be converted to, or C++ would not take the callee named up
-    /// to `at` of the line `line` but another function of its name.
+    /// What of the `arguments` of the callee named up to `at` of the line
+    /// `line`, each with its index and what it is read as, must be converted
+    /// to what, or C++ would not take that callee but another function of
+    /// its name.
     fn chosen(
         &self,
         _line: usize,
         _at: usize,
-        _index: usize,
-        _arguments: &[(&str, Type)],
-        (_text, _ty): (&str, Type),
-    ) -> Option<Conversion> {
-        None
+        _arguments: &[(usize, &str, Type)],
+    ) -> Vec<(usize, Conversion)> {
+        Vec::new()
     }
 }
 
 /// A conversion that chooses among functions of a name ([`Places::chosen`]).
 #[derive(Debug, Clone)]
-pub struct Conversion {
-    /// The type of the parameter.
+pub(crate) struct Conversion {
+    /// The type of the parameter, or of a pointer to the object it is.
     pub to: String,
-    /// Only the low byte of the argument is given to it.
-    pub byte: bool,
-    /// What the low byte is written as, where that is a part of the text.
+    pub how: How,
+    /// What the low byte is written as, where that is a part of the text and
+    /// all of the argument that is taken.
     pub low: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    /// `(T)x`.
+    Cast,
+    /// `(bool)(uint8_t)x`: only the low byte is given.
+    Byte,
+    /// `(T *)(void *)x`: the address as it is.
+    Address,
+    /// `*(T *)x`: the address of the object that is given.
+    Object,
+    /// `x` of `&x`, the object that is given.
+    Place,
+    /// `__double_from_bits(x)`.
+    Bits(&'static str),
 }
 
 /// How much of an expression's number its reader takes.
@@ -197,6 +212,10 @@ impl Need {
     }
 }
 
+/// An argument or a subscript of a path, and of an argument where the
+/// callee's name ends, its index and their count.
+type Part = (usize, Option<(usize, usize, usize)>);
+
 #[derive(Debug, Clone)]
 enum Kind {
     Name,
@@ -206,9 +225,8 @@ enum Kind {
     Group(usize),
     Cast(Type, usize),
     Unary(u8, usize),
-    /// `f(x)[i].m`: its arguments and subscripts, and whether each is an
-    /// argument: where the callee's name ends, its index and their count.
-    Path(Vec<(usize, Option<(usize, usize, usize)>)>),
+    /// `f(x)[i].m`: its arguments and subscripts.
+    Path(Vec<Part>),
     Binary(&'static str, usize, usize),
     Choice(usize, usize, usize),
     Assign(usize, usize),
@@ -1052,41 +1070,9 @@ impl<'l> Writer<'l> {
                     };
                     let from = self.node(*part);
                     out = ungrouped(out, &from.kind);
-                    if let &Some((at, index, _)) = argument {
-                        let list: Vec<(&str, Type)> = (parts.iter())
-                            .filter(|(_, other)| other.is_some_and(|other| other.0 == at))
-                            .map(|(part, _)| (self.text(*part), self.node(*part).ty))
-                            .collect();
-                        let now = (out.text.as_str(), out.ty);
-                        if let Some(Conversion { to, byte, low }) = (self.places)
-                            .chosen(self.index, at, index, &list, now)
-                            // `(long)v1` says it already.
-                            .filter(|chosen| {
-                                !(out.tight && out.text.starts_with(&format!("({})", chosen.to)))
-                            })
-                        {
-                            let tight = low.as_ref().map_or(out.tight, |low| {
-                                operand::operators(low, 0, low.len()).is_empty()
-                            });
-                            let text = low.as_ref().unwrap_or(&out.text);
-                            let byte = if byte { "(uint8_t)" } else { "" };
-                            out = Out {
-                                text: match tight {
-                                    true => format!("({to}){byte}{text}"),
-                                    false => format!("({to}){byte}({text})"),
-                                },
-                                ty: spelled(&to),
-                                tight: true,
-                                group: false,
-                                casts: out.casts + 1,
-                                changes: out.changes + 1,
-                                chooses: true,
-                                ..out
-                            };
-                        }
-                    }
                     written.push((*part, out));
                 }
+                self.choose(&parts, &mut written);
                 let parts: Vec<(usize, &Out)> =
                     written.iter().map(|(part, out)| (*part, out)).collect();
                 let mut whole = self.with(node, &parts, ty, true);
@@ -1144,6 +1130,65 @@ impl<'l> Writer<'l> {
                 let mut whole = self.with(node, &parts, now, false);
                 whole.same = now == ty;
                 Some(whole)
+            }
+        }
+    }
+
+    /// Converts what decides which function of a name each call of a path
+    /// takes ([`Places::chosen`]).
+    fn choose(&self, parts: &[Part], written: &mut [(usize, Out)]) {
+        let mut calls: Vec<usize> = parts
+            .iter()
+            .filter_map(|(_, one)| Some((*one)?.0))
+            .collect();
+        calls.dedup();
+        for call in calls {
+            let index = |at: usize| parts[at].1.filter(|one| one.0 == call).map(|one| one.1);
+            let list: Vec<(usize, &str, Type)> = (written.iter().enumerate())
+                .filter_map(|(at, (_, out))| Some((index(at)?, out.text.as_str(), out.ty)))
+                .collect();
+            for (argument, conversion) in self.places.chosen(self.index, call, &list) {
+                let Some(at) = (0..parts.len()).find(|&at| index(at) == Some(argument)) else {
+                    continue;
+                };
+                let out = &mut written[at].1;
+                let Conversion { to, how, low } = conversion;
+                let cast = format!("({to})");
+                // `(long)v1` says it already.
+                if matches!(how, How::Cast | How::Byte | How::Address)
+                    && out.tight
+                    && out.text.starts_with(&cast)
+                {
+                    continue;
+                }
+                let text = low.as_ref().unwrap_or(&out.text);
+                let tight = low.is_none() && out.tight
+                    || operand::code(text)
+                        .is_some_and(|code| operand::operators(&code, 0, code.len()).is_empty());
+                let text = match tight || matches!(how, How::Bits(_) | How::Place) {
+                    true => text.clone(),
+                    false => format!("({text})"),
+                };
+                *out = Out {
+                    text: match how {
+                        How::Cast => cast + &text,
+                        How::Byte => cast + "(uint8_t)" + &text,
+                        How::Address => cast + "(void *)" + &text,
+                        How::Object => format!("*{cast}{text}"),
+                        How::Place => text,
+                        How::Bits(function) => format!("{function}({text})"),
+                    },
+                    ty: match how {
+                        How::Object | How::Place => Type::Other,
+                        _ => spelled(&to),
+                    },
+                    tight: true,
+                    group: false,
+                    casts: out.casts + 1,
+                    changes: out.changes + 1,
+                    chooses: true,
+                    ..out.clone()
+                };
             }
         }
     }

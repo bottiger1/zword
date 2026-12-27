@@ -10,6 +10,7 @@ use super::{
     references::{Shown, shown},
     *,
 };
+use crate::decompile::guesses::{byte_merge, commentable};
 use crate::types::signs::{self, Conversion, Int, Type};
 
 /// Longer functions keep their conversions.
@@ -35,6 +36,9 @@ struct Said<'c, 'a> {
     /// What the virtual functions called so far take, by the callee's text
     /// ([`Said::virtual_parameters`]).
     tables: RefCell<HashMap<String, Option<Vec<Type>>>>,
+    /// The calls whose arguments were converted where that decides which
+    /// function of a name C++ takes, or need not be.
+    decided: RefCell<HashSet<(usize, usize)>>,
 }
 
 impl signs::Places for Said<'_, '_> {
@@ -103,39 +107,88 @@ impl signs::Places for Said<'_, '_> {
         &self,
         line: usize,
         at: usize,
-        index: usize,
-        arguments: &[(&str, Type)],
-        (text, ty): (&str, Type),
-    ) -> Option<Conversion> {
-        let others = self.others.get(&(line, at))?;
-        let signature = self.calls.get(&(line, at))?;
-        // C++ reads the text: its arguments must be the declared ones.
-        if !self.declared.contains(&(line, at)) {
-            return None;
-        }
-        let place = |parameter: usize| self.context.declared_place(signature, parameter);
-        let parameter =
-            (0..signature.params.len()).find(|&parameter| place(parameter) == Some(index))?;
-        let given = |parameter: usize| {
-            let &(text, ty) = arguments.get(place(parameter)?)?;
-            Some(self.own(text, ty))
+        arguments: &[(usize, &str, Type)],
+    ) -> Vec<(usize, Conversion)> {
+        let (Some(others), Some(signature)) =
+            (self.others.get(&(line, at)), self.calls.get(&(line, at)))
+        else {
+            return Vec::new();
         };
-        (self.context).conversion_to_choose(
-            signature,
-            others,
-            parameter,
-            (text, &self.own(text, ty)),
-            given,
-        )
+        // C++ reads the text: its arguments must be the declared ones.
+        if others.is_empty() || !self.declared.contains(&(line, at)) {
+            return Vec::new();
+        }
+        let places: Option<Vec<usize>> = (0..signature.params.len())
+            .map(|parameter| self.context.declared_place(signature, parameter))
+            .collect();
+        let given = |(parameter, place): (usize, &usize)| {
+            let (_, text, ty) = arguments.iter().find(|(index, ..)| index == place)?;
+            // The readable view shows the byte alone.
+            let own = match byte_merge(text) {
+                Some((upper, low))
+                    if commentable(upper)
+                        && self.context.size_of(&signature.params[parameter].1) == Some(1) =>
+                {
+                    self.byte(low)
+                }
+                _ => self.own(text, *ty),
+            };
+            Some((*text, own))
+        };
+        let Some(places) = places else {
+            return Vec::new();
+        };
+        let Some(given) = places
+            .iter()
+            .enumerate()
+            .map(given)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Vec::new();
+        };
+        self.decided.borrow_mut().insert((line, at));
+        let chosen = (self.context).conversions_to_choose(signature, others, &given);
+        (places.into_iter().zip(chosen))
+            .filter_map(|(place, conversion)| Some((place, conversion?)))
+            .collect()
     }
 }
 
 impl Said<'_, '_> {
+    /// What `text`, the low byte of an argument, is.
+    fn byte(&self, text: &str) -> Own {
+        if let Some(ty) = self.typed(text) {
+            return (self.context).own_number(text, self.context.said(&ty), Some(&ty));
+        }
+        let code = operand::code(text).unwrap_or_default();
+        if operand::number(code.trim()).is_some() {
+            return Own::Number(Number::Int(true));
+        }
+        match text.starts_with("*(uint8_t*)") && operand::operators(&code, 0, code.len()).is_empty()
+        {
+            true => Own::Number(Number::Char(Some(false))),
+            false => (self.context).own_number(text, Type::Other, None),
+        }
+    }
+
     /// What the argument `text` is, read as `ty`. A sum or product of
     /// numbers is a `double` with one in it, else a `float` with one in it.
     fn own(&self, text: &str, ty: Type) -> Own {
-        let own = (self.context).own_number(text, ty, self.typed(text).as_ref());
-        let (Own::Unknown, Some(code)) = (&own, operand::code(text)) else {
+        let code = operand::code(text);
+        // `&p->names`, an array: no pointer to its first element.
+        let place = (code.as_deref().map(str::trim)).and_then(|code| code.strip_prefix('&'));
+        let typed = self.typed(text).or_else(|| {
+            let place = place.filter(|_| matches!(ty, Type::Pointer(_)))?;
+            Some(self.context.pointer_to(self.typed(place)?))
+        });
+        if typed.is_none()
+            && let Some(place) = place
+            && operand::operators(place, 0, place.len()).is_empty()
+        {
+            return Own::Pointer(None);
+        }
+        let own = (self.context).own_number(text, ty, typed.as_ref());
+        let (Own::Unknown, Some(code)) = (&own, code) else {
             return own;
         };
         let operators = operand::operators(&code, 0, code.len());
@@ -453,27 +506,30 @@ impl Context<'_> {
 
     /// Writes the lines of the whole function with the conversions its
     /// integers need, and gives what each line changed reads as. The header
-    /// has the result of `signature` where `result_shown`.
+    /// has the result of `signature` where `result_shown`. The stored texts
+    /// of lines with a call of one of several functions of a name that no
+    /// conversion could choose, and whose arguments are not listed as the
+    /// registers are, come second.
     pub(super) fn settle_signs(
         &self,
         lines: &[SourceLine],
         edits: &mut [Vec<LineEdit>],
         signature: Option<&Signature>,
         result_shown: bool,
-    ) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+    ) -> (HashMap<String, String>, HashSet<String>) {
+        let (mut out, mut undecided) = (HashMap::new(), HashSet::new());
         if lines.len() > MAX_LINES || !matches!(self.abi.name, "sysv-x86_64" | "win64") {
-            return out;
+            return (out, undecided);
         }
         let Some(header) = lines.iter().position(|line| own_header(line, self.entry)) else {
-            return out;
+            return (out, undecided);
         };
         let texts: Vec<Shown> = (lines.iter().zip(&*edits))
             .map(|(line, edits)| shown(line, edits))
             .collect();
         let head = texts[header].text.clone();
         let Some((ret, parameters)) = header_parts(&head) else {
-            return out;
+            return (out, undecided);
         };
         // The type the header was written from, else what it says; not read,
         // the result keeps every conversion.
@@ -496,6 +552,7 @@ impl Context<'_> {
             others: HashMap::new(),
             declared: HashSet::new(),
             tables: RefCell::default(),
+            decided: RefCell::default(),
         };
         for (start, label) in self.labelled() {
             if let Some(global) = self.globals.get(&start) {
@@ -622,6 +679,14 @@ impl Context<'_> {
             wrapping: signed.keys().map(|&name| name.to_owned()).collect(),
         };
         let (written, restated) = signs::settle(&text, &said);
+        for at in &said.declared {
+            if said.others.get(at).is_some_and(|others| !others.is_empty())
+                && !said.decided.borrow().contains(at)
+                && self.lists_otherwise(&said.calls[at])
+            {
+                undecided.insert(lines[header + 1 + at.0].text.clone());
+            }
+        }
         for (index, new) in written {
             out.insert(text.lines[index].to_owned(), new);
         }
@@ -643,7 +708,7 @@ impl Context<'_> {
             }
         }
         self.write_signs(&out, lines, edits);
-        out
+        (out, undecided)
     }
 
     /// The functions the lines from `first` on call, by the names the text
