@@ -29,6 +29,9 @@ struct Said<'c, 'a> {
     /// The other functions of the callee's name with as many parameters,
     /// where there are any.
     others: HashMap<(usize, usize), Vec<Signature>>,
+    /// The calls whose text has the arguments the prototype declares, and in
+    /// its order.
+    declared: HashSet<(usize, usize)>,
     /// What the virtual functions called so far take, by the callee's text
     /// ([`Said::virtual_parameters`]).
     tables: RefCell<HashMap<String, Option<Vec<Type>>>>,
@@ -81,7 +84,10 @@ impl signs::Places for Said<'_, '_> {
                 .as_ref()?;
             return (taken.len() == count).then(|| taken[index]);
         };
-        let position = |index| self.context.listed_position(signature, index);
+        let position = |index| match self.declared.contains(&(line, at)) {
+            true => self.context.declared_place(signature, index),
+            false => self.context.listed_position(signature, index),
+        };
         let last = signature.params.len().checked_sub(1)?;
         // Not where more or fewer are printed than the prototype has.
         if (0..=last).any(|index| position(index).is_none())
@@ -103,11 +109,15 @@ impl signs::Places for Said<'_, '_> {
     ) -> Option<Conversion> {
         let others = self.others.get(&(line, at))?;
         let signature = self.calls.get(&(line, at))?;
-        let position = |index| self.context.listed_position(signature, index);
+        // C++ reads the text: its arguments must be the declared ones.
+        if !self.declared.contains(&(line, at)) {
+            return None;
+        }
+        let place = |parameter: usize| self.context.declared_place(signature, parameter);
         let parameter =
-            (0..signature.params.len()).find(|&parameter| position(parameter) == Some(index))?;
+            (0..signature.params.len()).find(|&parameter| place(parameter) == Some(index))?;
         let given = |parameter: usize| {
-            let &(text, ty) = position(parameter).and_then(|at| arguments.get(at))?;
+            let &(text, ty) = arguments.get(place(parameter)?)?;
             Some(self.own(text, ty))
         };
         (self.context).conversion_to_choose(
@@ -454,6 +464,7 @@ impl Context<'_> {
             callees: HashMap::new(),
             calls: HashMap::new(),
             others: HashMap::new(),
+            declared: HashSet::new(),
             tables: RefCell::default(),
         };
         for (start, label) in self.labelled() {
@@ -496,6 +507,14 @@ impl Context<'_> {
             })
             .map(|parameter| parameter.name.clone())
             .collect();
+        let declared = |index: usize, open: usize, signature: &Signature| {
+            let text = &texts[index].text;
+            call_arguments(text, open).is_some_and(|spans| {
+                let arguments: Vec<&str> =
+                    spans.iter().map(|&(from, to)| &text[from..to]).collect();
+                self.as_declared(signature, &arguments)
+            })
+        };
         for (index, (from, open), callee) in called_names(lines, edits, &texts, header + 1) {
             said.callees
                 .entry(texts[index].text[from..open].to_owned())
@@ -507,6 +526,9 @@ impl Context<'_> {
                 if !others.is_empty() {
                     said.others.insert(at, others);
                 }
+                if declared(index, open, &signature) {
+                    said.declared.insert(at);
+                }
                 said.calls.insert(at, signature);
             }
         }
@@ -514,25 +536,20 @@ impl Context<'_> {
         for (index, line) in lines.iter().enumerate().skip(header + 1) {
             let calls = self.overloaded_entries.get(&line.text);
             for (open, called) in calls.into_iter().flatten() {
-                let Some(virtuals::Called {
-                    name,
-                    signature,
-                    others,
-                }) = called
-                else {
+                let Some(called) = called else {
                     continue;
                 };
-                let shown = &texts[index];
-                let Some(end) = shown.start(*open, line, &edits[index]).and_then(|from| {
-                    let called = format!("->{name}(");
-                    let found = shown.text[from..].find(&called)?;
-                    Some(from + found + "->".len() + name.len())
-                }) else {
+                let Some(end) = called.shown_at(&texts[index], *open, line, &edits[index]) else {
                     continue;
                 };
                 let at = (index - header - 1, end);
-                said.others.insert(at, others.clone());
-                said.calls.insert(at, signature.clone());
+                if declared(index, end, &called.signature) {
+                    said.declared.insert(at);
+                } else if called.others.is_empty() {
+                    continue;
+                }
+                said.others.insert(at, called.others.clone());
+                said.calls.insert(at, called.signature.clone());
             }
         }
         // Signed since the prototype says so; `long long int` and a typedef
@@ -808,7 +825,7 @@ fn parts(text: &str) -> Vec<&str> {
 }
 
 /// What is to replace in `was` to have `new`.
-fn changes(was: &str, new: &str) -> Vec<(usize, usize, String)> {
+pub(super) fn changes(was: &str, new: &str) -> Vec<(usize, usize, String)> {
     let (one, two) = (parts(was), parts(new));
     let head = one.iter().zip(&two).take_while(|(a, b)| a == b).count();
     let tail = (one[head..].iter().rev())

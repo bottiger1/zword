@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use super::bases::is_base;
+use super::references::Shown;
 use super::{Context, LineEdit, PathStep, fields, members, own};
 use crate::annotations::inferred_names::{group, identifiers};
 use crate::decompile::SourceLine;
@@ -31,7 +32,8 @@ struct Entry {
     others: Vec<Signature>,
 }
 
-/// The calls of virtual functions that have a namesake, by the stored line:
+/// The calls of virtual functions that have a namesake, or whose arguments the
+/// text lists otherwise than they are declared, by the stored line:
 /// where the callee opens, and what it and the others take. None for a call
 /// that is one of two functions.
 pub(super) type Overloaded = HashMap<String, Vec<(usize, Option<Called>)>>;
@@ -41,6 +43,23 @@ pub(super) struct Called {
     pub(super) name: String,
     pub(super) signature: Signature,
     pub(super) others: Vec<Signature>,
+}
+
+impl Called {
+    /// Where the arguments of the call open that is at `open` of the stored
+    /// `line`, in the text `now` shows of it.
+    pub(super) fn shown_at(
+        &self,
+        now: &Shown,
+        open: usize,
+        line: &SourceLine,
+        edits: &[LineEdit],
+    ) -> Option<usize> {
+        let from = now.start(open, line, edits)?;
+        let called = format!("->{}(", self.name);
+        let found = now.text[from..].find(&called)?;
+        Some(from + found + called.len() - 1)
+    }
 }
 
 impl Context<'_> {
@@ -273,7 +292,8 @@ impl Context<'_> {
     /// Keeps which of several functions of a name the call at `open` of
     /// `text` is of ([`Overloaded`]).
     fn note_overloaded(&mut self, text: &str, open: usize, entry: &Entry) {
-        if entry.others.is_empty() || entry.function.signature.variadic {
+        let signature = &entry.function.signature;
+        if signature.variadic || entry.others.is_empty() && !self.lists_otherwise(signature) {
             return;
         }
         let called = Called {
