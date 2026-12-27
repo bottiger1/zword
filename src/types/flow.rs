@@ -2964,10 +2964,13 @@ impl Solver<'_, '_> {
                 .iter()
                 .zip(&sinks)
                 .map(|(sink, fact)| {
-                    let (Sink::Argument { call, .. }, Some(fact)) = (sink, fact) else {
+                    let (Sink::Argument { call, index }, Some(fact)) = (sink, fact) else {
                         return false;
                     };
-                    body.calls[*call].decides
+                    // A constructor makes the object it returns the address
+                    // of: that result asks nothing.
+                    let makes = *index == 0 && self.life(*call) == Some(Life::Begins);
+                    body.calls[*call].decides && !makes
                         || start.iter().chain(&writes).any(|value| {
                             matches!(value, Evaluated::Typed(given)
                                 if !self.facts.same(&fact.ty, &given.ty)
@@ -3150,9 +3153,9 @@ impl Solver<'_, '_> {
                                 _ => false,
                             });
                     let taken = memory
-                        && held
-                            .iter()
-                            .any(|held| held.always && self.facts.same(&held.ty, &one.ty))
+                        && held.iter().any(|held| {
+                            (held.always || held.made) && self.facts.same(&held.ty, &one.ty)
+                        })
                         && (known.sinks.iter().flatten())
                             .all(|fact| self.facts.same(&fact.ty, &one.ty))
                         && !self.otherwise(var, &one.ty, found);
