@@ -752,6 +752,20 @@ fn holds_bools(
     given.then_some(edits)
 }
 
+/// Whether the value at `from` of the statement `line`, up to its `;`, is the
+/// result of a function that returns `bool`.
+pub(super) fn gives_bool(line: &str, from: usize, bools: &Bools) -> bool {
+    let variables = BTreeSet::new();
+    let reader = Reader::new(line, bools, &variables);
+    let value = reader.code(from..line.len());
+    let Some(length) = value.find(';').map(|end| value[..end].trim_end().len()) else {
+        return false;
+    };
+    reader.value(from + length).is_some_and(|(start, kind)| {
+        kind == Kind::Call && (start == from || reader.code(from..start) == "(uint8_t)")
+    })
+}
+
 /// Whether `head` ends with the condition of an `if` that a statement
 /// follows on its line.
 fn conditional(head: &str) -> bool {
