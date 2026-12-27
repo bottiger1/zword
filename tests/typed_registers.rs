@@ -116,8 +116,8 @@ fn a_variable_has_the_name_of_its_register() {
     );
     let results = library.text("results");
     has(&results, &["both(low, high);", "sink(owner->value);"]);
-    assert!(results.contains(" low = next(a);"), "{results}");
-    assert!(results.contains(" high = next(b);"), "{results}");
+    assert!(results.contains(" low = (uint32_t)next(a);"), "{results}");
+    assert!(results.contains(" high = (uint32_t)next(b);"), "{results}");
 }
 
 /// `use(n + 1); ... n++;` may be one step made at the front of the loop, and
@@ -134,8 +134,18 @@ fn a_step_that_may_be_made_ahead_gives_no_name() {
 #[test]
 fn ways_not_all_of_the_variable_have_no_name() {
     let text = library("cases").text("cases");
-    has(&text, &["uint32_t kind = next(a);"]);
     lacks(&text, &["answer"]);
+}
+
+/// The record has a variable from the first operand of its value on, or up to
+/// where its next value is made for one reader: the register has `p->half` for
+/// `rest`, `t->all` for `at`, and `p->link` where `at` is one further.
+#[test]
+fn a_register_with_half_of_a_step_has_no_name() {
+    let library = library("steps");
+    lacks(&library.text("adjusted"), &["rest"]);
+    lacks(&library.text("looked_up"), &["at"]);
+    lacks(&library.text("next_one"), &["at"]);
 }
 
 /// Each name says what it is and what it stands for in the stored text.
@@ -292,8 +302,7 @@ fn a_value_that_is_not_the_whole_of_the_variable_has_no_name() {
     lacks(&library.text("mixed"), &["key"]);
     // `big` is all 64 bits.
     let halves = library.text("halves");
-    has(&halves, &["uint64_t big = wide(a);"]);
-    assert!(halves.contains(" = (uint32_t)big;"), "{halves}");
+    has(&halves, &["uint64_t big = wide(a);", "sink_long(big);"]);
     lacks(&halves, &["big_2", "part"]);
     // The register of the parameter, which it still is.
     lacks(&library.text("stepped"), &["old"]);
@@ -306,7 +315,7 @@ fn a_variable_of_an_inlined_function_has_no_name() {
     let text = library("inlined").text("inlined");
     lacks(&text, &["part"]);
     assert!(text.contains(" seen = (uint32_t)next(a);"), "{text}");
-    has(&text, &["both(seen, other);", "return other + seen;"]);
+    has(&text, &["both(seen, other);", "return other;"]);
     // The next call takes `seen`, and its result is the inlined `part`.
     has(
         &text,

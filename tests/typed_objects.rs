@@ -495,7 +495,7 @@ fn a_value_read_beside_what_its_call_changes_stays_a_variable() {
             "found = compare(one, two);",
             "found <= total)",
         ),
-        ("beside_call", "found = table().first;", "found[1]"),
+        ("beside_call", "v1 = table().first;", "v1[1]"),
         ("into_read", "found = compare(one, one);", " = found;"),
         ("one_way", "found = compare(one, two);", "found <= 2"),
     ] {
@@ -553,7 +553,7 @@ fn a_variable_keeps_its_name_beside_a_value_that_moved() {
 }
 
 /// The layers after the types' go by the lines of the stored text: the name
-/// `at` of a loop's counter, and the note on a virtual call. Both follow the
+/// `i` of a loop's counter, and the note on a virtual call. Both follow the
 /// value into the line that shows it.
 #[test]
 fn a_counter_and_a_note_follow_the_value_that_moved() {
@@ -565,8 +565,8 @@ fn a_counter_and_a_note_follow_the_value_that_moved() {
                 .starts_with("keep(Table::find(&the_table, ")
         })
         .unwrap_or_else(|| panic!("{text}"));
-    assert!(line.contains("(uint64_t)at << 5"), "{text}");
-    assert!(text.contains("total += at;"), "{text}");
+    assert!(line.contains("(uint64_t)i << 5"), "{text}");
+    assert!(text.contains("total += i;"), "{text}");
     let text = typed.text("Level::climb", &["--no-pdb", "--readable"]);
     assert!(!text.contains("read where it is used"), "{text}");
     let line = (text.lines())

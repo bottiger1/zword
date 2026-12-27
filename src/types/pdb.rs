@@ -1314,6 +1314,21 @@ impl<'a> Conv<'a> {
     }
 
     /// The byte size of a type, when known.
+    /// The bytes of what the pointer type `idx` points to.
+    fn size_behind(&self, idx: u32) -> Option<u64> {
+        if idx < 0x1000 {
+            // The high half of a simple type says what kind of pointer it is.
+            return simple_size(idx & 0xff).filter(|_| idx & 0xf00 != 0);
+        }
+        let (leaf, body) = self.rec(idx)?;
+        let mut c = Cur::new(body);
+        match leaf {
+            LF_MODIFIER => self.size_behind(c.u32()?),
+            LF_POINTER => self.size_of(c.u32()?, 1),
+            _ => None,
+        }
+    }
+
     fn size_of(&self, idx: u32, depth: usize) -> Option<u64> {
         if idx < 0x1000 {
             return simple_size(idx);
@@ -2475,6 +2490,7 @@ impl<'a> Ctx<'a> {
                         kind: size.map_or(RegisterKind::Other, |_| kind),
                         size: size.map_or(0, |size| size.min(255) as u32),
                         signed,
+                        to: self.conv.size_behind(p.ty).unwrap_or(0),
                         block: self.blocks.get(&p.scope).copied(),
                         ranges,
                     },

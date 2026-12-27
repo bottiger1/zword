@@ -17,7 +17,9 @@ use crate::decompile::tokens::{EntityRef, Token, TokenKind};
 const RSP: usize = 4;
 
 /// How often both sides are computed.
-pub(super) const ROUNDS: u64 = 10;
+pub(super) const ROUNDS: u64 = 16;
+/// The first of them have small numbers.
+const SMALL: u64 = 6;
 /// Instructions one behind the other that are followed.
 const DEPTH: usize = 200;
 
@@ -104,6 +106,8 @@ impl<'a> Machine<'a> {
         };
         let number = computed.unwrap_or_else(|| {
             let any = noise(&[self.round, u64::from(value)]);
+            // Small numbers in some rounds, for tests such as `n == 5`.
+            let any = if self.round < SMALL { any % 8 + 1 } else { any };
             low(any, self.flow.bytes(value))
         });
         self.known.borrow_mut().insert(value, number);
@@ -146,6 +150,11 @@ impl<'a> Machine<'a> {
     fn memory(&self, address: u64, bytes: u32) -> u64 {
         (0..u64::from(bytes)).fold(0, |all, byte| {
             let one = noise(&[self.round, 0x006d_656d, address.wrapping_add(byte)]) & 0xff;
+            let one = match byte {
+                _ if self.round >= SMALL => one,
+                0 => one % 8 + 1,
+                _ => 0,
+            };
             all | one << (8 * byte)
         })
     }

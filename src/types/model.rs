@@ -604,6 +604,8 @@ pub struct RegisterLocal {
     /// The bytes of its type, and whether that is a signed integer.
     pub size: u32,
     pub signed: bool,
+    /// The bytes of what a pointer points to; 0 where they are not known.
+    pub to: u64,
     /// The code of the block it is declared in; `None` for the function.
     pub block: Option<(u64, u64)>,
     pub ranges: Vec<RegisterRange>,
