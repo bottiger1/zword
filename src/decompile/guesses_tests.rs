@@ -1081,3 +1081,24 @@ fn marks_in_copied_lines_are_counted() {
     // The count itself and the marks.
     assert_eq!(text.matches("/*~*/").count(), 1 + 2, "{text}");
 }
+
+/// The brackets of a template's arguments are part of the class's name; a
+/// call, an array of functions or a value is no declaration of a type alone.
+#[test]
+fn declarations_of_several_types_are_a_line_each() {
+    let line = "    struct Node<bool (*)(int const &),int> *v1; uint64_t v2, v3;";
+    assert_eq!(
+        super::guesses::several_types(line).unwrap(),
+        [
+            "    struct Node<bool (*)(int const &),int> *v1;",
+            "    uint64_t v2, v3;",
+        ]
+    );
+    for line in [
+        "    uint64_t v2; bool (*v1)(int);",
+        "    uint64_t v2; f(v2);",
+        "    uint64_t v2; uint64_t v1 = v2 < f(3);",
+    ] {
+        assert_eq!(super::guesses::several_types(line), None, "{line}");
+    }
+}

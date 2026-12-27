@@ -408,6 +408,24 @@ fn low_lane_of(value: &str) -> Option<(&str, &'static str, u64)> {
         })
 }
 
+/// Whether the type `rendered` stands whole before the name it declares
+/// (`struct Node<bool (*)(int)> *p`): no array and no pointer to a function,
+/// whose brackets go around the name. Those of a template's arguments are
+/// part of the class's name.
+fn before_name(rendered: &str) -> bool {
+    let mut depth = 0usize;
+    for c in rendered.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' if depth == 0 => return false,
+            '>' => depth -= 1,
+            '(' | '[' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 impl Context<'_> {
     /// Whether the text declares `ident` with its own type now: a parameter
     /// of the prototype, or a variable declared anew.
@@ -571,8 +589,7 @@ impl Context<'_> {
                 if wide
                     && !number
                     && self.abi.pointer_size == 8
-                    && (flow::Stated::to_function(self, &ty)
-                        || !c::render(&ty, "").contains(['(', '[']))
+                    && (flow::Stated::to_function(self, &ty) || before_name(&c::render(&ty, "")))
                     && uses
                         .others
                         .iter()

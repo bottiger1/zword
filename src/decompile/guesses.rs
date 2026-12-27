@@ -1620,6 +1620,17 @@ fn own_types(lines: &mut Vec<String>) {
     }
 }
 
+/// Whether `text` has one of `wanted` outside the template arguments of a
+/// class's name (`struct Node<bool (*)(int)> *v1`).
+fn outside_arguments(text: &str, wanted: [char; 2]) -> bool {
+    let mut depth = 0usize;
+    text.chars().any(|c| {
+        depth += usize::from(c == '<');
+        depth = depth.saturating_sub(usize::from(c == '>'));
+        depth == 0 && wanted.contains(&c)
+    })
+}
+
 /// The declarations of a line of nothing but several of them, each as a line.
 pub(super) fn several_types(line: &str) -> Option<Vec<String>> {
     const NO_TYPE: [&str; 12] = [
@@ -1637,7 +1648,8 @@ pub(super) fn several_types(line: &str) -> Option<Vec<String>> {
                 && first.len() < one.len()
                 && first.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && !NO_TYPE.contains(&first)
-                && !one.contains(['=', '(', ')', ';', '"', '/']))
+                && !one.contains(['=', ';', '"', '/'])
+                && !outside_arguments(one, ['(', ')']))
             .then(|| format!("{indent}{one};"))
         })
         .collect()
