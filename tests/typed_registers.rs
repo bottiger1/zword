@@ -100,29 +100,42 @@ fn lacks(text: &str, unwanted: &[&str]) {
     }
 }
 
-/// `at`, `total` and `seen` of a loop: each is one register all the way, also
-/// where the readable view writes its step as `+=` or `++`.
+/// `at` and `total` of a loop: each is one register all the way, also where
+/// the readable view writes its step as `+=`.
 #[test]
 fn a_variable_has_the_name_of_its_register() {
     let library = library("walked");
     has(
-        &library.text("walked"),
+        &library.text("counted"),
         &[
             "struct node *at = head->link;",
+            "total = 0;",
             "total += at->value;",
-            "seen++;",
-            "both(seen, total);",
             "at = at->link;",
-            "return total + seen;",
         ],
     );
     let results = library.text("results");
     has(&results, &["both(low, high);", "sink(owner->value);"]);
     assert!(results.contains(" low = next(a);"), "{results}");
     assert!(results.contains(" high = next(b);"), "{results}");
-    // One variable the five ways of a `switch` set.
-    let cases = library.text("cases");
-    has(&cases, &["answer = 9;", "answer = step(kind);"]);
+}
+
+/// `use(n + 1); ... n++;` may be one step made at the front of the loop, and
+/// what is stepped and used in it, as `total` and `seen` are, looks the same.
+#[test]
+fn a_step_that_may_be_made_ahead_gives_no_name() {
+    let text = library("walked").text("walked");
+    has(&text, &["struct node *at = head->link;"]);
+    lacks(&text, &["total", "seen"]);
+}
+
+/// Five ways of a `switch` set one variable, and the record is not of all of
+/// them.
+#[test]
+fn ways_not_all_of_the_variable_have_no_name() {
+    let text = library("cases").text("cases");
+    has(&text, &["uint32_t kind = next(a);"]);
+    lacks(&text, &["answer"]);
 }
 
 /// Each name says what it is and what it stands for in the stored text.
@@ -262,6 +275,28 @@ fn a_part_of_what_an_instruction_computes_has_no_name() {
     assert!(text.contains(" & 3) * 0x18;"), "{text}");
     assert!(text.contains("last_node((uint64_t)all + v1);"), "{text}");
     lacks(&text, &["chosen"]);
+}
+
+/// The variable of the text has a part of what the record's register holds,
+/// or a step before or after it: no name says which.
+#[test]
+fn a_value_that_is_not_the_whole_of_the_variable_has_no_name() {
+    let library = library("whole");
+    // An address, and the sum of what is read there.
+    let sum = library.text("sum_of_two");
+    assert!(!sum.contains("*tot") && !sum.contains("tot_2"), "{sum}");
+    // Three functions whose record is wrong at some place.
+    let greatest = library.text("greatest");
+    lacks(&greatest, &["best", "cur"]);
+    lacks(&library.text("alike"), &["id", "one", "two"]);
+    lacks(&library.text("mixed"), &["key"]);
+    // `big` is all 64 bits.
+    let halves = library.text("halves");
+    has(&halves, &["uint64_t big = wide(a);"]);
+    assert!(halves.contains(" = (uint32_t)big;"), "{halves}");
+    lacks(&halves, &["big_2", "part"]);
+    // The register of the parameter, which it still is.
+    lacks(&library.text("stepped"), &["old"]);
 }
 
 /// `part` and `seen` of a function inlined into `inlined`, which has a `seen`

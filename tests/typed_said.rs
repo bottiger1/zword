@@ -79,7 +79,7 @@ fn a_string_is_the_literal_it_is_compared_with_and_read_as() {
     assert!(member.contains("is_a(item, \"door_rotating\")"), "{member}");
     let copied = library.text("copied", true);
     for literal in [r#""window""#, r#""say \"hi\" \\ %s\n""#] {
-        assert!(copied.contains(&format!("(name, {literal})")), "{copied}");
+        assert!(copied.contains(&format!("(v1, {literal})")), "{copied}");
         assert!(
             copied.contains(&format!("== (uint64_t){literal}")),
             "{copied}"
