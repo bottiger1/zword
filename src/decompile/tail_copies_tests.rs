@@ -2,7 +2,7 @@
 //! statements of the text with the jump, in the same order.
 
 use super::super::guesses;
-use super::{apply, drop_jumps_to_next};
+use super::{apply, declared, drop_jumps_to_next};
 
 /// `body` as a function; the lines with their indentation.
 fn function(header: &str, body: &str) -> Vec<String> {
@@ -710,5 +710,22 @@ L_10:
 ",
     ] {
         next_dropped(VOID, body, body);
+    }
+}
+
+/// What a condition compares is declared nowhere.
+#[test]
+fn a_comparison_declares_nothing() {
+    for (line, names) in [
+        ("for (i = 0; i < v1; i++) {", vec![]),
+        ("for (i = 0; i & v1; i++) {", vec![]),
+        ("for (uint32_t i = 0, j = 1; i < v1; i++) {", vec!["i", "j"]),
+        ("while (v1 * v2) {", vec![]),
+        ("if (*v1) return;", vec![]),
+        ("std::pair<int, int> *v1 = v2;", vec!["v1"]),
+        ("int (__cdecl *f)(int) = v1;", vec!["f"]),
+        ("uint64_t v1 = a < v2;", vec!["v1"]),
+    ] {
+        assert_eq!(declared(line), names, "{line}");
     }
 }
