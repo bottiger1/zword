@@ -1,10 +1,14 @@
 // Functions that hold an int in EAX over calls that write XMM0 and leave EAX
 // alone, and functions that return a float some paths make in other ways.
-// Built by build.sh into kept_results.dll.
+// Built by build.sh into kept_results.dll and kept_results.so.
+#ifdef _MSC_VER
 extern "C" int _fltused = 0;
-
 #define API extern "C" __declspec(dllexport)
 #define APART static __declspec(noinline)
+#else
+#define API extern "C"
+#define APART static __attribute__((noinline))
+#endif
 
 struct Tank {
     float level;
@@ -75,4 +79,34 @@ API double measured(Tank *t, int k) {
     if (t->level > 50.0f) return t->steps[k & 3];
     if (t->inflow > 2.0f) return t->valves;
     return t->volume * 2;
+}
+
+APART int graded(Tank *t) {
+    rounds = rounds * 3 + t->valves;
+    limit = t->level + 1;
+    return rounds & 7;
+}
+APART double poured(Tank *t, int k) {
+    rounds = rounds * 5 + k;
+    return t->volume + rounds;
+}
+APART double spilled(double x) {
+    rounds = rounds * 7 + 1;
+    return x * rounds;
+}
+
+// The volatile read leaves a number in XMM0 beside the result, as `graded`
+// does where the read is not made.
+API int read_beside(Tank *t) {
+    int grade = graded(t);
+    if (grade > 3) (void)*(volatile float *)&limit;
+    return grade;
+}
+
+// Both calls leave a number in XMM0, which the store reads, and other work in
+// EAX: XMM0 holds the result.
+API double pour_either(Tank *t, int k) {
+    double v = k > 4 ? spilled(t->volume) : poured(t, k);
+    t->volume = v;
+    return v;
 }

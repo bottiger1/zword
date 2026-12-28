@@ -3757,6 +3757,9 @@ fn ambiguous_returns(
         },
         _ => false,
     };
+    // The calls whose XMM0 something but a return reads: they returned a
+    // floating-point value there, so RAX after them is no result.
+    let scalars = super::call_results::read_scalars(function);
     // Whether call `later` runs after call `earlier`: later in the same
     // block, or in a block `earlier`'s block dominates.
     let after = |later: hir::ValueId, earlier: hir::ValueId| {
@@ -3946,9 +3949,10 @@ fn ambiguous_returns(
                 // RAX after a call declared to return a floating-point
                 // value is nothing the callee returns.
                 Op::CallResult { call, .. }
-                    if table
-                        .of_value(call)
-                        .is_some_and(|recovered| recovered.float_result) =>
+                    if scalars.contains(&call)
+                        || table
+                            .of_value(call)
+                            .is_some_and(|recovered| recovered.float_result) =>
                 {
                     false
                 }

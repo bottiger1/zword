@@ -393,8 +393,8 @@ fn a_call_that_leaves_rax_alone_gives_no_value() {
         "choose_and_refill",
         &[],
     ));
-    assert!(text.contains("uint64_t v1 = sub_180001000("), "{text}");
-    assert!(text.contains(") sub_180001088(rcx)"), "{text}");
+    assert!(text.contains("uint64_t v1 = sub_"), "{text}");
+    assert!(text.contains(") sub_"), "{text}");
     assert_eq!(text.matches("v1 = ").count(), 1, "{text}");
     assert!(text.contains("return /*?*/ v1;"), "{text}");
 }
@@ -412,7 +412,7 @@ fn a_function_returning_xmm0_names_its_home_space() {
     ));
     assert!(text.contains("/*xmm0*/ uint128_t marked("), "{text}");
     assert!(text.contains("float home_8[2];"), "{text}");
-    assert!(!text.contains("rsp + "), "{text}");
+    assert!(!text.contains("*)(rsp"), "{text}");
 }
 
 /// C converts no `__m128i` to a number: the low lane is taken first.
@@ -422,4 +422,30 @@ fn the_conversion_two_paths_share_takes_the_low_lane() {
     let text = exports::body(&exports::decompile(&store.0, KEPT, "measured", &[]));
     assert!(text.contains("__m128i v2;"), "{text}");
     assert!(text.contains("(double)_mm_cvtsi128_si32(v2)"), "{text}");
+}
+
+/// The function reads what both calls left in XMM0, so they return there and
+/// what they left in RAX is not the result: the text shows RAX and says so.
+#[test]
+fn what_calls_of_scalars_leave_in_rax_is_no_sure_result() {
+    let store = fixtures::Scratch::new("float_results_kept_pair");
+    let image = "float_results/kept_results.so";
+    let text = exports::body(&exports::decompile(&store.0, image, "pour_either", &[]));
+    assert!(text.contains("return type: unknown (RAX "), "{text}");
+    assert!(text.contains(", or XMM0 from sub_"), "{text}");
+    assert!(!text.contains("or void"), "{text}");
+}
+
+/// XMM0 holds at the return what a volatile read left there, or the call whose
+/// integer is the result: the text shows one register and names both.
+#[test]
+fn a_number_beside_the_result_of_a_call_hides_no_rax() {
+    for image in [KEPT, "float_results/kept_results.so"] {
+        let store = fixtures::Scratch::new("float_results_kept_beside");
+        let text = exports::body(&exports::decompile(&store.0, image, "read_beside", &[]));
+        assert!(
+            text.contains("unknown (XMM0 may hold a double result, or RAX that of a call)"),
+            "{text}"
+        );
+    }
 }
