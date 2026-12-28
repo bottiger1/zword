@@ -446,3 +446,22 @@ fn the_members_of_a_structure_keep_their_names() {
         .collect();
     assert_eq!(named, ["round"]);
 }
+
+/// A namespace or a static function called `v2` or `v1` is not the variable
+/// the text gives that number.
+#[test]
+fn a_qualified_name_keeps_the_numbers_in_it() {
+    let text = library("versions").text("versions");
+    has(
+        &text,
+        &[
+            "extern int lib::v2::total;",
+            "sink(lib::v2::len(height));",
+            "sink(v1::size(width));",
+            "sink(Of<lib::v2::Box>::v1(height));",
+            "sink(width);",
+            "sink(height);",
+            "return height;",
+        ],
+    );
+}

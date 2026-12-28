@@ -2296,15 +2296,39 @@ const MACROS: &[&str] = &[
     "frame",
 ];
 
-/// Every word of a line but those of strings and numbers, and whether it
-/// stands in a comment, which names variables too (`/* rdx=v4? */`). The
-/// apostrophe of a name such as `` T::`scalar deleting destructor' `` starts
-/// no character.
-fn words(line: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+/// What a word of a line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// It may be a variable: nothing beside it says otherwise.
+    Variable,
+    /// A member: `x.v1`, `p->v1`.
+    Member,
+    /// A label, the tag of a type, a part of a longer name (`v1::f`, `T::v1`,
+    /// `Box<v1>`, `` `v1::f'::`2'::count ``, `v1@8`), or what a comment names
+    /// beside an argument (`/* &v1 */`).
+    Name,
+}
+
+/// A word of a line: where it stands, whether in a comment, and what it is.
+struct Word {
+    range: std::ops::Range<usize>,
+    comment: bool,
+    place: Place,
+}
+
+/// Every word of a line but those of strings and numbers. A comment names
+/// variables too (`/* rdx=v4? */`). The apostrophe of a name such as
+/// `` T::`scalar deleting destructor' `` starts no character.
+///
+/// This alone says which words are variables: what reads the text here and
+/// what renames in it agree.
+fn words(line: &str) -> Vec<Word> {
     let bytes = line.as_bytes();
     let part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
-    let mut all = Vec::new();
+    let mut all: Vec<Word> = Vec::new();
     let (mut at, mut ticks, mut comment) = (0, 0usize, bytes.len()..bytes.len());
+    // Where the outermost template arguments passed last end.
+    let mut arguments = 0;
     while at < bytes.len() {
         let inside = comment.contains(&at);
         match bytes[at] {
@@ -2330,11 +2354,22 @@ fn words(line: &str) -> Vec<(std::ops::Range<usize>, bool)> {
                     at += 1;
                 }
                 if !number {
-                    all.push((start..at, inside));
+                    let place = match place(&line[..start], &line[at..]) {
+                        Place::Variable if start < arguments || ticks > 0 => Place::Name,
+                        place => place,
+                    };
+                    all.push(Word {
+                        range: start..at,
+                        comment: inside,
+                        place,
+                    });
                 }
             }
             byte => {
                 match byte {
+                    b'<' if at >= arguments => {
+                        arguments = template(line, at).unwrap_or(arguments);
+                    }
                     b'`' if !inside => ticks += 1,
                     b'\'' if !inside => ticks -= 1,
                     _ => {}
@@ -2344,6 +2379,71 @@ fn words(line: &str) -> Vec<(std::ops::Range<usize>, bool)> {
         }
     }
     all
+}
+
+/// What a word is by what stands `before` and `after` it.
+fn place(before: &str, after: &str) -> Place {
+    if member(before) {
+        return Place::Member;
+    }
+    let (left, right) = (before.trim_end(), after.trim_start());
+    let destructor = left
+        .strip_suffix('~')
+        .is_some_and(|of| member(of) || of.ends_with("::"));
+    let last = left.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let qualified = left.ends_with("::") || right.starts_with("::");
+    let noted = left.trim_end_matches('&').ends_with("/* ") || left.ends_with("/*");
+    let noted = noted && right.starts_with("*/");
+    let label = left.is_empty() && after.starts_with(':');
+    // `\u{2d}` stands for a character of a name that C does not have.
+    let escape = before
+        .strip_suffix('}')
+        .and_then(|of| of.rsplit_once("\\u{"))
+        .is_some_and(|(_, code)| code.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let decorated = before.ends_with('@') || after.starts_with(['@', '\\']) || escape;
+    let of_a_word = matches!(
+        last.into_iter().next(),
+        Some("goto" | "struct" | "class" | "union" | "enum" | "operator")
+    );
+    if qualified || destructor || label || decorated || noted || of_a_word {
+        Place::Name
+    } else {
+        Place::Variable
+    }
+}
+
+/// Where the template arguments end that the `<` at `open` starts. The text
+/// has a space behind each `<` that compares, and none behind this one.
+fn template(line: &str, open: usize) -> Option<usize> {
+    let (before, after) = (&line[..open], &line[open + 1..]);
+    if after.starts_with([' ', '=', '<']) || after.starts_with("(") && operator(before) {
+        return None;
+    }
+    let (mut depth, mut round) = (1usize, 0usize);
+    for (at, byte) in after.bytes().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            // `->` is no end.
+            b'>' if at > 0 && after.as_bytes()[at - 1] == b'-' => {}
+            b'>' if round == 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + 1 + at);
+                }
+            }
+            b'(' => round += 1,
+            b')' => round = round.checked_sub(1)?,
+            b';' | b'"' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `before` ends in the name of an operator, `operator` or
+/// `operator<`, so that a `<` behind it is of the name too.
+fn operator(before: &str) -> bool {
+    before.trim_end_matches('<').ends_with("operator")
 }
 
 /// Of each line whether it is one of a structure's definition, `struct T {` to
@@ -2360,14 +2460,6 @@ fn defines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<bool> {
         .collect()
 }
 
-/// Whether the word at `range` is a label: `v1:` or `goto v1;`.
-fn label(line: &str, range: &std::ops::Range<usize>) -> bool {
-    let (before, after) = (line[..range.start].trim(), &line[range.end..]);
-    before == "goto"
-        || before.ends_with(" goto")
-        || before.is_empty() && after.starts_with(':') && !after.starts_with("::")
-}
-
 /// How often `lines` give `name` a value or show its address. `x += k` and
 /// `x++`, as the readable view writes `x = x + k`, are one time each.
 fn writes<T: AsRef<str>>(lines: &[T], name: &str) -> usize {
@@ -2375,10 +2467,11 @@ fn writes<T: AsRef<str>>(lines: &[T], name: &str) -> usize {
         .iter()
         .map(AsRef::as_ref)
         .flat_map(|line| words(line).into_iter().map(move |word| (line, word)))
-        .filter(|(line, (range, comment))| {
-            !comment
+        .filter(|(line, word)| {
+            let range = &word.range;
+            !word.comment
+                && word.place == Place::Variable
                 && &line[range.clone()] == name
-                && !member(&line[..range.start])
                 && written(line, range.start, range.end, declares(&line[..range.start]))
         })
         .count()
@@ -2392,8 +2485,9 @@ fn writes<T: AsRef<str>>(lines: &[T], name: &str) -> usize {
 fn moved_on<T: AsRef<str>>(lines: &[T], name: &str) -> bool {
     let (mut steps, mut sums) = (BTreeSet::new(), false);
     for line in lines.iter().map(AsRef::as_ref) {
-        for (range, comment) in words(line) {
-            if comment || &line[range.clone()] != name || member(&line[..range.start]) {
+        for word in words(line) {
+            let range = word.range;
+            if word.comment || word.place != Place::Variable || &line[range.clone()] != name {
                 continue;
             }
             let (before, after) = (line[..range.start].trim_end(), &line[range.end..]);
@@ -2499,15 +2593,20 @@ pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
     let mut spelled: BTreeSet<String> = BTreeSet::new();
     let mut order: Vec<&Named> = Vec::new();
     for line in &body {
-        for (range, comment) in words(line) {
+        for Word {
+            range,
+            comment,
+            place,
+        } in words(line)
+        {
             // A member of that name is another thing, and says so.
-            if comment || member(&line[..range.start]) {
+            if comment || place == Place::Member {
                 continue;
             }
-            let word = &line[range.clone()];
-            if let Some(local) = names.named.iter().find(|local| local.was == word)
+            let word = &line[range];
+            if place == Place::Variable
+                && let Some(local) = names.named.iter().find(|local| local.was == word)
                 && !order.iter().any(|known| known.was == word)
-                && !label(line, &range)
             {
                 order.push(local);
             }
@@ -2543,10 +2642,9 @@ pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
         }
         let mut out = String::with_capacity(line.len() + 16);
         let mut last = 0;
-        for (range, _) in words(line) {
-            if let Some(name) = chosen.get(&line[range.clone()])
-                && !member(&line[..range.start])
-                && !label(line, &range)
+        for Word { range, place, .. } in words(line) {
+            if place == Place::Variable
+                && let Some(name) = chosen.get(&line[range.clone()])
             {
                 out.push_str(&line[last..range.start]);
                 out.push_str(name);
@@ -2593,7 +2691,7 @@ mod tests {
                         .collect(),
                 );
                 let tokens = (words(text).into_iter())
-                    .map(|(range, _)| {
+                    .map(|Word { range, .. }| {
                         let word = &text[range.clone()];
                         let variable = word.starts_with('v');
                         Token {
@@ -3117,6 +3215,42 @@ v1:
             shown(&with("v1"), &[("v1", "sum", 2)], &["sum"]),
             with("sum")
         );
+        // The qualifiers and members of the names of C++.
+        for of in [
+            "lib::v1::len(VAR);",
+            "VAR = v1::len(VAR) + T::v1(VAR);",
+            "VAR = a ? ::v1(VAR) : ::v1::f(VAR);",
+            "extern int lib::v1::total;",
+            "struct lib::v1::Box *b = f(VAR);",
+            "p->T::v1(VAR);",
+            "Box<v1>::get(VAR);",
+            "Box<v1::T, 3> *b = f<int, v1 *>(VAR);",
+            "Fn<int (*)(v1), Box<v1> >::call(p->Box<v1>::at, VAR);",
+            "T::`v1::f'::`2'::count = VAR;",
+            "T::<unnamed-type-v1>::f(VAR);",
+            r"lib::\u{3c}unnamed\u{2d}type\u{2d}v1\u{3e}::f(&g, VAR);",
+            r"v1\u{3e}(VAR);",
+            "f<(v1)3>(VAR);",
+            "v1::~v1(p, VAR);",
+            "p->~v1(VAR);",
+            "T::operator v1(VAR);",
+            "T::operator<(VAR, VAR); T::operator<<(VAR, 2); T::operator<=>(VAR, 1);",
+            "T::operator<<v1::A>(VAR, 1); T::operator<<<v1>(VAR); T::operator->(VAR);",
+            "f((struct v1 *)VAR, (enum v1)2, (class v1 *)p);",
+            "f(?v1@lib@@YAXXZ, _v1@8, v1@8, VAR);",
+            "f(VAR /* v1 */, p /* &v1 */); // virtual: lib::v1::f, VAR",
+            "f(VAR /* rdx=VAR?, r8=(uint64_t)VAR */, \"v1::f(v1)\", 'v1'); /*~ VAR */",
+            "if (VAR < 3 && 4 > VAR) f(1 << VAR, VAR >> 2, VAR <= 3, ~VAR);",
+            "VAR = VAR ? VAR : ~VAR;",
+        ] {
+            let text = format!("    int VAR = 3;\n    {of}");
+            let with = |name: &str| text.replace("VAR", name);
+            let written = 1 + usize::from(of.starts_with("VAR = "));
+            assert_eq!(
+                shown(&with("v1"), &[("v1", "sum", written)], &["sum"]),
+                with("sum")
+            );
+        }
         // A name no variable has stays where it is.
         let of = with("v3");
         let names = [("v1", "sum", 0), ("v2", "low", 0), ("v11", "all", 0)];

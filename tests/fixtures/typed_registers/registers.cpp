@@ -484,3 +484,26 @@ API void polled() {
         if (busy(part(round)))
             sink(round);
 }
+
+// Names of C++ that have the numbered names of the text in them.
+namespace lib { namespace v2 {
+APART int len(int a) { last = a; return last + 7; }
+int total = 4;
+struct Box { int a; APART int get(int n) { last = n; return last + a; } };
+APART Box *box(int a) { static Box one; one.a = last = a; return &one; }
+} }
+namespace v1 { APART int size(int a) { last = a; return last + 9; } }
+template <class T> struct Of { APART static int v1(int a) { last = a; return last * 5 + (int)sizeof(T); } };
+
+API int versions(int c) {
+    int width = next(c);
+    int height = next(width);
+    sink(lib::v2::len(height));
+    sink(v1::size(width));
+    sink(Of<lib::v2::Box>::v1(height));
+    lib::v2::Box *box = lib::v2::box(width);
+    sink(box->get(height) + lib::v2::total);
+    sink(width);
+    sink(height);
+    return height;
+}
