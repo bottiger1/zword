@@ -367,3 +367,59 @@ fn what_calls_leave_in_xmm0_for_a_return_takes_no_integer_result() {
     assert!(text.contains(" = 0;"), "{text}");
     assert!(!text.contains("return;"), "{text}");
 }
+
+const KEPT: &str = "float_results/kept_results.dll";
+
+/// `count` stays in EAX over whichever of two calls runs, both of functions
+/// that write XMM0 alone. The comparison with 4 read it, so the code does not
+/// say that it is the result; the text shows it and names both registers.
+#[test]
+fn a_number_kept_in_rax_over_either_of_two_calls_is_returned() {
+    let store = fixtures::Scratch::new("float_results_kept_two");
+    let text = exports::body(&exports::decompile(&store.0, KEPT, "open_valves", &[]));
+    assert!(text.contains("uint32_t v1 = rcx->field_c;"), "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+    assert!(text.contains("unknown (RAX, or XMM0 from"), "{text}");
+}
+
+/// `refill` returns nothing and leaves EAX alone: the result of `chosen` is
+/// still there after it.
+#[test]
+fn a_call_that_leaves_rax_alone_gives_no_value() {
+    let store = fixtures::Scratch::new("float_results_kept_void");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        KEPT,
+        "choose_and_refill",
+        &[],
+    ));
+    assert!(text.contains("uint64_t v1 = sub_180001000("), "{text}");
+    assert!(text.contains(") sub_180001088(rcx)"), "{text}");
+    assert_eq!(text.matches("v1 = ").count(), 1, "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+}
+
+/// A function whose header starts with the note of its register names its home
+/// space as any other does.
+#[test]
+fn a_function_returning_xmm0_names_its_home_space() {
+    let store = fixtures::Scratch::new("float_results_kept_home");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        KEPT,
+        "marked",
+        &["--readable"],
+    ));
+    assert!(text.contains("/*xmm0*/ uint128_t marked("), "{text}");
+    assert!(text.contains("float home_8[2];"), "{text}");
+    assert!(!text.contains("rsp + "), "{text}");
+}
+
+/// C converts no `__m128i` to a number: the low lane is taken first.
+#[test]
+fn the_conversion_two_paths_share_takes_the_low_lane() {
+    let store = fixtures::Scratch::new("float_results_kept_lane");
+    let text = exports::body(&exports::decompile(&store.0, KEPT, "measured", &[]));
+    assert!(text.contains("__m128i v2;"), "{text}");
+    assert!(text.contains("(double)_mm_cvtsi128_si32(v2)"), "{text}");
+}
