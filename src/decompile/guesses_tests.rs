@@ -2,7 +2,9 @@
 
 use serde_json::json;
 
-use super::guesses::{Candidate, Guesses, apply, apply_answer, shown_arguments, shows_fewer};
+use super::guesses::{
+    Candidate, Guesses, apply, apply_answer, declare_part, shown_arguments, shows_fewer,
+};
 
 fn lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
@@ -1100,4 +1102,43 @@ fn declarations_of_several_types_are_a_line_each() {
     ] {
         assert_eq!(super::guesses::several_types(line), None, "{line}");
     }
+}
+
+#[test]
+fn a_catch_block_has_no_parameters_and_no_type() {
+    let block = [
+        "// return type: unknown (never returns)",
+        "/*?*/ void sub_1000(uint64_t rcx, uint64_t rdx) {",
+        "    _CxxThrowException(0, 0);",
+        "    __no_fallthrough(); /* inferred after call */",
+        "}",
+    ];
+    let mut lines: Vec<String> = block.map(str::to_owned).to_vec();
+    declare_part(&mut lines, "The catch (...) block of sub_2000");
+    assert_eq!(
+        lines[..3],
+        [
+            "// never returns",
+            "// The catch (...) block of sub_2000",
+            "void sub_1000() {",
+        ]
+    );
+
+    // The frame it works on is read, so the register stays.
+    let mut lines: Vec<String> = [
+        "/*?*/ uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+        "    *(uint32_t*)(rdx + 0x20) = 1;",
+        "    return /*?*/ 0x2040;",
+        "}",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    declare_part(&mut lines, "The catch (...) block of sub_2000");
+    assert_eq!(
+        lines[..2],
+        [
+            "// The catch (...) block of sub_2000, whose frame is rdx",
+            "/*?*/ uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+        ]
+    );
 }

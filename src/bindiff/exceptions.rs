@@ -516,7 +516,7 @@ impl Elf {
 
 /// An MSVC type descriptor's decorated name. The name of an unnamed
 /// namespace, which changes with the path of the source file, is left out.
-fn type_name(image: &Image, descriptor: u64) -> Option<String> {
+pub(crate) fn type_name(image: &Image, descriptor: u64) -> Option<String> {
     const MAX_BYTES: u64 = 4096;
     let start = descriptor.checked_add(16)?;
     let name = mapped_bytes(image, start, start.checked_add(MAX_BYTES)?);

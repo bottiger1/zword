@@ -19,6 +19,7 @@ mod contents;
 pub(crate) mod detail;
 mod edits;
 mod exceptions;
+pub(crate) use exceptions::type_name;
 mod facts;
 mod features;
 mod globals;

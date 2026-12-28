@@ -87,6 +87,7 @@ pub mod dyld_view;
 mod dyld_warm;
 pub mod elf_rel;
 pub mod fileset_view;
+mod funclets;
 pub mod function_index;
 mod go_moduledata;
 pub mod go_pclntab;
