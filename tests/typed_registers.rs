@@ -423,3 +423,26 @@ fn an_export_has_the_same_names() {
         assert!(rows[0].contains(line), "{line}");
     }
 }
+
+/// The members of a structure the text defines itself are no variables, though
+/// the function has one local alone: its counter.
+#[test]
+fn the_members_of_a_structure_keep_their_names() {
+    let library = library("members");
+    let text = library.text("polled");
+    let (definition, body) = text.split_once("\n};\n").expect("a structure");
+    for (member, offset) in [("field_0", 0), ("field_20", 0x20), ("field_38", 0x38)] {
+        assert!(
+            definition.contains(&format!(" {member};")),
+            "{offset}: {text}"
+        );
+        assert!(body.contains(&format!("->{member} ")), "{offset}: {text}");
+    }
+    assert!(!names(definition).contains("round"), "{text}");
+    assert!(body.contains("for (round = 1; "), "{text}");
+    let rows = library.answer("polled", &["--readable"])["names"]["debug_info"].clone();
+    let named: Vec<&str> = (rows.as_array().unwrap().iter())
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, ["round"]);
+}

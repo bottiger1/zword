@@ -469,3 +469,18 @@ API int spend(node *p) {
     sink(left);
     return left;
 }
+
+// `parts` is a structure the text has to define itself: its members are
+// `field_0` and such, and `round` is the one local of the function.
+struct parts;
+struct open_parts { int state; int gap[7]; int flags; int more[5]; int kind; };
+extern "C" APART parts *part(int a) { last = a; return (parts *)(__int64)last; }
+static __forceinline bool busy(parts *of) {
+    open_parts *in = (open_parts *)of;
+    return in && in->state > 3 && (in->flags & 0x20) && in->kind == last;
+}
+API void polled() {
+    for (int round = 1; round <= limit; round++)
+        if (busy(part(round)))
+            sink(round);
+}

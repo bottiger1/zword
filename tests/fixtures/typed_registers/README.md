@@ -6,8 +6,8 @@ SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `registers.dll` | `bcba8cf168af5d6b4a132397aa6e7adf3bf82afa982ac6209285926b8bd8d1c7` |
-| `registers.pdb` | `9335effe1b5801590a7b9d339a55750e749b4b7e0627f1f1a8ff359af680e5e8` |
+| `registers.dll` | `b28b9a700a46847db87ed62aa75758797e852cd6b3ecfb8bb183d1ec732144db` |
+| `registers.pdb` | `72063639478842f1bdbd073e8c3aac1939fb77e20c2839873dde99bae5e39aec` |
 
 Local variables the optimiser keeps in registers, and names a text cannot say: read by
 `tests/typed_registers.rs`.

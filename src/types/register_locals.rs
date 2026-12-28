@@ -1493,7 +1493,11 @@ fn variables<'a>(
 ) -> (BTreeMap<&'a str, Variable<'a>>, HashMap<&'a str, Type>) {
     let mut variables: BTreeMap<&str, Variable> = BTreeMap::new();
     let mut parameters: HashMap<&str, Type> = HashMap::new();
-    for line in lines {
+    let defines = defines(lines.iter().map(|line| line.text.as_str()));
+    for (line, defines) in lines.iter().zip(defines) {
+        if defines {
+            continue;
+        }
         for (name, ty) in declarations(&line.text) {
             variables.entry(name).or_default().ty.get_or_insert(ty);
         }
@@ -2070,7 +2074,8 @@ fn read<'t>(
     let mut found: Vec<Found> = Vec::new();
     for (was, given) in &solver.given {
         let values: BTreeSet<Value> = given.iter().flatten().copied().collect();
-        if given.iter().any(BTreeSet::is_empty) {
+        // What nothing sets has no value to prove its name by.
+        if given.is_empty() || given.iter().any(BTreeSet::is_empty) {
             continue;
         }
         let joined = flow.joined(&values);
@@ -2341,11 +2346,34 @@ fn words(line: &str) -> Vec<(std::ops::Range<usize>, bool)> {
     all
 }
 
+/// Of each line whether it is one of a structure's definition, `struct T {` to
+/// `};` at the left margin: the names there are members, not variables.
+fn defines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    let mut inside = false;
+    lines
+        .map(|line| {
+            let opens = line.starts_with("struct ") && line.ends_with('{') && !line.contains('(');
+            let defines = inside || opens;
+            inside = defines && !line.starts_with('}');
+            defines
+        })
+        .collect()
+}
+
+/// Whether the word at `range` is a label: `v1:` or `goto v1;`.
+fn label(line: &str, range: &std::ops::Range<usize>) -> bool {
+    let (before, after) = (line[..range.start].trim(), &line[range.end..]);
+    before == "goto"
+        || before.ends_with(" goto")
+        || before.is_empty() && after.starts_with(':') && !after.starts_with("::")
+}
+
 /// How often `lines` give `name` a value or show its address. `x += k` and
 /// `x++`, as the readable view writes `x = x + k`, are one time each.
-fn writes(lines: &[String], name: &str) -> usize {
+fn writes<T: AsRef<str>>(lines: &[T], name: &str) -> usize {
     lines
         .iter()
+        .map(AsRef::as_ref)
         .flat_map(|line| words(line).into_iter().map(move |word| (line, word)))
         .filter(|(line, (range, comment))| {
             !comment
@@ -2361,9 +2389,9 @@ fn writes(lines: &[String], name: &str) -> usize {
 /// writes `f(n + 3)` and never changes the register, and the record still
 /// calls what is in it `n`. A variable the text counts by one is the
 /// source's, and `n + 1` its neighbour.
-fn moved_on(lines: &[String], name: &str) -> bool {
+fn moved_on<T: AsRef<str>>(lines: &[T], name: &str) -> bool {
     let (mut steps, mut sums) = (BTreeSet::new(), false);
-    for line in lines {
+    for line in lines.iter().map(AsRef::as_ref) {
         for (range, comment) in words(line) {
             if comment || &line[range.clone()] != name || member(&line[..range.start]) {
                 continue;
@@ -2462,24 +2490,28 @@ fn declares(before: &str) -> bool {
 /// known of the one is not known of the other. A variable that is not written
 /// as often as its definitions were keeps its number.
 pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
+    let defines = defines(lines.iter().map(String::as_str));
+    let body: Vec<&str> = (lines.iter().zip(&defines))
+        .filter(|(_, defines)| !**defines)
+        .map(|(line, _)| line.as_str())
+        .collect();
     let mut chosen: BTreeMap<&str, String> = BTreeMap::new();
     let mut spelled: BTreeSet<String> = BTreeSet::new();
     let mut order: Vec<&Named> = Vec::new();
-    for line in lines.iter() {
+    for line in &body {
         for (range, comment) in words(line) {
-            if comment {
+            // A member of that name is another thing, and says so.
+            if comment || member(&line[..range.start]) {
                 continue;
             }
             let word = &line[range.clone()];
             if let Some(local) = names.named.iter().find(|local| local.was == word)
                 && !order.iter().any(|known| known.was == word)
+                && !label(line, &range)
             {
                 order.push(local);
             }
-            // A member of that name is another thing, and says so.
-            if !member(&line[..range.start]) {
-                spelled.insert(word.to_owned());
-            }
+            spelled.insert(word.to_owned());
         }
     }
     for local in order {
@@ -2487,8 +2519,8 @@ pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
             || !acceptable(&local.name)
             || MACROS.contains(&local.name.as_str())
             || printer_name(&local.name)
-            || writes(lines, &local.was) != local.writes
-            || moved_on(lines, &local.was)
+            || writes(&body, &local.was) != local.writes
+            || moved_on(&body, &local.was)
         {
             continue;
         }
@@ -2505,12 +2537,16 @@ pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
     if chosen.is_empty() {
         return Vec::new();
     }
-    for line in lines.iter_mut() {
+    for (line, defines) in lines.iter_mut().zip(defines) {
+        if defines {
+            continue;
+        }
         let mut out = String::with_capacity(line.len() + 16);
         let mut last = 0;
         for (range, _) in words(line) {
             if let Some(name) = chosen.get(&line[range.clone()])
                 && !member(&line[..range.start])
+                && !label(line, &range)
             {
                 out.push_str(&line[last..range.start]);
                 out.push_str(name);
@@ -2724,6 +2760,29 @@ mod tests {
         assert_eq!(with(json!([n.clone()])), one("v1", "n"));
         // `int n = first; if (c != 5) n = f(); g(n);`
         assert_eq!(with(json!([n, int("first", &[("ebx", 7, 5)])])), []);
+    }
+
+    /// With one local in the record, what has no value at all is no other's.
+    #[test]
+    fn what_nothing_sets_has_no_name() {
+        // call f; mov ebx,eax; mov ecx,ebx; call f; mov ecx,ebx; call f; ret
+        let code = b"\xe8\xfb\xff\xff\xff\x89\xc3\x89\xd9\xe8\xf2\xff\xff\xff\
+            \x89\xd9\xe8\xeb\xff\xff\xff\xc3";
+        let rows = json!([int("n", &[("ebx", 7, 21)])]);
+        let set = ("uint32_t v1 = sub_1000(rcx);", &[0][..]);
+        for other in ["uint32_t v2;", "uint32_t v2, v3;"] {
+            let lines = [(other, &[][..]), set];
+            assert_eq!(given(code, rows.clone(), &lines), one("v1", "n"), "{other}");
+        }
+        // A member has neither a name nor a say in the type of `v1`.
+        let lines = [
+            ("struct s_1000_1 {", &[][..]),
+            ("    uint32_t field_0;", &[]),
+            ("    uint8_t v1;", &[]),
+            ("};", &[]),
+            set,
+        ];
+        assert_eq!(given(code, rows, &lines), one("v1", "n"));
     }
 
     #[test]
@@ -3029,6 +3088,43 @@ mod tests {
                 &["sum"]
             ),
             "    int sum = f(a);\n    g(v11, sum /* rdx=sum? */, \"v1\", p->v1);"
+        );
+    }
+
+    /// Members, labels, macros and strings of the old name, and a member of
+    /// the new one.
+    #[test]
+    fn only_the_variable_changes_its_name() {
+        let text = "\
+// partial: 1 of 2
+struct s_1000_1 {
+    uint32_t v1;
+    uint32_t sum;
+    uint32_t v11[4];
+    struct s_1000_1 *v2;
+};
+int f(struct s_1000_1 *p) {
+    int VAR = p->v1;
+    if (VAR > 3) goto v1;
+    p->sum = MAX_v1(VAR, 2);
+    log(\"v1 %d\", VAR);
+    VAR = p->v2->v1 + p->v11[1];
+v1:
+    return VAR + p->sum;
+}";
+        let with = |name: &str| text.replace("VAR", name);
+        assert_eq!(
+            shown(&with("v1"), &[("v1", "sum", 2)], &["sum"]),
+            with("sum")
+        );
+        // A name no variable has stays where it is.
+        let of = with("v3");
+        let names = [("v1", "sum", 0), ("v2", "low", 0), ("v11", "all", 0)];
+        assert_eq!(shown(&of, &names, &["sum", "low", "all"]), of);
+        // The function called through a variable is the variable's.
+        assert_eq!(
+            shown("    v1 = f(a);\n    v1(a);", &[("v1", "sum", 1)], &["sum"]),
+            "    sum = f(a);\n    sum(a);"
         );
     }
 
