@@ -1913,7 +1913,7 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         "after_call2",
         "complete",
         &[
-            "// return type: unknown (XMM0 may hold a double result)\n/*?*/ double after_call2(uint64_t rdi) {\n",
+            "// return type: unknown (XMM0 may hold a double result, or RAX that of a call)\n/*?*/ double after_call2(uint64_t rdi) {\n",
             "    return /*?*/ ",
         ],
         &["auto "],
