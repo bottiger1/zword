@@ -292,6 +292,11 @@ pub(super) fn lane_taken(function: &Function, id: ValueId) -> Option<u16> {
 pub(crate) const BOUNDED_STORES: &str =
     "indexed stores from an address below the saves stay below them";
 
+/// The assumption that a store whose place in the frame is not known stays
+/// within the object its address starts in (`emit::Tree::stores_within_objects`).
+pub(crate) const STORES_WITHIN_OBJECTS: &str =
+    "stores through a frame address stay within the object it starts in";
+
 /// The assumption that a call reaches only the objects it is handed: it
 /// keeps the saves of a frame address handed to it, and gives back only
 /// what it is handed.
@@ -8968,6 +8973,9 @@ impl Printer<'_> {
             } else {
                 BOUNDED_STORES.to_owned()
             });
+        }
+        if self.tree.stores_within_objects > 0 {
+            parts.push(format!("{STORES_WITHIN_OBJECTS}, {CALLS_REACH_HANDED}"));
         }
         if !self.tree.homes.registers.is_empty() {
             parts.push(format!(

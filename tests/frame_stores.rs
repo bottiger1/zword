@@ -1,0 +1,54 @@
+//! Stores at places of the frame that are not known: on
+//! `tests/fixtures/frame_stores`, the source beside it.
+
+use std::path::Path;
+use std::process::Command;
+
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+/// Whether each function of both images is shown as partial, with its text.
+fn partial(test: &str, functions: &[&str]) -> Vec<(String, bool, String)> {
+    let scratch = fixtures::Scratch::new(&format!("frame-stores-{test}"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/frame_stores");
+    let mut found = Vec::new();
+    for image in ["stores.dll", "stores.so"] {
+        for function in functions {
+            let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                .env("ZWORD_SYMBOL_PATH", "")
+                .arg("decompile")
+                .arg(source.join(image))
+                .args([function, "--text", "--no-pdb", "--store"])
+                .arg(scratch.0.join("store"))
+                .output()
+                .expect("running zword");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{image} {function}: {text}");
+            let partial = text.contains("may write the return address");
+            found.push((format!("{image} {function}"), partial, text));
+        }
+    }
+    found
+}
+
+/// Either array, and each place the table has, is an object of the frame.
+#[test]
+fn a_store_into_an_object_of_the_frame_leaves_the_function_complete() {
+    for (function, partial, text) in partial("objects", &["either", "ranked"]) {
+        assert!(!partial, "{function}: {text}");
+    }
+}
+
+/// The address of the return address, or of the saves, reaches the store in
+/// parts, as a distance, or with an index that takes it back.
+#[test]
+fn a_store_that_may_reach_the_return_address_leaves_the_function_partial() {
+    let functions = ["halves", "bytes", "low_half", "one_above", "by_value"];
+    for (function, partial, text) in partial("return", &functions) {
+        // System V passes the pair in a register and has it below the saves.
+        if function == "stores.so by_value" {
+            continue;
+        }
+        assert!(partial, "{function}: {text}");
+    }
+}
