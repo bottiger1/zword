@@ -32,10 +32,10 @@
 //!   `return (v1 & 0xffffffffffffff00) | 1;` (`mov al, 1`, `setcc al`: a
 //!   `bool` or `char` result, whose upper bits the conventions leave
 //!   undefined), and every other one does, or returns a constant below
-//!   0x100, a call's result or a value the function holds or reads as a
-//!   byte, is declared `uint8_t /*~*/`. Each such return gives the byte,
-//!   `return 1;`, and a value read as a byte its low byte,
-//!   `return (uint8_t)v1;`.
+//!   0x100, a comparison, a byte it loads, a call's result or a value the
+//!   function holds or reads as a byte, is declared `uint8_t /*~*/`. Each
+//!   such return gives the byte, `return 1;`, and a value read as a byte
+//!   its low byte, `return (uint8_t)v1;`.
 //! - pointer result: a function declared `uint64_t` of which every return
 //!   gives a variable or parameter declared a pointer, the address of a
 //!   member of what one points to, or 0, is declared `void * /*~*/`; its
@@ -2482,16 +2482,19 @@ fn return_type_line(lines: &[String]) -> Option<&str> {
 /// The likely-void guess on the whole function `lines`: 1 when made.
 fn likely_void(lines: &mut Vec<String>) -> usize {
     const TYPE: &str = "uint64_t ";
+    /// Every exit hands on what a call leaves in RAX and XMM0.
+    const EITHER: &str = "/*?*/ auto ";
     let Some(at) = declaration(lines) else {
         return 0;
     };
     // A declaration that claims no return type (`/*?*/`) is guessed the
     // same way.
     let declared = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
-    if !declared.starts_with(TYPE) {
+    let either = lines[at].strip_prefix(EITHER);
+    let Some(rest) = either.or(declared.strip_prefix(TYPE)) else {
         return 0;
-    }
-    let rest = declared[TYPE.len()..].to_owned();
+    };
+    let (either, rest) = (either.is_some(), rest.to_owned());
     // RAX holds only what other work left (`left_over`).
     if return_type_line(&lines[..at]).is_some_and(|line| {
         line.starts_with("unknown (") && line.contains(super::left_over::EVIDENCE)
@@ -2501,6 +2504,9 @@ fn likely_void(lines: &mut Vec<String>) -> usize {
             return 1;
         }
         lines[at] = kept;
+    }
+    if either {
+        return 0;
     }
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return 0;
@@ -2666,6 +2672,59 @@ fn bytes_over_unknown(lines: &mut [String]) -> usize {
     changed
 }
 
+/// Whether `expression` has a value below 0x100 as it is written: a
+/// comparison, or a byte loaded, `*(uint8_t*)(v1 + 8)`.
+fn below_0x100(expression: &str) -> bool {
+    let expression = without_notes(expression);
+    let expression = expression.trim();
+    let ranges = code_ranges(expression);
+    if let Some(address) = expression.strip_prefix("*(uint8_t*)") {
+        let open = expression.len() - address.len();
+        if address.bytes().all(ident_byte)
+            || address.starts_with('(')
+                && closing(expression, open, &ranges) == Some(expression.len() - 1)
+        {
+            return true;
+        }
+    }
+    // The operators outside brackets, each between spaces.
+    let (mut compares, mut operators) = (false, false);
+    let mut at = 0;
+    while at < expression.len() {
+        let byte = expression.as_bytes()[at];
+        if !in_code(&ranges, at) {
+            return false;
+        }
+        if matches!(byte, b'(' | b'[') {
+            // `closing` knows round brackets alone.
+            let close = if byte == b'(' {
+                closing(expression, at, &ranges)
+            } else {
+                expression[at..].find(']').map(|close| at + close)
+            };
+            let Some(close) = close else {
+                return false;
+            };
+            at = close + 1;
+            continue;
+        }
+        if byte == b' ' {
+            operators = true;
+            match expression[at + 1..].split(' ').next().unwrap_or_default() {
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => compares = true,
+                // These bind less than a comparison.
+                "&" | "|" | "^" | "?" | ":" | "=" => return false,
+                _ => {}
+            }
+        }
+        if matches!(byte, b',' | b']' | b')') {
+            return false;
+        }
+        at += 1;
+    }
+    compares || expression.starts_with('!') && !operators
+}
+
 /// The byte-result guess on the whole function `lines`: 1 when made.
 fn byte_result(lines: &mut [String]) -> usize {
     let Some(at) = declaration(lines) else {
@@ -2718,9 +2777,12 @@ fn byte_result(lines: &mut [String]) -> usize {
                             Some(false) => format!(" (uint8_t){expression}"),
                             None => return 0,
                         }
-                    } else if expression.starts_with("(uint8_t)") || ends_in_call(expression) {
+                    } else if expression.starts_with("(uint8_t)")
+                        || ends_in_call(expression)
+                        || below_0x100(expression)
+                    {
                         // A callee's result handed on: C converts it to the
-                        // declared type.
+                        // declared type. The others fit it.
                         format!(" {expression}")
                     } else {
                         return 0;
@@ -2868,14 +2930,7 @@ fn nameless(rest: &str) -> bool {
 
 /// Whether `expression` is one call, perhaps in parentheses.
 fn ends_in_call(expression: &str) -> bool {
-    let mut text = expression;
-    while text.starts_with('(')
-        && closing(text, 0, &code_ranges(text)) == Some(text.len() - 1)
-        && text.len() > 2
-    {
-        text = &text[1..text.len() - 1];
-    }
-    super::unread_text::single_call(text)
+    super::unread_text::single_call(super::unread_text::unwrapped(expression))
 }
 
 /// The counted loops of the whole function `lines`: each

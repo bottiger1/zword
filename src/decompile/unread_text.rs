@@ -191,8 +191,8 @@ fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
             } else if commentable(&without_notes(expression)) {
                 let value = without_notes(expression);
                 text.replace_range(range, &format!(" /*~ {value} */"));
-            } else if single_call(value) && !several {
-                call = Some((range, value.to_owned()));
+            } else if single_call(unwrapped(value)) && !several {
+                call = Some((range, unwrapped(value).to_owned()));
             } else {
                 return None;
             }
@@ -1951,6 +1951,21 @@ fn pure(text: &str) -> bool {
         bare = bare.replace(&format!("({ty})"), "0+");
     }
     commentable(&bare)
+}
+
+/// `text` without the parentheses around the whole of it, as a call through
+/// a pointer that ends the function has them: `((*f)(x))`.
+pub(super) fn unwrapped(text: &str) -> &str {
+    let whole = |text: &str| {
+        text.len() > 2
+            && text.starts_with('(')
+            && closing(text, 0, &code_ranges(text)) == Some(text.len() - 1)
+    };
+    let mut text = text;
+    while whole(text) {
+        text = &text[1..text.len() - 1];
+    }
+    text
 }
 
 /// Whether `text` is one call and nothing around it: it ends with the `)`
