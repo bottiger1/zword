@@ -3665,6 +3665,56 @@ fn a_constant_keeps_its_bytes_in_const_volatile_and_union_members() {
     }
 }
 
+/// `typed_unnamed`: a PDB calls every parameter without a name `__formal`.
+/// The others keep their places, a local variable is not taken for one, and
+/// the header does not repeat that name.
+#[test]
+fn parameters_without_a_name_leave_the_others_in_place() {
+    let scratch = fixtures::Scratch::new("types-unnamed");
+    let input = scratch.0.join("in");
+    for name in ["unnamed", "unnamed-od"] {
+        let [dll, pdb] = ["dll", "pdb"]
+            .map(|ending| fixture(&format!("../typed_unnamed/{name}.{ending}"), &input));
+        let store = scratch.0.join(name);
+        let files = [dll.to_str().unwrap(), pdb.to_str().unwrap()];
+        let loaded = run(&store, &["types-load", files[0], files[1]]);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (function, names) in [
+            ("Cell::take", &["this", "", "", "by"][..]),
+            ("on_event", &["", "", "code"]),
+            ("no_name", &["", ""]),
+            ("one_between", &["before", "", "after"]),
+            ("every_other", &["one", "", "three", "", "", "six"]),
+            ("of_floats", &["", "share", "", "count"]),
+            ("inner_name", &["", "width", ""]),
+        ] {
+            let shown = run(&store, &["decompile", id, function, "--readable"]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default();
+            let header = (text.lines())
+                .find_map(|line| {
+                    line.strip_suffix(") {")?
+                        .split_once(&format!("{function}("))
+                })
+                .unwrap_or_else(|| panic!("{name} {function}: {text}"));
+            let parameters: Vec<&str> = header.1.split(", ").collect();
+            assert_eq!(parameters.len(), names.len(), "{name}: {text}");
+            for (parameter, expected) in parameters.iter().zip(names) {
+                let last = parameter.rsplit([' ', '*']).next().unwrap();
+                // One without a name has its type alone, or its register or
+                // place on the stack.
+                let own = [
+                    "int", "float", "rcx", "rdx", "r8", "r9", "xmm0", "xmm2", "stack_28",
+                ];
+                match expected.is_empty() {
+                    true => assert!(own.contains(&last), "{name}: {parameter} in {text}"),
+                    false => assert_eq!(last, *expected, "{name}: {text}"),
+                }
+            }
+        }
+    }
+}
+
 /// `typed_loads`: a value loaded from a member is of the type the member is
 /// declared with, the member of a union the one the bytes are read as, and a
 /// computed address in a global array the element. Where the code reads

@@ -1899,6 +1899,49 @@ struct VarRec {
     ranged: bool,
 }
 
+/// What MSVC calls each parameter that has no name.
+const UNNAMED: &str = "__formal";
+
+/// Whether the record `more` is of the variable of `known`: of its scope and
+/// name, and not a local's where that is a parameter's, or of another type.
+/// Parameters without a name have one name: theirs are of one where they
+/// share a place or the register they arrive in.
+fn same_variable(known: &VarRec, more: &VarRec) -> bool {
+    if known.scope != more.scope || known.var.name != more.var.name || more.var.name.is_empty() {
+        return false;
+    }
+    let flagged = known.param.is_some() && more.param.is_some();
+    if flagged && (known.param != more.param || known.var.ty != more.var.ty) {
+        return false;
+    }
+    more.var.name != UNNAMED
+        || known.entry.is_some() && known.entry == more.entry
+        || (known.frame.iter())
+            .any(|(base, offset, _)| more.frame.iter().any(|m| m.0 == *base && m.1 == *offset))
+}
+
+/// Whether the variables `outer` can be the parameters by their places: the
+/// caller's frame has a slot for each, in order, and those of the function's
+/// own variables are below it.
+fn in_home_slots(vars: &[VarRec], outer: &[usize]) -> bool {
+    let places: Option<Vec<_>> = (outer.iter())
+        .map(|&i| match &vars.get(i)?.frame[..] {
+            [(base, offset, _)] => Some((base, offset)),
+            _ => None,
+        })
+        .collect();
+    match places {
+        Some(places) => (places.windows(2)).all(|two| two[0].0 == two[1].0 && two[0].1 < two[1].1),
+        // Two without a name may be one variable, repeated.
+        None => {
+            let unnamed = outer
+                .iter()
+                .filter(|&&i| vars.get(i).is_some_and(|v| v.var.name == UNNAMED));
+            unnamed.count() < 2
+        }
+    }
+}
+
 /// The places in the frame of a variable of a function inlined into another.
 struct InlinedVar {
     name: String,
@@ -2392,17 +2435,14 @@ impl<'a> Ctx<'a> {
         } = pb;
         let n = func.signature.params.len();
         // Optimised MSVC output repeats a variable (several S_LOCAL records,
-        // S_REGREL32 home slots): one variable per scope and name, flagged a
-        // parameter when any record says so, with the first definite
+        // S_REGREL32 home slots): one variable for the records of it, flagged
+        // a parameter when any record says so, with the first definite
         // location.
         // At most `max_variables_per_function` records: a linear search.
         let mut vars: Vec<VarRec> = Vec::with_capacity(raw_vars.len());
         for v in raw_vars {
-            let same = vars
-                .iter_mut()
-                .find(|m| m.scope == v.scope && m.var.name == v.var.name);
-            match same {
-                Some(m) if !v.var.name.is_empty() => {
+            match vars.iter_mut().find(|m| same_variable(m, &v)) {
+                Some(m) => {
                     if v.param == Some(true) {
                         m.param = Some(true);
                     }
@@ -2564,7 +2604,8 @@ impl<'a> Ctx<'a> {
                 && outer
                     .iter()
                     .zip(&func.signature.params)
-                    .all(|(&i, (_, t))| vars.get(i).is_some_and(|v| &v.var.ty == t));
+                    .all(|(&i, (_, t))| vars.get(i).is_some_and(|v| &v.var.ty == t))
+                && (self.machine != Machine::X64 || in_home_slots(&vars, &outer));
             for (i, v) in vars.into_iter().enumerate() {
                 if matches && outer.contains(&i) {
                     params.push(v.var);
@@ -2591,6 +2632,12 @@ impl<'a> Ctx<'a> {
         }
         for local in &mut frame.locals {
             local.shown &= params.iter().all(|param| param.name != local.name);
+        }
+        for name in (params.iter_mut().map(|param| &mut param.name))
+            .chain(func.signature.params.iter_mut().map(|param| &mut param.0))
+            .filter(|name| *name == UNNAMED)
+        {
+            name.clear();
         }
         if self.machine == Machine::X64 {
             self.info
