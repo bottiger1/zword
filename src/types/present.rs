@@ -105,6 +105,7 @@ pub(crate) use own::{STATED_VOID, caller_reads, float_literal};
 mod declared_widths;
 mod elements;
 mod globals;
+mod groups;
 mod members;
 mod mirrors;
 mod once;
@@ -428,6 +429,8 @@ pub struct Applied {
     prototype: (bool, bool),
     /// How the whole function names globals and functions.
     naming: globals::Naming,
+    /// The pointer types the variables of the text are declared with.
+    declared: BTreeMap<String, String>,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -1320,6 +1323,65 @@ pub(crate) fn apply_read(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
+    let shown = |lines: &[SourceLine], function: &[SourceLine]| {
+        apply_whole(
+            read,
+            set,
+            binary_id,
+            entry,
+            artifact,
+            lines,
+            definitions,
+            function,
+            neighbours,
+            held,
+        )
+    };
+    if neighbours.is_some_and(|neighbours| neighbours.readable()) && function.len() == lines.len() {
+        let types = |lines: &[SourceLine], whole: &Applied| {
+            let header = if whole.declares {
+                Header::Prototype
+            } else {
+                Header::Stored
+            };
+            let applied = apply_under(
+                set,
+                binary_id,
+                entry,
+                artifact,
+                lines,
+                definitions,
+                lines,
+                neighbours,
+                (held, read, true),
+                header,
+                None,
+                &Default::default(),
+                &Default::default(),
+            );
+            Some(applied?.declared)
+        };
+        return groups::apply(set, entry, lines, held, &types, &|lines| {
+            shown(lines, lines)
+        });
+    }
+    shown(lines, function)
+}
+
+/// [`apply_read`] of the lines as they are.
+#[allow(clippy::too_many_arguments)]
+fn apply_whole(
+    read: bool,
+    set: &AnnotationSet,
+    binary_id: &str,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    function: &[SourceLine],
+    neighbours: Option<&dyn flow::World>,
+    held: Option<&str>,
+) -> Option<Applied> {
     let shown_with = |lines: &[SourceLine],
                       header: Header,
                       prototype: Option<(bool, bool)>,
@@ -1334,7 +1396,7 @@ pub(crate) fn apply_read(
             definitions,
             function,
             neighbours,
-            (held, read),
+            (held, read, false),
             header,
             prototype,
             naming,
@@ -1408,6 +1470,16 @@ pub(crate) fn apply_read(
     }
 }
 
+/// A number for the text of `lines`.
+fn text_key(lines: &[SourceLine]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    for line in lines {
+        line.text.hash(&mut key);
+    }
+    key.finish()
+}
+
 /// The header the text is shown under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Header {
@@ -1418,7 +1490,8 @@ enum Header {
     Stored,
 }
 
-/// [`apply`] under `kept`.
+/// [`apply`] under `kept`. With `types` only what the variables are declared
+/// with is asked for, and nothing else of the answer is filled in.
 #[allow(clippy::too_many_arguments)]
 fn apply_under(
     set: &AnnotationSet,
@@ -1429,7 +1502,7 @@ fn apply_under(
     definitions: &[SourceLine],
     function: &[SourceLine],
     neighbours: Option<&dyn flow::World>,
-    (held, read): (Option<&str>, bool),
+    (held, read, types): (Option<&str>, bool, bool),
     kept: Header,
     prototype: Option<(bool, bool)>,
     naming: &globals::Naming,
@@ -1675,9 +1748,9 @@ fn apply_under(
         &format!(
             "types.flow/{entry:x}/{artifact}/{}/{}/{}/{}",
             function.len(),
-            // One text with other numbers for some values
-            // (`annotations::value_names`) is longer than the stored one.
-            function.iter().map(|line| line.text.len()).sum::<usize>(),
+            // One artifact has several texts: with other names for some values
+            // (`annotations::value_names`), and with split ones ([`groups`]).
+            text_key(function),
             neighbours.is_some(),
             held.unwrap_or("")
         ),
@@ -1799,6 +1872,18 @@ fn apply_under(
         } else {
             context.vars.remove(name);
         }
+    }
+    if types {
+        return Some(Applied {
+            edits: Vec::new(),
+            summary: Value::Null,
+            unproven: None,
+            settled: BTreeMap::new(),
+            declares: false,
+            prototype: (false, false),
+            naming: globals::Naming::default(),
+            declared: context.declared_pointers(),
+        });
     }
     let void = kept == Header::Prototype
         && signature
@@ -2381,6 +2466,7 @@ fn apply_under(
         declares,
         prototype,
         naming,
+        declared: context.declared_pointers(),
     })
 }
 

@@ -52,7 +52,7 @@ struct Open {
 }
 
 /// `line` with literals and comments blanked out.
-fn code(line: &str) -> String {
+pub(super) fn code(line: &str) -> String {
     let ranges = code_ranges(line);
     line.char_indices()
         .map(|(at, c)| if in_code(&ranges, at) { c } else { ' ' })
