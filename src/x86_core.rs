@@ -168,6 +168,12 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // DPPS, BLENDVPS and BLENDVPD, from IR schema 67 only.
+    if schema_version >= super::X86_MXCSR_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_sse4_float(instruction)
+    {
+        return exact(effects);
+    }
     if let Some(effects) = lift_core(instruction) {
         return exact(effects);
     }

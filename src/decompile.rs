@@ -2216,6 +2216,18 @@ impl Expression<'_> {
                     self.value(value)
                 )
             }
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                bits,
+                lane_bits,
+            } => format!(
+                "packed_blend{bits}({lane_bits}, {}, {}, {})",
+                self.value(left),
+                self.value(right),
+                self.value(mask)
+            ),
             Value::Arm32Add8Ge { left, right } => {
                 format!("arm32_add8_ge({}, {})", self.value(left), self.value(right))
             }

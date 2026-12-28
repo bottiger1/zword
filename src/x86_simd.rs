@@ -269,6 +269,50 @@ pub(super) fn lift_round(instruction: &Instruction) -> Option<Vec<Effect>> {
     }])
 }
 
+/// The SSE4.1 DPPS, one [`Effect::X86Float`] of
+/// [`X86FloatOp::PackedDotProduct`], and BLENDVPS and BLENDVPD, whose mask
+/// is XMM0 in the legacy encoding, a [`Value::PackedBlend`] written to the
+/// destination.
+pub(super) fn lift_sse4_float(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let lane_bits = match instruction.code() {
+        Dpps_xmm_xmmm128_imm8 => None,
+        Blendvps_xmm_xmmm128 => Some(32),
+        Blendvpd_xmm_xmmm128 => Some(64),
+        _ => return None,
+    };
+    let destination = operand(instruction, 0, XMM_BITS)?;
+    let source = operand(instruction, 1, XMM_BITS)?;
+    let Some(lane_bits) = lane_bits else {
+        let Location::Register { slice } = destination else {
+            return None;
+        };
+        return Some(vec![Effect::X86Float {
+            op: X86FloatOp::PackedDotProduct {
+                control: instruction.immediate8(),
+            },
+            bits: 32,
+            integer_bits: None,
+            register: slice,
+            source: read(source),
+            first: None,
+        }]);
+    };
+    let value = Value::PackedBlend {
+        left: Box::new(read(destination.clone())),
+        right: Box::new(read(source)),
+        mask: Box::new(read(Location::Register {
+            slice: xmm(Register::XMM0, XMM_BITS),
+        })),
+        bits: XMM_BITS.into(),
+        lane_bits,
+    };
+    Some(vec![write(destination, value, false)])
+}
+
 /// Legacy SSE2 packed conversions between doubleword integers, single and
 /// double precision (IR schema 48): one [`Effect::X86Float`] that replaces
 /// the whole destination XMM register. The MMX forms (CVTPI2PS and the

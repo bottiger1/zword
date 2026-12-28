@@ -325,7 +325,9 @@ impl Renames {
                 self.value(when_true)?;
                 self.value(when_false)
             }
-            Value::MipsDivide { .. }
+            // No VEX form maps to it: VBLENDVPS names its mask register.
+            Value::PackedBlend { .. }
+            | Value::MipsDivide { .. }
             | Value::Arm32Add8Ge { .. }
             | Value::Arm32Select8 { .. }
             | Value::Aarch64Aes { .. }

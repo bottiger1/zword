@@ -1741,6 +1741,31 @@ impl<S: Sink> Lower<'_, S> {
                     self.value_op(intrinsic, &[state], 128)
                 }
             }
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                bits,
+                lane_bits,
+            } => {
+                if *bits != 128 || !matches!(lane_bits, 32 | 64) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(3);
+                for operand in [left, right, mask] {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, *bits)?);
+                }
+                self.value_op(
+                    ValueOp::X86Float {
+                        op: crate::ir::X86FloatOp::PackedBlend,
+                        bits: *lane_bits,
+                        integer_bits: None,
+                    },
+                    &args,
+                    *bits,
+                )
+            }
             Value::PackedBinary {
                 op,
                 left,
@@ -2804,6 +2829,19 @@ fn value_reads<'a>(
                     reads.insert(register(&key.root));
                 }
             }
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                bits: 128,
+                lane_bits: 32 | 64,
+            } if [left, right, mask]
+                .iter()
+                .all(|operand| direct_value_bits(operand) == Some(128)) =>
+            {
+                pending.extend([left.as_ref(), right.as_ref(), mask.as_ref()]);
+            }
+            Value::PackedBlend { .. } => return Err(Stop::Malformed),
             Value::PackedBinary {
                 op,
                 left,
@@ -2889,6 +2927,7 @@ pub(crate) fn x86_float_valid(
         Narrow | PackedNarrow => bits == 32,
         // RCPSS, RSQRTSS and their packed forms are single precision only.
         _ if op.is_approximation() => bits == 32,
+        crate::ir::X86FloatOp::PackedDotProduct { .. } => bits == 32,
         _ => matches!(bits, 32 | 64),
     };
     let integer = match integer_bits {
@@ -2904,8 +2943,9 @@ pub(crate) fn x86_float_valid(
     } else {
         slice.low_bit == 0 && slice.bits == 128 && slice.root.starts_with("xmm")
     };
-    // The x87 operations are values (`Value::X87`), never this effect.
-    widths && integer && register && !op.is_x87()
+    // The x87 operations and the blends are values (`Value::X87`,
+    // `Value::PackedBlend`), never this effect.
+    widths && integer && register && !op.is_x87() && op != crate::ir::X86FloatOp::PackedBlend
 }
 
 fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
