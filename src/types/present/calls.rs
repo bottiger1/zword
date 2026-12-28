@@ -2026,9 +2026,11 @@ impl Context<'_> {
             let step = own::moves(code)
                 .into_iter()
                 .find(|step| places.contains(&step.place));
-            if step.is_some() && places.len() == 1 {
+            if let Some(step) = step
+                && places.len() == 1
+            {
                 // `v = x;`, not under a condition on its line.
-                if code.trim_start().starts_with(&format!("{name} = ")) {
+                if step.declares || code.trim_start().starts_with(&format!("{name} = ")) {
                     writes.push(at);
                 }
             } else if !own::declares(code, name) {
@@ -2042,7 +2044,8 @@ impl Context<'_> {
             }
         } else if !reads.is_empty() {
             let order = Order::new(codes);
-            if order.jumps {
+            reads.retain(|&read| !order.only_before(codes, index, read));
+            if order.jumps && !reads.is_empty() {
                 return None;
             }
             // The next value every way from here comes to: in a block around

@@ -9148,6 +9148,35 @@ impl Order {
         order
     }
 
+    /// Whether line `to` runs only before line `from`: it stands above it, no
+    /// loop is around both, and each jump goes down the text.
+    fn only_before(&self, codes: &[Option<String>], from: usize, to: usize) -> bool {
+        let looped = (self.blocks.iter().zip(&self.loops)).any(|(&(open, close), &looped)| {
+            looped && [from, to].iter().all(|line| (open..=close).contains(line))
+        });
+        let label = |code: &Option<String>, name: &str| {
+            code.as_deref()
+                .and_then(|code| code.trim_start().strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with(':'))
+        };
+        to < from
+            && !looped
+            && codes.iter().enumerate().all(|(at, code)| {
+                let Some(code) = code else {
+                    return false;
+                };
+                !["catch (", "__except", "__continue_in"]
+                    .iter()
+                    .any(|jump| code.contains(jump))
+                    && code.match_indices("goto ").all(|(start, jump)| {
+                        let name = &code[start + jump.len()..];
+                        let name = name.split(';').next().unwrap_or(name).trim();
+                        !codes[..=at].iter().any(|code| label(code, name))
+                            && codes[at..].iter().any(|code| label(code, name))
+                    })
+            })
+    }
+
     /// Whether what the statement on line `from` leaves is there on line
     /// `to`, other than by what stands before it on the same line.
     fn reaches(&self, codes: &[Option<String>], from: usize, to: usize) -> bool {
@@ -17352,6 +17381,56 @@ mod tests {
                 "    }",
                 "    return v1;",
             ];
+            let (shown, _) = returned_as("void", &body);
+            let text = shown.join("\n");
+            assert_eq!(text.contains("v1 = note(4)"), kept, "{text}");
+        }
+    }
+
+    /// A read above the call and in no loop with it does not read what the
+    /// call leaves, also where the text has jumps down.
+    #[test]
+    fn a_void_call_after_the_last_read_stands_alone() {
+        let first = "    if ((uint32_t)v1 == 3) return v1;";
+        for (body, kept) in [
+            (
+                vec![
+                    "    uint64_t v1 = sub_2800(3);",
+                    first,
+                    "    if (rsi == 0) goto label_1050;",
+                    "    v1 = sub_2700(4);",
+                    "    sub_2700(5);",
+                    "label_1050:",
+                    "    return v1;",
+                ],
+                false,
+            ),
+            // Back to the test.
+            (
+                vec![
+                    "    uint64_t v1 = sub_2800(3);",
+                    "label_1050:",
+                    first,
+                    "    v1 = sub_2700(4);",
+                    "    if (rsi == 0) goto label_1050;",
+                    "    return v1;",
+                ],
+                true,
+            ),
+            // Each round declares its own.
+            (
+                vec![
+                    "    while (*(uint32_t*)(rdi + 0x20) != 0) {",
+                    "        uint64_t v1 = sub_2800(3);",
+                    "        if ((uint32_t)v1 == 3) return v1;",
+                    "        v1 = sub_2700(4);",
+                    "        sub_2700(5);",
+                    "    }",
+                    "    return;",
+                ],
+                false,
+            ),
+        ] {
             let (shown, _) = returned_as("void", &body);
             let text = shown.join("\n");
             assert_eq!(text.contains("v1 = note(4)"), kept, "{text}");
