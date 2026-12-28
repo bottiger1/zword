@@ -300,24 +300,33 @@ impl AnnotationSet {
     /// whole text is the same. The analysis of another build of zword has
     /// another ID, whether or not the text changed.
     pub(crate) fn pin_holds(&self, function: u64, pin: &Value, artifact: &str) -> bool {
+        self.pinned_text_is(function, pin, artifact) == Some(true)
+    }
+
+    /// Whether the decompilation of `pin` has the text of `artifact`. `None`
+    /// where the store does not have it, or it cannot be read.
+    pub(crate) fn pinned_text_is(
+        &self,
+        function: u64,
+        pin: &Value,
+        artifact: &str,
+    ) -> Option<bool> {
         let Some(pin) = pin.as_str().filter(|pin| *pin != artifact) else {
-            return true;
+            return Some(true);
         };
-        let Some((root, binary_id)) = &self.home else {
-            return false;
-        };
+        let (root, binary_id) = self.home.as_ref()?;
         let key = (function, pin.to_owned(), artifact.to_owned());
         if let Ok(pins) = self.pins.lock()
             && let Some(same) = pins.get(&key)
         {
-            return *same;
+            return Some(*same);
         }
         // What cannot be read now is asked for again.
-        let same = crate::decomp_store::same_text(root, binary_id, function, pin, artifact);
-        if let (Ok(same), Ok(mut pins)) = (&same, self.pins.lock()) {
-            pins.insert(key, *same);
+        let same = crate::decomp_store::same_text(root, binary_id, function, pin, artifact).ok()?;
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.insert(key, same);
         }
-        same.unwrap_or(false)
+        Some(same)
     }
 
     /// The change counter: 0 for a binary without annotations. Every
