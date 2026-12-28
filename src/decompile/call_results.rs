@@ -213,10 +213,70 @@ pub(super) fn name_extra_results_with_objc_arc(
         count += u32::from(make_result(function, block, call, id, var));
     }
     forget_integer_results(function, &scalar_calls);
+    join_unknowns(function);
     if count > 0 {
         function.recount();
     }
     count
+}
+
+/// Make each join of nothing but what calls left in XMM0, none of it named a
+/// result (`Builder::joined_float_results`), the one unknown it is.
+fn join_unknowns(function: &mut Function) {
+    let phis: Vec<ValueId> = (function.blocks.iter())
+        .flat_map(|block| block.phis.iter().copied())
+        .collect();
+    let xmm0 = |function: &Function, id: ValueId| match &function.value(id).op {
+        Op::Unknown { var, .. } => function.var_name(*var) == "xmm0",
+        _ => false,
+    };
+    let mut only: BTreeSet<ValueId> = phis.iter().copied().collect();
+    loop {
+        let before = only.len();
+        let kept = only.iter().copied().filter(|&phi| {
+            matches!(&function.value(phi).op, Op::Phi { inputs, .. }
+                if inputs.iter().all(|&(_, input)| only.contains(&input) || xmm0(function, input)))
+        });
+        only = kept.collect();
+        if only.len() == before {
+            break;
+        }
+    }
+    let mut made = Vec::new();
+    for &phi in &only {
+        let mut seen = BTreeSet::from([phi]);
+        let mut work = vec![phi];
+        let (mut of, mut causes) = (None, BTreeSet::new());
+        while let Some(id) = work.pop() {
+            match &function.value(id).op {
+                Op::Phi { inputs, .. } => work.extend(
+                    (inputs.iter().map(|&(_, input)| input)).filter(|&input| seen.insert(input)),
+                ),
+                Op::Unknown { var, .. } => {
+                    of = Some(*var);
+                    causes.extend(function.origins.members(function.value(id).origin).iter());
+                }
+                _ => {}
+            }
+        }
+        if let (Some(var), Some(&cause)) = (of, causes.first()) {
+            made.push((phi, var, cause, causes));
+        }
+    }
+    for (phi, var, cause, causes) in made {
+        let mut origin = function.origins.single(cause);
+        for &other in &causes {
+            let single = function.origins.single(other);
+            origin = function.origins.union(origin, single);
+        }
+        let value = &mut function.values[phi as usize];
+        value.op = Op::Unknown { var, cause };
+        value.origin = origin;
+        value.basis = Basis::Unknown;
+        for block in &mut function.blocks {
+            block.phis.retain(|&id| id != phi);
+        }
+    }
 }
 
 /// Leave one value of `named` for each register of each call, read wherever

@@ -5381,6 +5381,7 @@ pub(crate) fn native(
                         &function,
                         &table,
                         super::xmm_results::written_for_return(&ir),
+                        super::xmm_results::rax_spent(&ir),
                     );
                 }
                 // Under Microsoft x64, whatever the profile renders of XMM

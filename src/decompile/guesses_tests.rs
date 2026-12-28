@@ -898,6 +898,29 @@ fn assumed_vtables_are_listed_by_the_assumes_line() {
     );
 }
 
+/// An arm whose code only computes the result the text leaves out says so;
+/// without such a `// partial:` line an empty arm stays as it is.
+#[test]
+fn an_arm_left_empty_with_the_result_is_marked() {
+    const BODY: &str = "/*?*/ void f(uint32_t *rcx) {\n\
+                        \x20   if (*rcx > 2) {\n\
+                        \x20   }\n\
+                        \x20   g(rcx);\n}";
+    let partial = "// partial: floating-point return value is not rendered (at 0x1000); \
+                   any code that only computes it is left out\n";
+    let marked = BODY.replace(
+        "{\n    }",
+        "{\n        /* may compute the result left out, see `partial` */\n    }",
+    );
+    assert_eq!(
+        readable(&format!("{partial}{BODY}")).0,
+        format!("{partial}{marked}")
+    );
+    let other = "// partial: 1 unknown values are read\n";
+    let text = format!("{other}{BODY}");
+    assert_eq!(readable(&text).0, text);
+}
+
 /// What a call through a pointer leaves in XMM0 is likely the scalar the
 /// next line reads of it; not where another line reads more of it, where
 /// the default text could have joined the two, or where the line before is
