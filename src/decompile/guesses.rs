@@ -1590,7 +1590,7 @@ pub(crate) fn before_mark(before: &str) -> &str {
 pub(crate) fn declaration(lines: &[String]) -> Option<usize> {
     lines.iter().position(|line| {
         let line = line.strip_prefix(UNCLAIMED).unwrap_or(line);
-        let line = ["/*double*/ ", "/*float*/ "]
+        let line = ["/*double*/ ", "/*float*/ ", "/*xmm0*/ "]
             .iter()
             .find_map(|note| line.strip_prefix(note))
             .unwrap_or(line);
