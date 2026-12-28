@@ -565,6 +565,7 @@ pub fn apply_framed_with(
         super::tail_copies::apply(lines);
         guesses.written_again = marks(lines).saturating_sub(before);
         super::known_flags::apply(lines);
+        super::flag_values::apply(lines);
         // A value written out where it was read (`set_once`, `fold_loads`) has
         // no reader any more.
         super::unread_text::drop_unread_values(lines);

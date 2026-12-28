@@ -73,6 +73,7 @@ pub(crate) mod entry_merge;
 mod equal_ends;
 pub mod eval;
 mod exit_jumps;
+mod flag_values;
 pub mod float_branches;
 mod fold_loads;
 pub(crate) use fold_loads::BIT_HELPERS;
