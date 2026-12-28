@@ -463,6 +463,37 @@ fn a_return_register_left_over_from_other_work_is_likely_void() {
     assert_eq!(readable(&plain).0, plain);
 }
 
+/// Every exit hands on what a call left, `/*?*/ auto`, and one of the calls
+/// goes through a pointer.
+#[test]
+fn a_left_over_result_of_calls_alone_is_likely_void() {
+    let text = |line: &str| {
+        format!(
+            "// return type: unknown (RAX or XMM0 from sub_7000(){line})\n\
+             /*?*/ auto f(uint64_t *rcx) {{\n\
+             \x20   if (rcx[1] == 0) return sub_7000(rcx); /* tail call */\n\
+             \x20   return ((**(uint64_t*)(*rcx + 8))(rcx, 1)); /* tail call */\n\
+             }}"
+        )
+    };
+    let (shown, guesses) = readable(&text("; RAX looks left over from other work"));
+    assert!(
+        shown.ends_with(
+            "void /*~*/ f(uint64_t *rcx) {\n\
+             \x20   if (rcx[1] == 0) {\n\
+             \x20       sub_7000(rcx); /* tail call */\n\
+             \x20       return;\n\
+             \x20   }\n\
+             \x20   (**(uint64_t*)(*rcx + 8))(rcx, 1); /* tail call */\n\
+             }"
+        ),
+        "{shown}"
+    );
+    assert_eq!(guesses.count(Candidate::LikelyVoid), 1);
+    let plain = text("");
+    assert_eq!(readable(&plain).0, plain);
+}
+
 #[test]
 fn an_inferred_double_return_declares_a_double() {
     // The header notes the bits of a double before its register type: the
@@ -669,8 +700,50 @@ fn a_known_signature_says_what_a_function_returns() {
     }
 }
 
+/// `bool f(T *p) { if (p->kind == 2) return true; return p->n == g(); }`:
+/// `mov al, 1` on one path, `sete al` over a cleared register on the other.
+#[test]
+fn comparisons_and_loaded_bytes_are_byte_results() {
+    for value in [
+        "rcx[1] == v1",
+        "!(v1 * 2 >= rcx[3])",
+        "(v1 & 4) != 0 && g(1, 2) > 0",
+        "*(uint8_t*)(v1 + 0x6f)",
+        "*(uint8_t*)v1",
+    ] {
+        let (shown, guesses) = readable(&format!(
+            "uint64_t f(uint64_t *rcx) {{\n\
+             \x20   uint32_t v1 = rcx[2];\n\
+             \x20   if (*rcx == 2) return (rax & 0xffffffffffffff00) | 1;\n\
+             \x20   return {value};\n\
+             }}"
+        ));
+        assert!(shown.contains("uint8_t /*~*/ f("), "{shown}");
+        assert!(shown.contains(" == 2) return 1;"), "{shown}");
+        assert!(shown.contains(&format!("    return {value};")), "{shown}");
+        assert_eq!(guesses.count(Candidate::ByteResult), 1);
+    }
+}
+
 #[test]
 fn returns_of_more_than_a_byte_are_no_byte_result() {
+    for value in [
+        "v1 & rcx[1] == 2",
+        "rcx[1] == 2 ? v1 : 0",
+        "v1 + (rcx[1] == 2)",
+        "*(uint8_t*)(v1 + 8) + 1",
+        "*(uint8_t*)v1 << 8",
+        "*(uint32_t*)(v1 + 8)",
+    ] {
+        let text = format!(
+            "uint64_t f(uint64_t *rcx) {{\n\
+             \x20   uint32_t v1 = rcx[2];\n\
+             \x20   if (*rcx == 2) return (rax & 0xffffffffffffff00) | 1;\n\
+             \x20   return {value};\n\
+             }}"
+        );
+        assert_eq!(readable(&text).0, text);
+    }
     for text in [
         // No return writes the low byte alone.
         "uint64_t f() {\n    return 1;\n}",
