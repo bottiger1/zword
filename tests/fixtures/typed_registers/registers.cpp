@@ -429,3 +429,43 @@ API int next_one(node *p, int a) {
     sink(at->value);
     return at->weight;
 }
+
+// The record calls the difference `cap`; `cap` itself is in another register.
+API int room(node *p) {
+    int used = p->value;
+    int cap = p->weight;
+    int free = cap - used;
+    if (free < 0) free = 0;
+    sink(free);
+    sink(cap);
+    sink(used);
+    return free;
+}
+
+// The record calls `now - by` `old`.
+API int health(node *p, int by) {
+    int now = p->value;
+    int old = now;
+    now -= by;
+    if (now < 0) now = 0;
+    p->value = now;
+    sink(old - now);
+    sink(old);
+    return now;
+}
+
+static __forceinline void report(bool on, int a) {
+    if (on) sink(0);
+    else sink(a);
+}
+static __forceinline int value_of(node *p) { return p->value; }
+
+// The record calls what `report` passes on `left`.
+API int spend(node *p) {
+    int had = p->weight;
+    p->weight = 5;
+    report(false, had + 1);
+    int left = value_of(p);
+    sink(left);
+    return left;
+}

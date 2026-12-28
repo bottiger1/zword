@@ -148,6 +148,26 @@ fn a_register_with_half_of_a_step_has_no_name() {
     lacks(&library.text("next_one"), &["at"]);
 }
 
+/// Of `cap - used`, less than 0 of which is made 0, the record says `cap`,
+/// and of `now - by` it says `old`.
+#[test]
+fn a_difference_with_a_limit_does_not_have_the_name_of_its_source() {
+    let library = library("limits");
+    let room = library.text("room");
+    assert!(room.contains("? ") && room.contains(" - "), "{room}");
+    lacks(&room, &["cap", "used"]);
+    lacks(&library.text("health"), &["old"]);
+}
+
+/// `report(false, had + 1); int left = p->value;`: the record gives `left`
+/// the register `had + 1` is passed in.
+#[test]
+fn an_argument_does_not_have_the_name_of_the_next_local() {
+    let text = library("argument").text("spend");
+    assert!(text.contains("p->weight + 1"), "{text}");
+    assert!(!text.contains("left = p->weight"), "{text}");
+}
+
 /// Each name says what it is and what it stands for in the stored text.
 #[test]
 fn the_answer_lists_the_names() {

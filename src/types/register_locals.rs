@@ -12,6 +12,11 @@
 //! the function without the three. The names are then those from before the
 //! exchange. The same goes for `old = n; n = x;` where `old` stays in the
 //! register of `n` and has no record.
+//! Two locals with one value, as after `k = n;`, may have either name.
+//!
+//! A record can also be wrong: for `room = cap - used; if (room < 0) room = 0;`
+//! it may say `cap` of the difference. A variable that `Flow::beside_source`,
+//! `Flow::selected` or `Flow::lent` finds keeps its number.
 
 mod proof;
 
@@ -40,6 +45,8 @@ const FLAGS: usize = 32;
 const RAX: usize = 0;
 const RSP: usize = 4;
 const XMM0: usize = 16;
+/// The registers a function of x64 Windows takes its arguments in.
+const ARGUMENTS: [usize; 8] = [1, 2, 8, 9, XMM0, XMM0 + 1, XMM0 + 2, XMM0 + 3];
 
 /// The `registers` of a function's stored signature: the ranges as offsets
 /// from its entry `low`.
@@ -203,6 +210,9 @@ struct Flow {
     joins_of: HashMap<Value, Vec<Value>>,
     /// The registers each instruction reads.
     reads: Vec<u64>,
+    /// Those of them it computes with: not the stack pointer, the flags or
+    /// what only gives the address of an operand in memory.
+    terms: Vec<u64>,
     /// The registers each instruction writes.
     writes: Vec<u64>,
     /// Whether the low half of a register is another value than the whole.
@@ -260,6 +270,32 @@ fn copy(instruction: &Instruction, wide: bool) -> Option<(usize, usize)> {
             ))
         })
         .flatten()
+}
+
+/// Whether an instruction reads or writes an operand in memory.
+fn loads(instruction: &Instruction) -> bool {
+    instruction.mnemonic() != Mnemonic::Lea
+        && (0..instruction.op_count()).any(|op| instruction.op_kind(op) == OpKind::Memory)
+}
+
+/// The registers an instruction reads only as the address of such an operand.
+fn address(info: &mut InstructionInfoFactory, instruction: &Instruction) -> Vec<usize> {
+    if !loads(instruction) {
+        return Vec::new();
+    }
+    let used = info.info(instruction);
+    let read: Vec<usize> = (0..instruction.op_count())
+        .filter(|&op| {
+            instruction.op_kind(op) == OpKind::Register
+                && !matches!(used.op_access(op), OpAccess::Write | OpAccess::CondWrite)
+        })
+        .filter_map(|op| index(instruction.op_register(op)))
+        .collect();
+    [instruction.memory_base(), instruction.memory_index()]
+        .into_iter()
+        .filter_map(index)
+        .filter(|register| !read.contains(register))
+        .collect()
 }
 
 /// The registers an instruction reads and writes, the flags one of them.
@@ -478,6 +514,11 @@ impl Flow {
         let masks: Vec<(u64, u64)> = (reads.iter().zip(&written))
             .map(|(reads, writes)| (mask(reads), mask(writes)))
             .collect();
+        let terms = (code.iter().zip(&masks))
+            .map(|(instruction, (reads, _))| {
+                reads & !(1 << RSP | 1 << FLAGS | mask(&address(&mut info, instruction)))
+            })
+            .collect();
         let mut live = vec![0u64; code.len()];
         let mut starts = vec![0u64; blocks.len()];
         loop {
@@ -514,6 +555,7 @@ impl Flow {
             inputs,
             joins_of,
             reads: masks.iter().map(|(reads, _)| *reads).collect(),
+            terms,
             writes: masks.iter().map(|(_, writes)| *writes).collect(),
             wide,
         })
@@ -753,6 +795,207 @@ impl Flow {
                 _ => None,
             };
             two.is_some_and(|two| two.iter().any(|value| values.contains(value)))
+        })
+    }
+
+    /// The values the instruction at `at` computes with.
+    fn terms(&self, at: usize) -> impl Iterator<Item = Value> + '_ {
+        (self.before[at].iter().flatten().enumerate())
+            .filter(move |(register, _)| self.terms[at] >> register & 1 != 0)
+            .map(|(_, value)| *value)
+    }
+
+    /// What `value` is made of: values that come from outside or from a call,
+    /// and places in memory; then all values on the way, with `value`. `None`
+    /// where one of `values` goes into it.
+    fn made_of(
+        &self,
+        value: Value,
+        values: &BTreeSet<Value>,
+    ) -> Option<(BTreeSet<Leaf>, BTreeSet<Value>)> {
+        let mut leaves = BTreeSet::new();
+        let mut seen = BTreeSet::from([value]);
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            let sources: Vec<Value> = match self.values[value as usize] {
+                Origin::Join(..) => self.sources(value),
+                Origin::Set(at, _) if !self.calls(at) => {
+                    leaves.extend(self.place_read(at));
+                    self.terms(at).collect()
+                }
+                _ => {
+                    leaves.insert(Leaf::Value(value));
+                    continue;
+                }
+            };
+            for source in sources {
+                if values.contains(&source) {
+                    return None;
+                }
+                if seen.insert(source) {
+                    pending.push(source);
+                }
+            }
+        }
+        Some((leaves, seen))
+    }
+
+    /// The place in memory the instruction at `at` reads.
+    fn place_read(&self, at: usize) -> Option<Leaf> {
+        let instruction = &self.code[at];
+        let held = |register| Some(self.before[at]?[index(register)?]);
+        loads(instruction).then(|| Leaf::Place {
+            base: held(instruction.memory_base()),
+            index: held(instruction.memory_index()),
+            scale: instruction.memory_index_scale(),
+            displacement: instruction.memory_displacement64(),
+        })
+    }
+
+    /// Whether `record` has `values` in nothing but registers of arguments,
+    /// up to a call or a jump out of the function. For `if (LOG) f(0); else
+    /// f(x + 1); int n = p->n; f(n);` with a `LOG` that is known to be 0, that
+    /// record may be of `n`.
+    fn lent(&self, record: &Local, values: &BTreeSet<Value>) -> bool {
+        let mut call = false;
+        for (ip, &at) in &self.at {
+            let Some(state) = &self.before[at] else {
+                continue;
+            };
+            let mut has = (record.ranges.iter())
+                .filter(|range| !range.doubtful && values.contains(&state[range.register]))
+                .filter(|range| {
+                    range
+                        .live
+                        .iter()
+                        .any(|&(start, end)| (start..end).contains(ip))
+                })
+                .peekable();
+            if has.peek().is_none() {
+                continue;
+            }
+            if has.any(|range| !ARGUMENTS.contains(&range.register)) {
+                return false;
+            }
+            let leaves = match self.code[at].flow_control() {
+                FlowControl::UnconditionalBranch => self.follows(at).is_empty(),
+                flow => flow == FlowControl::IndirectBranch,
+            };
+            call |= leaves || self.calls(at);
+        }
+        call
+    }
+
+    /// Whether a computed one of `values` is what a conditional move, a
+    /// minimum, a maximum or a mask made of a sign or of flags takes or
+    /// leaves, or has one value for both operands. The record of `int area = side * side; if (area >
+    /// 99) area = 0;` may say `side` of the product.
+    fn selected(&self, values: &BTreeSet<Value>) -> bool {
+        let computed: BTreeSet<Value> = (values.iter().copied())
+            .filter(|&value| self.computes(value).is_some())
+            .collect();
+        let name = |at: usize| format!("{:?}", self.code[at].mnemonic());
+        let masks = |value: Value| {
+            let mut seen = BTreeSet::from([value]);
+            let mut pending = vec![value];
+            while let Some(value) = pending.pop() {
+                let Some(at) = self.computes(value) else {
+                    continue;
+                };
+                if ["Sbb", "Sar", "Set", "Cdq", "Cqo"]
+                    .iter()
+                    .any(|of| name(at).starts_with(of))
+                {
+                    return true;
+                }
+                pending.extend(self.terms(at).filter(|term| seen.insert(*term)));
+            }
+            false
+        };
+        (computed.iter().filter_map(|&value| self.computes(value))).any(|at| self.twice(at))
+            || (0..self.code.len()).any(|at| {
+                if !self.terms(at).any(|term| computed.contains(&term)) {
+                    return false;
+                }
+                let name = name(at);
+                ["Cmov", "Min", "Max", "Pmin", "Pmax"]
+                    .iter()
+                    .any(|of| name.starts_with(of))
+                    || name.starts_with("And")
+                        && self
+                            .terms(at)
+                            .any(|term| !values.contains(&term) && masks(term))
+            })
+    }
+
+    /// The instruction that computes `value`: no call and no load alone.
+    fn computes(&self, value: Value) -> Option<usize> {
+        match self.values[value as usize] {
+            Origin::Set(at, _) => (!self.calls(at)
+                && !(loads(&self.code[at])
+                    && format!("{:?}", self.code[at].mnemonic()).starts_with("Mov")))
+            .then_some(at),
+            _ => None,
+        }
+    }
+
+    /// Whether both operands of the instruction at `at` are one value.
+    fn twice(&self, at: usize) -> bool {
+        let instruction = &self.code[at];
+        let last = instruction.op_count().saturating_sub(1);
+        let pair = match instruction.mnemonic() {
+            Mnemonic::Lea => [instruction.memory_base(), instruction.memory_index()],
+            _ if last > 0
+                && instruction.op_kind(last) == OpKind::Register
+                && instruction.op_kind(last - 1) == OpKind::Register =>
+            {
+                [last - 1, last].map(|op| instruction.op_register(op))
+            }
+            _ => return false,
+        };
+        let held = pair.map(|register| {
+            let register = index(register).filter(|of| self.terms[at] >> of & 1 != 0)?;
+            Some(self.before[at]?[register])
+        });
+        held[0].is_some() && held[0] == held[1]
+    }
+
+    /// Whether, once one of `values` is computed, there is another value made
+    /// of nothing else than what that one is made of. For `int room = cap -
+    /// used; if (room < 0) room = 0;` the record may say `cap` of the
+    /// difference while the variable stays in another register, or is read
+    /// again, without a record.
+    fn beside_source(&self, values: &BTreeSet<Value>) -> bool {
+        values.iter().any(|&new| {
+            let Some(at) = self.computes(new) else {
+                return false;
+            };
+            let mut from: BTreeSet<Leaf> = self.place_read(at).into_iter().collect();
+            let mut before = BTreeSet::new();
+            for term in self.terms(at).filter(|term| !values.contains(term)) {
+                if let Some((leaves, way)) = self.made_of(term, &BTreeSet::new()) {
+                    from.extend(leaves);
+                    before.extend(way);
+                }
+            }
+            let beside = |value: Value| {
+                !values.contains(&value)
+                    && !matches!(self.values[value as usize], Origin::Set(made, _) if made == at)
+                    && (self.made_of(value, values))
+                        .is_some_and(|(leaves, _)| !leaves.is_empty() && leaves.is_subset(&from))
+            };
+            let next = self.follows(at);
+            let later = self.reachable(at, |at| self.follows(at));
+            next.into_iter()
+                .flat_map(|next| self.held(next))
+                .any(beside)
+                || (self.values.iter().enumerate()).any(|(value, origin)| {
+                    matches!(origin, Origin::Set(made, register)
+                        if *register < FLAGS && later.contains(made))
+                        && !before.contains(&(value as Value))
+                        && beside(value as Value)
+                })
+                || (0..self.code.len()).any(|at| self.saves(at) && self.terms(at).any(beside))
         })
     }
 
@@ -1076,6 +1319,18 @@ impl Flow {
     fn set(&self, at: usize, register: usize) -> Option<Value> {
         self.known.get(&Origin::Set(at, register)).copied()
     }
+}
+
+/// What a value is made of in the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Leaf {
+    Value(Value),
+    Place {
+        base: Option<Value>,
+        index: Option<Value>,
+        scale: u32,
+        displacement: u64,
+    },
 }
 
 /// What an instruction does whose terms may be taken in any order.
@@ -1777,6 +2032,7 @@ fn read<'t>(
     }
     solver.solve();
     let mut found: Vec<Found> = Vec::new();
+    let mut doubts: Vec<bool> = Vec::new();
     for (was, given) in &solver.given {
         let values: BTreeSet<Value> = given.iter().flatten().copied().collect();
         if given.iter().any(BTreeSet::is_empty) {
@@ -1914,11 +2170,14 @@ fn read<'t>(
         if flow.greater(&joined) {
             continue;
         }
+        let unsure =
+            flow.lent(record, &joined) || flow.selected(&joined) || flow.beside_source(&joined);
         found.push(Found {
             was,
             local,
             values: joined,
         });
+        doubts.push(unsure);
     }
     // Two values of one variable, both still to be read: the name would say
     // of neither which.
@@ -1944,8 +2203,12 @@ fn read<'t>(
                 })
         })
         .collect();
-    let mut alone = alone.into_iter();
-    found.retain(|_| alone.next() == Some(true));
+    // Last, so that a name less brings no other one.
+    let mut keep = alone
+        .iter()
+        .zip(&doubts)
+        .map(|(alone, doubt)| *alone && !doubt);
+    found.retain(|_| keep.next() == Some(true));
     Reading { found, places }
 }
 
@@ -2511,12 +2774,12 @@ mod tests {
     #[test]
     fn a_value_read_beside_what_becomes_the_next_one_may_be_an_old_copy() {
         // call f; mov ebx,eax; mov edi,esi; 1: mov ecx,ebx; call f;
-        // mov [rdi],...; lea ebx,[rax+2]; cmp ebx,9; jl 1b; ret
+        // mov [rdi],...; lea ebx,[rax+2]; cmp ebx,9; jl 1b; xor eax,eax; ret
         let with = |stored: u8| {
             let code = [
                 b"\xe8\xfb\xff\xff\xff\x89\xc3\x89\xf7\x89\xd9\xe8\xf0\xff\xff\xff\x89",
                 &[stored][..],
-                b"\x8d\x58\x02\x83\xfb\x09\x7c\xef\xc3",
+                b"\x8d\x58\x02\x83\xfb\x09\x7c\xef\x31\xc0\xc3",
             ]
             .concat();
             let rows = json!([int("n", &[("ebx", 7, code.len() as u64 - 7)])]);
@@ -2582,6 +2845,99 @@ mod tests {
         assert_eq!(with(0xf9), one("v1", "n"));
         // ecx,esi: of `if (n < m) n = m;`, the record may have `n` for `m`.
         assert_eq!(with(0xf1), []);
+    }
+
+    #[test]
+    fn a_value_beside_what_it_is_made_of_may_be_another_variable() {
+        // `code` computes edi and reads it; the byte `XX` says what else is read.
+        let with = |code: [&[u8]; 2], byte: u8, made: i64, line, from: &[u64]| {
+            let code = [code[0], &[byte], code[1]].concat();
+            let rows = json!([int("n", &[("edi", made, code.len() as u64 - made as u64)])]);
+            given(&code, rows, &[(line, from)])
+        };
+        let sum = "uint32_t v1 = sub_1000(rcx) + 3;";
+        // call f; lea edi,[rax+3]; mov ebx,XX; mov ecx,edi; call f;
+        // mov ecx,ebx; call f; ret
+        let moved: [&[u8]; 2] = [
+            b"\xe8\xfb\xff\xff\xff\x8d\x78\x03\x89",
+            b"\x89\xf9\xe8\xef\xff\xff\xff\x89\xd9\xe8\xe8\xff\xff\xff\xc3",
+        ];
+        // esi
+        assert_eq!(with(moved, 0xf3, 8, sum, &[0, 5]), one("v1", "n"));
+        // eax: `m = f() + 3; g(m); g(n);`, whose record may say `n` of `m`.
+        assert_eq!(with(moved, 0xc3, 8, sum, &[0, 5]), []);
+        // call f; movsx ebx,XX; lea edi,[rax+3]; mov ecx,edi; call f;
+        // mov ecx,ebx; call f; ret
+        let half: [&[u8]; 2] = [
+            b"\xe8\xfb\xff\xff\xff\x0f\xbf",
+            b"\x8d\x78\x03\x89\xf9\xe8\xee\xff\xff\xff\x89\xd9\xe8\xe7\xff\xff\xff\xc3",
+        ];
+        // si, ax
+        assert_eq!(with(half, 0xde, 11, sum, &[0, 8]), one("v1", "n"));
+        assert_eq!(with(half, 0xd8, 11, sum, &[0, 8]), []);
+        // call f; mov [rsp+0x20],XX; lea edi,[rax+3]; mov ecx,edi; call f;
+        // ret
+        let saved: [&[u8]; 2] = [
+            b"\xe8\xfb\xff\xff\xff\x89",
+            b"\x24\x20\x8d\x78\x03\x89\xf9\xe8\xed\xff\xff\xff\xc3",
+        ];
+        // esi, eax
+        assert_eq!(with(saved, 0x74, 12, sum, &[0, 9]), one("v1", "n"));
+        assert_eq!(with(saved, 0x44, 12, sum, &[0, 9]), []);
+        // mov rbx,rcx; mov eax,[rbx]; lea edi,[rax+3]; mov ecx,edi; call f;
+        // mov ecx,[rbx+XX]; call f; ret
+        let read: [&[u8]; 2] = [
+            b"\x48\x89\xcb\x8b\x03\x8d\x78\x03\x89\xf9\xe8\xf1\xff\xff\xff\x8b\x4b",
+            b"\xe8\xe9\xff\xff\xff\xc3",
+        ];
+        let line = "uint32_t v1 = *(uint32_t*)rcx + 3;";
+        assert_eq!(with(read, 4, 8, line, &[3, 5]), one("v1", "n"));
+        assert_eq!(with(read, 0, 8, line, &[3, 5]), []);
+    }
+
+    #[test]
+    fn a_computed_value_with_a_limit_may_be_another_variable() {
+        // call f; ...; ...; mov ecx,...; call f; ret
+        let with = |made: &[u8], line, read: &[u8]| {
+            let after = 5 + made.len() as i64;
+            let code = [b"\xe8\xfb\xff\xff\xff", made, read].concat();
+            let back = (-(code.len() as i32) - 5).to_le_bytes();
+            let code = [&code, &b"\xe8"[..], &back, b"\xc3"].concat();
+            let rows = json!([int(
+                "n",
+                &[("edi", after, code.len() as u64 - after as u64)]
+            )]);
+            given(&code, rows, &[(line, &[0, 5])])
+        };
+        let sum = "uint32_t v1 = sub_1000(rcx) + 3;";
+        // lea edi,[rax+3]; mov ecx,edi
+        let add = b"\x8d\x78\x03";
+        assert_eq!(with(add, sum, b"\x89\xf9"), one("v1", "n"));
+        // xor ecx,ecx; cmp edi,8; cmovl ecx,edi
+        assert_eq!(with(add, sum, b"\x31\xc9\x83\xff\x08\x0f\x4c\xcf"), []);
+        // cmp edi,8; sbb ecx,ecx; and ecx,edi
+        assert_eq!(with(add, sum, b"\x83\xff\x08\x19\xc9\x21\xf9"), []);
+        // lea edi,[rax+rax]; mov ecx,edi
+        let double = "uint32_t v1 = sub_1000(rcx) * 2;";
+        assert_eq!(with(b"\x8d\x3c\x00", double, b"\x89\xf9"), []);
+    }
+
+    #[test]
+    fn a_record_of_an_argument_alone_may_be_of_another_variable() {
+        // call f; mov ecx,eax; call f; ret
+        let copied = b"\xe8\xfb\xff\xff\xff\x89\xc1\xe8\xf4\xff\xff\xff\xc3";
+        let line = "uint32_t v1 = sub_1000(rcx);";
+        let with = |register, from: i64| {
+            let rows = json!([int("n", &[(register, from, 12 - from as u64)])]);
+            given(copied, rows, &[(line, &[0])])
+        };
+        assert_eq!(with("eax", 5), one("v1", "n"));
+        assert_eq!(with("ecx", 7), []);
+        // call f; lea ecx,[rax+3]; call f; ret
+        let made = b"\xe8\xfb\xff\xff\xff\x8d\x48\x03\xe8\xf3\xff\xff\xff\xc3";
+        let rows = json!([int("n", &[("ecx", 8, 5)])]);
+        let line = "uint32_t v1 = sub_1000(rcx) + 3;";
+        assert_eq!(given(made, rows, &[(line, &[0, 5])]), []);
     }
 
     #[test]
