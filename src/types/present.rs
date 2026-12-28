@@ -645,6 +645,8 @@ struct Context<'a> {
     /// The constants of the function given to a `const char *`
     /// ([`Context::compared_strings`]).
     given_strings: std::cell::RefCell<Vec<strings::Given>>,
+    /// See [`Context::meant_strings`].
+    short_strings: std::cell::RefCell<Vec<strings::Short>>,
     /// The function's own variables declared with the type of what they
     /// hold ([`Context::plan_locals`]).
     retyped: HashMap<String, own::Retyped>,
@@ -1628,6 +1630,7 @@ fn apply_under(
         places: std::cell::RefCell::new(Vec::new()),
         enum_arguments: std::cell::RefCell::new(Vec::new()),
         given_strings: std::cell::RefCell::new(Vec::new()),
+        short_strings: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
         number_pointers: HashSet::new(),
         placed: std::collections::BTreeSet::new(),
@@ -2115,6 +2118,7 @@ fn apply_under(
     let own = signature.as_ref().map(|(_, signature, _)| signature);
     context.default_strings(lines, own, &mut edits);
     context.compared_strings(lines, &places, &mut edits);
+    context.meant_strings(lines, function, &mut edits);
     context.enumerators(lines, &places, &mut edits, returned.as_ref());
     context.enum_variables(lines, function, &arguments, &mut edits, returned.as_ref());
     for (line, edits) in lines.iter().zip(&mut edits) {

@@ -2,9 +2,11 @@
 //!
 //! * [`Context::string_arguments`]: what a format reads with `%s` is the
 //!   string the image holds there. Any other constant passed to a `char *`
-//!   parameter stays an address, `f(&g_5000 /* "0" */)`.
-//! * [`Context::default_strings`]: so does what stands for a null pointer,
+//!   parameter is an address, `f(&g_5000 /* "0" */)`.
+//! * [`Context::default_strings`]: so is what stands for a null pointer,
 //!   `v1 != 0 ? v1 : (uint64_t)&g_5000 /* "" */`, and a result.
+//! * [`Context::meant_strings`]: the literal takes the place of those, in the
+//!   readable view, where the address cannot be the end of another object.
 //!
 //! * [`Context::compared_strings`]: what a `const char *` is compared with, and
 //!   another argument of the function is, in the readable view: `p == "door" ||
@@ -15,7 +17,7 @@
 //! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. Nor does
 //! the symbol a PDB has of a literal there: the linker may put it right behind
 //! the array whose end is meant. The comment, in the readable view, is that
-//! symbol's literal.
+//! symbol's literal, and [`Context::meant_strings`] has what else is asked.
 
 use super::*;
 use crate::decompile::guesses::{code_ranges, in_code};
@@ -233,6 +235,16 @@ pub(super) struct Given {
     pub address: u64,
 }
 
+/// A constant that may be the literal there.
+#[derive(Debug, Clone)]
+pub(super) struct Short {
+    line: usize,
+    /// Its `&g_5000`.
+    at: (usize, usize),
+    address: u64,
+    literal: String,
+}
+
 impl Context<'_> {
     /// Whether `ty` is `float` or `double`.
     fn is_number(&self, ty: &Ty) -> bool {
@@ -304,14 +316,28 @@ impl Context<'_> {
         if !text[to..].starts_with(&format!(" /* {literal} */")) {
             return;
         }
-        let Some((bytes, _)) =
-            (self.neighbours).and_then(|world| world.string_at(address, literals::BESIDE_BYTES))
-        else {
+        if self.ends_there(text, span, address, (arguments, signature)) != Some(true) {
             return;
-        };
-        let Some(length) = bytes.iter().position(|&byte| byte == 0) else {
-            return;
-        };
+        }
+        let start = to - text[from..to].len() + text[from..to].find('&').unwrap_or(0);
+        self.given_strings.borrow_mut().push(Given {
+            line,
+            start,
+            address,
+        });
+    }
+
+    /// Whether the call may be told of no more bytes of the string at
+    /// `address`, its argument in `span`, than are up to its NUL.
+    fn ends_there(
+        &self,
+        text: &str,
+        span: (usize, usize),
+        address: u64,
+        (arguments, signature): (&[(usize, usize)], &Signature),
+    ) -> Option<bool> {
+        let (bytes, _) = (self.neighbours?).string_at(address, literals::BESIDE_BYTES)?;
+        let length = bytes.iter().position(|&byte| byte == 0)?;
         // A number that is not known, or text behind the NUL where no literal
         // starts: `list("ab\0cd\0")`.
         let mut counts = Vec::new();
@@ -325,22 +351,17 @@ impl Context<'_> {
             match literal_value(value) {
                 Some(count) => counts.push(count),
                 None if ["true", "false"].contains(&value) || self.is_number(ty) => {}
-                None => return,
+                None => return None,
             }
         }
         let behind = bytes[length..].iter().position(|&byte| byte != 0);
         let inside =
             behind.is_some_and(|behind| !(address + (length + behind) as u64).is_multiple_of(4));
         let whole = bytes.len() < literals::BESIDE_BYTES;
-        if inside || literals::goes_on(&bytes, (length + 1, 1), address, (whole, false), &counts) {
-            return;
-        }
-        let start = to - text[from..to].len() + text[from..to].find('&').unwrap_or(0);
-        self.given_strings.borrow_mut().push(Given {
-            line,
-            start,
-            address,
-        });
+        Some(
+            !inside
+                && !literals::goes_on(&bytes, (length + 1, 1), address, (whole, false), &counts),
+        )
     }
 
     /// Shows a string the function gives to a `const char *` and compares a
@@ -558,7 +579,16 @@ impl Context<'_> {
     /// one character or none starts at the `address` that ends at `end`. It
     /// does not say that it is meant: `f(a, a + 4)` is the end of the array
     /// before it.
-    fn note_literal(&self, address: u64, text: &str, end: usize, out: &mut Vec<LineEdit>) {
+    ///
+    /// [`Self::meant_strings`] shows the literal instead where no end can be
+    /// meant; `line` is where the text is.
+    fn note_literal(
+        &self,
+        address: u64,
+        (line, text): (Option<usize>, &str),
+        end: usize,
+        out: &mut Vec<LineEdit>,
+    ) {
         if self.neighbours.is_some_and(|world| world.readable())
             && !text[end..].starts_with(" /* ")
             && let Some(literal) = self.short_literal(address)
@@ -566,15 +596,177 @@ impl Context<'_> {
             let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
             let start = digits.len() - "&g_".len();
             let shown = format!("{} /* {literal} */", &text[start..end]);
-            own::replace(out, text, start, end, shown, "string");
+            if own::replace(out, text, start, end, shown, "string") {
+                self.may_be_meant(line, (start, end), address, literal);
+            }
         }
     }
 
+    fn may_be_meant(&self, line: Option<usize>, at: (usize, usize), address: u64, literal: String) {
+        if let Some(line) = line {
+            self.short_strings.borrow_mut().push(Short {
+                line,
+                at,
+                address,
+                literal,
+            });
+        }
+    }
+
+    /// Keeps a constant given to a `char *` for [`Self::meant_strings`] that
+    /// the stored text has no string for, as the byte before is a number's.
+    fn unnoted_string(
+        &self,
+        text: &str,
+        (span, end): ((usize, usize), usize),
+        address: u64,
+        call: (&[(usize, usize)], &Signature),
+    ) {
+        if self.neighbours.is_some_and(|world| world.readable())
+            && address.is_multiple_of(4)
+            && !text[end..].starts_with(" /* ")
+            && let Some(literal) = self.text_there(address)
+            && literal.len() >= "\"four\"".len()
+            && self.ends_there(text, span, address, call) == Some(true)
+        {
+            let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
+            let start = digits.len() - "&g_".len();
+            self.may_be_meant(self.line_index, (start, end), address, literal);
+        }
+    }
+
+    /// Shows the constants [`Self::note_literal`] and [`Self::unnoted_string`]
+    /// kept as their literals. The PDB names every variable, and none that
+    /// ends there, so the address is a literal's start, or the end of the
+    /// literal before it. That one is meant only with a pointer into the same
+    /// literal: the function has none. An address it compares or computes with
+    /// stays.
+    pub(super) fn meant_strings(
+        &self,
+        lines: &[SourceLine],
+        function: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        let kept = self.short_strings.take();
+        if kept.is_empty() || !globals::names_every(self.set) {
+            return;
+        }
+        let whole = if function.is_empty() { lines } else { function };
+        for short in kept {
+            if !self.starts_literal(short.address, whole) {
+                continue;
+            }
+            let (text, edits) = (&lines[short.line].text, &mut edits[short.line]);
+            let (start, end) = short.at;
+            // `(const char *)` is the type of the literal already.
+            let cast = (edits.iter())
+                .find(|edit| edit.end == start && edit.start < start && edit.text.contains("char"))
+                .map(|edit| edit.start);
+            own::replace(
+                edits,
+                text,
+                cast.unwrap_or(start),
+                end,
+                short.literal,
+                "string",
+            );
+        }
+    }
+
+    /// See [`Self::meant_strings`].
+    fn starts_literal(&self, address: u64, whole: &[SourceLine]) -> bool {
+        /// More characters than a literal shows.
+        const BEFORE: u64 = 300;
+        const TAIL: usize = 12;
+        let Some(world) = self.neighbours else {
+            return false;
+        };
+        if address <= BEFORE || self.enclosing(address - 1).is_some() {
+            return false;
+        }
+        let name = format!("g_{address:x}");
+        let same = |code: &str, at: usize| {
+            !code[at + name.len()..].starts_with(|c: char| c.is_ascii_hexdigit())
+        };
+        let signs = ["==", "!=", "<", ">", "<=", ">=", "+", "-"];
+        for line in whole {
+            for (at, _) in line.text.match_indices(&name) {
+                if !same(&line.text, at) {
+                    continue;
+                }
+                let before = line.text[..at].trim_end_matches('&');
+                let before = before.strip_suffix("(uint64_t)").unwrap_or(before);
+                let after = &line.text[at + name.len()..];
+                let after = (after.strip_prefix(" /* "))
+                    .and_then(|comment| comment.split_once(" */"))
+                    .map_or(after, |(_, after)| after);
+                let sign = |text: &str| signs.contains(&text);
+                if before.rsplit(' ').nth(1).is_some_and(sign) && before.ends_with(' ')
+                    || after.split(' ').nth(1).is_some_and(sign) && after.starts_with(' ')
+                {
+                    return false;
+                }
+            }
+        }
+        // The literal that may end there, with its NUL.
+        let byte = |at: u64| Some(*world.string_at(at, 1)?.0.first()?);
+        if byte(address - 1) != Some(0) {
+            return true;
+        }
+        let mut text: Vec<u8> = (2..=BEFORE)
+            .map_while(|back| byte(address - back).filter(|&byte| byte != 0))
+            .collect();
+        text.reverse();
+        let run = text.len();
+        if run as u64 + 1 == BEFORE {
+            return false;
+        }
+        let first = address - 1 - run as u64;
+        let mut into = whole.iter().flat_map(|line| {
+            (line.text.match_indices("g_")).filter_map(|(at, _)| {
+                let digits = &line.text[at + 2..];
+                let digits = digits.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+                u64::from_str_radix(&line.text[at + 2..line.text.len() - digits.len()], 16).ok()
+            })
+        });
+        if into.any(|other| (first..address).contains(&other)) {
+            return false;
+        }
+        let textual = |byte: &&u8| matches!(byte, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
+        let tail = text.iter().rev().take_while(textual).count();
+        if tail == 0 {
+            // A number's last byte, or no byte: `""`, which the stored text
+            // has as an address.
+            return true;
+        }
+        let window = StringWindow {
+            bytes: [&text[run - tail..], &[0]].concat(),
+            previous: Some(0),
+            pure: true,
+            wide: false,
+        };
+        let Some(literal) = string_literal(&window, address) else {
+            return false;
+        };
+        if literal.truncated.is_some() {
+            return false;
+        }
+        let shown: Vec<char> = literal.text.chars().collect();
+        let shown: String = shown[shown.len().saturating_sub(TAIL)..].iter().collect();
+        !whole.iter().any(|line| line.text.contains(&shown))
+    }
+
     /// The edits that show the constants `span` of `text` is, or chooses, as
-    /// strings: a `char *` stands there, which is read up to its NUL where
-    /// `ends`; else see [`Self::note_literal`]. An address whose comment has
+    /// strings: a `char *` stands there, which is read up to its NUL if it is
+    /// no parameter of a `call`; else see [`Self::note_literal`]. An address whose comment has
     /// the string stays: something compares it, or may read on behind the NUL.
-    fn strings_of(&self, text: &str, span: (usize, usize), ends: bool, out: &mut Vec<LineEdit>) {
+    fn strings_of(
+        &self,
+        text: &str,
+        span: (usize, usize),
+        call: Option<(&[(usize, usize)], &Signature)>,
+        out: &mut Vec<LineEdit>,
+    ) {
         let mut values = Vec::new();
         arms(text, span, 0, &mut values);
         let whole = values.len() == 1;
@@ -588,11 +780,16 @@ impl Context<'_> {
             }
             // The arms of a choice stay the numbers they are.
             let literal = match placeholder(value) {
-                Some(address) if ends => self.text_there(address),
-                Some(address) => {
-                    self.note_literal(address, text, end, out);
-                    continue;
-                }
+                Some(address) => match call {
+                    None => self.text_there(address),
+                    Some(call) => {
+                        self.note_literal(address, (self.line_index, text), end, out);
+                        if self.short_literal(address).is_none() {
+                            self.unnoted_string(text, (span, end), address, call);
+                        }
+                        continue;
+                    }
+                },
                 None if whole => cast_literal(value).map(str::to_owned),
                 None => None,
             };
@@ -664,14 +861,16 @@ impl Context<'_> {
                 && let Some(address) = placeholder(&text[from..to])
                 && let Some(literal) = self.text_there(address)
                 && let said = format!(" /* {literal} */")
-                && text[to..].starts_with(&said)
+                && let noted = text[to..].starts_with(&said)
+                && (noted || !text[to..].starts_with(" /* "))
                 && conversions(&literal).is_some_and(|conversions| !conversions.is_empty())
             {
+                let said = if noted { said } else { String::new() };
                 own::replace(out, text, from, to + said.len(), literal, "string");
                 continue;
             }
             self.given_string(text, span, ty, (&spans, signature));
-            self.strings_of(text, span, false, out);
+            self.strings_of(text, span, Some((&spans, signature)), out);
         }
         // After the `...` of a function, what its format reads as `%s`.
         let fixed = signature.params.len();
@@ -693,7 +892,7 @@ impl Context<'_> {
         for (&span, string) in spans.iter().skip(fixed).zip(format.unwrap_or_default()) {
             // It reads up to the NUL, or less.
             if string {
-                self.strings_of(text, span, true, out);
+                self.strings_of(text, span, None, out);
             }
         }
     }
@@ -749,7 +948,7 @@ impl Context<'_> {
                 if !string {
                     continue;
                 }
-                self.note_literal(address, text, end, &mut edits[index]);
+                self.note_literal(address, (Some(index), text), end, &mut edits[index]);
             }
         }
     }

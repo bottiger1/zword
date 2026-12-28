@@ -88,21 +88,19 @@ fn the_cases_of_a_switch_are_the_enumerators() {
 }
 
 /// A PDB says that a literal of one character is at the address passed to a
-/// `char *` parameter, from a direct call and one through a member. The end
-/// of an array before it is the same address: the literal is a comment.
+/// `char *` parameter, from a direct call and one through a member. No array
+/// ends there: the readable view has the literal, as the source.
 #[test]
-fn a_parameter_of_characters_keeps_the_address() {
+fn a_parameter_of_characters_is_given_the_literal() {
     let library = library("strings", true);
     for readable in [false, true] {
         let text = library.text("short_strings", readable);
         assert!(text.contains("put(\"%d\""), "{text}");
         for (call, literal) in [("put(", "0"), ("put(", ""), ("item->print(", "1")] {
-            assert!(!text.contains(&format!("{call}\"{literal}\"")), "{text}");
-            let said = text.lines().any(|line| {
-                line.contains(&format!("{call}&g_"))
-                    && line.contains(&format!("/* \"{literal}\" */"))
-            });
-            assert_eq!(said, readable, "{literal}:\n{text}");
+            let given = text.contains(&format!("{call}\"{literal}\""));
+            assert_eq!(given, readable, "{literal}:\n{text}");
+            let address = text.contains(&format!("{call}&g_"));
+            assert_eq!(address, !readable, "{literal}:\n{text}");
         }
         // Its bytes are a number's, `0x32`, and it has a name.
         let text = library.text("no_strings", readable);
@@ -169,7 +167,8 @@ fn a_string_that_goes_on_is_no_literal() {
                 assert!(!code.contains(&format!("\"{cut}\"")), "{cut}:\n{text}");
             }
             assert!(code.contains("\"size\""), "{text}");
-            assert!(!code.contains("\"F\""), "{text}");
+            // Two bytes by the symbol of the PDB, and two counted.
+            assert_eq!(code.contains("\"F\""), typed && readable, "{text}");
         }
     }
 }
@@ -193,11 +192,10 @@ fn a_char_pointer_alone_is_no_literal() {
             assert!(ends.contains("between(\"hello\""), "{ends}");
             let passed = |name: &str| ends.matches(name).count();
             assert!(passed("between(") == 3 && passed("&g_") == 4, "{ends}");
-            // The PDB has the symbol of a literal of two bytes there, which
-            // does not say that it is meant.
-            assert!(!uncounted.contains("hash_of(\"G\","), "{uncounted}");
+            // The PDB has the symbol of a literal of two bytes there, and no
+            // object that ends there.
             assert_eq!(
-                uncounted.contains("/* \"G\" */"),
+                uncounted.contains("hash_of(\"G\","),
                 typed && readable,
                 "{uncounted}"
             );
@@ -205,20 +203,20 @@ fn a_char_pointer_alone_is_no_literal() {
     }
 }
 
-/// What stands for a null string is an address, which may be an array's end,
-/// with the literal the PDB has there in a comment where a `char *` takes it
-/// or it stands for one.
+/// What stands for a null string is an address, and in the readable view the
+/// literal the PDB has there where a `char *` takes it or it stands for one.
 #[test]
-fn what_stands_for_a_null_string_is_an_address() {
+fn what_stands_for_a_null_string_is_the_literal() {
     for (test, typed) in [("default", true), ("default-untyped", false)] {
         let library = library(test, typed);
         for readable in [false, true] {
             let text = library.text("default_string", readable);
             assert!(!text.contains(": (uint64_t)\"\""), "{text}");
-            let noted = text.matches(" /* \"\" */").count();
+            let shown = text.matches(" : \"\")").count();
             // Both are in place of a `const char *`, which the function called
             // returns: `keep(other ? other : "", 1)`.
-            assert_eq!(noted, 2 * usize::from(typed && readable), "{text}");
+            assert_eq!(shown, 2 * usize::from(typed && readable), "{text}");
+            assert!(!text.contains(" /* \"\" */"), "{text}");
             // The PDB has the names, the default view numbers them.
             let names: &[&str] = match readable {
                 true => &["name", "other"],
