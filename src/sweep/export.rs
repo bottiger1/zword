@@ -1484,6 +1484,7 @@ fn read_row_text<'a>(
         variables,
         partial: typed,
         settled,
+        stale,
     } = presenter.shown(&artifact, lines.clone());
     let lines = stored.unwrap_or(lines);
     // The stored text's own reason, or the one the types add.
@@ -1579,6 +1580,7 @@ fn read_row_text<'a>(
         readable,
         partial_under_types: typed,
         complete_under_types: settled,
+        stale_variables: stale,
     })
 }
 
@@ -1613,6 +1615,10 @@ struct TextDetails<'a> {
     /// The types the row prints settle all the stored text is partial for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     complete_under_types: bool,
+    /// The names and types of variables saved on another decompilation and not
+    /// applied, as `decompile` lists them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_variables: Option<serde_json::Value>,
 }
 
 fn write_row(
@@ -1682,6 +1688,7 @@ fn write_verified_row<'a>(
             readable: None,
             partial_under_types: None,
             complete_under_types: false,
+            stale_variables: None,
         })
     })
 }
@@ -1711,6 +1718,7 @@ fn write_fresh_row(
             readable: None,
             partial_under_types: None,
             complete_under_types: false,
+            stale_variables: None,
         })
     })
 }
