@@ -655,3 +655,23 @@ fn a_store_deleted_and_made_again_at_its_path_is_read_afresh() {
     let set = load(root, &binary_id).unwrap();
     assert_eq!((set.revision(), set.len()), (0, 0));
 }
+
+/// What is kept of each function never makes a value of the whole set one
+/// that is built each time it is asked for.
+#[test]
+fn a_value_of_the_whole_set_is_built_once_after_many_functions() {
+    let set = AnnotationSet::default();
+    let built = std::cell::Cell::new(0);
+    for function in 0..=MAX_MEMO {
+        set.memo_part(&format!("part/{function:x}"), || function);
+        set.memo_while(&format!("while/{function:x}"), |_| true, || function);
+    }
+    for _ in 0..3 {
+        set.memo("whole", || built.set(built.get() + 1));
+    }
+    assert_eq!(built.get(), 1);
+    // The set an edit makes starts as a copy, which keeps none of them.
+    let edited = set.clone();
+    edited.memo("whole", || built.set(built.get() + 1));
+    assert_eq!(built.get(), 2);
+}

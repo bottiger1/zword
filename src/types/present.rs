@@ -1664,7 +1664,7 @@ fn apply_under(
     // The function's signature and typed variables, read once per set
     // revision and decompilation artifact.
     // (The set is immutable: what it says of a function is kept with it.)
-    let loaded = set.memo(&format!("types.loaded/{entry:x}/{artifact}"), || {
+    let loaded = set.memo_part(&format!("types.loaded/{entry:x}/{artifact}"), || {
         let signature = context.load_signature();
         context.load_variables();
         Loaded {

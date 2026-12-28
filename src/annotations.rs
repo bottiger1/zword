@@ -245,9 +245,17 @@ pub struct AnnotationSet {
     memo: Memo,
 }
 
-/// Bounded store of values derived from a set. A clone starts empty.
+type Kept = Mutex<HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>;
+
+/// Values derived from a set. A clone starts empty.
 #[derive(Default)]
-struct Memo(Mutex<HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>);
+struct Memo {
+    /// Of the whole set, with a few fixed keys.
+    whole: Kept,
+    /// Of one function each, at most [`MAX_MEMO`]: apart, so that they never
+    /// keep a value of the whole set from being kept.
+    parts: Kept,
+}
 
 impl Clone for Memo {
     fn clone(&self) -> Self {
@@ -261,7 +269,8 @@ impl std::fmt::Debug for Memo {
     }
 }
 
-/// Values kept per set by [`AnnotationSet::memo`].
+/// Values kept per set by [`AnnotationSet::memo_part`] and
+/// [`AnnotationSet::memo_while`].
 const MAX_MEMO: usize = 4096;
 
 /// Lookups by address and by name, built on first use.
@@ -288,30 +297,48 @@ impl AnnotationSet {
         self.count
     }
 
-    /// A value derived from this set (which never changes), built once and
-    /// kept with the set under `key` (at most [`MAX_MEMO`] keys; beyond
-    /// that it is built each time).
+    /// A value derived from this whole set (which never changes), built once
+    /// and kept with the set under `key`, one of a fixed few.
     pub fn memo<T: std::any::Any + Send + Sync>(
         &self,
         key: &str,
         build: impl FnOnce() -> T,
     ) -> Arc<T> {
-        if let Ok(memo) = self.memo.0.lock()
+        Self::kept(&self.memo.whole, usize::MAX, key, build)
+    }
+
+    /// As [`AnnotationSet::memo`], for a value of one function: at most
+    /// [`MAX_MEMO`] keys; beyond that it is built each time.
+    pub fn memo_part<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        Self::kept(&self.memo.parts, MAX_MEMO, key, build)
+    }
+
+    fn kept<T: std::any::Any + Send + Sync>(
+        memo: &Kept,
+        most: usize,
+        key: &str,
+        build: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        if let Ok(memo) = memo.lock()
             && let Some(known) = memo.get(key)
             && let Ok(known) = known.clone().downcast::<T>()
         {
             return known;
         }
         let value = Arc::new(build());
-        if let Ok(mut memo) = self.memo.0.lock()
-            && memo.len() < MAX_MEMO
+        if let Ok(mut memo) = memo.lock()
+            && memo.len() < most
         {
             memo.insert(key.to_owned(), value.clone());
         }
         value
     }
 
-    /// As [`AnnotationSet::memo`], but a value kept under `key` is used
+    /// As [`AnnotationSet::memo_part`], but a value kept under `key` is used
     /// only while `current` holds for it; otherwise it is built again and
     /// replaces the kept one.
     pub fn memo_while<T: std::any::Any + Send + Sync>(
@@ -322,7 +349,7 @@ impl AnnotationSet {
     ) -> Arc<T> {
         let known = self
             .memo
-            .0
+            .parts
             .lock()
             .ok()
             .and_then(|memo| memo.get(key).cloned())
@@ -333,7 +360,7 @@ impl AnnotationSet {
             return known;
         }
         let value = Arc::new(build());
-        if let Ok(mut memo) = self.memo.0.lock()
+        if let Ok(mut memo) = self.memo.parts.lock()
             && (memo.len() < MAX_MEMO || memo.contains_key(key))
         {
             memo.insert(key.to_owned(), value.clone());
