@@ -1863,6 +1863,35 @@ pub(crate) fn read_pseudocode_source_lines(
     Ok((summary, partial, lines))
 }
 
+/// Whether two decompilations of the function at `address` have the same
+/// text, line for line. An error where one of them cannot be read.
+pub(crate) fn same_text(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+    other_id: &str,
+) -> Result<bool> {
+    let open = |id: &str| read_manifest(root, binary_id, address, id);
+    let (one, other) = (open(artifact_id)?, open(other_id)?);
+    if one.1.line_count != other.1.line_count {
+        return Ok(false);
+    }
+    let texts = |(mut storage, manifest): (BlobStorage, Arc<Manifest>)| -> Result<Vec<String>> {
+        let mut texts = Vec::with_capacity(manifest.line_count.min(1 << 16));
+        for chunk in &manifest.chunks {
+            let lines = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
+            texts.extend(lines.iter().map(|line| line.source.text.clone()));
+        }
+        ensure!(
+            texts.len() == manifest.line_count,
+            "pseudocode chunks have an unexpected line count"
+        );
+        Ok(texts)
+    };
+    Ok(texts(one)? == texts(other)?)
+}
+
 pub(crate) fn visit_capsule_lines(
     located: &batch_pack::Located,
     binary_id: &str,
@@ -6457,6 +6486,28 @@ mod tests {
             tokens: Vec::new(),
         }));
         (ir, ssa, result)
+    }
+
+    #[test]
+    fn texts_are_compared_whole() -> Result<()> {
+        let root = TestStore::new()?;
+        let (ir, ssa, mut result) = semantic_fixture();
+        let save = |graph: &str, result: &Decompilation| -> Result<String> {
+            Ok(save_decompilation(&root.0, BINARY_ID, graph, &ir, &ssa, result)?.artifact_id)
+        };
+        let one = save(GRAPH_ID, &result)?;
+        let same = save(&"c".repeat(64), &result)?;
+        assert_ne!(one, same);
+        let compare = |other: &str| same_text(&root.0, BINARY_ID, ENTRY, &one, other);
+        assert!(compare(&same)?);
+        // The last line alone differs, with as many lines.
+        result.lines.last_mut().unwrap().text.push('0');
+        assert!(!compare(&save(GRAPH_ID, &result)?)?);
+        result.lines.pop();
+        assert!(!compare(&save(GRAPH_ID, &result)?)?);
+        assert!(compare(&"d".repeat(64)).is_err());
+        assert!(same_text(&root.0, BINARY_ID, ENTRY + 1, &one, &same).is_err());
+        Ok(())
     }
 
     fn change_pack_byte(path: &Path, offset: u64) -> Result<()> {

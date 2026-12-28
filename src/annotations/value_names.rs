@@ -339,11 +339,7 @@ fn find(session: &Session<'_>, answer: &Value, types: bool) -> Option<GivenWay> 
     // A value the user named is shown by that name.
     let named = |name: &str| {
         set.get(VARIABLE_NAME, &super::variable_key(entry, name))
-            .is_some_and(|entry| {
-                entry.value["pin"]
-                    .as_str()
-                    .is_none_or(|pin| pin == artifact)
-            })
+            .is_some_and(|named| set.pin_holds(entry, &named.value["pin"], artifact))
     };
     let of_program = |name: &str| program.contains(name) || variables.contains(name);
     let given = given(&lines);

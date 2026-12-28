@@ -47,6 +47,8 @@ use crate::{
 pub const MAX_SHOWN_COMMENT_BYTES: usize = 256;
 const MAX_LISTED_SUBSTITUTIONS: usize = 64;
 const MAX_LISTED_STALE: usize = 16;
+/// Variables the line at the start of a text names of those.
+const MAX_NAMED_STALE: usize = 4;
 /// Leading lines read for the struct-types layer's definitions when a page
 /// starts after them: 32 structures of 64 fields and their padding.
 const MAX_DEFINITION_LINES: usize = 32 * 130;
@@ -164,8 +166,9 @@ pub(super) struct Summary {
     seen: BTreeSet<(String, String)>,
     substitution_count: usize,
     comments_shown: usize,
-    stale: Vec<String>,
-    stale_count: usize,
+    /// The variables a name or a type was saved for on another text of the
+    /// function, each with what was saved.
+    stale: BTreeMap<String, Map<String, Value>>,
     tokens_missing: bool,
     cut_lines: bool,
     error: Option<String>,
@@ -378,8 +381,59 @@ pub fn finish_view(
     }
     if view.annotations && !view.rows {
         say_open_reviews(session, &mut shaped);
+        say_stale_variables(&mut shaped);
     }
     shaped
+}
+
+/// Say at the start of a function's text which of its variables have a name
+/// or a type that was saved on another text of it and is not applied.
+fn say_stale_variables(shaped: &mut Value) {
+    let stale = &shaped["annotations"]["stale_variables"];
+    let (Some(count), Some(rows)) = (stale["count"].as_u64(), stale["saved"].as_array()) else {
+        return;
+    };
+    let mut parts: Vec<String> = (rows.iter().take(MAX_NAMED_STALE))
+        .map(|row| {
+            let text = |field: &str| {
+                let (text, _) = shown_comment(row[field].as_str()?);
+                Some(text)
+            };
+            let saved: Vec<String> = [("name", text("name")), ("type", text("type"))]
+                .into_iter()
+                .filter_map(|(field, text)| Some(format!("{field} {}", text?)))
+                .collect();
+            let variable = text("variable").unwrap_or_default();
+            format!("{variable} ({})", saved.join(", "))
+        })
+        .collect();
+    let more = count.saturating_sub(parts.len() as u64);
+    if more > 0 {
+        parts.push(format!("{more} more"));
+    }
+    let line = format!(
+        "// not applied, saved on another text of {}: {}",
+        stale["function"].as_str().unwrap_or("this function"),
+        parts.join(", ")
+    );
+    say_first(shaped, &line);
+}
+
+/// Put `line` at the start of the text, on its first page.
+fn say_first(shaped: &mut Value, line: &str) {
+    if shaped["offset"].as_u64().unwrap_or(0) != 0 {
+        return;
+    }
+    if let Some(text) = shaped["pseudocode"].as_str() {
+        // The `// partial:` line stays the first.
+        let at = if text.starts_with("// partial:") {
+            text.find('\n').map_or(text.len(), |at| at + 1)
+        } else {
+            0
+        };
+        let (head, rest) = text.split_at(at);
+        shaped["pseudocode"] = json!(format!("{head}{line}\n{rest}"));
+    }
 }
 
 /// Say in the answer of a function, and at the start of its text, that a
@@ -397,19 +451,7 @@ fn say_open_reviews(session: &Session<'_>, shaped: &mut Value) {
         return;
     };
     shaped["review"] = review;
-    if shaped["offset"].as_u64().unwrap_or(0) != 0 {
-        return;
-    }
-    if let Some(text) = shaped["pseudocode"].as_str() {
-        // The `// partial:` line stays the first.
-        let at = if text.starts_with("// partial:") {
-            text.find('\n').map_or(text.len(), |at| at + 1)
-        } else {
-            0
-        };
-        let (head, rest) = text.split_at(at);
-        shaped["pseudocode"] = json!(format!("{head}{line}\n{rest}"));
-    }
+    say_first(shaped, &line);
 }
 
 /// Leave out of a whole text under loaded types the structures of the
@@ -944,11 +986,20 @@ fn finish_inner(
     if let Some(targets) = summary.call_targets {
         out["call_targets"] = targets;
     }
-    if summary.stale_count > 0 {
+    if !summary.stale.is_empty() {
+        let listed = || summary.stale.iter().take(MAX_LISTED_STALE);
         out["stale_variables"] = json!({
-            "count": summary.stale_count,
-            "identifiers": summary.stale,
-            "note": "These variable names were set against other pseudocode of this function (another decompilation artifact) and are not applied. List them with the annotations tool and name the variables again against this text.",
+            "count": summary.stale.len(),
+            "function": subject.map(hex),
+            "identifiers": listed().map(|(variable, _)| variable).collect::<Vec<_>>(),
+            "saved": listed()
+                .map(|(variable, saved)| {
+                    let mut row = saved.clone();
+                    row.insert("variable".into(), json!(variable));
+                    row
+                })
+                .collect::<Vec<_>>(),
+            "note": "These names and types were set on other pseudocode of this function (another decompilation artifact, whose text differs or is not in the store) and are not applied: a variable of the same identifier can be another one here. Set them again on the variables of this text.",
         });
     }
     if summary.tokens_missing {
@@ -1140,13 +1191,21 @@ pub(super) fn rewrite_decompilation(
         return Ok(());
     }
     let prefix = format!("0x{entry:x}/");
-    for (key, entry_value) in set.prefixed(VARIABLE_NAME, &prefix) {
-        if let Some(pin) = entry_value.value["pin"].as_str()
-            && pin != artifact
-        {
-            summary.stale_count += 1;
-            if summary.stale.len() < MAX_LISTED_STALE {
-                summary.stale.push(key[prefix.len()..].to_owned());
+    for kind in [VARIABLE_NAME, crate::types::store::VARIABLE] {
+        if kind != VARIABLE_NAME && !types {
+            continue;
+        }
+        for (key, saved) in set.prefixed(kind, &prefix) {
+            let value = &saved.value;
+            if !set.pin_holds(entry, &value["pin"], &artifact) {
+                let row = (summary.stale)
+                    .entry(key[prefix.len()..].to_owned())
+                    .or_default();
+                for (field, text) in [("name", &value["name"]), ("type", &value["c"])] {
+                    if text.is_string() && !row.contains_key(field) {
+                        row.insert(field.to_owned(), text.clone());
+                    }
+                }
             }
         }
     }
@@ -1682,11 +1741,7 @@ fn rewrite_line(
                 }),
             (TokenKind::Local | TokenKind::Param, _) if !summary.no_variables => set
                 .get(VARIABLE_NAME, &variable_key(entry, original))
-                .filter(|annotation| {
-                    annotation.value["pin"]
-                        .as_str()
-                        .is_none_or(|pin| pin == artifact)
-                })
+                .filter(|annotation| set.pin_holds(entry, &annotation.value["pin"], artifact))
                 .and_then(|annotation| annotation.value["name"].as_str())
                 .map(|name| (name, VARIABLE_NAME)),
             _ => None,
@@ -2122,6 +2177,33 @@ mod tests {
         );
         set.revision = 1;
         set
+    }
+
+    #[test]
+    fn the_line_of_what_is_not_applied_names_four_after_the_partial_line() {
+        let saved: Vec<Value> = (1..=6)
+            .map(|n| json!({"variable": format!("v{n}"), "name": format!("own_{n}")}))
+            .collect();
+        let mut shaped = json!({
+            "offset": 0,
+            "annotations": {"stale_variables": {
+                "count": 20, "function": "0x1000", "saved": saved,
+            }},
+            "pseudocode": "// partial: a reason\nvoid f() {\n}\n",
+        });
+        let mut later = shaped.clone();
+        say_stale_variables(&mut shaped);
+        assert_eq!(
+            shaped["pseudocode"],
+            "// partial: a reason\n\
+             // not applied, saved on another text of 0x1000: v1 (name own_1), \
+             v2 (name own_2), v3 (name own_3), v4 (name own_4), 16 more\n\
+             void f() {\n}\n"
+        );
+        later["offset"] = json!(3);
+        let before = later.clone();
+        say_stale_variables(&mut later);
+        assert_eq!(later, before);
     }
 
     #[test]

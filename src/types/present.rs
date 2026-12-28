@@ -3817,9 +3817,7 @@ impl Context<'_> {
     fn load_variables(&mut self) {
         let prefix = format!("0x{:x}/", self.entry);
         for (key, entry) in self.set.prefixed(store::VARIABLE, &prefix) {
-            if let Some(pin) = entry.value["pin"].as_str()
-                && pin != self.artifact
-            {
+            if !(self.set).pin_holds(self.entry, &entry.value["pin"], self.artifact) {
                 continue;
             }
             let Ok(ty) = store::in_text::ty_from_json(self.set, &entry.value["type"]) else {
@@ -3995,9 +3993,7 @@ impl Context<'_> {
                     &annotations::variable_key(self.entry, ident),
                 )
                 .filter(|entry| {
-                    entry.value["pin"]
-                        .as_str()
-                        .is_none_or(|pin| pin == self.artifact)
+                    (self.set).pin_holds(self.entry, &entry.value["pin"], self.artifact)
                 })
                 .and_then(|entry| entry.value["name"].as_str())
         {
@@ -11787,10 +11783,7 @@ impl Context<'_> {
         }
         let prefix = format!("0x{entry:x}/");
         for (key, value) in self.set.prefixed(store::VARIABLE, &prefix) {
-            if value.value["pin"]
-                .as_str()
-                .is_some_and(|pin| pin != artifact)
-            {
+            if !self.set.pin_holds(entry, &value.value["pin"], artifact) {
                 continue;
             }
             let variable = &key[prefix.len()..];

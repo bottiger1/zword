@@ -233,6 +233,10 @@ pub struct Entry {
 
 type Entries = BTreeMap<String, BTreeMap<String, Entry>>;
 
+/// What [`AnnotationSet::pin_holds`] found, by function and the two
+/// decompilations.
+type Pins = HashMap<(u64, String, String), bool>;
+
 /// The annotations of one binary at one revision. Immutable.
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationSet {
@@ -241,6 +245,9 @@ pub struct AnnotationSet {
     count: usize,
     bytes: usize,
     derived: OnceLock<Derived>,
+    /// The store and the binary the set was read for.
+    home: Option<(PathBuf, String)>,
+    pins: Arc<Mutex<Pins>>,
     /// Values other layers derive from this (immutable) set, by key.
     memo: Memo,
 }
@@ -287,6 +294,32 @@ fn entry_bytes(kind: &str, key: &str, value: &Value) -> usize {
 }
 
 impl AnnotationSet {
+    /// Whether what was said of a variable of the function at `function`,
+    /// pinned to a decompilation of it, is said of decompilation `artifact`:
+    /// it has no `pin`, or that one, or the store has the pinned one and its
+    /// whole text is the same. The analysis of another build of zword has
+    /// another ID, whether or not the text changed.
+    pub(crate) fn pin_holds(&self, function: u64, pin: &Value, artifact: &str) -> bool {
+        let Some(pin) = pin.as_str().filter(|pin| *pin != artifact) else {
+            return true;
+        };
+        let Some((root, binary_id)) = &self.home else {
+            return false;
+        };
+        let key = (function, pin.to_owned(), artifact.to_owned());
+        if let Ok(pins) = self.pins.lock()
+            && let Some(same) = pins.get(&key)
+        {
+            return *same;
+        }
+        // What cannot be read now is asked for again.
+        let same = crate::decomp_store::same_text(root, binary_id, function, pin, artifact);
+        if let (Ok(same), Ok(mut pins)) = (&same, self.pins.lock()) {
+            pins.insert(key, *same);
+        }
+        same.unwrap_or(false)
+    }
+
     /// The change counter: 0 for a binary without annotations. Every
     /// applied batch adds one.
     pub fn revision(&self) -> u64 {
@@ -1795,7 +1828,10 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Arc<AnnotationSet>> {
         }
         None => load_from_disk(&directory, &binary_id)?,
     };
-    let set = Arc::new(set);
+    let set = Arc::new(AnnotationSet {
+        home: Some((root.to_owned(), binary_id.clone())),
+        ..set
+    });
     remember(root, &binary_id, identity, &set);
     Ok(set)
 }

@@ -7,7 +7,7 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -15,6 +15,7 @@ use common::Scratch;
 use iced_x86::{Decoder, DecoderOptions};
 use object::{ExportTarget, NameOrOrdinal, Object, ObjectSection, ObjectSymbol};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn zword(store: &Path, args: &[&str]) -> Value {
     for _ in 0..20 {
@@ -393,6 +394,133 @@ fn comments_and_variables_need_the_same_code() {
         let text = shown["pseudocode"].as_str().unwrap();
         assert!(text.contains("running") && text.contains("line"), "{text}");
         assert!(!text.contains("v2 "), "{text}");
+    }
+}
+
+/// Make the build's store what a zword of another revision left there: the
+/// decompilation `artifact` is that revision's (its text is the same), and the
+/// annotations are pinned to it. Returns its file.
+fn as_another_revision_left_it(pair: &Pair, build: &Build, artifact: &str) -> PathBuf {
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let object = pair.scratch.0.join("store/objects");
+    let id = hash(&build.bytes);
+    let object = object.join(&id[..2]).join(&id);
+    let name = format!("decompilation-{artifact}.pack");
+    let pack = std::fs::read_dir(object.join("functions")).unwrap();
+    let pack = pack
+        .map(|function| function.unwrap().path().join(&name))
+        .find(|pack| pack.is_file())
+        .unwrap();
+    // The manifest is before the footer: 8 bytes of magic, 8 of its length.
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let end = bytes.len() - 16;
+    let length = u64::from_le_bytes(bytes[end + 8..].try_into().unwrap());
+    let start = end - usize::try_from(length).unwrap();
+    let mark = b"+fork/";
+    let at = start
+        + (bytes[start..end].windows(mark.len()))
+            .position(|window| window == mark)
+            .unwrap();
+    let digit = &mut bytes[at + mark.len()];
+    *digit = if *digit == b'9' { b'8' } else { b'9' };
+    let other = hash(&bytes[start..end]);
+    let made = pack.with_file_name(format!("decompilation-{other}.pack"));
+    std::fs::write(&made, &bytes).unwrap();
+    for file in std::fs::read_dir(object.join("annotations/v1/log")).unwrap() {
+        let file = file.unwrap().path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (body, sum) = text.trim_end().rsplit_once('\n').unwrap();
+        assert_eq!(sum, hash(body.as_bytes()));
+        let body = body.replace(artifact, &other);
+        let sum = hash(body.as_bytes());
+        std::fs::write(&file, format!("{body}\n{sum}\n")).unwrap();
+    }
+    made
+}
+
+#[test]
+fn a_variable_of_another_revision_is_shown_where_the_text_is_the_same() {
+    for extension in PAIRS {
+        let pair = Pair::new(&format!("carry-revision-{extension}"), extension);
+        let (moved, moved_to) = (pair.old.at("moved"), pair.new.at("moved"));
+        let show = |build: &Build, at: &str| pair.run(&["decompile", &build.path, at]);
+        let text = |shown: &Value| shown["pseudocode"].as_str().unwrap().to_owned();
+        let artifact = show(&pair.old, &moved)["decompilation"]["artifact_id"].clone();
+        let artifact = artifact.as_str().unwrap();
+        pair.annotate(
+            &pair.old,
+            &json!([{"kind": "variable_name", "address": moved, "variable": "v2",
+                     "value": "running"}]),
+        );
+        // `v1` is a pointer to the sum in one. In the other it is the sum: only
+        // the type of a pointer is shown.
+        let own = "struct own { int first; }; typedef unsigned int own_t;";
+        let (ty, is_shown) = match extension {
+            "so" => ("struct own *", true),
+            _ => ("own_t", false),
+        };
+        let reply = pair.run(&["types-define", &pair.old.path, "--c", own]);
+        assert_eq!(reply["status"], "applied", "{reply}");
+        let args = ["types-apply", &pair.old.path, "--address", &moved];
+        let args = [&args[..], &["--variable", "v1", "--type", ty]].concat();
+        let reply = pair.run(&args);
+        assert_eq!(reply["status"], "applied", "{reply}");
+        let before = show(&pair.old, &moved);
+        assert!(text(&before).contains("running"), "{before}");
+        assert_eq!(text(&before).contains(ty), is_shown, "{before}");
+
+        let pack = as_another_revision_left_it(&pair, &pair.old, artifact);
+        let entries = pair.entries(&pair.old);
+        let shown = show(&pair.old, &moved);
+        assert_eq!(text(&shown), text(&before));
+        assert!(shown["annotations"]["stale_variables"].is_null(), "{shown}");
+        // Showing them changed nothing that is saved.
+        assert_eq!(pair.entries(&pair.old), entries);
+        let away = pack.with_extension("away");
+        std::fs::rename(&pack, &away).unwrap();
+        let left = pair.carry(&["--dry-run", "--list", "not_carried"]);
+        let left: Vec<_> = (left["rows"].as_array().unwrap().iter())
+            .map(|row| {
+                (
+                    row["key"].as_str().unwrap(),
+                    row["reason"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        for variable in ["v1", "v2"] {
+            let key = format!("{moved}/{variable}");
+            assert!(
+                left.contains(&(key.as_str(), "variable_of_another_text")),
+                "{left:?}"
+            );
+        }
+        std::fs::rename(&away, &pack).unwrap();
+        pair.carry(&[]);
+        let carried = show(&pair.new, &moved_to);
+        assert!(text(&carried).contains("running"), "{carried}");
+        assert_eq!(text(&carried).contains(ty), is_shown, "{carried}");
+
+        // With no text to compare with, both are reported and not applied.
+        std::fs::remove_file(pack).unwrap();
+        let shown = show(&pair.old, &moved);
+        let note = format!(
+            "// not applied, saved on another text of {moved}: \
+             v1 (type {ty}), v2 (name running)"
+        );
+        let shown_text = text(&shown);
+        assert_eq!(shown_text.lines().next(), Some(note.as_str()), "{shown}");
+        assert_eq!(shown_text.matches("running").count(), 1, "{shown}");
+        assert_eq!(shown_text.matches(ty).count(), 1, "{shown}");
+        let stale = &shown["annotations"]["stale_variables"];
+        assert_eq!(stale["count"], 2);
+        assert_eq!(stale["function"], moved);
+        assert_eq!(
+            stale["saved"],
+            json!([
+                {"variable": "v1", "type": ty},
+                {"variable": "v2", "name": "running"},
+            ])
+        );
     }
 }
 

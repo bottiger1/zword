@@ -4065,10 +4065,9 @@ fn stated_variable(session: &Session<'_>, entry: u64, register: &str) -> bool {
         return false;
     };
     let value = crate::types::store::unpack(&stated.value);
-    match value["pin"].as_str() {
-        Some(pin) => shown_pin(session, entry).is_some_and(|(artifact, _)| artifact == pin),
-        None => true,
-    }
+    value["pin"].as_str().is_none()
+        || shown_pin(session, entry)
+            .is_some_and(|(artifact, _)| set.pin_holds(entry, &value["pin"], &artifact))
 }
 
 fn retyped(lines: &[SourceLine], texts: &[String], line: usize, register: &str) -> bool {

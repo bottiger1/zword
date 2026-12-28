@@ -767,7 +767,11 @@ impl Builds<'_, '_> {
     /// same instructions in both builds, where the new pseudocode prints the
     /// variable in every place the old one does. `Err` is the reply of a
     /// decompilation that is not ready.
-    fn place_variable(&mut self, item: &mut Item<'_>) -> Result<std::result::Result<(), Value>> {
+    fn place_variable(
+        &mut self,
+        old_set: &AnnotationSet,
+        item: &mut Item<'_>,
+    ) -> Result<std::result::Result<(), Value>> {
         let Some((address, variable)) = item.key.split_once('/') else {
             item.leave("unknown_key");
             return Ok(Ok(()));
@@ -787,7 +791,7 @@ impl Builds<'_, '_> {
         };
         // A stack slot is a place of the frame, which the same instructions
         // lay out alike.
-        let Some(pin) = item.entry.value.get("pin").and_then(Value::as_str) else {
+        let Some(pin) = item.entry.value.get("pin").filter(|pin| pin.is_string()) else {
             if item.kind == types::VARIABLE {
                 item.carry(types::variable_key(new, variable), reason);
             } else {
@@ -812,7 +816,7 @@ impl Builds<'_, '_> {
             return Ok(Ok(()));
         };
         let places = |text: &tools::Pseudocode| text.identifiers.get(variable).cloned();
-        if old_text.artifact != pin {
+        if !old_set.pin_holds(address, pin, &old_text.artifact) {
             // It names a variable of a text this zword does not print.
             item.leave("variable_of_another_text");
         } else if !old_text.whole
@@ -920,7 +924,7 @@ fn place<'a>(
             ) => builds.place_function(&mut item, address),
             (ADDRESS_COMMENT, Some(address)) => builds.place_instruction(&mut item, address),
             (VARIABLE_NAME | types::VARIABLE, _) => {
-                if let Err(reply) = builds.place_variable(&mut item)? {
+                if let Err(reply) = builds.place_variable(old_set, &mut item)? {
                     return Ok(Err(reply));
                 }
             }
