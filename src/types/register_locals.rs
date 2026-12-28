@@ -2477,6 +2477,25 @@ fn writes<T: AsRef<str>>(lines: &[T], name: &str) -> usize {
         .count()
 }
 
+/// How often each numbered variable of the text `lines` is given a value, as
+/// [`rename`] counts it.
+pub(crate) fn all_writes(lines: &[String]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for line in lines {
+        for word in words(line) {
+            let (start, end) = (word.range.start, word.range.end);
+            if !word.comment
+                && word.place == Place::Variable
+                && crate::decompile::tail_copies::numbered(&line[start..end])
+                && written(line, start, end, declares(&line[..start]))
+            {
+                *out.entry(line[start..end].to_owned()).or_default() += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Whether the text reads `name` with a number added where the variable of
 /// the source may have that sum itself: for `n += 3; f(n);` the compiler
 /// writes `f(n + 3)` and never changes the register, and the record still
@@ -2582,8 +2601,13 @@ fn declares(before: &str) -> bool {
 ///
 /// A step before this one may have made one variable of two, and what was
 /// known of the one is not known of the other. A variable that is not written
-/// as often as its definitions were keeps its number.
-pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
+/// as often as its definitions were keeps its number. `joined` says how many
+/// of them went into another that is equal to them.
+pub(crate) fn rename(
+    lines: &mut [String],
+    names: &Names,
+    joined: &BTreeMap<String, usize>,
+) -> Vec<Json> {
     let defines = defines(lines.iter().map(String::as_str));
     let body: Vec<&str> = (lines.iter().zip(&defines))
         .filter(|(_, defines)| !**defines)
@@ -2618,7 +2642,8 @@ pub(crate) fn rename(lines: &mut [String], names: &Names) -> Vec<Json> {
             || !acceptable(&local.name)
             || MACROS.contains(&local.name.as_str())
             || printer_name(&local.name)
-            || writes(&body, &local.was) != local.writes
+            || writes(&body, &local.was) + joined.get(&local.was).copied().unwrap_or(0)
+                != local.writes
             || moved_on(&body, &local.was)
         {
             continue;
@@ -3148,6 +3173,30 @@ mod tests {
     }
 
     #[test]
+    fn an_assignment_that_went_into_an_equal_one_counts() {
+        // Two definitions, and one of the two lines was a copy.
+        let names = Names {
+            named: vec![Named {
+                was: "v1".into(),
+                name: "n".into(),
+                writes: 2,
+            }],
+            own: ["n".into()].into(),
+        };
+        let shown = |joined: &[(&str, usize)]| {
+            let mut lines = vec!["v1 = 0;".to_owned(), "g(v1);".to_owned()];
+            let joined = (joined.iter())
+                .map(|&(name, count)| (name.to_owned(), count))
+                .collect();
+            rename(&mut lines, &names, &joined);
+            lines.join(" ")
+        };
+        assert_eq!(shown(&[("v1", 1)]), "n = 0; g(n);");
+        assert_eq!(shown(&[]), "v1 = 0; g(v1);");
+        assert_eq!(shown(&[("v2", 1)]), "v1 = 0; g(v1);");
+    }
+
+    #[test]
     fn a_step_the_text_adds_where_it_is_read_takes_the_name() {
         let text = "int v1 = f(a);\ng(v1);\ng(v1 + 3);";
         assert_eq!(shown(text, &[("v1", "n", 1)], &["n"]), text);
@@ -3172,7 +3221,7 @@ mod tests {
             own: own.iter().map(|&name| name.into()).collect(),
         };
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        let rows = rename(&mut lines, &names);
+        let rows = rename(&mut lines, &names, &BTreeMap::new());
         assert_eq!(rows.is_empty(), lines.join("\n") == text);
         lines.join("\n")
     }

@@ -766,6 +766,13 @@ pub(super) fn gives_bool(line: &str, from: usize, bools: &Bools) -> bool {
     })
 }
 
+/// Whether all of `text` is a member, global or call known to be `bool`.
+pub(super) fn is_bool(text: &str, bools: &Bools) -> bool {
+    let variables = BTreeSet::new();
+    let found = Reader::new(text, bools, &variables).value(text.len());
+    found.is_some_and(|(start, _)| start == 0)
+}
+
 /// Whether `head` ends with the condition of an `if` that a statement
 /// follows on its line.
 fn conditional(head: &str) -> bool {

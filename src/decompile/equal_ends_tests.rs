@@ -1,0 +1,998 @@
+//! Expected texts are written by hand from what C runs: every path makes the
+//! tests and runs the statements of the text before, in the same order.
+
+use super::super::guesses;
+use super::super::truth::Bools;
+use super::apply;
+
+fn function(header: &str, body: &str) -> Vec<String> {
+    let mut lines = vec![header.to_owned()];
+    lines.extend(body.lines().skip(1).map(str::to_owned));
+    lines.push("}".to_owned());
+    lines
+}
+
+#[track_caller]
+fn becomes(before: &str, after: &str) {
+    const HEAD: &str = "uint32_t f(uint32_t a, uint32_t b) {";
+    let mut lines = function(HEAD, before);
+    let bools = Bools {
+        calls: ["ready".to_owned()].into(),
+        ..Bools::default()
+    };
+    apply(&mut lines, &bools);
+    assert_eq!(lines.join("\n"), function(HEAD, after).join("\n"));
+}
+
+#[track_caller]
+fn stays(body: &str) {
+    becomes(body, body);
+}
+
+#[test]
+fn equal_arms_of_tests_in_a_row_are_one() {
+    // The copy is the first arm of both, then the last of the second.
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (b != 7) {
+            g(1);
+            h(b);
+        } else {
+            k(a);
+        }
+    }",
+        "
+    if (a == 0 || b != 7) {
+        g(1);
+        h(b);
+    } else {
+        k(a);
+    }",
+    );
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (b == 7) {
+            k(a);
+        } else {
+            g(1);
+            h(b);
+        }
+    }",
+        "
+    if (a == 0 || b != 7) {
+        g(1);
+        h(b);
+    } else {
+        k(a);
+    }",
+    );
+}
+
+#[test]
+fn an_arm_behind_two_tests_that_hold_is_one_of_and() {
+    becomes(
+        "
+    if (a != 0) {
+        if (b == 7) {
+            k(a);
+        } else {
+            g(1);
+            h(b);
+        }
+    } else {
+        g(1);
+        h(b);
+    }",
+        "
+    if (a != 0 && b == 7) {
+        k(a);
+    } else {
+        g(1);
+        h(b);
+    }",
+    );
+    becomes(
+        "
+    if (a != 0) {
+        if (b == 7) {
+            g(1);
+            h(b);
+        } else {
+            k(a);
+        }
+    } else {
+        g(1);
+        h(b);
+    }",
+        "
+    if (a != 0 && b != 7) {
+        k(a);
+    } else {
+        g(1);
+        h(b);
+    }",
+    );
+}
+
+#[test]
+fn a_chain_of_any_length_is_one_test() {
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+    } else {
+        if (b == 1) {
+            g(1);
+        } else {
+            if (b == 2 && a == 3) {
+                g(1);
+            } else {
+                if (a == 4) {
+                    k(a);
+                } else {
+                    g(1);
+                }
+            }
+        }
+    }",
+        "
+    if (a == 0 || b == 1 || (b == 2 && a == 3) || a != 4) {
+        g(1);
+    } else {
+        k(a);
+    }",
+    );
+}
+
+#[test]
+fn what_stands_behind_the_second_test_runs_where_the_copy_does_not() {
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        return 1;
+    } else {
+        if (b == 1) {
+            g(1);
+            return 1;
+        }
+        k(a);
+    }
+    h(b);
+    return 0;",
+        "
+    if (a == 0 || b == 1) {
+        g(1);
+        return 1;
+    } else {
+        k(a);
+    }
+    h(b);
+    return 0;",
+    );
+    // Control runs off the end of the copy to `k(a)` in one of them only.
+    stays(
+        "
+    if (a == 0) {
+        g(1);
+        h(1);
+    } else {
+        if (b == 1) {
+            g(1);
+            h(1);
+        }
+        k(a);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn two_ways_out_in_a_row_are_one() {
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        return 1;
+    }
+    if (b == 1) {
+        g(1);
+        return 1;
+    }
+    return 0;",
+        "
+    if (a == 0 || b == 1) {
+        g(1);
+        return 1;
+    }
+    return 0;",
+    );
+    // Both arms run where both tests hold.
+    stays(
+        "
+    if (a == 0) {
+        g(1);
+        h(1);
+    }
+    if (b == 1) {
+        g(1);
+        h(1);
+    }
+    return 0;",
+    );
+    // Two guards of a line.
+    stays(
+        "
+    if (a == 0) return 1;
+    if (b == 1) return 1;
+    return 0;",
+    );
+}
+
+#[test]
+fn an_assignment_goes_into_the_second_test() {
+    // Something else reads `v1`, so it stays a variable, declared in front.
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        uint32_t v1 = k(a);
+        if (v1 == 7) {
+            g(1);
+            h(b);
+        } else {
+            m(v1);
+        }
+    }",
+        "
+    uint32_t v1;
+    if (a == 0 || (v1 = k(a)) == 7) {
+        g(1);
+        h(b);
+    } else {
+        m(v1);
+    }",
+    );
+    // In front of a label too: in C a declaration is no statement.
+    becomes(
+        "
+    if (b == 9) goto L_1;
+    k(b);
+L_1:
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        uint32_t v1 = k(a);
+        if (v1 == 7) {
+            g(1);
+            h(b);
+        } else {
+            m(v1);
+        }
+    }",
+        "
+    if (b == 9) goto L_1;
+    k(b);
+    uint32_t v1;
+L_1:
+    if (a == 0 || (v1 = k(a)) == 7) {
+        g(1);
+        h(b);
+    } else {
+        m(v1);
+    }",
+    );
+}
+
+#[test]
+fn an_assignment_beside_another_read_has_no_call() {
+    // C may read `*p` before or after `v1`: no difference for two reads.
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        uint32_t v1 = s->x;
+        if (v1 != t->y) {
+            g(1);
+            h(b);
+        } else {
+            m(v1);
+        }
+    }",
+        "
+    uint32_t v1;
+    if (a == 0 || (v1 = s->x) != t->y) {
+        g(1);
+        h(b);
+    } else {
+        m(v1);
+    }",
+    );
+    // `k` may write `t->y`, or `k` read what the assignment changes.
+    for (value, test) in [
+        ("k(a)", "v1 != t->y"),
+        ("s->x", "v1 != k(a)"),
+        ("k<int>(a)", "v1 != t->y"),
+        ("(*s->f)(a)", "v1 != t->y"),
+        ("s->f[1](a)", "v1 != t->y"),
+        ("s->x++", "v1 != t->y"),
+        ("s->x", "v1 != v1 >> 3"),
+        ("s->x", "&v1 != t->y"),
+        ("*(volatile uint32_t *)s", "v1 != t->y"),
+    ] {
+        stays(&format!(
+            "
+    if (a == 0) {{
+        g(1);
+        h(b);
+    }} else {{
+        uint32_t v1 = {value};
+        if ({test}) {{
+            g(1);
+            h(b);
+        }} else {{
+            m(v1);
+        }}
+    }}"
+        ));
+    }
+}
+
+#[test]
+fn another_variable_of_the_same_name_is_no_copy() {
+    // The inner `v1` is not the one the first arm prints.
+    stays(
+        "
+    uint32_t v1 = k(b);
+    if (a == 0) {
+        g(v1);
+        h(1);
+    } else {
+        uint32_t v1 = k(a);
+        if (v1 == 7) {
+            g(v1);
+            h(1);
+        } else {
+            m(v1);
+        }
+    }",
+    );
+    stays(
+        "
+    uint32_t v1 = k(b);
+    if (a == 0) {
+        uint32_t v1 = k(a);
+        h(v1);
+    } else {
+        k(2);
+        h(v1);
+    }",
+    );
+}
+
+#[test]
+fn a_way_out_with_a_variable_of_its_own_stays() {
+    // The arm prints its own `v1`, the code behind the other.
+    stays(
+        "
+    uint32_t v1 = k(b);
+    if (a == 0) {
+        uint32_t v1 = k(1);
+        g(v1);
+        h(b);
+        return 0;
+    }
+    k(2);
+    g(v1);
+    h(b);
+    return 0;",
+    );
+}
+
+#[test]
+fn a_copy_with_a_label_is_left_alone() {
+    stays(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (b == 1) {
+            g(1);
+        L_1:
+            h(b);
+        } else {
+            k(a);
+            if (a == 5) goto L_1;
+            m(a);
+        }
+    }",
+    );
+}
+
+#[test]
+fn a_remark_that_differs_makes_another_line() {
+    stays(
+        "
+    if (a == 0) {
+        g(1); /* 0x10 */
+        h(b);
+    } else {
+        if (b == 1) {
+            g(1); /* 0x20 */
+            h(b);
+        } else {
+            k(a);
+        }
+    }",
+    );
+}
+
+#[test]
+fn a_test_that_may_be_of_a_class_joins_none() {
+    // `s->on` may have an `operator||`; `ready` returns a `bool`.
+    stays(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (s->on) {
+            g(1);
+            h(b);
+        } else {
+            k(a);
+        }
+    }",
+    );
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (ready(s)) {
+            k(a);
+        } else {
+            g(1);
+            h(b);
+        }
+    }",
+        "
+    if (a == 0 || !ready(s)) {
+        g(1);
+        h(b);
+    } else {
+        k(a);
+    }",
+    );
+}
+
+#[test]
+fn the_opposite_of_an_order_holds_for_a_nan() {
+    // `s->x` may be a `float` that is no number: `!(x < y)` is not `x >= y`.
+    becomes(
+        "
+    if (s->x < t->x) {
+        g(1);
+    } else {
+        k(a);
+        g(1);
+    }",
+        "
+    if (!(s->x < t->x)) k(a);
+    g(1);",
+    );
+    // Whole numbers have an order.
+    becomes(
+        "
+    int32_t v1 = k(b);
+    if (v1 < 4) {
+        g(1);
+    } else {
+        k(a);
+        g(1);
+    }",
+        "
+    int32_t v1 = k(b);
+    if (v1 >= 4) k(a);
+    g(1);",
+    );
+    becomes(
+        "
+    float v1 = k(b);
+    if (v1 < 4) {
+        g(1);
+    } else {
+        k(a);
+        g(1);
+    }",
+        "
+    float v1 = k(b);
+    if (!(v1 < 4)) k(a);
+    g(1);",
+    );
+}
+
+#[test]
+fn an_end_of_both_arms_goes_behind() {
+    becomes(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+        h(b);
+    } else {
+        k(2);
+        g(b);
+        h(b);
+    }
+    return 0;",
+        "
+    if (a == 0) {
+        k(1);
+    } else {
+        k(2);
+    }
+    g(b);
+    h(b);
+    return 0;",
+    );
+    // One arm leaves; the ends of the other are those of a test in it.
+    becomes(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+    } else {
+        if (b == 0) {
+            k(2);
+            return 1;
+        } else {
+            k(3);
+            g(b);
+        }
+    }
+    return 0;",
+        "
+    if (a == 0) {
+        k(1);
+    } else if (b == 0) {
+        k(2);
+        return 1;
+    } else {
+        k(3);
+    }
+    g(b);
+    return 0;",
+    );
+    // One way runs off the end without it.
+    stays(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+    } else {
+        if (b == 0) {
+            k(2);
+        } else {
+            k(3);
+            g(b);
+        }
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn an_end_that_leaves_goes_behind() {
+    becomes(
+        "
+    while (true) {
+        if (a == 0) {
+            k(1);
+            g(b);
+            break;
+        } else {
+            k(2);
+            g(b);
+            break;
+        }
+    }
+    return 0;",
+        "
+    while (true) {
+        if (a == 0) {
+            k(1);
+        } else {
+            k(2);
+        }
+        g(b);
+        break;
+    }
+    return 0;",
+    );
+    // The `break` of the inner loop is another.
+    stays(
+        "
+    while (true) {
+        if (a == 0) {
+            while (true) {
+                k(1);
+                break;
+            }
+        } else {
+            k(2);
+            break;
+        }
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_variable_of_both_arms_is_declared_in_front() {
+    becomes(
+        "
+    if (a == 0) {
+        uint32_t v1 = k(1);
+        g(v1);
+        h(v1);
+    } else {
+        uint32_t v1 = k(2);
+        g(v1);
+        h(v1);
+    }
+    return 0;",
+        "
+    uint32_t v1;
+    if (a == 0) {
+        v1 = k(1);
+    } else {
+        v1 = k(2);
+    }
+    g(v1);
+    h(v1);
+    return 0;",
+    );
+    // Of two types.
+    stays(
+        "
+    if (a == 0) {
+        uint32_t v1 = k(1);
+        g(v1);
+        h(v1);
+    } else {
+        int32_t v1 = k(2);
+        g(v1);
+        h(v1);
+    }
+    return 0;",
+    );
+    // Another `v1` is declared behind.
+    stays(
+        "
+    if (a == 0) {
+        uint32_t v1 = k(1);
+        g(v1);
+        h(v1);
+    } else {
+        uint32_t v1 = k(2);
+        g(v1);
+        h(v1);
+    }
+    uint32_t v1 = k(3);
+    return v1;",
+    );
+}
+
+#[test]
+fn a_declaration_does_not_pass_a_label() {
+    stays(
+        "
+    if (a == 7) goto L_1;
+    if (b == 0) {
+        k(1);
+        uint32_t v1 = k(3);
+        g(v1);
+    } else {
+        k(2);
+        uint32_t v1 = k(3);
+        g(v1);
+    }
+    if (a == 0) {
+        k(5);
+    L_1:
+        k(4);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_declaration_does_not_pass_a_case() {
+    // `case 2` would jump over the `v1 = ..` of the declaration.
+    stays(
+        "
+    switch (a) {
+    case 1:
+        if (b == 0) {
+            k(1);
+            uint32_t v1 = k(3);
+            g(v1);
+        } else {
+            k(2);
+            uint32_t v1 = k(3);
+            g(v1);
+        }
+        break;
+    case 2:
+        k(4);
+        break;
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_block_does_not_end_in_a_label() {
+    stays(
+        "
+    if (a == 0) {
+        if (b == 0) goto L_1;
+        k(1);
+    L_1:
+        g(b);
+        h(b);
+    } else {
+        k(2);
+        g(b);
+        h(b);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_way_out_that_stands_again_behind_is_one() {
+    becomes(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+        h(b);
+        return 0;
+    }
+    k(2);
+    g(b);
+    h(b);
+    return 0;",
+        "
+    if (a == 0) {
+        k(1);
+    } else {
+        k(2);
+    }
+    g(b);
+    h(b);
+    return 0;",
+    );
+    // Too short to move `k(2)` one level in for it.
+    stays(
+        "
+    if (a == 0) {
+        k(1);
+        return 0;
+    }
+    k(2);
+    return 0;",
+    );
+    // `L_1` is entered from behind, where `v1` of another block is gone.
+    stays(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+        h(b);
+        return 0;
+    }
+    uint32_t v1 = k(2);
+L_1:
+    k(v1);
+    g(b);
+    h(b);
+    return 0;
+L_2:
+    k(5);
+    goto L_1;",
+    );
+    // `h(v1)` reads the variable of the code that would go into the arm.
+    stays(
+        "
+    if (a == 0) {
+        k(1);
+        g(b);
+        h(b);
+        return 0;
+    }
+    uint32_t v1 = k(2);
+    if (v1 == 3) goto L_1;
+    g(b);
+    h(b);
+    return 0;
+L_1:
+    h(v1);
+    return 1;",
+    );
+}
+
+#[test]
+fn a_test_in_a_test_is_one_of_and() {
+    becomes(
+        "
+    if (a == 0) {
+        if (b == 1 || b == 2) {
+            g(1);
+        }
+    }
+    return 0;",
+        "
+    if (a == 0 && (b == 1 || b == 2)) g(1);
+    return 0;",
+    );
+    stays(
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(1);
+        } else {
+            g(2);
+        }
+    }
+    return 0;",
+    );
+    stays(
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(1);
+        }
+        h(1);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn the_remark_of_a_test_goes_with_it() {
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if ((uint8_t)(*p)(a) == 0) {  // virtual: A::on
+            g(1);
+            h(b);
+        } else {
+            k(a);
+        }
+    }",
+        "
+    if (a == 0 || (uint8_t)(*p)(a) == 0) {  // virtual: A::on
+        g(1);
+        h(b);
+    } else {
+        k(a);
+    }",
+    );
+}
+
+#[test]
+fn text_in_a_literal_is_no_code() {
+    becomes(
+        "
+    if (a == 0) {
+        g(\"} else {  // x\");
+        h(b);
+    } else {
+        k(\"if (a) {  // y\");
+        g(\"} else {  // x\");
+        h(b);
+    }",
+        "
+    if (a != 0) k(\"if (a) {  // y\");
+    g(\"} else {  // x\");
+    h(b);",
+    );
+}
+
+#[test]
+fn a_test_with_an_assignment_is_short() {
+    let long = "x".repeat(100);
+    stays(&format!(
+        "
+    if (a == 0) {{
+        g(1);
+        h(b);
+    }} else {{
+        uint32_t v1 = {long}->x;
+        if (v1 == 7) {{
+            g(1);
+            h(b);
+        }} else {{
+            m(v1);
+        }}
+    }}"
+    ));
+}
+
+#[test]
+fn a_very_long_condition_is_not_made() {
+    let long = "x".repeat(300);
+    stays(&format!(
+        "
+    if (a == 0) {{
+        g(1);
+    }} else {{
+        if ({long} == 1) {{
+            g(1);
+        }} else {{
+            k(a);
+        }}
+    }}"
+    ));
+}
+
+#[test]
+fn the_assignments_of_a_copy_are_counted() {
+    let mut lines = function(
+        "uint32_t f(uint32_t a) {",
+        "
+    uint32_t v1;
+    if (a == 0) {
+        k(1);
+        v1 = 1;
+    } else {
+        k(2);
+        v1 = 1;
+    }
+    return v1;",
+    );
+    let joined = apply(&mut lines, &Bools::default());
+    assert_eq!(joined.get("v1"), Some(&1));
+}
+
+#[test]
+fn the_count_line_says_what_the_copies_had() {
+    let mut lines = function(
+        "void f(float *rcx, uint32_t a) {",
+        "
+    if (a == 0) {
+        g(1);
+        if (!islessgreater(rcx[0], rcx[1])) h(1);
+    } else {
+        g(2);
+        if (!islessgreater(rcx[0], rcx[1])) h(1);
+    }
+    k();",
+    );
+    guesses::apply(&mut lines, true, &guesses::Guesses::default());
+    assert_eq!(
+        lines[0],
+        "// guesses: 1 marked /*~*/ (compare without NaNs 2, less 1 in copies joined)"
+    );
+}

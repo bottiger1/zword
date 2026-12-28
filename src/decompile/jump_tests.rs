@@ -27,7 +27,10 @@ use super::tail_copies::{
     Item, Path, declared, declares, find_label, jumps_to, list_at, list_at_mut, lists, mentions,
     numbered, printed, remark, seen,
 };
+use super::truth::Bools;
 
+/// Bytes a condition of two equal arms may have with an assignment in it.
+const ASSIGNED: usize = 120;
 /// Tests of one condition made here.
 const MAX_TESTS: usize = 12;
 /// Conditions made in one function.
@@ -54,7 +57,7 @@ pub(super) fn joined(tree: &mut Vec<Item>) -> bool {
     changed
 }
 
-fn find_ifs(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize)>) {
+pub(super) fn find_ifs(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize)>) {
     for (index, item) in list.iter().enumerate() {
         if matches!(item, Item::If { .. }) {
             found.push((path.clone(), index));
@@ -70,26 +73,31 @@ fn find_ifs(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize)>) {
 const NONE: &Vec<Item> = &Vec::new();
 
 /// An assignment: its type where it declares, else empty; the name; the value.
-type Given<'a> = (&'a str, &'a str, &'a str);
+pub(super) type Given<'a> = (&'a str, &'a str, &'a str);
 
 /// Two tests that lead to one arm.
-struct Join<'a> {
+pub(super) struct Join<'a> {
     /// The items of the list that this takes the place of.
-    items: usize,
-    label: &'a str,
+    pub(super) items: usize,
+    /// None for an arm that stood at both places ([`super::equal_ends`]).
+    pub(super) label: Option<&'a str>,
     /// The conditions, and whether the arm runs where each holds.
-    first: (&'a str, bool),
-    second: (&'a str, bool),
+    pub(super) first: (&'a str, bool),
+    pub(super) second: (&'a str, bool),
     /// What stands before the second.
-    before: Option<Given<'a>>,
+    pub(super) before: Option<Given<'a>>,
     /// The arm, its label first.
-    home: &'a [Item],
+    pub(super) home: &'a [Item],
     /// What runs otherwise.
-    rest: Vec<Item>,
-    chained: bool,
+    pub(super) rest: Vec<Item>,
+    pub(super) chained: bool,
+    /// What stands behind the head, and the bytes it may have without that.
+    pub(super) note: String,
+    pub(super) room: usize,
+    pub(super) bools: Option<&'a Bools>,
 }
 
-fn condition(head: &str) -> Option<&str> {
+pub(super) fn condition(head: &str) -> Option<&str> {
     head.strip_prefix("if (")?.strip_suffix(')')
 }
 
@@ -167,13 +175,16 @@ fn around(list: &[Item], index: usize) -> Option<Join<'_>> {
         }
         return Some(Join {
             items: 1,
-            label,
+            label: Some(label),
             first: (condition(head)?, holds),
             second: (condition(inner)?, jumps),
             before,
             home,
             rest: other.iter().chain(&arm[at + 1..]).cloned().collect(),
             chained: *chained,
+            note: String::new(),
+            room: usize::MAX,
+            bools: None,
         });
     }
     None
@@ -212,18 +223,21 @@ fn behind(list: &[Item], index: usize) -> Option<Join<'_>> {
     };
     Some(Join {
         items: at + 2,
-        label,
+        label: Some(label),
         first: (condition(head)?, true),
         second: (condition(second)?, holds),
         before,
         home,
         rest: rest.clone(),
         chained: false,
+        note: String::new(),
+        room: usize::MAX,
+        bools: None,
     })
 }
 
 /// `T v = e;` or `v = e;`, as (`T`, `v`, `e`).
-fn assigned(text: &str) -> Option<Given<'_>> {
+pub(super) fn assigned(text: &str) -> Option<Given<'_>> {
     let ranges = code_ranges(text);
     let end = text.strip_suffix(';')?;
     if (text.match_indices(';')).any(|(at, _)| at != end.len() && in_code(&ranges, at)) {
@@ -252,14 +266,26 @@ fn assigned(text: &str) -> Option<Given<'_>> {
 }
 
 /// The tree with `join`, found at `index` of the list at `path`, as one `if`.
-fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<Vec<Item>> {
+pub(super) fn made(
+    tree: &Vec<Item>,
+    path: &Path,
+    index: usize,
+    join: &Join<'_>,
+) -> Option<Vec<Item>> {
     // Two labels are one place; and an arm of remarks only prints nothing.
-    if matches!(join.home.get(1), Some(Item::Label(_))) || join.home[1..].iter().all(remark) {
+    let named = usize::from(join.label.is_some());
+    if named == 1 && matches!(join.home.get(1), Some(Item::Label(_)))
+        || join.home[named..].iter().all(remark)
+    {
         return None;
     }
+    let copied = join.label.is_none();
     let mut out = tree.clone();
     let mut second = join.second.0.to_owned();
     let mut declaration = None;
+    let mut assigns = false;
+    let mut given = None;
+    let mut in_front = 0;
     let (mut place, mut at) = (path.clone(), index);
     if let Some((kind, name, value)) = join.before {
         // (In a remark too.)
@@ -283,22 +309,32 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
         if !is_type(&kind) {
             return None;
         }
+        given = Some((name, kind.clone()));
         if own {
-            second = inside(&second, name, &converted(&kind, value))?;
+            let value = converted(&kind, value);
+            second = inside(&second, name, &value)
+                .or_else(|| copied.then(|| beside(&second, name, &value))?)?;
             if join.before?.0.is_empty() {
                 undeclared(&mut out, (&mut place, &mut at), name)?;
             }
         } else {
-            second = inside(&second, name, &format!("({name} = {value})"))?;
+            assigns = copied;
+            let value = format!("({name} = {value})");
+            second = inside(&second, name, &value)
+                .or_else(|| copied.then(|| beside(&second, name, &value))?)?;
             if !join.before?.0.is_empty() {
                 // It is declared in front of the `if` now.
                 let list = list_at(tree, path);
                 // (Behind a label it would be no statement in C.)
-                let labelled = (index.checked_sub(1).map(|at| &list[at]))
+                let labels = (list[..index].iter().rev())
+                    .take_while(|item| copied && matches!(item, Item::Label(_)))
+                    .count();
+                let labelled = (index.checked_sub(labels + 1).map(|at| &list[at]))
                     .is_some_and(|item| matches!(item, Item::Label(_) | Item::Case(_)));
+                in_front = labels;
                 let others = (list.iter().enumerate())
                     .filter(|(at, _)| !(index..index + join.items).contains(at));
-                if join.chained
+                if join.chained && !copied
                     || labelled
                     || !numbered(name)
                     || seen(tree, path, index, name).is_some()
@@ -312,16 +348,11 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
             }
         }
     }
-    let certain = |name: &str| {
-        if join.before.is_some_and(|(_, given, _)| given == name) {
-            return Some(true);
-        }
-        let (at, line) = seen(tree, path, index + join.items, name)?;
-        match &list_at(tree, &at)[line] {
-            Item::Line(text) => listed(text).map(|(kind, _)| is_type(kind)),
-            _ => None,
-        }
+    let kinds = |name: &str| match &given {
+        Some((given, kind)) if *given == name => Some(kind.clone()),
+        _ => kind_of(tree, path, index + join.items, name, join.bools),
     };
+    let certain = |name: &str| kinds(name).map(|kind| is_type(&kind));
     let read = |text: &str| {
         let test = Test::read(text, 0)?;
         test.whole_numbers(&certain).then_some(test)
@@ -332,6 +363,7 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
     }
     let when = |test: &Test, holds: bool| match holds {
         true => Some(test.clone()),
+        false if copied => test.clone().turned(&kinds),
         false => test.clone().negated(),
     };
     let head = |any: bool| {
@@ -344,7 +376,7 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
     let (to_home, to_rest) = (head(true), head(false).filter(|_| !join.rest.is_empty()));
     // With as few negations as can be, then in the order of the text.
     let mut home = join.home.to_vec();
-    if !jumps_to(tree, join.label, 2) {
+    if join.label.is_some_and(|label| !jumps_to(tree, label, 2)) {
         home.remove(0);
     }
     let (head, then_, else_) = match (to_home, to_rest) {
@@ -356,21 +388,87 @@ fn made(tree: &Vec<Item>, path: &Path, index: usize, join: &Join<'_>) -> Option<
         (_, Some(head)) => (head, join.rest.clone(), Some(home)),
         _ => return None,
     };
+    let room = if assigns {
+        join.room.min(ASSIGNED)
+    } else {
+        join.room
+    };
+    if head.len() > room {
+        return None;
+    }
+    let short = copied
+        && else_.is_none()
+        && !join.chained
+        && join.note.is_empty()
+        && super::equal_ends::one_line(&head, &then_);
     let item = Item::If {
-        head,
+        head: head + &join.note,
         then_,
         else_,
-        short: false,
-        chained: join.chained,
+        short,
+        chained: join.chained && declaration.is_none(),
     };
-    list_at_mut(&mut out, &place)?.splice(
-        at..at + join.items,
-        declaration.map(Item::Line).into_iter().chain([item]),
-    );
+    let list = list_at_mut(&mut out, &place)?;
+    list.splice(at..at + join.items, [item]);
+    if let Some(declaration) = declaration {
+        list.insert(at - in_front, Item::Line(declaration));
+    }
     // Each label that is named is still there.
-    find_label(&out, &mut Vec::new(), join.label)
-        .map_or(!jumps_to(&out, join.label, 1), |_| true)
+    join.label
+        .is_none_or(|label| {
+            find_label(&out, &mut Vec::new(), label).is_some() || !jumps_to(&out, label, 1)
+        })
         .then_some(out)
+}
+
+/// The type the text declares `name` with, as seen from `index` of the list at
+/// `path`; `bool` for a member or a call that `bools` says it of.
+pub(super) fn kind_of(
+    tree: &Vec<Item>,
+    path: &[(usize, usize)],
+    index: usize,
+    name: &str,
+    bools: Option<&Bools>,
+) -> Option<String> {
+    if !name.bytes().all(ident_byte) {
+        return (bools.is_some_and(|bools| super::truth::is_bool(name, bools)))
+            .then(|| "bool".to_owned());
+    }
+    let (at, line) = seen(tree, path, index, name)?;
+    match &list_at(tree, &at)[line] {
+        Item::Line(text) => listed(text).map(|(kind, _)| kind.to_owned()),
+        _ => None,
+    }
+}
+
+/// `if (..)` that holds where the condition `text` does not. `kinds` gives the
+/// types of variables. None where a test may be of a class.
+pub(super) fn opposed(text: &str, kinds: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let test = Test::read(text, 0)?;
+    test.whole_numbers(&|name| kinds(name).map(|kind| is_type(&kind)))
+        .then(|| test.turned(kinds))?
+        .map(|test| format!("if ({})", test.text(0)))
+}
+
+/// `if (one && other)`. None where a test may be of a class.
+pub(super) fn both(
+    one: &str,
+    other: &str,
+    kinds: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for text in [one, other] {
+        match Test::read(text, 0)? {
+            Test::Many {
+                any: false,
+                parts: inner,
+            } => parts.extend(inner),
+            test => parts.push(test),
+        }
+    }
+    let test = Test::Many { any: false, parts };
+    (test.len() <= MAX_TESTS && test.whole_numbers(&|name| kinds(name).map(|kind| is_type(&kind))))
+        .then(|| format!("if ({})", test.text(0)))
 }
 
 /// The type and the names of `T a, b;` or `T a = e;`, where the names have it
@@ -497,9 +595,71 @@ fn inside(test: &str, name: &str, value: &str) -> Option<String> {
     ends.then(|| format!("{before}{value}{behind}"))
 }
 
+/// `test` with `value` in the place of `name` where all of its first operand of
+/// `||` or `&&` only reads, and `value` too: which of them C reads first
+/// makes no difference.
+fn beside(test: &str, name: &str, value: &str) -> Option<String> {
+    let end = (top(test, &[" && ", " || "]).first()).map_or(test.len(), |(at, _)| *at);
+    let leaf = &test[..end];
+    let ranges = code_ranges(leaf);
+    let places = identifier_places(leaf, name, &ranges);
+    let [at] = places.as_slice() else {
+        return None;
+    };
+    let (before, behind) = (&test[..*at], &test[at + name.len()..]);
+    let given = whole(value)
+        .and_then(|inner| inner.strip_prefix(name)?.strip_prefix(" = "))
+        .unwrap_or(value);
+    if !reads_only(leaf)
+        || !reads_only(given)
+        || [" && ", " || ", " ? ", ", "]
+            .iter()
+            .any(|sign| leaf.contains(sign))
+        || before.ends_with('&')
+    {
+        return None;
+    }
+    let alone = behind.is_empty() || behind.starts_with([' ', ')', ']']) || whole(value).is_some();
+    Some(match alone {
+        true => format!("{before}{value}{behind}"),
+        false => format!("{before}({value}){behind}"),
+    })
+}
+
+/// Whether `text`, a value, has no call, no assignment and nothing volatile.
+fn reads_only(text: &str) -> bool {
+    let code: String = (code_ranges(text).into_iter())
+        .map(|range| &text[range])
+        .collect();
+    let bytes = code.as_bytes();
+    !["++", "--", "volatile", "{", ";"]
+        .iter()
+        .any(|sign| code.contains(sign))
+        && (code.match_indices('=')).all(|(at, _)| {
+            let sign = |at: Option<usize>, of: &[u8]| {
+                at.and_then(|at| bytes.get(at))
+                    .is_some_and(|byte| of.contains(byte))
+            };
+            // `==`, `!=`, `<=` and `>=`, and not `<<=`.
+            sign(Some(at + 1), b"=")
+                || sign(at.checked_sub(1), b"=!")
+                || sign(at.checked_sub(1), b"<>") && !sign(at.checked_sub(2), b"<>")
+        })
+        && (code.match_indices('(')).all(|(at, _)| {
+            let before = code[..at].trim_end();
+            match before.bytes().last() {
+                Some(b')') => (before.rfind('('))
+                    .is_some_and(|open| is_type(before[open + 1..before.len() - 1].trim_end())),
+                Some(b'>') => before.len() != at,
+                Some(byte) => !(ident_byte(byte) || byte == b']' || byte >= 0x80),
+                None => true,
+            }
+        })
+}
+
 /// Whether `text` is the type of a number, or of a pointer: `uint32_t`,
 /// `struct s *`. Another `name_t` may be a class.
-fn is_type(text: &str) -> bool {
+pub(super) fn is_type(text: &str) -> bool {
     const NUMBERS: [&str; 23] = [
         "bool",
         "char",
@@ -634,9 +794,7 @@ impl Test {
                 let cast = (bare.strip_prefix('('))
                     .and_then(|rest| rest.split_once(')'))
                     .is_some_and(|(kind, _)| is_type(kind));
-                given
-                    || cast && one(bare)
-                    || bare.bytes().all(ident_byte) && certain(bare) == Some(true)
+                given || cast && one(bare) || certain(bare) == Some(true)
             }
         }
     }
@@ -653,6 +811,24 @@ impl Test {
                     .collect::<Option<_>>()?,
             }),
             Self::One(text) => opposite(&text).map(Self::One),
+        }
+    }
+
+    /// [`Self::negated`], with `!(a < b)` where the text has no other form for
+    /// that. Of whole numbers (`kinds` gives the types of variables) it is
+    /// `a >= b`.
+    fn turned(self, kinds: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        match self {
+            Self::Many { any, parts } => Some(Self::Many {
+                any: !any,
+                parts: (parts.into_iter())
+                    .map(|part| part.turned(kinds))
+                    .collect::<Option<_>>()?,
+            }),
+            Self::One(text) => opposite(&text)
+                .or_else(|| other_order(&text, kinds))
+                .or_else(|| (!top(&text, &COMPARES).is_empty()).then(|| format!("!({text})")))
+                .map(Self::One),
         }
     }
 
@@ -714,6 +890,41 @@ fn opposite(text: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// `a >= b` for `a < b`, where both are whole numbers or addresses.
+fn other_order(text: &str, kinds: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let whole_type = |kind: &str| is_type(kind) && !["float", "double"].contains(&kind);
+    let counts = |operand: &str| {
+        let digits = operand.strip_prefix('-').unwrap_or(operand);
+        let given = whole(operand).and_then(|inner| inner.split_once(" = "));
+        let name = given.map_or(operand, |(name, _)| name);
+        // (`1e5` and `1.0f` are none.)
+        digits
+            .strip_prefix("0x")
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            || one(operand)
+                && (operand.strip_prefix('('))
+                    .and_then(|rest| rest.split_once(')'))
+                    .is_some_and(|(kind, _)| whole_type(kind))
+            || numbered(name) && kinds(name).is_some_and(|kind| whole_type(&kind))
+    };
+    if !top(text, &[" & ", " | ", " ^ ", " && ", " || "]).is_empty() {
+        return None;
+    }
+    let [(at, sign)] = top(text, &COMPARES)[..] else {
+        return None;
+    };
+    let other = match sign {
+        " < " => " >= ",
+        " >= " => " < ",
+        " > " => " <= ",
+        " <= " => " > ",
+        _ => return None,
+    };
+    let (left, right) = (&text[..at], &text[at + sign.len()..]);
+    (counts(left) && counts(right)).then(|| format!("{left}{other}{right}"))
 }
 
 #[cfg(test)]

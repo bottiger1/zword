@@ -101,6 +101,7 @@
 //! types parameters and `this`, and names a virtual call by its object's
 //! static type's slot function); they hand their counts to [`apply`].
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
@@ -325,6 +326,10 @@ pub struct Guesses {
     /// Marks in lines the view shows more than once
     /// ([`super::tail_copies`]). Only the count line says it.
     written_again: usize,
+    /// Marks in copies that went into one ([`super::equal_ends`]).
+    joined: usize,
+    /// How often those copies gave each variable a value.
+    joined_writes: BTreeMap<String, usize>,
     /// The structures the text no longer defines, each with the one that
     /// stands for it ([`super::shared_structs`]).
     shared: HashMap<String, String>,
@@ -337,6 +342,11 @@ impl Guesses {
         if count > 0 {
             *self.counts.entry(candidate).or_default() += count;
         }
+    }
+
+    /// How many assignments of each variable went into another, equal one.
+    pub(crate) fn joined_writes(&self) -> &BTreeMap<String, usize> {
+        &self.joined_writes
     }
 
     pub fn total(&self) -> usize {
@@ -406,9 +416,18 @@ impl Guesses {
             .map(|(candidate, count)| format!("{} {count}", candidate.label()))
             .collect();
         let again = self.written_again;
-        let (total, again) = match again {
-            0 => (total, String::new()),
-            _ => (total + again, format!(", in copied lines {again}")),
+        let gone = self.joined;
+        let (total, again) = match again.cmp(&gone) {
+            Ordering::Equal => (total, String::new()),
+            Ordering::Greater => {
+                let more = again - gone;
+                (total + more, format!(", in copied lines {more}"))
+            }
+            Ordering::Less => {
+                let less = gone - again;
+                let left = total.saturating_sub(less);
+                (left, format!(", less {less} in copies joined"))
+            }
         };
         Some(format!(
             "// guesses: {total} marked {MARKER} ({})",
@@ -553,6 +572,9 @@ pub fn apply_framed_with(
         super::truth::apply(lines, &prior.bools);
         super::value_groups::settle(lines);
         super::comment_only::apply(lines);
+        let before = marks(lines);
+        guesses.joined_writes = super::equal_ends::apply(lines, &prior.bools);
+        guesses.joined = before.saturating_sub(marks(lines));
         super::switch_text::bare_selectors(lines);
         if !prior.signed {
             guesses.add(Candidate::PointerResult, pointer_result(lines));
@@ -691,15 +713,16 @@ pub fn is_whole(answer: &Value) -> bool {
         && answer["complete_text"] != false
 }
 
-/// [`apply_answer`] given what the graph says about the stack and what else [`apply_framed_with`] takes.
+/// [`apply_answer`] given what the graph says about the stack and what else
+/// [`apply_framed_with`] takes. Gives [`Guesses::joined_writes`].
 pub fn apply_answer_framed(
     answer: &mut Value,
     stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
-) {
+) -> BTreeMap<String, usize> {
     let Some(text) = answer["pseudocode"].as_str() else {
-        return;
+        return BTreeMap::new();
     };
     let whole = is_whole(answer);
     let prior =
@@ -744,6 +767,7 @@ pub fn apply_answer_framed(
         }
         answer["readable"] = readable;
     }
+    guesses.joined_writes
 }
 
 /// What a named callee's prototype declares: its fixed parameters, and

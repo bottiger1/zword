@@ -41,7 +41,7 @@ const MAX_TAIL: usize = 6;
 const MAX_GROWTH: usize = 20;
 /// Jumps of a function that is looked at, and its lines.
 const MAX_JUMPS: usize = 64;
-const MAX_LINES: usize = 4_000;
+pub(super) const MAX_LINES: usize = 4_000;
 /// Lines looked at for all jumps, each of which may look at every other.
 const MAX_WORK: usize = 1_500_000;
 const MAX_DEPTH: usize = 128;
@@ -257,7 +257,7 @@ fn blank(text: &str) -> bool {
         .all(|range| text[range].trim().is_empty())
 }
 
-fn word(text: &str, word: &str) -> bool {
+pub(super) fn word(text: &str, word: &str) -> bool {
     text.strip_prefix(word)
         .is_some_and(|rest| !rest.bytes().next().is_some_and(ident_byte))
 }
@@ -863,7 +863,7 @@ pub(super) fn mentions(list: &[Item], read: &mut Vec<String>, made: &mut Vec<Str
 }
 
 /// A name the printer gives a variable, which is declared somewhere.
-pub(super) fn numbered(name: &str) -> bool {
+pub(crate) fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
