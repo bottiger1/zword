@@ -2025,7 +2025,7 @@ fn apply_under(
             if context.float_call(line, edits.len(), &mut line_edits) {
                 // The call gives its number, and nothing reads RAX after it,
                 // also of a routine in assembly, which the PDB calls `void`.
-            } else if context.void_calls.contains_key(&edits.len()) {
+            } else if context.stands_alone(edits.len()) {
                 context.void_call(line, edits.len(), &mut line_edits);
             } else {
                 context.void_result(

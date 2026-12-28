@@ -1058,6 +1058,10 @@ pub(crate) fn classify(
         },
         Double::Argument => "RAX, or its first double argument unchanged".to_owned(),
         Double::CallLeft(evidence) => evidence.clone(),
+        // The text shows XMM0 alone.
+        Double::Value if shows_float && ty.is_none() && rax_of_a_call(function) => {
+            "XMM0 may hold a double result, or RAX that of a call".to_owned()
+        }
         Double::Value => "XMM0 may hold a double result".to_owned(),
     };
     let allows = match pair {
@@ -1313,4 +1317,34 @@ fn reads_register(function: &Function, name: &str) -> bool {
         function.value(id).op == Op::LiveIn(var)
             && super::calls::read_by_an_instruction(function, id)
     })
+}
+
+/// Whether RAX holds at some return what a call returned there, itself or
+/// through joins.
+fn rax_of_a_call(function: &Function) -> bool {
+    let mut work: Vec<ValueId> = (function.blocks.iter())
+        .filter_map(|block| match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => values
+                .iter()
+                .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))
+                .map(|&(_, value)| value),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::CallResult { .. } => return true,
+            _ => {}
+        }
+    }
+    false
 }

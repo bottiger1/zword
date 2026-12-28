@@ -471,6 +471,23 @@ fn is_phi(function: &Function, id: ValueId) -> bool {
     matches!(function.value(id).op, Op::Phi { .. })
 }
 
+/// The calls whose result in XMM0 something but a return reads.
+pub(super) fn read_scalars(function: &Function) -> BTreeSet<ValueId> {
+    let mut calls = BTreeSet::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::CallResult {
+            call,
+            loc: RetLoc::Live(var),
+        } = value.op
+            && function.var_name(var) == "xmm0"
+            && !only_returned(function, id as ValueId)
+        {
+            calls.insert(call);
+        }
+    }
+    calls
+}
+
 /// Whether only returns read `id`, itself or through joins.
 fn only_returned(function: &Function, id: ValueId) -> bool {
     let mut joined = vec![id];

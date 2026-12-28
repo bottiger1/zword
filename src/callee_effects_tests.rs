@@ -685,11 +685,7 @@ fn a_call_named_keeps_rax_whatever_reads_it() {
             block(
                 0,
                 &[0x20, 0x10],
-                vec![
-                    set,
-                    write("rcx", register("rax", 0, 64)),
-                    branch(0x20, Some("e")),
-                ],
+                vec![set, write("rcx", read("rax")), branch(0x20, Some("e"))],
             ),
             block(
                 0x10,
@@ -826,4 +822,28 @@ fn what_rax_held_at_the_entry_is_no_result() {
     };
     assert!(kept(true));
     assert!(!kept(false));
+}
+
+/// `mov rax, rsp; ...; jle out; mov [rax+0x10], rbx`: MSVC saves the registers
+/// behind an early way out, which returns with the copy still in RAX. Without
+/// a save based on it the copy may be the address the function returns.
+#[test]
+fn a_prologue_copy_is_no_result_where_the_saves_follow_a_way_out() {
+    use crate::decompile::ssa_build::tests::{block, branch, function, store};
+    let blocks = |saved: Effect| {
+        function(vec![
+            block(
+                0,
+                &[0x20, 0x10],
+                vec![write("rax", read("rsp")), branch(0x20, Some("le"))],
+            ),
+            block(0x10, &[0x20], vec![saved, write("rax", read("rcx"))]),
+            block(0x20, &[], vec![ret()]),
+        ])
+    };
+    let save = store(based("rax", 0x10), read("rbx"));
+    assert!(prologue_copy_returned(&blocks(save)));
+    // `slot[2] = n`, a store of an argument.
+    let other = store(based("rax", 0x10), read("rdx"));
+    assert!(!prologue_copy_returned(&blocks(other)));
 }

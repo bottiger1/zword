@@ -1146,7 +1146,7 @@ pub(crate) fn keep_result(
 /// there (`mov rax, rsp`, the base of the register saves that follow) and
 /// the callees of every call since leave RAX alone: no result.
 /// On a path without a call the copy must be seen as the base of a save of
-/// a register the function preserves: `return *p = _AddressOfReturnAddress();`
+/// a register the function preserves, on that path or another one: `return *p = _AddressOfReturnAddress();`
 /// may be `mov rax, rsp; mov [rcx], rax; ret` (MSVC writes `lea rax, [rsp]`).
 /// Not where some path to a return makes RAX from RSP otherwise
 /// (`touch(); return _AddressOfReturnAddress();`): that address is one.
@@ -1169,9 +1169,11 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
     let mut copy = None;
     let mut read = false;
     let mut saves = false;
+    let mut held = true;
     for (index, instruction) in ir.blocks[entry].instructions.iter().enumerate() {
         let Some((reads, writes)) = access(instruction) else {
             if read {
+                held = false;
                 break;
             }
             return false;
@@ -1182,6 +1184,7 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
             let calls = (instruction.effects.iter())
                 .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
             if calls || writes.contains(&rax) {
+                held = false;
                 break;
             }
         } else if let [
@@ -1198,6 +1201,39 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
             copy = Some(index);
         } else if writes.contains(&rsp) {
             return false;
+        }
+    }
+    // The saves may follow a way out that needs none of them.
+    let mut later: Vec<u64> = match copy {
+        Some(_) if held && !saves => ir.blocks[entry].successors.clone(),
+        _ => Vec::new(),
+    };
+    let mut passed = BTreeSet::new();
+    while let Some(start) = later.pop() {
+        let Some(block) = ir.blocks.iter().find(|block| block.start == start) else {
+            continue;
+        };
+        if saves || start == ir.entry || !passed.insert(start) {
+            continue;
+        }
+        let mut held = true;
+        for instruction in &block.instructions {
+            let Some((reads, writes)) = access(instruction) else {
+                held = false;
+                break;
+            };
+            if reads.contains(&rax) && stores_preserved(instruction) {
+                (read, saves) = (true, true);
+            }
+            let calls = (instruction.effects.iter())
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+            if saves || calls || writes.contains(&rax) {
+                held = false;
+                break;
+            }
+        }
+        if held {
+            later.extend(&block.successors);
         }
     }
     let Some(copy) = copy.filter(|_| read) else {

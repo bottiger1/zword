@@ -610,3 +610,26 @@ fn a_test_before_a_void_call_reads_nothing_it_leaves() {
     let text = body(["    v1 = sub_7000(v1);", "    if (rdx > 2) return;"]);
     assert!(text.contains(" != 0) act(n);"), "{text}");
 }
+
+/// `uint64_t v3 = act(9);` where a later value of the variable needs it
+/// declared: the call gives it nothing.
+#[test]
+fn a_void_call_that_declares_a_variable_stands_alone() {
+    let texts = [
+        "/*?*/ uint64_t sub_2000(float *rcx, uint64_t rdx, uint64_t r8) {",
+        "    uint64_t v3 = sub_7000(9) /* arguments inferred */;",
+        "    if ((r8 >> 8) & 1) return /*?*/ v3;",
+        "    v3 = (uint32_t)rdx & 3;",
+        "    *(uint32_t*)((uint64_t)(rcx + v3) + 0x28) = 0;",
+        "    return /*?*/ v3;",
+        "}",
+    ];
+    let prototypes = [
+        ("0x2000", "void f(int *c, int n, int k)"),
+        ("0x7000", "void act(int n)"),
+    ];
+    let world = Some(&Lossy as &dyn flow::World);
+    let text = flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world).join("\n");
+    assert!(text.contains("    uint64_t v3; act(9)"), "{text}");
+    assert!(text.contains("    v3 = n & 3u;"), "{text}");
+}
