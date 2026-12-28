@@ -37,7 +37,7 @@ use super::calls::{CalleeSource, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
-use crate::ir::CallConvention;
+use crate::ir::{BinaryOp, CallConvention};
 
 /// The integer registers after the first in which `convention` returns
 /// results, in order.
@@ -150,7 +150,10 @@ pub(super) fn name_extra_results_with_objc_arc(
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function, callees);
+    let read = really_read(function, callees, true);
+    // Without what a return hands on: a register nothing else reads there may
+    // be left over.
+    let used = really_read(function, callees, false);
     let mut asked = HashMap::new();
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
@@ -197,11 +200,13 @@ pub(super) fn name_extra_results_with_objc_arc(
         }
     }
     // Microsoft x64 returns one value: what a function that returns a scalar
-    // in XMM0 leaves in RAX is none.
+    // in XMM0 leaves in RAX is none. That it does, an instruction says that
+    // uses the scalar.
     let scalar_calls: BTreeSet<ValueId> = named
         .iter()
-        .filter(|&&(_, call, _, var)| {
-            matches!(&function.value(call).op, Op::Call(site)
+        .filter(|&&(id, call, _, var)| {
+            used[id as usize]
+                && matches!(&function.value(call).op, Op::Call(site)
                 if site.convention == Some(CallConvention::MicrosoftX64)
                     && matches!(site.target, Target::Direct { address }
                         if function.scalar_results.iter().any(|&(of, _)| of == address)))
@@ -439,8 +444,14 @@ fn moved_unknown(function: &Function, value: ValueId, var: VarId) -> bool {
 /// reads, directly or through phis. A candidate argument in an XMM
 /// register that the callee takes (`calls::callee_takes_float`, asked of
 /// `callees`), or that the function moved there from another register, is
-/// read.
-fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<bool> {
+/// read. Without `returns`, what only a return hands on is not, and neither
+/// is what an instruction names and does not use: a register it clears
+/// (`xorps xmm0, xmm0`), or one it writes the low lane of.
+fn really_read(
+    function: &Function,
+    callees: Option<&dyn CalleeSource>,
+    returns: bool,
+) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -486,6 +497,8 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                 mark(site.mem, &mut read);
                 mark_float_arguments(site, &mut read);
             }
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if !returns && a == b => {}
+            Op::Insert { v, .. } if !returns => mark(*v, &mut read),
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }
@@ -496,10 +509,11 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                     mark(value, &mut read);
                 }
                 mark_float_arguments(site, &mut read);
-                for &(_, value) in values {
+                for &(_, value) in values.iter().filter(|_| returns) {
                     mark(value, &mut read);
                 }
             }
+            Terminator::Return { .. } if !returns => {}
             term => term.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }

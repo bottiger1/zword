@@ -353,3 +353,17 @@ fn a_cleared_register_does_not_read_the_results_of_calls() {
     assert!(text.contains("& 1) != 0) v1 = sub_"), "{text}");
     assert!(text.contains("return /*?*/ v1;"), "{text}");
 }
+
+/// The calls write XMM0, which only the return leaves in place, beside a
+/// number loaded for a comparison: the integers they return are the result.
+#[test]
+fn what_calls_leave_in_xmm0_for_a_return_takes_no_integer_result() {
+    let store = fixtures::Scratch::new("float_results_int");
+    let image = "float_results/int_results.dll";
+    let text = exports::body(&exports::decompile(&store.0, image, "tallied", &[]));
+    assert!(text.contains("uint64_t tallied("), "{text}");
+    // `return settle_keys(n, m);`, `return taken(k);` and `r`.
+    assert_eq!(text.matches("return sub_").count(), 2, "{text}");
+    assert!(text.contains(" = 0;"), "{text}");
+    assert!(!text.contains("return;"), "{text}");
+}
