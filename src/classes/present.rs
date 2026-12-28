@@ -170,7 +170,7 @@ pub(crate) fn lines_before(classes: &Value) -> Vec<&str> {
 /// lines the class layer left out (structures of the function no
 /// expression uses any more) and print [`lines_before`] it (after a
 /// `// partial:` line). Called last, after every other view.
-pub fn show_definitions(answer: &mut Value) {
+pub fn show_definitions(session: &Session<'_>, answer: &mut Value) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
@@ -186,6 +186,11 @@ pub fn show_definitions(answer: &mut Value) {
         out.push_str(first);
         out.push('\n');
         lines.next();
+    }
+    if let Some(shown) = session.shown_lines.borrow_mut().as_mut() {
+        let all: Vec<&str> = text.split_terminator('\n').collect();
+        shown.retain(|at| all.get(at) != Some(&super::fields::HIDDEN_LINE));
+        shown.insert(usize::from(!out.is_empty()), definition.len());
     }
     for line in definition {
         out.push_str(line);

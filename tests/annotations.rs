@@ -702,3 +702,137 @@ fn a_stated_target_yields_to_what_the_image_says() {
 fn parse(address: &str) -> u64 {
     u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap()
 }
+
+/// A function that adds one loaded value to 1000 places, to one more in
+/// `release` 1, and ends with `last`. Each addition is a line of its text.
+fn long_function(release: u32, last: &[u8]) -> Vec<u8> {
+    let mut code = vec![0x8b, 0x07]; // mov eax, [rdi]
+    for index in 0..1000 + release {
+        code.extend([0x01, 0x87]); // add [rdi + 8 * index + 8], eax
+        code.extend((8 * index + 8).to_le_bytes());
+    }
+    code.extend(last);
+    code.push(0xc3);
+    fixtures::elf64_code(&code)
+}
+
+/// The lines an answer's text gets in front are not the function's: a reply
+/// cut to a byte budget has them, and its offsets count without them.
+#[test]
+fn a_long_text_with_lines_in_front_is_cut_as_one_without() {
+    let scratch = fixtures::Scratch::new("annotations-mcp-long");
+    let inputs = scratch.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    // The last one has an instruction that is not modeled: xgetbv.
+    let files: [(&str, u32, &[u8]); 3] = [
+        ("old.elf", 0, &[]),
+        ("new.elf", 1, &[]),
+        ("partial.elf", 1, &[0x0f, 0x01, 0xd0]),
+    ];
+    let paths = files.map(|(name, release, last)| {
+        let path = inputs.join(name);
+        std::fs::write(&path, long_function(release, last)).unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+    let [old, new, partial] = paths.each_ref().map(String::as_str);
+    let annotate = |store: &Path, path: &str, edits: Value| {
+        let applied = zword(store, &["annotate", path, "--edits", &edits.to_string()]);
+        assert_eq!(applied["status"], "applied", "{applied}");
+    };
+    // A name saved on a text no store has here, as one of another revision.
+    let other = scratch.0.join("other");
+    annotate(
+        &other,
+        new,
+        json!([{"kind": "variable_name", "address": "0x1000", "variable": "v1", "value": "sum"}]),
+    );
+    let shown = zword(&other, &["decompile", new, "0x1000"]);
+    let artifact = shown["decompilation"]["artifact_id"].as_str().unwrap();
+    let exported = zword(&other, &["annotations-export", new]).to_string();
+    assert!(exported.contains(artifact), "{exported}");
+    let document = scratch.0.join("saved.json");
+    std::fs::write(&document, exported.replace(artifact, &"5a".repeat(32))).unwrap();
+    let document = document.to_str().unwrap();
+
+    for (name, new, named, carried) in [
+        ("plain", new, false, false),
+        ("named", new, true, false),
+        ("carried", new, false, true),
+        ("both", new, true, true),
+        ("partial", partial, false, false),
+    ] {
+        let store = scratch.0.join(name);
+        zword(&store, &["import", new]);
+        if named {
+            let reply = zword(&store, &["annotations-import", new, document]);
+            assert_eq!(reply["status"], "applied", "{reply}");
+        }
+        if carried {
+            // The text it names is another one in the new release.
+            annotate(
+                &store,
+                old,
+                json!([{"kind": "variable_name", "address": "0x1000", "variable": "v1",
+                        "value": "total"}]),
+            );
+            zword(&store, &["annotations-carry", old, new]);
+        }
+        let text = |more: &[&str]| {
+            let args = ["decompile", new, "0x1000", "--max-bytes", "1000000"];
+            let shown = zword(&store, &[&args[..], more].concat());
+            assert_eq!(shown["complete_text"], true, "{shown}");
+            shown["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let whole = text(&[]);
+        let code = text(&["--no-annotations"]);
+        assert!(code.lines().count() > 1000, "{code}");
+        let is_partial = code.starts_with("// partial: ");
+        assert_eq!(is_partial, new == partial, "{code}");
+        let front = whole.strip_suffix(code.as_str()).unwrap();
+        let mut lines = front.lines();
+        let not_applied = named.then(|| lines.next().unwrap());
+        assert!(not_applied.is_none_or(|line| line.starts_with("// not applied, ")));
+        let review = carried.then(|| lines.next().unwrap());
+        assert!(review.is_none_or(|line| line.starts_with("// review: ")));
+        assert_eq!(lines.next(), None, "{front}");
+        let repeated = not_applied.map_or(String::new(), |line| format!("{line}\n"));
+
+        let mut server = Server::start(&store, &inputs);
+        let file = Path::new(new).file_name().unwrap().to_str().unwrap();
+        for max_bytes in [8000, 32 * 1024, 100_000] {
+            let mut read = |plain: bool| {
+                let mut arguments =
+                    json!({"path": file, "address": "0x1000", "max_bytes": max_bytes});
+                if plain {
+                    arguments["annotations"] = json!(false);
+                }
+                let (mut joined, mut pages) = (String::new(), 0);
+                loop {
+                    let page = server.call("decompile", arguments.clone());
+                    let text = page["pseudocode"].as_str();
+                    let text = text.unwrap_or_else(|| panic!("{name} {max_bytes}: {page}"));
+                    joined += if pages > 0 && !plain {
+                        text.strip_prefix(repeated.as_str()).unwrap()
+                    } else {
+                        text
+                    };
+                    pages += 1;
+                    let Some(next) = page["next_offset"].as_u64() else {
+                        return (joined, pages);
+                    };
+                    // The next page starts with the line after these.
+                    let in_front = if plain { 0 } else { front.lines().count() };
+                    let in_front = in_front + usize::from(is_partial);
+                    assert_eq!(next as usize, joined.lines().count() - in_front, "{page}");
+                    assert_eq!(page["next_call"]["arguments"]["offset"], next);
+                    arguments["offset"] = json!(next);
+                }
+            };
+            let (joined, pages) = read(false);
+            assert!(pages > 1);
+            assert!(joined == whole, "{name} {max_bytes}: {joined}");
+            let (joined, _) = read(true);
+            assert!(joined == code, "{name} {max_bytes}: {joined}");
+        }
+    }
+}

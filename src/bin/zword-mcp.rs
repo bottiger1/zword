@@ -5272,7 +5272,7 @@ impl Zword {
                     view,
                     shape_answer,
                 );
-                zword::classes::present::show_definitions(&mut value);
+                zword::classes::present::show_definitions(&session, &mut value);
                 if shape.is_some_and(|(tool, _)| tool == onecall::Tool::Decompile) {
                     zword::tables::show::attach(&session, &mut value);
                 }
@@ -5313,6 +5313,7 @@ impl Zword {
                             reply_offset,
                             budget,
                             continuation,
+                            session.shown_lines.borrow().as_ref(),
                         );
                     }
                     if tool == "list_functions" && value["functions"].is_array() {
