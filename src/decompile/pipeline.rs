@@ -4809,20 +4809,23 @@ pub(crate) fn native(
         false,
     );
     if retried.fallback.is_none() && left.calls.is_empty() {
-        if !misread.nothing {
+        // Nothing set RAX before one of the calls: it is no result there, and
+        // the first text says so or is to be told.
+        if !misread.nothing && !left.unset {
             return retried;
         }
         // The first text returns nothing. So does the function where nothing
         // set RAX to a result on some path.
-        if left.nothing || left.unset {
+        if misread.nothing && (left.nothing || left.unset) {
             return output;
         }
         // What a call left in RAX of such a function is no result.
-        if misread.joined || left.made {
+        if misread.nothing && (misread.joined || left.made) {
             return retried;
         }
     }
-    if misread.nothing && !misread.joined {
+    let partial = output.decompilation.status == DecompilationStatus::Partial;
+    if partial && left.unset || misread.nothing && !misread.joined {
         return output;
     }
     options.work_budget = options.work_budget.saturating_sub(spent(&retried));
