@@ -2006,19 +2006,30 @@ impl Context<'_> {
                 })
                 .collect()
         };
+        // `if (v->a) v = f();` reads the variable before the call; only a way
+        // back to the line reads it after.
+        let tested = named(code).len() > 1;
+        if tested {
+            let order = Order::new(codes);
+            let mut blocks = order.blocks.iter().zip(&order.loops);
+            if named(code).iter().any(|place| place.0 > step.place.0)
+                || order.jumps
+                || blocks.any(|(&(open, close), &looped)| looped && (open..=close).contains(&index))
+            {
+                return None;
+            }
+        }
         // The call is given what the variable held, or its address is
         // known: `v` may be read without its name.
         let address = format!("&{name}");
-        if named(code).len() != 1
-            || codes.iter().flatten().any(|code| {
-                code.match_indices(&address).any(|(at, _)| {
-                    !code
-                        .as_bytes()
-                        .get(at + address.len())
-                        .is_some_and(|&b| word(b))
-                })
+        if codes.iter().flatten().any(|code| {
+            code.match_indices(&address).any(|(at, _)| {
+                !code
+                    .as_bytes()
+                    .get(at + address.len())
+                    .is_some_and(|&b| word(b))
             })
-        {
+        }) {
             return None;
         }
         // How a line names it: not at all or without reading it, as the
