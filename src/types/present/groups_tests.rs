@@ -120,27 +120,26 @@ fn a_reader_of_both_values_keeps_the_variable() {
 
 #[test]
 fn a_value_returned_as_null_is_no_result() {
-    // Told by a line that only a null comes to, or by a `return`.
+    // Told by a line that a null may come to, or by a `return`.
     let at = |lines: &[&str]| {
         let mut texts = vec!["uint64_t sub_2000(uint64_t rcx) {".to_owned()];
         texts.push("    uint64_t v1 = sub_9000();".to_owned());
         texts.extend(lines.iter().map(|line| format!("    {line}")));
         texts.push("}".to_owned());
         let at = (texts.iter().position(|line| line.contains("use(v1)"))).unwrap();
-        null_at(&texts, at, "v1")
+        let on = flow::Rests {
+            uses: vec![at],
+            ..Default::default()
+        };
+        rests(&texts, &on, "v1")
     };
     for null in [
         &["if (v1 == 0) use(v1);"][..],
         &["if (!v1) use(v1);"],
         &["if (rcx != 0 && v1 == 0) use(v1);"],
+        &["if (v1 == 0 || rcx == 0) use(v1);"],
         &["if (v1 == 0) {", "    f(rcx);", "    use(v1);", "}"],
-        &[
-            "if (v1 == 0) {",
-            "    if (rcx) {",
-            "        use(v1);",
-            "    }",
-            "}",
-        ],
+        &["if (v1 == 0) {", "    f(rcx);", "}", "use(v1);"],
         &[
             "if (v1 != 0) {",
             "    f(rcx);",
@@ -148,33 +147,79 @@ fn a_value_returned_as_null_is_no_result() {
             "    use(v1);",
             "}",
         ],
+        &["if (v1 != 0) {", "    f(rcx);", "}", "use(v1);"],
         &["if (v1 != 0) return 1;", "f(rcx);", "use(v1);"],
-        &["if (v1 != 0 || f(rcx)) goto l_1;", "use(v1);"],
-        &["if (v1) {", "    f(rcx);", "    return 1;", "}", "use(v1);"],
+        &["if (v1 == 0 && f(rcx)) return 1;", "use(v1);"],
+        &["if (v1 == 0) goto l_1;", "l_2:", "use(v1);"],
+        &["if (v1 != 0) {", "    v1 = f(rcx);", "    use(v1);", "}"],
+        // The loop ends on a null.
+        &[
+            "while (true) {",
+            "    if (v1 == 0) break;",
+            "    f(rcx);",
+            "}",
+            "use(v1);",
+        ],
+        &["while (v1 != 0) {", "    f(rcx);", "}", "use(v1);"],
+        &["do {", "    f(rcx);", "} while (v1 != 0);", "use(v1);"],
+        // Another variable is tested.
+        &["uint64_t v2 = v1;", "if (v2 == 0) use(v1);"],
+        &["v2 = (uint64_t)v1;", "if (v2 != 0) return 1;", "use(v1);"],
+        &["bool v2 = v1 == 0;", "if (v2) use(v1);"],
+        &["if (v1 == rcx) use(v1);"],
+        &["bool v2 = !v1;", "if (v2) use(v1);"],
+        &["switch (v1) {", "case 0:", "    use(v1);"],
+        // What it is a copy of is.
+        &["if (v2 == 0) {", "    v1 = v2;", "    use(v1);", "}"],
+        &[
+            "if (v3 == 0) goto l_1;",
+            "v2 = v3;",
+            "v1 = (uint64_t)v2;",
+            "use(v1);",
+        ],
+        &[
+            "if (*(uint64_t*)rcx == 0) {",
+            "    v1 = *(uint64_t*)rcx;",
+            "    use(v1);",
+            "}",
+        ],
+        &["v2 = v1 == 0 ? 1 : 2;", "use(v1);"],
     ] {
-        assert!(at(null), "{null:?}");
+        assert!(!at(null), "{null:?}");
     }
     for value in [
         &["use(v1);"][..],
-        &["if (v1 == 0 || rcx == 0) use(v1);"],
-        &["if (v1 != 0) use(v1);"],
+        &["if (rcx == 0) use(v1);"],
+        &["v1 = *(uint64_t*)rcx;", "use(v1);"],
+        &["v1 = v2;", "use(v1);"],
         &["if (v10 == 0) use(v1);"],
-        &["if (use(v1) && v1 == 0) return 1;"],
+        &["if (v1 != 0) use(v1);"],
+        &["if (v1 != 0 && rcx == 0) use(v1);"],
+        &["if (v1) {", "    f(rcx);", "    use(v1);", "}"],
         &["if (v1 == 0) return 1;", "use(v1);"],
-        &["if (v1 == 0) {", "    f(rcx);", "}", "use(v1);"],
-        &["if (v1 != 0 && f(rcx)) return 1;", "use(v1);"],
-        &["if (v1 != 0) goto l_1;", "l_2:", "use(v1);"],
-        &["if (v1 != 0) {", "    f(rcx);", "}", "use(v1);"],
+        &["if (v1 == 0 || f(rcx)) goto l_1;", "use(v1);"],
         &[
-            "if (v1 != 0 && rcx) {",
+            "if (v1 == 0) {",
+            "    f(rcx);",
+            "    return 1;",
+            "}",
+            "use(v1);",
+        ],
+        &[
+            "if (v1 == 0) {",
             "    f(rcx);",
             "} else {",
             "    use(v1);",
             "}",
         ],
-        &["if (v1 == 0) {", "    v1 = f(rcx);", "    use(v1);", "}"],
+        &[
+            "while (true) {",
+            "    if (v1 == 0) break;",
+            "    use(v1);",
+            "}",
+        ],
     ] {
-        assert!(!at(value), "{value:?}");
+        assert!(at(value), "{value:?}");
     }
 
     // One value has a type of its own, the other only the function's.

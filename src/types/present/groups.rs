@@ -351,18 +351,82 @@ fn hopeful(texts: &[String], found: &[Parts], whole: &Applied) -> BTreeSet<Strin
 /// value, by what it rests `on`: no call states another for it, and a value it
 /// is given has it or a line takes it so. The function's result alone does not
 /// say it, `if (v1 == 0) return v1;` returns any null as one, nor does a line
-/// that only a null comes to.
+/// that a null may come to, as a null is taken for any type: where the
+/// variable, what it is a copy of or a copy of it is tested, one that no test
+/// of the variable says to have a value.
 fn rests(texts: &[String], on: &flow::Rests, name: &str) -> bool {
-    !on.against && (on.value || (on.uses.iter()).any(|&at| !null_at(texts, at, name)))
+    let known = || {
+        let held = sources(texts, name);
+        let free = !(texts.iter()).any(|line| (0..held.len()).any(|at| compared(line, &held, at)));
+        (on.uses.iter()).any(|&at| free || set_at(texts, at, name))
+    };
+    !on.against && (on.value || known())
 }
 
-/// Whether the tests above line `at`, or in it, say that `name` is 0 there.
-fn null_at(texts: &[String], at: usize, name: &str) -> bool {
+/// `name` and what it is a copy of: other variables, and the places read for
+/// it.
+fn sources(texts: &[String], name: &str) -> Vec<String> {
+    let mut held = vec![name.to_owned()];
+    let mut next = 0;
+    while let Some(name) = held.get(next).cloned() {
+        next += 1;
+        for line in texts {
+            let text = condition(line).map_or(line.trim_start(), |(_, rest)| rest);
+            let Some((to, value)) = text.split_once(" = ") else {
+                continue;
+            };
+            let value = value.trim_end_matches(';');
+            // `(struct conn *)v1`
+            let bare = value.rsplit(')').next().unwrap_or(value);
+            for value in [value, bare] {
+                if to.rsplit([' ', '*']).next() == Some(&name)
+                    && value.contains(|c: char| c.is_ascii_alphabetic())
+                    && !held.iter().any(|held| held == value)
+                {
+                    held.push(value.to_owned());
+                }
+            }
+        }
+    }
+    held
+}
+
+/// Whether `line` may test the one of `all` at `at`, a variable or what is read
+/// for one, or gives it as it is to a variable besides them, which may be
+/// tested instead.
+fn compared(line: &str, all: &[String], at: usize) -> bool {
+    let held = all[at].as_str();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let names = |text: &str| {
+        text.match_indices(held).any(|(at, _)| {
+            !text[..at].ends_with(word) && !text[at + held.len()..].starts_with(word)
+        })
+    };
+    if !names(line) {
+        return false;
+    }
+    let text = line.trim_start();
+    let loops = ["while (", "} while (", "for (", "switch ("];
+    if loops.iter().any(|start| text.starts_with(start)) {
+        return true;
+    }
+    let (tested, rest) = condition(line).unwrap_or(("", text));
+    let copied = rest.split_once(" = ").is_some_and(|(to, value)| {
+        let value = value.trim_end_matches(';');
+        (value == held || value.rsplit(')').next() == Some(held))
+            && !(to.rsplit([' ', '*']).next()).is_some_and(|to| all.iter().any(|one| one == to))
+    });
+    let signs = [" ? ", " == ", " != ", "!"];
+    names(tested) || copied || signs.iter().any(|sign| rest.contains(sign)) && names(rest)
+}
+
+/// Whether the tests above line `at`, or in it, say that `name` is not 0 there.
+fn set_at(texts: &[String], at: usize, name: &str) -> bool {
     let depth = |line: &str| line.len() - line.trim_start().len();
     let own = condition(&texts[at]);
     if own.is_some_and(|(tested, rest)| {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        rest.split(|c| !word(c)).any(|part| part == name) && says_null(tested, name, true)
+        rest.split(|c| !word(c)).any(|part| part == name) && says_set(tested, name, true)
     }) {
         return true;
     }
@@ -384,7 +448,7 @@ fn null_at(texts: &[String], at: usize, name: &str) -> bool {
         let tested = condition(line);
         if here < within {
             within = here;
-            if tested.is_some_and(|(tested, rest)| rest == "{" && says_null(tested, name, true)) {
+            if tested.is_some_and(|(tested, rest)| rest == "{" && says_set(tested, name, true)) {
                 return true;
             }
             if text == "} else {" {
@@ -392,14 +456,14 @@ fn null_at(texts: &[String], at: usize, name: &str) -> bool {
                 let opens = above.find(|line| depth(line) == here && line.ends_with('{'));
                 if opens
                     .and_then(|line| condition(line))
-                    .is_some_and(|(tested, _)| says_null(tested, name, false))
+                    .is_some_and(|(tested, _)| says_set(tested, name, false))
                 {
                     return true;
                 }
             }
         } else if let Some((tested, rest)) = tested
             && leaves(rest)
-            && says_null(tested, name, false)
+            && says_set(tested, name, false)
         {
             return true;
         } else if text == "}" && at > 0 && leaves(texts[at - 1].trim_start()) {
@@ -407,7 +471,7 @@ fn null_at(texts: &[String], at: usize, name: &str) -> bool {
             let opens = above.find(|line| depth(line) == here);
             if opens
                 .and_then(|line| condition(line))
-                .is_some_and(|(tested, _)| says_null(tested, name, false))
+                .is_some_and(|(tested, _)| says_set(tested, name, false))
             {
                 return true;
             }
@@ -436,13 +500,13 @@ fn condition(line: &str) -> Option<(&str, &str)> {
     Some((&tested[..end], tested[end + 1..].trim_start()))
 }
 
-/// Whether `name` is 0 where `tested` came out as `held`.
-fn says_null(tested: &str, name: &str, held: bool) -> bool {
+/// Whether `name` is not 0 where `tested` came out as `held`.
+fn says_set(tested: &str, name: &str, held: bool) -> bool {
     let (all, any) = if held { (" && ", "||") } else { (" || ", "&&") };
     !tested.contains(any)
         && tested.split(all).any(|one| match held {
-            true => one == format!("{name} == 0") || one.strip_prefix('!') == Some(name),
-            false => one == format!("{name} != 0") || one == name,
+            true => one == format!("{name} != 0") || one == name,
+            false => one == format!("{name} == 0") || one.strip_prefix('!') == Some(name),
         })
 }
 
