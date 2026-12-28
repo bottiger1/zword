@@ -504,7 +504,7 @@ Semantic profile 74 (sweep profile v115, PE32+ x64). The Microsoft x64 conventio
 - The `// partial:` line of a floating-point return value that is not rendered adds `any code that only computes it is left out`: nothing in the text needs that code, so the text does not show it. Where that leaves an arm of the readable text empty, the arm says so: `/* may compute the result left out, see `partial` */`.
 - As before profile 74, a floating-point value that something else in the text shows (a store, a compare, a copy to a general register, as a variadic call's `movq rdx, xmm1`) is not reported, and is shown as an argument or a result only under the rules above. What a callee returns in `xmm0` and the next call takes without the function touching it is not shown as that call's argument.
 - What several calls leave in `xmm0`, joined and then used, is each call's result: `float v1 = f(k); if (c) v1 = g(k); x += v1;`. A `xorps xmm0, xmm0` or a write of the low lane is no such use.
-- Under Microsoft x64, a call whose scalar in `xmm0` the function uses returns no integer: what it leaves in `rax` for a return is not shown as a result. A return, a `xorps xmm0, xmm0` or a write of the low lane is no such use.
+- Under Microsoft x64, a call whose scalar in `xmm0` the function uses returns no integer: what it leaves in `rax` for a return is not shown as a result. Where its code never writes `rax`, the value from before the call is still there and is shown, over joined calls too; where the text cannot show it, a `// partial:` line names the call. A return, a `xorps xmm0, xmm0` or a write of the low lane is no such use.
 
 ## Scalar SSE floating point (x86-64, readable text)
 

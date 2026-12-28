@@ -968,7 +968,17 @@ pub(crate) enum LeavesResult {
 /// another return: the function returns an integer then. Where else only a
 /// return may read it, RAX stays what the call left there, its result as
 /// far as the return can tell: the callee may return in XMM0.
-pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult>) {
+///
+/// `at` names calls after which RAX is what it was whatever reads it: the
+/// text made without that took RAX from them, or lost what it held
+/// (`decompile::call_results::rax_misread`). So it is after each such call
+/// they find it from. Where nothing has set RAX before one, it holds after it
+/// what the function was entered with, which is no result.
+pub(crate) fn keep_result(
+    ir: &mut FunctionIr,
+    kept: &BTreeMap<u64, LeavesResult>,
+    at: &BTreeSet<u64>,
+) {
     if kept.is_empty() {
         return;
     }
@@ -1004,6 +1014,7 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
             })
         })
     };
+    let named = crate::decompile::tail_results::passed_over(ir, at, &passed);
     // Whether RAX is the function's own result at a return after the call.
     let own_result = |position: usize, at: usize| {
         let Some(Effect::AbiCall {
@@ -1014,6 +1025,11 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
         else {
             return false;
         };
+        if named.contains(&(position, at)) {
+            use crate::decompile::tail_results;
+            return !tail_results::popped(ir, position, at)
+                && !tail_results::may_count_arguments(ir, position, at, *convention, &passed);
+        }
         match kept.get(address) {
             Some(LeavesResult::Nothing) => {
                 !crate::decompile::tail_results::popped(ir, position, at)

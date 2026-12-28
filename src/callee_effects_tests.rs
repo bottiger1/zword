@@ -192,7 +192,11 @@ fn keeps_result_over(set: &str, callee: LeavesResult) -> bool {
         ret(),
     ]);
     ir.blocks[0].instructions[0].bytes = set.into();
-    keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+    keep_result(
+        &mut ir,
+        &BTreeMap::from([(0x9000, callee)]),
+        &BTreeSet::new(),
+    );
     kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
 }
 
@@ -235,7 +239,11 @@ fn a_constant_result_is_kept_over_a_call_that_may_return_a_number() {
             ir.blocks.push(other);
         }
         let callee = LeavesResult::Unknown { floats };
-        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        keep_result(
+            &mut ir,
+            &BTreeMap::from([(0x9000, callee)]),
+            &BTreeSet::new(),
+        );
         kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
     };
     assert!(keeps(12, 1, false));
@@ -626,7 +634,7 @@ fn result_kept_at(blocks: Vec<crate::ir::IrBlock>, kept: &[u64]) -> Vec<u64> {
         .iter()
         .map(|&address| (address, LeavesResult::Unknown { floats: 1 }))
         .collect();
-    keep_result(&mut ir, &kept);
+    keep_result(&mut ir, &kept, &BTreeSet::new());
     ir.blocks
         .iter()
         .flat_map(|block| &block.instructions)
@@ -652,7 +660,7 @@ fn a_result_is_kept_over_every_call_that_leaves_it() {
     let two = |second: Effect| vec![block(0, &[], vec![rax(), note(), second, ret()])];
     assert_eq!(result_kept_at(two(note()), &[0x9000]), [1, 2]);
     assert_eq!(result_kept_at(two(other()), &[0x9000, 0x9001]), [1, 2]);
-    // Over a branch, and not where one way has a call with its own result.
+    // Over a branch, also where one way has a call with its own result.
     let joined = |arm: Effect| {
         vec![
             block(0, &[0x20, 0x10], vec![rax(), branch(0x20, Some("e"))]),
@@ -661,7 +669,56 @@ fn a_result_is_kept_over_every_call_that_leaves_it() {
         ]
     };
     assert_eq!(result_kept_at(joined(note()), &[0x9000]), [0x10, 0x20]);
-    assert!(result_kept_at(joined(other()), &[0x9000]).is_empty());
+    // `if (k) r = other(s);`: the load was made for the return, which hands
+    // back an integer then, whichever way it took.
+    assert_eq!(result_kept_at(joined(other()), &[0x9000]), [0x20]);
+}
+
+/// `int r = s->n; if (r) note(s); note(s); return r;`: an instruction reads
+/// what RAX holds, so the return says nothing of it. Named, the calls keep it,
+/// and so does each one RAX is carried over on the way to one named.
+#[test]
+fn a_call_named_keeps_rax_whatever_reads_it() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let blocks = |set: Effect| {
+        vec![
+            block(
+                0,
+                &[0x20, 0x10],
+                vec![
+                    set,
+                    write("rcx", register("rax", 0, 64)),
+                    branch(0x20, Some("e")),
+                ],
+            ),
+            block(
+                0x10,
+                &[0x20],
+                vec![call(CallConvention::MicrosoftX64, None)],
+            ),
+            block(
+                0x20,
+                &[],
+                vec![call(CallConvention::MicrosoftX64, None), ret()],
+            ),
+        ]
+    };
+    let kept_at = |blocks: Vec<crate::ir::IrBlock>, named: &[u64]| -> Vec<u64> {
+        let mut ir = crate::decompile::ssa_build::tests::function(blocks);
+        ir.blocks[0].instructions[0].bytes = "488b0424".into(); // mov rax, [rsp]
+        let kept = BTreeMap::from([(0x9000, LeavesResult::Unknown { floats: 1 })]);
+        keep_result(&mut ir, &kept, &named.iter().copied().collect());
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| kept_registers(&instruction.effects) == ["rax"])
+            .map(|instruction| instruction.address)
+            .collect()
+    };
+    let load = || write("rax", load(based("rsp", 0)));
+    assert!(kept_at(blocks(load()), &[]).is_empty());
+    assert_eq!(kept_at(blocks(load()), &[0x20]), [0x10, 0x20]);
+    assert_eq!(kept_at(blocks(load()), &[0x10]), [0x10]);
 }
 
 /// `int n = s->n += k; float v = half(x); if (k) return (int)v; return n;`:
@@ -760,7 +817,11 @@ fn what_rax_held_at_the_entry_is_no_result() {
         let mut ir = program(Vec::new());
         ir.blocks = blocks;
         let callee = LeavesResult::Unknown { floats: 1 };
-        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        keep_result(
+            &mut ir,
+            &BTreeMap::from([(0x9000, callee)]),
+            &BTreeSet::new(),
+        );
         kept_registers(&ir.blocks[2].instructions[0].effects) == ["rax"]
     };
     assert!(kept(true));
