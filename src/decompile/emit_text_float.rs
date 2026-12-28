@@ -965,7 +965,11 @@ impl Printer<'_> {
                                 if self.tree.var(source).is_none()
                                     && self.bits(v) == 32
                                     && self.declared_signed(v));
-                        if !signed {
+                        // A variable declared `__m128i`, a join of such
+                        // numbers: C has no conversion of one.
+                        let vector =
+                            self.tree.var(source).is_some() && self.vector_domain(source).is_some();
+                        if !signed && !vector {
                             self.token(
                                 line,
                                 "(int32_t)",
@@ -985,6 +989,18 @@ impl Printer<'_> {
                                     self.operand(line, v, UNARY);
                                 }
                                 self.note_integer_lane(v);
+                            }
+                            _ if vector => {
+                                self.token(
+                                    line,
+                                    "_mm_cvtsi128_si32",
+                                    TokenKind::Intrinsic,
+                                    value.origin,
+                                    value.basis,
+                                );
+                                line.text.push('(');
+                                self.vector_operand(line, source, super::vector::Domain::Si, TOP);
+                                line.text.push(')');
                             }
                             _ => self.operand(line, source, UNARY),
                         }
