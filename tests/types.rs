@@ -3820,6 +3820,11 @@ fn an_object_without_a_variable_has_the_type_its_calls_and_tables_say() {
     ] {
         assert!(ray.contains(part), "no `{part}` in\n{ray}");
     }
+    // Microsoft x64 returns 12 bytes in memory of the caller, System V in
+    // two registers. Both results are in one place, the first of a virtual
+    // call inside an expression.
+    let points = msvc("spread");
+    assert!(points.contains("    struct Point local_28"), "{points}");
     for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
         for name in ["above_and_color", "above_or_angles", "above_or_table"] {
             let text = text(name);

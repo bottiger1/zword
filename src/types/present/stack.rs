@@ -175,9 +175,12 @@ impl Context<'_> {
             // Asked for the types only: nothing of the line is shown yet.
             let used = self.used_types.clone();
             let before = self.place_types(solved, Some(index));
+            let at = line.source.as_ref().map(|source| source.address);
+            let source = std::mem::replace(&mut self.source, at);
             let calls: Vec<(usize, Signature)> = (text.match_indices("(*"))
                 .filter_map(|(open, _)| self.virtual_signature(text, open))
                 .collect();
+            self.source = source;
             self.leave_types(before);
             self.used_types = used;
             let call = Call {
