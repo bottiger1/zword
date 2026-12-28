@@ -465,3 +465,13 @@ fn a_qualified_name_keeps_the_numbers_in_it() {
         ],
     );
 }
+
+/// `share` is in the lowest single of an XMM register, whose number the
+/// reader did not know: `rest` had no name either.
+#[test]
+fn a_float_in_part_of_a_register_does_not_cost_the_others_their_names() {
+    let text = library("single").text("shared");
+    assert!(text.contains("rest = "), "{text}");
+    assert!(text.contains("sink(rest);"), "{text}");
+    assert!(text.contains("return rest;"), "{text}");
+}

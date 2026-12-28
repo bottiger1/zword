@@ -602,6 +602,8 @@ fn what_a_leaf_constructor_returns_is_its_own() {
 #[test]
 fn what_is_read_before_a_call_stays_before_it() {
     let reads = ["*at", ")at", "*from", "*rcx", "*rdi", "->count", "->used"];
+    // `before` is the name `behind_scale` has for it in the source.
+    let sets = |line: &str| line.contains("v1 = ") || line.contains("float before = ");
     for image in ["reads_o1.dll", "reads_o1.so"] {
         for (view, fixture) in [
             ("typed", Fixture::typed(image)),
@@ -626,12 +628,9 @@ fn what_is_read_before_a_call_stays_before_it() {
                 let first = (lines.iter())
                     .position(|line| reads.iter().any(|read| line.contains(read)))
                     .unwrap_or_else(|| panic!("{image} {view}: {text}"));
-                assert!(
-                    lines[first].contains("v1 = "),
-                    "{image} {view} {function}: {text}"
-                );
+                assert!(sets(lines[first]), "{image} {view} {function}: {text}");
                 let called = (lines.iter())
-                    .position(|line| line.contains(call) && !line.contains("v1 = "))
+                    .position(|line| line.contains(call) && !sets(line))
                     .unwrap();
                 assert!(first < called, "{image} {view} {function}: {text}");
                 assert!(

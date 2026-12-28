@@ -1774,6 +1774,18 @@ pub fn register_name(machine: Machine, number: u16) -> Option<&'static str> {
     }
 }
 
+/// The register a live range of an x64 local names, and whether it is another
+/// part of an XMM register than the lowest: 162 to 193 (`CV_AMD64_XMM0_0` to
+/// `CV_AMD64_XMM7_3`) are the four singles of each of XMM0 to XMM7.
+fn range_register(number: u16) -> Option<(&'static str, bool)> {
+    match number.checked_sub(162) {
+        Some(part @ 0..32) => {
+            register_name(Machine::X64, 154 + part / 4).map(|name| (name, part % 4 != 0))
+        }
+        _ => register_name(Machine::X64, number).map(|name| (name, false)),
+    }
+}
+
 /// CV_ALLREG_VFRAME: x86 "virtual frame", not a machine register.
 const CV_VFRAME: u16 = 30006;
 
@@ -2369,7 +2381,8 @@ impl<'a> Ctx<'a> {
         Some(places)
     }
 
-    /// The registers the live ranges of `p` name; `None` where a range cannot be read.
+    /// The registers the live ranges of `p` name (x64); `None` where one of them is not known
+    /// or a range cannot be read.
     fn register_ranges(&self, p: &PendingLocal) -> Option<Vec<RegisterRange>> {
         let mut ranges = Vec::new();
         for &(kind, body) in &p.ranges {
@@ -2383,9 +2396,10 @@ impl<'a> Ctx<'a> {
             if part {
                 c.u32()?;
             }
+            let (register, upper) = range_register(register)?;
             ranges.push(RegisterRange {
-                register: register_name(self.machine, register)?,
-                doubtful: part || attributes != 0,
+                register,
+                doubtful: part || upper || attributes != 0,
                 live: self.live(&mut c)?,
             });
         }
@@ -4886,6 +4900,20 @@ mod tests {
         let fixed = to(&of(&int, true, false));
         assert_eq!(unqualified(&of(&fixed, true, false)), &fixed);
         assert_ne!(unqualified(&fixed), &to(&int));
+    }
+
+    #[test]
+    fn a_single_of_an_xmm_register_is_read_as_that_register() {
+        assert_eq!(range_register(162), Some(("xmm0", false)));
+        assert_eq!(range_register(165), Some(("xmm0", true)));
+        assert_eq!(range_register(186), Some(("xmm6", false)));
+        assert_eq!(range_register(193), Some(("xmm7", true)));
+        assert_eq!(range_register(161), Some(("xmm7", false)));
+        assert_eq!(range_register(328), Some(("rax", false)));
+        for unknown in [0, 194, 260, 291, u16::MAX] {
+            assert_eq!(range_register(unknown), None, "{unknown}");
+        }
+        assert_eq!(register_name(Machine::X64, 186), None);
     }
 
     #[test]

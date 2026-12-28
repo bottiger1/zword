@@ -23,6 +23,8 @@ APART node *find(int a) { last = a; return (node *)(__int64)last; }
 APART void last_node(node *at) { last = at->value; }
 APART void change(int *at) { *at = last; }
 APART int step(int a) { last = a; return last + 2; }
+APART float part_of(int a) { last = a; return last * 0.5f; }
+APART void sink_float(float a) { last = (int)a; }
 }
 
 // Counted by hand: two variables, each set twice.
@@ -506,4 +508,16 @@ API int versions(int c) {
     sink(width);
     sink(height);
     return height;
+}
+
+// The record of `share` names a single of an XMM register.
+API int shared(node *p) {
+    int whole = next(p->value);
+    float share = part_of(whole);
+    int rest = next(whole + 1);
+    sink_float(share);
+    sink(rest);
+    sink_float(share);
+    sink(whole);
+    return rest;
 }
