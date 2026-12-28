@@ -1,6 +1,9 @@
 //! What the callees' prototypes say of the function's stack objects: a call
 //! that passes the address `rsp - 0x28` to a parameter of type `T *` or
-//! `T &` is given a `T` there (`crate::decompile::stack_types`).
+//! `T &` is given a `T` there (`crate::decompile::stack_types`). So does the
+//! class of the table of virtual functions stored there, which a constructor
+//! the compiler put in place leaves of a call, and the structure a callee
+//! returns in memory of the caller.
 
 use super::*;
 use crate::decompile::stack_types::{ObjectType, Scalar};
@@ -15,11 +18,40 @@ const MAX_ELEMENTS: u64 = 64;
 /// One call's word on the object at an address.
 struct Given {
     ty: Ty,
-    /// The callee is a constructor of the type: the object is one, or one
-    /// that starts with it.
+    /// The callee is a constructor of the type, or the table of its virtual
+    /// functions is stored there: the object is one, or one that starts with
+    /// it.
     built: bool,
     /// The argument after it is no size larger than the type.
     sized: bool,
+    source: Source,
+    /// The callee is a destructor.
+    ends: bool,
+    line: usize,
+}
+
+/// The call that says so.
+struct Call {
+    source: Source,
+    constructor: bool,
+    destructor: bool,
+    line: usize,
+}
+
+/// What says so.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    /// A parameter of a function called by its address.
+    Parameter,
+    /// A parameter of a virtual function.
+    Virtual,
+    /// The callee returns it there: before and after, the place may be another
+    /// object's.
+    Result,
+    /// The table of virtual functions stored there.
+    Table,
+    /// A copy of a constructor or destructor, by its name.
+    Copy,
 }
 
 impl Context<'_> {
@@ -57,77 +89,117 @@ impl Context<'_> {
     }
 
     /// The types of the stack objects whose addresses the calls of the
-    /// function pass, by their offset from the entry stack pointer.
-    pub(super) fn stack_types(&self, function: &[SourceLine]) -> BTreeMap<i64, ObjectType> {
+    /// function pass, by their offset from the entry stack pointer. The lines
+    /// of `solved` have types of their own.
+    pub(super) fn stack_types(
+        &mut self,
+        function: &[SourceLine],
+        solved: &flow::Solved,
+    ) -> BTreeMap<i64, ObjectType> {
         let mut given: BTreeMap<i64, Vec<Given>> = BTreeMap::new();
+        // The classes whose tables are stored at a place, None for the address
+        // of anything else, and whether it is all of what a constant names.
+        let mut stored: BTreeMap<i64, Vec<(usize, Option<Ty>, bool)>> = BTreeMap::new();
+        // The places where the address of a function is stored: no object of a
+        // known class begins with one.
+        let mut functions: HashSet<i64> = HashSet::new();
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return BTreeMap::new();
         }
-        for line in function {
-            if line.text.starts_with("//")
-                || !["rsp - ", "&local_"]
+        for (index, line) in function.iter().enumerate() {
+            let text = line.text.as_str();
+            if text.starts_with("//")
+                || !["rsp - ", "local_"]
                     .iter()
-                    .any(|text| line.text.contains(text))
+                    .any(|place| text.contains(place))
             {
                 continue;
+            }
+            functions.extend(function_stored(text));
+            if let Some((offset, table, whole)) = table_stored(text) {
+                let class = table.and_then(|table| self.class_of_table(table));
+                if class.is_some() || whole {
+                    stored
+                        .entry(offset)
+                        .or_default()
+                        .push((index, class, whole));
+                }
             }
             for token in &line.tokens {
                 let Some(callee) = called(token) else {
                     continue;
                 };
                 let after = token.start as usize + usize::from(token.len);
-                let Some(signature) = self.callee_signature(callee) else {
-                    continue;
-                };
-                let Some(spans) = call_arguments(&line.text, after) else {
-                    continue;
-                };
                 if self.folded(callee) {
                     continue;
                 }
-                for (index, (_, ty)) in signature.params.iter().enumerate() {
-                    let Some(offset) = self
-                        .printed_position(&signature, index)
-                        .and_then(|position| spans.get(position))
-                        .and_then(|&(from, to)| stack_address(&line.text[from..to]))
-                    else {
-                        continue;
+                let name = self.function_name(callee).unwrap_or_default();
+                let (class, own) = name.rsplit_once("::").unwrap_or_default();
+                let last = class.rsplit("::").next().unwrap_or_default();
+                let call = |source| Call {
+                    source,
+                    constructor: !own.is_empty() && own == last,
+                    destructor: own.starts_with('~'),
+                    line: index,
+                };
+                if let Some(signature) = self.callee_signature(callee) {
+                    let call = call(Source::Parameter);
+                    self.objects_given(text, after, &signature, &call, &mut given);
+                } else if let Some((own, _)) = own.split_once("_copy_")
+                    && own.trim_start_matches('~') == last
+                {
+                    // g++ has a constructor for the object as a base; the
+                    // types know its name alone.
+                    let this = Ty::Pointer {
+                        to: Box::new(Ty::Named {
+                            kind: DefKind::Struct,
+                            name: class.to_owned(),
+                        }),
+                        size: 8,
+                        reference: false,
                     };
-                    let object = match self.strip(ty) {
-                        Ty::Pointer { to, .. } => self.strip(&to),
-                        // Microsoft x64 passes its address.
-                        by_value if self.abi.name == "win64" => by_value,
-                        _ => continue,
+                    let signature = Signature {
+                        params: vec![("this".to_owned(), this)],
+                        ..Default::default()
                     };
-                    let known = self.aggregate(&object).is_some_and(|def| {
-                        def.kind == DefKind::Struct && !def.fields.is_empty() && !def.anonymous
-                    }) && self
-                        .size_of(&object)
-                        .is_some_and(|size| (2..=MAX_OBJECT).contains(&size));
-                    if !known {
-                        continue;
-                    }
-                    let built = index == 0
-                        && self.function_name(callee).is_some_and(|name| {
-                            name.rsplit_once("::").is_some_and(|(class, function)| {
-                                class.rsplit("::").next() == Some(function)
-                            })
-                        });
-                    let beside = self
-                        .printed_position(&signature, index)
-                        .and_then(|position| spans.get(position + 1))
-                        .and_then(|&(from, to)| literal_value(line.text[from..to].trim()));
-                    let sized = beside.is_none_or(|size| {
-                        self.size_of(&object).is_some_and(|bytes| size <= bytes)
-                    });
-                    given.entry(offset).or_default().push(Given {
-                        ty: object,
-                        built,
-                        sized,
-                    });
+                    let call = Call {
+                        constructor: own == last,
+                        ..call(Source::Copy)
+                    };
+                    self.objects_given(text, after, &signature, &call, &mut given);
                 }
             }
+            if !text.contains("(*") {
+                continue;
+            }
+            // Asked for the types only: nothing of the line is shown yet.
+            let used = self.used_types.clone();
+            let before = self.place_types(solved, Some(index));
+            let calls: Vec<(usize, Signature)> = (text.match_indices("(*"))
+                .filter_map(|(open, _)| self.virtual_signature(text, open))
+                .collect();
+            self.leave_types(before);
+            self.used_types = used;
+            let call = Call {
+                source: Source::Virtual,
+                constructor: false,
+                destructor: false,
+                line: index,
+            };
+            for (after, signature) in calls {
+                self.objects_given(text, after, &signature, &call, &mut given);
+            }
         }
+        for offset in stored.keys() {
+            given.entry(*offset).or_default();
+        }
+        let fields = declared_fields(function);
+        let used: Vec<(usize, Use)> = (function.iter().enumerate())
+            .flat_map(|(line, text)| {
+                let uses = stack_uses(&text.text, &fields);
+                uses.into_iter().map(move |used| (line, used))
+            })
+            .collect();
         let declared = self.declared_objects();
         given.retain(|offset, _| {
             declared
@@ -137,52 +209,241 @@ impl Context<'_> {
         });
         given
             .into_iter()
-            .filter_map(|(offset, given)| {
-                let types = given
-                    .iter()
-                    .map(|given| self.stack_object(&given.ty))
-                    .collect::<Option<Vec<ObjectType>>>()?;
-                let starts = |whole: &ObjectType, other: &ObjectType| {
-                    whole == other
-                        || whole
-                            .parts
-                            .iter()
-                            .any(|(at, spelled, _)| *at == 0 && *spelled == other.spelled)
-                };
-                // The one that starts with each of the others, or with each
-                // whose constructor ran where the place is used again.
-                let of = |built: bool| {
-                    types.iter().find(|whole| {
-                        types
-                            .iter()
-                            .zip(&given)
-                            .all(|(other, given)| built && !given.built || starts(whole, other))
-                    })
-                };
-                let constructed = given.iter().any(|given| given.built);
-                let whole = of(false).or_else(|| of(true).filter(|_| constructed))?;
-                let ran = types
-                    .iter()
-                    .zip(&given)
-                    .any(|(ty, given)| given.built && ty == whole);
-                // The constructor of a class ran for a base, and the table of
-                // the class went over the base's.
-                if ran && table_stored(function, offset) {
-                    return None;
+            .filter_map(|(offset, mut given)| {
+                let stored = stored.remove(&offset).unwrap_or_default();
+                let calls = given.len();
+                let uses = uses(function, offset);
+                given.extend(
+                    stored
+                        .iter()
+                        .filter_map(|(line, ty, _)| Some((*line, ty.clone()?)))
+                        .map(|(line, ty)| Given {
+                            ty,
+                            built: true,
+                            sized: true,
+                            source: Source::Table,
+                            ends: false,
+                            line,
+                        }),
+                );
+                let object = match stored.iter().all(|(_, class, _)| class.is_some())
+                    && !functions.contains(&offset)
+                {
+                    true => self.agreed(&given, None, uses == calls),
+                    false => None,
                 }
-                let settled = given.iter().all(|given| given.sized)
-                    && types.iter().all(|other| starts(whole, other))
-                    && uses(function, offset) == given.len();
-                Some((
-                    offset,
-                    ObjectType {
-                        settled,
-                        ..whole.clone()
-                    },
-                ))
+                // A copy of a constructor may take the type away, not give it.
+                .filter(|object| {
+                    let said = given.iter().filter(|given| given.source != Source::Copy);
+                    said.filter_map(|given| self.stack_object(&given.ty))
+                        .any(|said| said.spelled == object.spelled)
+                })
+                .filter(|object| self.is_one(object, offset, &given, &used));
+                // Objects of several classes, or of one not known: the
+                // functions called by their address decide alone.
+                let object = object.or_else(|| {
+                    given.retain(|given| given.source == Source::Parameter);
+                    self.agreed(
+                        &given,
+                        Some(stored.iter().any(|(_, _, whole)| *whole)),
+                        uses == given.len(),
+                    )
+                })?;
+                Some((offset, object))
             })
             .chain(declared)
             .collect()
+    }
+
+    /// Whether the text shows every use of the bytes at `offset` to be of an
+    /// `object`: the place may be another one's before or after. Its address
+    /// goes to calls in `given` only, whole members are read and written, and
+    /// nothing is read, in the order of the text, that the function stored
+    /// since the last of these calls: what a callee has not had may be
+    /// something else.
+    fn is_one(
+        &self,
+        object: &ObjectType,
+        offset: i64,
+        given: &[Given],
+        used: &[(usize, Use)],
+    ) -> bool {
+        let own = |given: &Given| c::render(&given.ty, "").trim() == object.spelled;
+        let end = offset.saturating_add(object.bytes);
+        let mut life = Life {
+            object,
+            at: offset,
+            table: given.iter().any(|given| self.starts_with_table(&given.ty)),
+            live: false,
+            stored: false,
+            own: None,
+        };
+        let mut calls: Vec<&Given> = (given.iter())
+            .filter(|given| given.source != Source::Table)
+            .collect();
+        for &(line, used) in used {
+            let fits = match used {
+                Use::Load(from, to) if from < end && offset < to => life.load(from, to),
+                Use::Store(from, to) if from < end && offset < to => {
+                    match given.iter().find(|given| {
+                        given.source == Source::Table && given.line == line && from == offset
+                    }) {
+                        Some(table) => {
+                            life.table_stored(own(table));
+                            true
+                        }
+                        None => life.store(from, to),
+                    }
+                }
+                Use::Address(at) if at == offset => {
+                    match calls.iter().position(|given| given.line == line) {
+                        Some(call) => {
+                            let call = calls.remove(call);
+                            life.given(call, own(call), call.ends)
+                        }
+                        None => false,
+                    }
+                }
+                Use::Address(at) | Use::Index(at) => at < offset || at >= end,
+                _ => true,
+            };
+            if !fits {
+                return false;
+            }
+        }
+        calls.is_empty() && !life.stored
+    }
+
+    /// The one type of the object all of `given` are about. `stored`: whether
+    /// a table that is of none of them is stored there; None where all that
+    /// is known of the place must agree. `known`: they are all the uses
+    /// of its address.
+    fn agreed(&self, given: &[Given], stored: Option<bool>, known: bool) -> Option<ObjectType> {
+        let types = given
+            .iter()
+            .map(|given| self.stack_object(&given.ty))
+            .collect::<Option<Vec<ObjectType>>>()?;
+        let starts = |whole: &ObjectType, other: &ObjectType| {
+            whole == other
+                || whole
+                    .parts
+                    .iter()
+                    .any(|(at, spelled, _)| *at == 0 && *spelled == other.spelled)
+        };
+        // The one that starts with each of the others, or with each
+        // whose constructor ran where the place is used again.
+        let of = |built: bool| {
+            types.iter().find(|whole| {
+                types
+                    .iter()
+                    .zip(given)
+                    .all(|(other, given)| built && !given.built || starts(whole, other))
+            })
+        };
+        let constructed = given.iter().any(|given| given.built);
+        let whole = of(false).or_else(|| of(true).filter(|_| constructed && stored.is_some()))?;
+        let ran = types
+            .iter()
+            .zip(given)
+            .any(|(ty, given)| given.built && ty == whole);
+        // The constructor of a class ran for a base, and the table of the class
+        // went over the base's.
+        if ran && stored == Some(true) {
+            return None;
+        }
+        let settled = known
+            && given.iter().all(|given| given.sized)
+            && types.iter().all(|other| starts(whole, other));
+        Some(ObjectType {
+            settled,
+            ..whole.clone()
+        })
+    }
+
+    /// What the call of a function of `signature`, whose arguments follow
+    /// `after` in `text`, says of the stack objects it is `given`.
+    fn objects_given(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        call: &Call,
+        given: &mut BTreeMap<i64, Vec<Given>>,
+    ) {
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        let hidden = self.hidden_return(signature).ok().flatten();
+        let result = hidden.and_then(|position| {
+            let ty = self.strip(signature.ret.as_ref()?);
+            Some((position, ty, false, false, Source::Result))
+        });
+        let parameters = signature.params.iter().enumerate();
+        let objects = parameters.filter_map(|(index, (_, ty))| {
+            let object = match self.strip(ty) {
+                Ty::Pointer { to, .. } => self.strip(&to),
+                // Microsoft x64 passes its address. At these sizes the
+                // argument may be the value, a pointer it is made of; a class
+                // with a copy constructor, which has an address too, is not
+                // told from it.
+                by_value
+                    if self.abi.name == "win64"
+                        && !matches!(self.size_of(&by_value), Some(1 | 2 | 4 | 8)) =>
+                {
+                    by_value
+                }
+                _ => return None,
+            };
+            let position = self.printed_position(signature, index)?;
+            let (built, ends) = (
+                call.constructor && index == 0,
+                call.destructor && index == 0,
+            );
+            Some((position, object, built, ends, call.source))
+        });
+        for (position, ty, built, ends, source) in objects.chain(result) {
+            let Some(offset) = spans
+                .get(position)
+                .and_then(|&(from, to)| stack_address(&text[from..to]))
+            else {
+                continue;
+            };
+            if !self.framed(&ty) {
+                continue;
+            }
+            let beside = (spans.get(position + 1))
+                .and_then(|&(from, to)| literal_value(text[from..to].trim()));
+            let sized =
+                beside.is_none_or(|size| self.size_of(&ty).is_some_and(|bytes| size <= bytes));
+            given.entry(offset).or_default().push(Given {
+                ty,
+                built,
+                sized,
+                source,
+                ends,
+                line: call.line,
+            });
+        }
+    }
+
+    /// Whether `ty` is a structure of known members and of a size the frame
+    /// may show.
+    fn framed(&self, ty: &Ty) -> bool {
+        self.aggregate(ty).is_some_and(|def| {
+            def.kind == DefKind::Struct && !def.fields.is_empty() && !def.anonymous
+        }) && self
+            .size_of(ty)
+            .is_some_and(|size| (2..=MAX_OBJECT).contains(&size))
+    }
+
+    /// The class whose objects begin with the address `table`, by the type
+    /// information before the table.
+    fn class_of_table(&self, table: u64) -> Option<Ty> {
+        let ty = Ty::Named {
+            kind: DefKind::Struct,
+            name: self.neighbours?.table_class(table)?,
+        };
+        (self.framed(&ty) && self.starts_with_table(&ty)).then_some(ty)
     }
 
     /// The structures and arrays the debug information places in the frame.
@@ -445,27 +706,355 @@ fn uses(function: &[SourceLine], at: i64) -> usize {
         .sum()
 }
 
-/// Whether `function` stores the address of image data at `at`, as a
-/// constructor stores its class's table of virtual functions.
-fn table_stored(function: &[SourceLine], at: i64) -> bool {
-    let digits = at.unsigned_abs();
-    let places = [
-        format!("*(uint64_t*)(rsp - {digits:#x}) = "),
-        format!("*(uint64_t*)(rsp - {digits}) = "),
-        format!("local_{digits:x}.field_0 = "),
-        format!("local_{digits:x} = "),
-    ];
-    function.iter().any(|line| {
-        let text = line.text.trim_start();
-        places.iter().any(|place| {
-            text.strip_prefix(place.as_str()).is_some_and(|value| {
-                let value = value.strip_prefix("(uint64_t)").unwrap_or(value);
-                value.starts_with('&') && !value.starts_with("&local_")
-                    || literal_value(value.trim_end_matches(';'))
-                        .is_some_and(|value| value > 0xffff)
-            })
-        })
-    })
+/// What happens to one place, in the order of the text.
+struct Life<'o> {
+    /// The object the place is taken for, where it is, and whether it begins
+    /// with the address of a table.
+    object: &'o ObjectType,
+    at: i64,
+    table: bool,
+    /// A callee has had it, and it has not ended.
+    live: bool,
+    /// The function has stored to it since.
+    stored: bool,
+    /// Whether the last table or constructor is the class's own, not that of
+    /// a base. None before the first.
+    own: Option<bool>,
+}
+
+impl Life<'_> {
+    /// Whether `[from, to)` is whole members, or of what no one member has.
+    fn has(&self, from: i64, to: i64) -> bool {
+        let (mut at, to) = (from - self.at, to - self.at);
+        let free = |at: i64| {
+            let mut shared = self.object.shared.iter();
+            shared.find(|&&(from, to)| from <= at && at < to)
+        };
+        while at < to {
+            if let Some(member) = self.object.scalars.get(&at)
+                && at + member.bytes <= to
+            {
+                at += member.bytes;
+            } else if let Some(&(_, end)) = free(at) {
+                at = end;
+            } else {
+                return self.table && at == 0 && to == 8;
+            }
+        }
+        true
+    }
+
+    fn load(&self, from: i64, to: i64) -> bool {
+        self.live && !self.stored && self.has(from, to)
+    }
+
+    fn store(&mut self, from: i64, to: i64) -> bool {
+        self.stored = true;
+        !(self.table && from == self.at) && self.has(from, to)
+    }
+
+    /// The table of the class (`own`) or of a base is stored.
+    fn table_stored(&mut self, own: bool) {
+        self.live &= !own;
+        self.own = Some(own);
+    }
+
+    /// A callee takes its address, for an object of the type (`own`) or of
+    /// one it begins with. `ends`: it is a destructor.
+    fn given(&mut self, given: &Given, own: bool, ends: bool) -> bool {
+        if ends {
+            // It may store the table of its class again first.
+            let fits = (self.live || self.own.is_some()) && !self.stored;
+            (self.live, self.own) = (false, None);
+            return fits;
+        }
+        if given.source == Source::Result {
+            let fits = own && !self.stored;
+            (self.live, self.stored) = (true, false);
+            return fits;
+        }
+        if given.built {
+            let fits = !self.stored;
+            (self.live, self.own) = (own, Some(own));
+            return fits;
+        }
+        let fits = match self.own {
+            Some(last) => last,
+            None => own && !self.table,
+        };
+        (self.live, self.stored) = (true, false);
+        fits
+    }
+}
+
+/// One use a line makes of a place on the stack.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Use {
+    /// Bytes read, `[from, to)`.
+    Load(i64, i64),
+    Store(i64, i64),
+    /// The address itself, given to a callee or kept, or bytes whose number
+    /// the text does not say.
+    Address(i64),
+    /// An address from here on, by an index.
+    Index(i64),
+}
+
+/// The types of what the lines of `function` declare: of a member of a
+/// structure, `s_5000_1.field_8`, and of a variable, `local_28`.
+fn declared_fields(function: &[SourceLine]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut open: Option<&str> = None;
+    for line in function {
+        let text = line.text.trim();
+        if let Some(tag) = (text.strip_prefix("struct ")).and_then(|text| text.strip_suffix(" {")) {
+            open = Some(tag);
+        } else if text.starts_with('}') {
+            open = None;
+        } else if let Some(at) = text.rfind([' ', '*'])
+            && let Some(name) = text[at + 1..].strip_suffix(';')
+            && let ty = text[..=at].trim()
+            && !ty.contains(['=', '(', ','])
+        {
+            match open {
+                Some(tag) => out.insert(format!("{tag}.{name}"), ty.to_owned()),
+                None if name.starts_with("local_") => out.insert(name.to_owned(), ty.to_owned()),
+                None => None,
+            };
+        } else if let Some((place, _)) = text.split_once(" = ")
+            && let Some((ty, name)) = place.rsplit_once(' ')
+            && name.starts_with("local_")
+            && !ty.contains(['=', '(', ','])
+        {
+            out.insert(name.to_owned(), ty.to_owned());
+        }
+    }
+    out
+}
+
+/// The uses `text` makes of the stack, the loads and addresses before the
+/// stores. `fields`: the types of the members of the structures the text
+/// declares and of its variables, `s_5000_1.field_8`, `local_28`.
+fn stack_uses(text: &str, fields: &HashMap<String, String>) -> Vec<Use> {
+    let text = crate::decompile::stack_objects::without_comments(text);
+    let text = text.trim_end().trim_end_matches(';');
+    let mut out = Vec::new();
+    if text.trim_start().starts_with("//") {
+        return out;
+    }
+    // Where the parts of `a = b = c` end, but for the last.
+    let targets: Vec<usize> = text.match_indices(" = ").map(|(at, _)| at).collect();
+    let access =
+        |out: &mut Vec<Use>, from: i64, bytes: Option<i64>, (start, end): (usize, usize)| {
+            let Some(bytes) = bytes else {
+                out.push(Use::Address(from));
+                return;
+            };
+            let to = from.saturating_add(bytes);
+            let rest = &text[end..];
+            let target = targets.contains(&end);
+            // `x += 1`, `x++`, `++x`
+            let changed = !target
+                && (rest.starts_with("++") || rest.starts_with("--") || {
+                    let sign = rest.trim_start_matches(|c: char| " +-*/%&|^<>".contains(c));
+                    rest.starts_with(' ')
+                        && sign.starts_with("= ")
+                        && !rest.starts_with(" = ")
+                        && ![" <= ", " >= "].iter().any(|than| rest.starts_with(than))
+                })
+                || text[..start].ends_with(['+', '-'])
+                    && (text[..start].ends_with("++") || text[..start].ends_with("--"));
+            if !target {
+                out.push(Use::Load(from, to));
+            }
+            if target || changed {
+                out.push(Use::Store(from, to));
+            }
+        };
+    // `*(uint32_t*)` before `start`: its bytes and where it starts.
+    let cast = |start: usize| -> Option<(Option<i64>, usize)> {
+        let open = text[..start].strip_suffix("*)")?.rfind("*(")?;
+        let ty = &text[open + 2..start - 2];
+        (!ty.contains(['(', ')'])).then(|| (spelled_bytes(ty), open))
+    };
+    for (start, _) in text.match_indices("rsp - ") {
+        if start > 0 && is_word(text.as_bytes()[start - 1]) {
+            continue;
+        }
+        let number = start + "rsp - ".len();
+        let length = text[number..].bytes().take_while(|&b| is_word(b)).count();
+        let end = number + length;
+        let Some(at) = literal_value(&text[number..end]).and_then(|at| i64::try_from(at).ok())
+        else {
+            out.push(Use::Index(i64::MIN));
+            continue;
+        };
+        let rest = &text[end..];
+        if rest.starts_with(" + ") || rest.starts_with(" - ") {
+            out.push(Use::Index(index_base(-at, rest)));
+        } else if let Some((bytes, open)) = text[..start]
+            .strip_suffix('(')
+            .and_then(|before| cast(before.len()))
+            && rest.starts_with(')')
+        {
+            access(&mut out, -at, bytes, (open, end + 1));
+        } else {
+            out.push(Use::Address(-at));
+        }
+    }
+    for (start, _) in text.match_indices("local_") {
+        if start > 0 && is_word(text.as_bytes()[start - 1]) {
+            continue;
+        }
+        let end = start + text[start..].bytes().take_while(|&b| is_word(b)).count();
+        let name = &text[start..end];
+        let Ok(at) = i64::from_str_radix(&name["local_".len()..], 16) else {
+            out.push(Use::Index(i64::MIN));
+            continue;
+        };
+        let (mut at, mut end, mut ty) = (-at, end, fields.get(name).cloned());
+        // `.field_8`
+        if let Some(field) = text[end..].strip_prefix('.') {
+            let field = &field[..field.bytes().take_while(|&b| is_word(b)).count()];
+            end += 1 + field.len();
+            let offset = field.strip_prefix("field_");
+            match offset.and_then(|offset| i64::from_str_radix(offset, 16).ok()) {
+                Some(offset) => at += offset,
+                None => {
+                    out.push(Use::Index(at));
+                    continue;
+                }
+            }
+            ty = ty
+                .and_then(|ty| ty.strip_prefix("struct ").map(str::to_owned))
+                .and_then(|tag| fields.get(&format!("{tag}.{field}")).cloned());
+        }
+        let rest = &text[end..];
+        if rest.starts_with(['.', '[']) {
+            out.push(Use::Index(at));
+            continue;
+        }
+        // The declaration alone, `uint8_t local_28[8]` too.
+        let declared = text[..start].trim();
+        if !declared.is_empty()
+            && rest.is_empty()
+            && declared.ends_with(|c: char| c == '*' || is_word(c as u8))
+            && !declared.contains(['(', '=', ','])
+            && !["return", "goto", "case"].contains(&declared)
+            && !declared.starts_with("return ")
+        {
+            continue;
+        }
+        if text[..start].ends_with('&') {
+            match cast(start - 1) {
+                Some((bytes, open)) => access(&mut out, at, bytes, (open, end)),
+                None if rest.starts_with(" + ") => out.push(Use::Index(at)),
+                None => out.push(Use::Address(at)),
+            }
+            continue;
+        }
+        access(
+            &mut out,
+            at,
+            ty.as_deref().and_then(spelled_bytes),
+            (start, end),
+        );
+    }
+    out.sort_by_key(|used| matches!(used, Use::Store(..)));
+    out
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The bytes of a number, a `float`, `double` or pointer by its spelling.
+fn spelled_bytes(ty: &str) -> Option<i64> {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix("const ").unwrap_or(ty);
+    if ty.ends_with('*') {
+        return Some(8);
+    }
+    i64::try_from(fields::spelling_bytes(ty)?).ok()
+}
+
+/// `-0x18` of `rsp - 0x38 + v1 * 4 + 0x20`, where `rest` is what follows the
+/// first number: the constants added on the same level.
+fn index_base(mut at: i64, rest: &str) -> i64 {
+    let (mut depth, mut sign, mut last) = (0, 1, 0);
+    for word in rest.split_inclusive([' ', '(', ')']) {
+        let (word, end) = word.split_at(word.trim_end_matches([' ', '(', ')']).len());
+        if depth == 0 && !word.is_empty() {
+            match word {
+                "+" => sign = 1,
+                "-" => sign = -1,
+                // Neither of its sides is added as it is.
+                "*" => (at, sign) = (at.saturating_sub(last), 0),
+                _ => {
+                    let value = literal_value(word).filter(|_| end != "(");
+                    let value = value.and_then(|value| i64::try_from(value).ok());
+                    last = value.unwrap_or(0).saturating_mul(sign);
+                    at = at.saturating_add(last);
+                }
+            }
+        }
+        match end {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            break;
+        }
+    }
+    at
+}
+
+/// The place on the stack, by its offset, to which `text` stores the address
+/// of image data, as a constructor stores its class's table of virtual
+/// functions, that address where the text says it, and whether it is of what
+/// has a name there and not of a part of it.
+fn table_stored(text: &str) -> Option<(i64, Option<u64>, bool)> {
+    let (offset, value) = stored_first(text)?;
+    // `(uint64_t)&g_5000`, `((uint64_t)&g_5000 + 0x10) /* 0x5010 */`.
+    let (value, noted) = match value
+        .strip_suffix(" */")
+        .and_then(|value| value.split_once(" /* "))
+    {
+        Some((value, noted)) => (value, literal_value(noted)),
+        None => (value, None),
+    };
+    let value = value
+        .strip_prefix('(')
+        .filter(|_| noted.is_some())
+        .unwrap_or(value);
+    let value = value.strip_prefix("(uint64_t)").unwrap_or(value);
+    if let Some(address) = literal_value(value) {
+        return (address > 0xffff).then_some((offset, Some(address), true));
+    }
+    let name = value
+        .strip_prefix('&')
+        .filter(|_| !value.starts_with("&local_"))?;
+    let address = noted.or_else(|| u64::from_str_radix(name.strip_prefix("g_")?, 16).ok());
+    Some((offset, address, noted.is_none()))
+}
+
+/// The place on the stack, by its offset, to which `text` stores the address
+/// of a function: `*(uint64_t*)(rsp - 0x28) = (uint64_t)sub_5000;`.
+fn function_stored(text: &str) -> Option<i64> {
+    let (offset, value) = stored_first(text)?;
+    value.starts_with("(uint64_t)sub_").then_some(offset)
+}
+
+/// The place on the stack, by its offset, of an object whose first eight bytes
+/// `text` stores, and what it stores.
+fn stored_first(text: &str) -> Option<(i64, &str)> {
+    let (place, value) = text.trim().strip_suffix(';')?.split_once(" = ")?;
+    let place = match place.strip_prefix("*(uint64_t*)(") {
+        Some(place) => place.strip_suffix(')')?.to_owned(),
+        None => format!("&{}", place.strip_suffix(".field_0").unwrap_or(place)),
+    };
+    Some((stack_address(&place)?, value))
 }
 
 /// The offset of `rsp - 0x28` or of the variable `&local_28`, where that is

@@ -73,3 +73,80 @@ fn constants_are_named_by_the_decorated_name_of_a_constructor() {
         assert!(!text.contains("M_ON"), "{name} {call}: {text}");
     }
 }
+
+/// What a line does to the stack: reads first, then the addresses it hands
+/// on, then stores.
+#[test]
+fn the_uses_of_a_line_are_found() {
+    use Use::{Address, Index, Load, Store};
+    let fields = [
+        ("local_28", "uint64_t"),
+        ("local_40", "struct s_1"),
+        ("s_1.field_8", "float"),
+    ]
+    .map(|(name, ty)| (name.to_owned(), ty.to_owned()));
+    let fields = HashMap::from(fields);
+    for (text, expected) in [
+        (
+            "    *(uint32_t*)(rsp - 0x28) = *(uint64_t*)(rsp - 0x10);",
+            vec![Load(-0x10, -8), Store(-0x28, -0x24)],
+        ),
+        (
+            "    uint32_t v1 = f(rsp - 0x28, 8) + *(uint8_t*)(rsp - 9);",
+            vec![Address(-0x28), Load(-9, -8)],
+        ),
+        (
+            "    *(uint32_t*)(rsp - 0x28) += 2;",
+            vec![Load(-0x28, -0x24), Store(-0x28, -0x24)],
+        ),
+        (
+            "    if (*(uint32_t*)(rsp - 0x28) <= 2) return;",
+            vec![Load(-0x28, -0x24)],
+        ),
+        (
+            "    *(uint32_t*)(rsp - 0x38 + (uint64_t)(v1 & 3) * 4 + 0x20) = v2;",
+            vec![Index(-0x18)],
+        ),
+        ("    uint64_t local_28 = v1;", vec![Store(-0x28, -0x20)]),
+        ("    uint64_t local_28;", vec![]),
+        ("    struct s_1 local_40;", vec![]),
+        ("    return local_28;", vec![Load(-0x28, -0x20)]),
+        (
+            "    local_28 = local_40.field_8;",
+            vec![Load(-0x38, -0x34), Store(-0x28, -0x20)],
+        ),
+        (
+            "    f(&local_40, &local_40.field_8);",
+            vec![Address(-0x40), Address(-0x38)],
+        ),
+        ("    *(uint32_t*)&local_28 = 1;", vec![Store(-0x28, -0x24)]),
+        ("    v1 = local_40;", vec![Address(-0x40)]),
+        ("    local_30[v1] = 2;", vec![Index(-0x30)]),
+        ("    // rsp - 0x28", vec![]),
+        ("    f(rcx /* rsp - 0x28 */);", vec![]),
+    ] {
+        assert_eq!(stack_uses(text, &fields), expected, "{text}");
+    }
+}
+
+/// A function's address, but not its result or another number.
+#[test]
+fn a_stored_function_is_found() {
+    let sub = "(uint64_t)sub_5000 /* inferred function start */;";
+    let place = |text: String| function_stored(&text);
+    assert_eq!(
+        place(format!("    *(uint64_t*)(rsp - 0x28) = {sub}")),
+        Some(-0x28)
+    );
+    assert_eq!(place(format!("    local_28.field_0 = {sub}")), Some(-0x28));
+    assert_eq!(place(format!("    *(uint64_t*)(rcx + 8) = {sub}")), None);
+    for value in [
+        "(uint64_t)&g_5000",
+        "(uint64_t)v1",
+        "0x18005000",
+        "sub_5000(rcx)",
+        "rcx",
+    ] {
+        assert_eq!(place(format!("    local_28 = {value};")), None, "{value}");
+    }
+}

@@ -421,7 +421,7 @@ pub(super) fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
 }
 
 /// `line` with a space for each byte of its `/* */` comments.
-pub(super) fn without_comments(line: &str) -> String {
+pub(crate) fn without_comments(line: &str) -> String {
     let mut text = String::with_capacity(line.len());
     let mut at = 0;
     for range in code_ranges(line) {
