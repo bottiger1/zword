@@ -1784,6 +1784,16 @@ fn plain_return(ty: &Ty) -> bool {
     }
 }
 
+/// A type without the `const` and `volatile` of the variable itself. The
+/// function's type has those of its first declaration, `f(int n);`, a
+/// parameter's record those of the definition, `f(const int n) {`.
+fn unqualified(mut ty: &Ty) -> &Ty {
+    while let Ty::Qualified { ty: inner, .. } = ty {
+        ty = inner;
+    }
+    ty
+}
+
 /// Whether a type travels in a float register.
 fn float_type(ty: &Ty) -> bool {
     matches!(
@@ -2488,7 +2498,7 @@ impl<'a> Ctx<'a> {
                 let first = usize::from(this);
                 let positions: Vec<&Ty> = func.signature.params[first..]
                     .iter()
-                    .map(|(_, ty)| ty)
+                    .map(|(_, ty)| unqualified(ty))
                     .collect();
                 let records: Vec<(&Ty, Option<(bool, usize)>)> = params[named_this..]
                     .iter()
@@ -2497,7 +2507,7 @@ impl<'a> Ctx<'a> {
                         let slot = entry
                             .and_then(|reg| register_name(self.machine, reg))
                             .and_then(abi_slot);
-                        (&p.ty, slot)
+                        (unqualified(&p.ty), slot)
                     })
                     .collect();
                 // Registers count from the first parameter where the return
@@ -2564,7 +2574,10 @@ impl<'a> Ctx<'a> {
                 && outer
                     .iter()
                     .zip(&func.signature.params)
-                    .all(|(&i, (_, t))| vars.get(i).is_some_and(|v| &v.var.ty == t));
+                    .all(|(&i, (_, t))| {
+                        vars.get(i)
+                            .is_some_and(|v| unqualified(&v.var.ty) == unqualified(t))
+                    });
             for (i, v) in vars.into_iter().enumerate() {
                 if matches && outer.contains(&i) {
                     params.push(v.var);
@@ -4681,6 +4694,28 @@ mod tests {
             ),
             Some(vec![0, 2, 1])
         );
+    }
+
+    /// `const` and `volatile` of the parameter itself tell no two types
+    /// apart, those of what it points to do.
+    #[test]
+    fn a_type_is_unqualified_at_the_top_only() {
+        let int = base("int", 4, Encoding::Signed);
+        let of = |ty: &Ty, is_const, is_volatile| Ty::Qualified {
+            ty: Box::new(ty.clone()),
+            is_const,
+            is_volatile,
+        };
+        let to = |ty: &Ty| Ty::Pointer {
+            to: Box::new(ty.clone()),
+            size: 8,
+            reference: false,
+        };
+        assert_eq!(unqualified(&int), &int);
+        assert_eq!(unqualified(&of(&of(&int, true, false), false, true)), &int);
+        let fixed = to(&of(&int, true, false));
+        assert_eq!(unqualified(&of(&fixed, true, false)), &fixed);
+        assert_ne!(unqualified(&fixed), &to(&int));
     }
 
     #[test]
