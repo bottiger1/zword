@@ -76,7 +76,9 @@ fn retry_reply(
     budget: usize,
     bytes_needed: Option<usize>,
 ) -> Result<Value> {
-    cursor(&mut continuation, offset, offset, budget)?;
+    // The retry asks for the bytes it needs.
+    let asked = bytes_needed.filter(|&bytes| bytes <= super::page_budget::MAX_REPLY_BYTES);
+    cursor(&mut continuation, offset, offset, asked.unwrap_or(budget))?;
     let mut retry = json!({
         "status": "partial",
         "error": "reply_budget_too_small",
@@ -258,7 +260,13 @@ pub(super) fn fit_decompile_reply(
         };
         match read {
             Some(read) if text.is_empty() || text.ends_with('\n') => (displayed, read),
-            _ => return retry_reply(&value, continuation, offset, budget, None),
+            // Which lines a cut would leave to the next page is not known: the
+            // text is given whole or not at all.
+            _ => {
+                let required = Some(original_required)
+                    .filter(|&bytes| bytes <= super::page_budget::MAX_REPLY_BYTES);
+                return retry_reply(&value, continuation, offset, budget, required);
+            }
         }
     };
     if row_count <= 1 {
@@ -436,17 +444,22 @@ mod tests {
             "next_offset": 13,
             "decompilation": {"line_count": 14},
         });
-        let mut expected_retry = continuation();
-        expected_retry["arguments"]["with_evidence"] = json!(false);
-        let retry = fit_decompile_reply(mismatch, 12, 1024, expected_retry.clone(), None)?;
-        expected_retry["arguments"]["compact_evidence"] = json!(true);
-        expected_retry["arguments"]["offset"] = json!(12);
-        expected_retry["arguments"]["max_reply_bytes"] = json!(1024);
+        let size = json_bytes(&mismatch)?;
+        let retry = fit_decompile_reply(mismatch.clone(), 12, 1024, continuation(), None)?;
         assert_eq!(retry["error"], "reply_budget_too_small");
         assert_eq!(retry["retry_offset"], 12);
-        assert_eq!(retry["retry"], expected_retry);
-        assert!(retry.get("required_bytes").is_none());
         assert!(retry.get("next_offset").is_none());
+        // The retry has the bytes for the text as it is, with its cursor.
+        let arguments = &retry["retry"]["arguments"];
+        assert_eq!(arguments["offset"], 12);
+        assert!(arguments.get("compact_evidence").is_none());
+        let bytes = ordinal(&arguments["max_reply_bytes"]).context("bytes of the retry")?;
+        assert!(bytes > size);
+        assert_eq!(retry["required_bytes"], bytes);
+        let page = fit_decompile_reply(mismatch.clone(), 12, bytes, continuation(), None)?;
+        assert_eq!(page["pseudocode"], mismatch["pseudocode"]);
+        assert_eq!(page["next_offset"], 13);
+        assert_eq!(json_bytes(&page)?, bytes);
         Ok(())
     }
 

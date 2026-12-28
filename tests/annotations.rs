@@ -840,3 +840,31 @@ fn a_long_text_with_lines_in_front_is_cut_as_one_without() {
         }
     }
 }
+
+/// The guesses of a readable text are made on the whole of it. Where the reply
+/// has no room for that, it names the call that gives it.
+#[test]
+fn a_readable_text_too_long_for_the_reply_is_one_retry_away() {
+    let scratch = fixtures::Scratch::new("annotations-mcp-readable");
+    let inputs = scratch.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    let path = inputs.join("long.elf");
+    std::fs::write(&path, long_function(0, &[])).unwrap();
+    let store = scratch.0.join("store");
+    let args = ["decompile", path.to_str().unwrap(), "0x1000"];
+    let args = [&args[..], &["--max-bytes", "100000"]].concat();
+    let quiet = zword(&store, &[&args[..], &["--quiet"]].concat());
+    let whole = zword(&store, &[&args[..], &["--readable"]].concat());
+    assert_ne!(whole["pseudocode"], quiet["pseudocode"], "no guess is made");
+    let mut server = Server::start(&store, &inputs);
+    let refused = server.call(
+        "decompile",
+        json!({"path": "long.elf", "address": "0x1000", "readable": true, "max_bytes": 100_000}),
+    );
+    assert_eq!(refused["error"], "reply_budget_too_small", "{refused}");
+    let retry = refused["retry"]["arguments"].clone();
+    assert_eq!(retry["max_reply_bytes"], refused["required_bytes"]);
+    let page = server.call("decompile", retry);
+    assert_eq!(page["complete_text"], true, "{page}");
+    assert_eq!(page["pseudocode"], whole["pseudocode"]);
+}
