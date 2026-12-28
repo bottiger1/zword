@@ -94,6 +94,11 @@ fn retry_reply(
             retry[name] = field.clone();
         }
     }
+    for name in ["untrusted_text", "store_provenance"] {
+        if let Some(label) = value.get(name) {
+            retry[name] = label.clone();
+        }
+    }
     if let Some(pin) = value["decompilation"].get("artifact_id") {
         retry["decompilation"]["artifact_id"] = pin.clone();
     }

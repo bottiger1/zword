@@ -5291,7 +5291,9 @@ impl Zword {
                     let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
                     value["pdb"] = zword::types::symbols::shown(pdb, brief);
                 }
-                if let Some(budget) = max_reply_bytes {
+                if let Some(budget) = max_reply_bytes
+                    .or_else(|| (tool == "decompile").then_some(page_budget::DEFAULT_REPLY_BYTES))
+                {
                     if tool == "decompile" {
                         describe_line_tokens(&mut value);
                         let mut continuation = retry(&binary_id);
@@ -5308,13 +5310,38 @@ impl Zword {
                         if value["next_call"]["arguments"]["assume_entry"] == true {
                             continuation["arguments"]["assume_entry"] = json!(true);
                         }
-                        return decompile_budget::fit_decompile_reply(
-                            value,
-                            reply_offset,
-                            budget,
-                            continuation,
-                            session.shown_lines.borrow().as_ref(),
-                        );
+                        let shown = session.shown_lines.borrow();
+                        let fit = |value| {
+                            decompile_budget::fit_decompile_reply(
+                                value,
+                                reply_offset,
+                                budget,
+                                continuation.clone(),
+                                shown.as_ref(),
+                            )
+                        };
+                        // `label_untrusted_text` and `label_store_provenance`
+                        // add these fields to what is cut here, and a reply
+                        // over the bytes a call asks for is not sent: room for
+                        // them is left where the call names the bytes, and in
+                        // those a refusal asks for.
+                        let mut labelled = value.clone();
+                        if labelled.is_object() && !is_unlabelled(&labelled["status"]) {
+                            labelled["untrusted_text"] = json!(security::UNTRUSTED_TEXT);
+                        }
+                        if let Some(provenance) = &state.store_provenance
+                            && labelled.is_object()
+                        {
+                            labelled["store_provenance"] = provenance.clone();
+                        }
+                        if max_reply_bytes.is_some() {
+                            return fit(labelled);
+                        }
+                        let reply = fit(value)?;
+                        if reply["error"] == "reply_budget_too_small" {
+                            return fit(labelled);
+                        }
+                        return Ok(reply);
                     }
                     if tool == "list_functions" && value["functions"].is_array() {
                         return fit_reply_page(value, "functions", reply_offset, budget);
@@ -10843,7 +10870,11 @@ impl Zword {
         };
         arguments["offset"] = json!(options.offset);
         arguments["max_bytes"] = json!(options.max_bytes);
-        arguments["max_reply_bytes"] = json!(budget);
+        // Named in the arguments only where the call names it: `one_call`
+        // then leaves room for the field added after the reply is cut.
+        if request.max_reply_bytes.is_some() {
+            arguments["max_reply_bytes"] = json!(budget);
+        }
         arguments["with_evidence"] = json!(options.with_evidence);
         if options.compact_evidence {
             arguments["compact_evidence"] = json!(true);
@@ -14840,6 +14871,14 @@ fn control_only_tool(name: &str) -> bool {
     ) || name.ends_with("sweep_progress")
 }
 
+/// Whether a reply of this status holds no text of the file.
+fn is_unlabelled(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("busy" | "preparing" | "failed" | "unsupported")
+    )
+}
+
 /// Mark a reply that may carry text of the analysed file or of an import:
 /// one fixed sentence under `untrusted_text`, beside (never inside) the
 /// fields zword itself writes such as `next`, `message` and `retry`.
@@ -14850,10 +14889,7 @@ fn label_untrusted_text(tool: &str, result: &mut CallToolResult) {
     let Some(Value::Object(reply)) = &mut result.structured_content else {
         return;
     };
-    if matches!(
-        reply.get("status").and_then(Value::as_str),
-        Some("busy" | "preparing" | "failed" | "unsupported")
-    ) {
+    if reply.get("status").is_some_and(is_unlabelled) {
         return;
     }
     reply.insert("untrusted_text".to_owned(), json!(security::UNTRUSTED_TEXT));
@@ -21690,7 +21726,7 @@ mod tests {
         let request = decompile(json!({
             "binary_id": id, "address": "0x1000", "assume_entry": true,
             "instruction_address": "0x1002", "instruction_before": 0,
-            "instruction_limit": 16, "max_reply_bytes": 1024
+            "instruction_limit": 16, "max_reply_bytes": 1300
         }))
         .await?;
         assert_eq!(request["error"], "reply_budget_too_small", "{request}");

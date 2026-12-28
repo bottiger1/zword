@@ -799,18 +799,22 @@ fn a_long_text_with_lines_in_front_is_cut_as_one_without() {
 
         let mut server = Server::start(&store, &inputs);
         let file = Path::new(new).file_name().unwrap().to_str().unwrap();
-        for max_bytes in [8000, 32 * 1024, 100_000] {
+        for budget in [None, Some(2600), Some(2601), Some(5000), Some(100_000)] {
             let mut read = |plain: bool| {
-                let mut arguments =
-                    json!({"path": file, "address": "0x1000", "max_bytes": max_bytes});
+                let mut arguments = json!({"path": file, "address": "0x1000"});
                 if plain {
                     arguments["annotations"] = json!(false);
                 }
+                if let Some(budget) = budget {
+                    arguments["max_reply_bytes"] = json!(budget);
+                }
                 let (mut joined, mut pages) = (String::new(), 0);
                 loop {
-                    let page = server.call("decompile", arguments.clone());
+                    let page = server.call("decompile", arguments);
+                    let size = page.to_string().len();
+                    assert!(budget.is_none_or(|budget| size <= budget), "{size}: {page}");
                     let text = page["pseudocode"].as_str();
-                    let text = text.unwrap_or_else(|| panic!("{name} {max_bytes}: {page}"));
+                    let text = text.unwrap_or_else(|| panic!("{name} {budget:?}: {page}"));
                     joined += if pages > 0 && !plain {
                         text.strip_prefix(repeated.as_str()).unwrap()
                     } else {
@@ -824,15 +828,15 @@ fn a_long_text_with_lines_in_front_is_cut_as_one_without() {
                     let in_front = if plain { 0 } else { front.lines().count() };
                     let in_front = in_front + usize::from(is_partial);
                     assert_eq!(next as usize, joined.lines().count() - in_front, "{page}");
-                    assert_eq!(page["next_call"]["arguments"]["offset"], next);
-                    arguments["offset"] = json!(next);
+                    arguments = page["next_call"]["arguments"].clone();
+                    assert_eq!(arguments["offset"], next);
                 }
             };
             let (joined, pages) = read(false);
             assert!(pages > 1);
-            assert!(joined == whole, "{name} {max_bytes}: {joined}");
+            assert!(joined == whole, "{name} {budget:?}: {joined}");
             let (joined, _) = read(true);
-            assert!(joined == code, "{name} {max_bytes}: {joined}");
+            assert!(joined == code, "{name} {budget:?}: {joined}");
         }
     }
 }
