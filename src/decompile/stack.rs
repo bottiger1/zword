@@ -243,7 +243,13 @@ impl<'a> Resolver<'a> {
                 self.observe_value(left, binding, accesses);
                 self.observe_value(right, binding, accesses);
             }
-            Value::Arm32Select8 { left, right, ge } => {
+            Value::PackedBlend {
+                left,
+                right,
+                mask: ge,
+                ..
+            }
+            | Value::Arm32Select8 { left, right, ge } => {
                 self.observe_value(left, binding, accesses);
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);

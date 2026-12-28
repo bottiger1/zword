@@ -1595,6 +1595,19 @@ fn value_reads<'a>(
                     reads.insert(register(&key.root));
                 }
             }
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                bits: 128,
+                lane_bits: 32 | 64,
+            } if [left, right, mask]
+                .iter()
+                .all(|operand| direct_value_bits(operand) == Some(128)) =>
+            {
+                pending.extend([left.as_ref(), right.as_ref(), mask.as_ref()]);
+            }
+            Value::PackedBlend { .. } => return Err(SsaIssue::SourceSchema),
             Value::PackedBinary {
                 op,
                 left,

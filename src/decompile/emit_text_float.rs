@@ -224,6 +224,8 @@ pub(super) fn packed_intrinsic(op: X86FloatOp, bits: u16) -> Option<String> {
         X86FloatOp::PackedCompareMask { predicate } => {
             return Some(format!("_mm_cmp{}_{kind}", predicate.intrinsic()));
         }
+        X86FloatOp::PackedDotProduct { .. } if bits == 32 => "dp",
+        X86FloatOp::PackedBlend => "blendv",
         X86FloatOp::PackedReciprocalApprox if bits == 32 => "rcp",
         X86FloatOp::PackedReciprocalSqrtApprox if bits == 32 => "rsqrt",
         X86FloatOp::PackedFusedMultiplyAdd {
@@ -1368,6 +1370,17 @@ impl Printer<'_> {
                         Some(domain) => self.vector_operand(line, arg, domain, TERNARY + 1),
                         None => self.operand(line, arg, TERNARY + 1),
                     }
+                }
+                if let X86FloatOp::PackedDotProduct { control } = op {
+                    line.text.push_str(", ");
+                    let control = format!("{control:#x}");
+                    self.token(
+                        line,
+                        &control,
+                        TokenKind::Literal,
+                        value.origin,
+                        value.basis,
+                    );
                 }
                 line.text.push(')');
             }

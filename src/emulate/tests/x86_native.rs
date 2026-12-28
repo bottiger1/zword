@@ -1564,3 +1564,272 @@ fn the_host_executes_the_rounding_the_bytes_decode_to() {
         );
     }
 }
+
+/// Calls `$body!(control)` for every immediate byte, `control` a constant.
+macro_rules! every_immediate {
+    ($body:ident) => {
+        every_immediate!(@high $body, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    };
+    (@high $body:ident, $($high:literal)+) => {
+        $(every_immediate!(@low $body, $high, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);)+
+    };
+    (@low $body:ident, $high:literal, $($low:literal)+) => {
+        $($body!({ $high * 16 + $low });)+
+    };
+}
+
+/// DPPS of `a` and `b` on the host.
+///
+/// # Safety
+/// The host has SSE4.1.
+unsafe fn host_dot<const CONTROL: u8>(a: u128, b: u128) -> u128 {
+    let b = b.to_le_bytes();
+    let mut a = a.to_le_bytes();
+    // SAFETY: the caller checked SSE4.1. The block reads 16 bytes of `a` and
+    // of `b`, writes 16 bytes of `a`, and declares the registers it changes.
+    unsafe {
+        asm!(
+            "movdqu xmm0, xmmword ptr [{b}]",
+            "movdqu xmm1, xmmword ptr [{a}]",
+            "dpps xmm1, xmm0, {control}",
+            "movdqu xmmword ptr [{a}], xmm1",
+            a = in(reg) a.as_mut_ptr(),
+            b = in(reg) b.as_ptr(),
+            control = const CONTROL,
+            out("xmm0") _,
+            out("xmm1") _,
+            options(nostack),
+        );
+    }
+    u128::from_le_bytes(a)
+}
+
+/// The evaluation of DPPS is the host's for every immediate: the lanes it
+/// multiplies, the order it adds them in, the lanes it writes, zeros of
+/// either sign, infinities, denormals and NaNs.
+#[test]
+fn dot_products_match_the_host_processor() {
+    use crate::decompile::eval::x86_packed_arithmetic;
+    use crate::ir::X86FloatOp;
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        return;
+    }
+    let mut values = inputs();
+    let lanes = |lanes: [f32; 4]| {
+        lanes
+            .iter()
+            .rev()
+            .fold(0u128, |all, lane| all << 32 | u128::from(lane.to_bits()))
+    };
+    // Sums whose rounding depends on the order of the additions, zeros of
+    // both signs, and one infinity or NaN at a time.
+    values.extend([
+        lanes([1.0, 16_777_216.0, -16_777_216.0, 1.0]),
+        lanes([16_777_216.0, 1.0, 1.0, -16_777_216.0]),
+        lanes([1.0e30, -1.0e30, 3.0e-8, 1.0]),
+        lanes([-0.0, -0.0, -0.0, -0.0]),
+        lanes([1.0, 1.0, 1.0, 1.0]),
+        lanes([f32::INFINITY, 1.0, 2.0, f32::NEG_INFINITY]),
+        lanes([1.0, f32::NAN, 2.0, 3.0]),
+        lanes([0.1, 0.2, 0.3, 0.4]),
+        lanes([f32::MAX, f32::MAX, f32::MIN, 1.0e-45]),
+    ]);
+    let (mut equal, mut open) = (0u32, 0u32);
+    macro_rules! compare {
+        ($control:expr) => {{
+            const CONTROL: u8 = $control;
+            let op = X86FloatOp::PackedDotProduct { control: CONTROL };
+            for (index, &a) in values.iter().enumerate() {
+                for step in [0, 1, 4, 9] {
+                    let b = values[(index + step) % values.len()];
+                    // SAFETY: SSE4.1 is checked above.
+                    let expected = unsafe { host_dot::<CONTROL>(a, b) };
+                    match x86_packed_arithmetic(op, 32, a, b) {
+                        Some(actual) => {
+                            assert_eq!(
+                                actual, expected,
+                                "dpps {CONTROL:#04x} of {a:#034x} and {b:#034x}: {actual:#034x}, \
+                                 host {expected:#034x}"
+                            );
+                            equal += 1;
+                        }
+                        // Two NaNs in one sum: the host gives a NaN too.
+                        None => {
+                            let selected = (0..4).filter(|lane| CONTROL & (1 << lane) != 0);
+                            for lane in selected {
+                                assert!(f32::from_bits((expected >> (lane * 32)) as u32).is_nan());
+                            }
+                            open += 1;
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    every_immediate!(compare);
+    assert_eq!(equal + open, 256 * 4 * values.len() as u32);
+    assert!(open * 5 < equal, "{open} of {equal} not compared");
+}
+
+/// BLENDVPS or BLENDVPD (`66 0F 38 $opcode /r`) on the host: `destination`
+/// after it, with `source` and the mask in XMM0.
+macro_rules! host_blend {
+    ($name:ident, $instruction:literal) => {
+        /// # Safety
+        /// The host has SSE4.1.
+        unsafe fn $name(destination: u128, source: u128, mask: u128) -> u128 {
+            let (source, mask) = (source.to_le_bytes(), mask.to_le_bytes());
+            let mut output = destination.to_le_bytes();
+            // SAFETY: the caller checked SSE4.1. The block reads 16 bytes of
+            // each value, writes 16 bytes of `output`, and declares the
+            // registers it changes.
+            unsafe {
+                asm!(
+                    "movdqu xmm0, xmmword ptr [{mask}]",
+                    "movdqu xmm1, xmmword ptr [{output}]",
+                    "movdqu xmm2, xmmword ptr [{source}]",
+                    concat!($instruction, " xmm1, xmm2, xmm0"),
+                    "movdqu xmmword ptr [{output}], xmm1",
+                    mask = in(reg) mask.as_ptr(),
+                    source = in(reg) source.as_ptr(),
+                    output = in(reg) output.as_mut_ptr(),
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    out("xmm2") _,
+                    options(nostack),
+                );
+            }
+            u128::from_le_bytes(output)
+        }
+    };
+}
+host_blend!(host_blend_single, "blendvps");
+host_blend!(host_blend_double, "blendvpd");
+
+/// Every mask sign pattern, with mask bits below the sign set and clear.
+#[test]
+fn blends_match_the_host_processor() {
+    use crate::decompile::eval::packed_blend;
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        return;
+    }
+    let values = inputs();
+    let mut masks = values.clone();
+    for signs in 0..16u32 {
+        let lanes = (0..4)
+            .filter(|lane| signs & (1 << lane) != 0)
+            .fold(0u128, |mask, lane| mask | 0x8000_0000 << (lane * 32));
+        // The signs alone, over all other bits, and over a lane's low half.
+        masks.extend([
+            lanes,
+            lanes | !(0x8000_0000_u128 * 0x1_0000_0001_0000_0001_0000_0001),
+        ]);
+        masks.push(lanes ^ 0x0000_ffff_0000_ffff_0000_ffff_0000_ffff);
+    }
+    for (index, &mask) in masks.iter().enumerate() {
+        for step in [1, 5] {
+            let left = values[index % values.len()];
+            let right = values[(index + step) % values.len()];
+            // SAFETY: SSE4.1 is checked above.
+            let (single, double) = unsafe {
+                (
+                    host_blend_single(left, right, mask),
+                    host_blend_double(left, right, mask),
+                )
+            };
+            assert_eq!(packed_blend(32, left, right, mask), single, "{mask:#034x}");
+            assert_eq!(packed_blend(64, left, right, mask), double, "{mask:#034x}");
+        }
+    }
+}
+
+/// From the bytes: DPPS with some immediates in both forms, its VEX form,
+/// and the blends, whose mask is the source in XMM0 (register form), the
+/// destination register holding the kept lanes.
+#[test]
+fn lifted_dot_products_and_blends_match_the_host_processor() {
+    if !std::arch::is_x86_feature_detected!("sse4.1") || !std::arch::is_x86_feature_detected!("avx")
+    {
+        return;
+    }
+    macro_rules! dot {
+        ($control:literal) => {
+            arithmetic!(
+                concat!("dpps/", $control),
+                [0x66, 0x0f, 0x3a, 0x40, 0xc8, $control],
+                [0x66, 0x0f, 0x3a, 0x40, 0x09, $control]
+            )
+        };
+    }
+    let operations = [
+        dot!(0x7f),
+        dot!(0x71),
+        dot!(0xff),
+        dot!(0x31),
+        dot!(0x9a),
+        dot!(0xe5),
+        dot!(0x0f),
+        dot!(0xf0),
+        arithmetic!(
+            "vdpps/0x7f",
+            [0xc4, 0xe3, 0x71, 0x40, 0xc8, 0x7f],
+            [0xc4, 0xe3, 0x71, 0x40, 0x09, 0x7f]
+        ),
+    ];
+    // One NaN at most: which of two a sum keeps is not modeled.
+    let inputs: Vec<u128> = inputs()
+        .into_iter()
+        .filter(|&value| (0..4).all(|lane| !f32::from_bits((value >> (lane * 32)) as u32).is_nan()))
+        .collect();
+    assert!(inputs.len() > 10);
+    for operation in operations {
+        let label = operation.name.replace('/', "-");
+        let register = open(
+            &format!("emu-native-{label}-register"),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{label}-memory"),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for (index, &input) in inputs.iter().enumerate() {
+            let destination = inputs[(index + 3) % inputs.len()];
+            let expected = (operation.register_native)(input, destination);
+            for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                let actual = emulated_over(fixture, input, destination);
+                assert_eq!(
+                    actual, expected,
+                    "{} ({form} form) of {input:#034x} into {destination:#034x}",
+                    operation.name
+                );
+            }
+        }
+    }
+    // blendvps xmm1, xmm2, xmm0 and blendvpd: XMM0 the input, XMM2 its
+    // lanes in reverse (pshufd xmm2, xmm0, 0x1b).
+    let shuffled = |value: u128| {
+        (0..4).fold(0u128, |all, lane| {
+            all | (value >> (lane * 32) & 0xffff_ffff) << ((3 - lane) * 32)
+        })
+    };
+    for (name, opcode) in [("blendvps", 0x14), ("blendvpd", 0x15)] {
+        let code = [0x66, 0x0f, 0x70, 0xd0, 0x1b, 0x66, 0x0f, 0x38, opcode, 0xca];
+        let fixture = open(&format!("emu-native-{name}"), &pe(&register_form(&code)));
+        for (index, &input) in self::inputs().iter().enumerate() {
+            let destination = inputs[index % inputs.len()];
+            // SAFETY: SSE4.1 is checked above.
+            let expected = unsafe {
+                if opcode == 0x14 {
+                    host_blend_single(destination, shuffled(input), input)
+                } else {
+                    host_blend_double(destination, shuffled(input), input)
+                }
+            };
+            assert_eq!(
+                emulated_over(&fixture, input, destination),
+                expected,
+                "{name} of {input:#034x} into {destination:#034x}"
+            );
+        }
+    }
+}

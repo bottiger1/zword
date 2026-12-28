@@ -7464,6 +7464,103 @@ fn sse4_rounding_and_extensions_print_as_their_functions() {
     }
 }
 
+/// `tests/fixtures/sse4_blend` (see its README): DPPS, BLENDVPS and BLENDVPD
+/// print as the intrinsics the source calls, with the operands of the source:
+/// the lanes kept, the lanes taken and the mask of a blend, the immediate of
+/// a dot product. An ELF function whose only SSE instructions besides moves
+/// are these is lifted too.
+#[test]
+fn sse4_dot_products_and_blends_print_as_their_intrinsics() {
+    // The registers of the parameters: out, a, b, m.
+    for (file, [out, a, b, m], [single, pd]) in [
+        (
+            "blend.so",
+            ["rdi", "rsi", "rdx", "rcx"],
+            ["__m128_u", "__m128d_u"],
+        ),
+        (
+            "blend.dll",
+            ["rcx", "rdx", "r8", "r9"],
+            ["__m128_u", "__m128d_u"],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/sse4_blend")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-sse4-blend-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (_, _, text, _) in &rows {
+            assert!(!text.contains("__opaque"), "{file}: {text}");
+        }
+        // The text of a function with each variable that names a load
+        // replaced by the load.
+        let text = |name: &str| {
+            let (_, status, text, _) = rows
+                .iter()
+                .find(|(_, _, text, _)| text.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(status, "complete", "{file}: {text}");
+            let mut text = text.clone();
+            while let Some((line, name, load)) = text.lines().find_map(|line| {
+                let (left, load) = line.trim().strip_suffix(';')?.split_once(" = *(")?;
+                let name = left
+                    .strip_prefix("__m128d ")
+                    .or(left.strip_prefix("__m128 "))?;
+                Some((line.to_owned(), name.to_owned(), format!("*({load}")))
+            }) {
+                text = text.replace(&format!("{line}\n"), "").replace(&name, &load);
+            }
+            text
+        };
+        let load = |register: &str| format!("*({single}*){register}");
+        let double = |register: &str| format!("*({pd}*){register}");
+        // The first two parameters of `dot3`, which has no result pointer.
+        let (first, second) = (load(out), load(a));
+        let (x, y, z) = (load(a), load(b), load(m));
+        for (name, expected) in [
+            ("dot3", format!("_mm_dp_ps({first}, {second}, 0x71)")),
+            ("dot_spread", format!("_mm_dp_ps({x}, {y}, 0x7f)")),
+            ("pick", format!("_mm_blendv_ps({x}, {y}, {z})")),
+            (
+                "pick_double",
+                format!("_mm_blendv_pd({}, {}, {})", double(a), double(b), double(m)),
+            ),
+            ("no_negative", format!("_mm_blendv_ps({x}, {y}, {x})")),
+            (
+                "both",
+                format!("_mm_mul_ps(_mm_blendv_ps({x}, {y}, {z}), {x})"),
+            ),
+        ] {
+            let text = text(name);
+            assert!(
+                text.contains(&expected),
+                "{file} {name}: {expected}\n{text}"
+            );
+        }
+        // gcc exchanges the operands here: the products are the same.
+        let mixed = text("dot_mixed");
+        assert!(
+            [(&x, &y), (&y, &x)].iter().any(|(left, right)| {
+                mixed.contains(&format!(
+                    "_mm_sub_ps(_mm_dp_ps({left}, {right}, 0x9a), {x})"
+                ))
+            }),
+            "{file}: {mixed}"
+        );
+        // The mask is a comparison, in a variable of its own or not.
+        let smaller = text("smaller");
+        let mask = format!("_mm_cmplt_ps({y}, {x})");
+        assert!(smaller.contains(&mask), "{file}: {smaller}");
+        assert!(
+            smaller.contains(&format!("_mm_blendv_ps({x}, _mm_add_ps({y}, {y}), ")),
+            "{file}: {smaller}"
+        );
+    }
+}
+
 /// `tests/fixtures/sse_vectors` (see its README): 128-bit values print
 /// with the vector type of the operations that define or read them, the
 /// bitwise operations of typed vectors as their intrinsics, and a value

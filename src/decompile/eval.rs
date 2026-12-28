@@ -1029,6 +1029,7 @@ impl Machine {
             | Value::CountLeadingZeros { bits, .. }
             | Value::RepeatLane { bits, .. }
             | Value::PackedShiftLeft { bits, .. }
+            | Value::PackedBlend { bits, .. }
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::MipsDivide { .. } => 32,
@@ -1261,6 +1262,22 @@ impl Machine {
                 *bits,
                 *lane_bits,
             )?,
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                lane_bits,
+                ..
+            } => {
+                let left = self.value_at(left, depth + 1)?;
+                let right = self.value_at(right, depth + 1)?;
+                match (left, right, self.value_at(mask, depth + 1)?) {
+                    (Some(left), Some(right), Some(mask)) => {
+                        Some(packed_blend(*lane_bits, left, right, mask))
+                    }
+                    _ => None,
+                }
+            }
             other => return unmodeled(value_name(other)),
         })
     }
@@ -2895,6 +2912,9 @@ pub(crate) fn x86_packed_arithmetic(
         ScalarFloat::Lane(value) => Some(value & mask(bits)),
         _ => None,
     };
+    if let X86FloatOp::PackedDotProduct { control } = op {
+        return dot_product(control, left, source);
+    }
     let mut result = 0u128;
     for index in 0..count {
         let value = match op {
@@ -2931,6 +2951,55 @@ pub(crate) fn x86_packed_arithmetic(
         result |= value << (index * u32::from(bits));
     }
     Some(result)
+}
+
+/// DPPS of `left` and `source` with the immediate `control` under the
+/// default MXCSR. `None` where NaNs that differ meet in a sum: which one the
+/// result keeps is the processor's choice.
+fn dot_product(control: u8, left: u128, source: u128) -> Option<u128> {
+    let lane = |value: u128, index: u32| (value >> (index * 32)) & mask(32);
+    let scalar = |op: X86FloatOp, a: u128, b: u128| match x86_scalar_float(op, 32, None, a, b)? {
+        ScalarFloat::Lane(value) => Some(value & mask(32)),
+        _ => None,
+    };
+    let nan = |value: u128| f32::from_bits(value as u32).is_nan();
+    let mut products = [0u128; 4];
+    for (index, product) in products.iter_mut().enumerate() {
+        if control & (0x10 << index) != 0 {
+            let index = index as u32;
+            *product = scalar(X86FloatOp::Multiply, lane(left, index), lane(source, index))?;
+        }
+    }
+    let add = |a: u128, b: u128| {
+        if nan(a) && nan(b) && a != b {
+            return None;
+        }
+        scalar(X86FloatOp::Add, a, b)
+    };
+    let sum = add(
+        add(products[0], products[1])?,
+        add(products[2], products[3])?,
+    )?;
+    Some(
+        (0..4)
+            .filter(|index| control & (1 << index) != 0)
+            .fold(0, |result, index| result | sum << (index * 32)),
+    )
+}
+
+/// BLENDVPS (`lane_bits` 32) or BLENDVPD (64): each lane of `right` where
+/// the top bit of the lane of `mask` is set, else of `left`.
+pub(crate) fn packed_blend(lane_bits: u16, left: u128, right: u128, mask: u128) -> u128 {
+    let width = u32::from(lane_bits);
+    (0..128 / width).fold(0, |result, index| {
+        let at = index * width;
+        let from = if mask >> (at + width - 1) & 1 != 0 {
+            right
+        } else {
+            left
+        };
+        result | from & (self::mask(lane_bits) << at)
+    })
 }
 
 /// CVTDQ2PS, CVTDQ2PD, CVTPS2PD and CVTPD2PS of `source` under the default
@@ -3061,6 +3130,17 @@ fn value_op(
         ValueOp::X86Float { op, bits: lane, .. } if op.is_x87() && *lane == bits => {
             x87_value(*op, bits, operands)?
         }
+        ValueOp::X86Float {
+            op: X86FloatOp::PackedBlend,
+            bits: lane,
+            ..
+        } => match operands {
+            [(Some(left), _), (Some(right), _), (Some(mask), _)] => {
+                Some(packed_blend(*lane, *left, *right, *mask))
+            }
+            [_, _, _] => None,
+            _ => return unmodeled("x86 blend operand count"),
+        },
         ValueOp::X86Float { op, bits: lane, .. } if op.fused_signs().is_some() => match operands {
             [(Some(a), _), (Some(b), _), (Some(c), _)] => Some(
                 x86_fused(*op, *lane, *a, *b, *c)

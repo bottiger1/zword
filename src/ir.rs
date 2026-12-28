@@ -165,7 +165,9 @@ pub(crate) const X86_SSE4_IR_SCHEMA_VERSION: u32 = 65;
 pub(crate) const X86_SSE4_ROUND_IR_SCHEMA_VERSION: u32 = 66;
 /// LDMXCSR and VLDMXCSR, still opaque, write MXCSR (`mxcsr` and
 /// `mxcsr_status`): the SSE operations after them do not read its entry
-/// value (x86-64 ELF and PE32+ graphs).
+/// value (x86-64 ELF and PE32+ graphs). Also the SSE4.1 DPPS as
+/// [`X86FloatOp::PackedDotProduct`] and BLENDVPS and BLENDVPD as
+/// [`Value::PackedBlend`].
 pub(crate) const X86_MXCSR_IR_SCHEMA_VERSION: u32 = 67;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
@@ -882,6 +884,17 @@ pub enum Value {
         op: PackedBinaryOp,
         left: Box<Value>,
         right: Box<Value>,
+        bits: u16,
+        lane_bits: u16,
+    },
+    /// BLENDVPS and BLENDVPD (`bits` = 128, `lane_bits` 32 or 64): every
+    /// lane of `right` whose lane of `mask` has its top bit set, and of
+    /// `left` elsewhere. The other bits of `mask` are not looked at, and the
+    /// lanes are copied bit for bit: no floating-point exception, no MXCSR.
+    PackedBlend {
+        left: Box<Value>,
+        right: Box<Value>,
+        mask: Box<Value>,
         bits: u16,
         lane_bits: u16,
     },
@@ -2197,6 +2210,15 @@ pub enum X86FloatOp {
     /// MXCSR.RC; bit 3 suppresses the precision exception. A signaling NaN
     /// becomes quiet. The register's other lanes are kept.
     RoundToIntegral { control: u8 },
+    /// DPPS: the products of the single-precision lanes of the register and
+    /// the source that bits 7:4 of the immediate `control` select, +0.0 for
+    /// the others, added as (0 + 1) + (2 + 3), each step rounded. The sum
+    /// goes to the lanes bits 3:0 select, +0.0 to the others.
+    PackedDotProduct { control: u8 },
+    /// The operation of [`Value::PackedBlend`] on lanes of `bits`, of the
+    /// operands left, right and mask. A value only, not an
+    /// [`Effect::X86Float`]: it neither reads nor writes MXCSR.
+    PackedBlend,
     /// VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 SS/SD, IR schema 63
     /// ([`Effect::X86FusedMultiplyAdd`]): `a * b + c` of the low lanes,
     /// rounded once, with the product negated when `negate_product` and
@@ -2468,6 +2490,8 @@ impl X86FloatOp {
                     | Self::PackedCompareMask { .. }
                     | Self::PackedReciprocalApprox
                     | Self::PackedReciprocalSqrtApprox
+                    | Self::PackedDotProduct { .. }
+                    | Self::PackedBlend
                     | Self::PackedFusedMultiplyAdd { .. }
             )
     }
@@ -4642,10 +4666,10 @@ fn vex_candidate(record: &InstructionRecord) -> bool {
 /// instruction of schema 62, a VEX.128 or FMA3 instruction of schema 63, an
 /// x87 instruction of schema 64, a lane shift by a register count, an
 /// extension or an SSSE3 to SSE4.2 integer instruction of schema 65, a
-/// ROUNDSS or ROUNDSD of schema 66, an LDMXCSR or VLDMXCSR, which writes
-/// MXCSR from schema 67, or (for an ELF graph, which no earlier row lifts
-/// them for) a packed conversion. Such a graph selects the x86 rows, which
-/// lift with schema 67.
+/// ROUNDSS or ROUNDSD of schema 66, a DPPS, BLENDVPS or BLENDVPD of schema
+/// 67, an LDMXCSR or VLDMXCSR, which writes MXCSR from schema 67, or (for
+/// an ELF graph, which no earlier row lifts them for) a packed conversion.
+/// Such a graph selects the x86 rows, which lift with schema 67.
 pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && matches!(graph.format.as_str(), "pe" | "elf")
@@ -4681,6 +4705,7 @@ pub(crate) fn graph_has_x86_packed_arithmetic(graph: &FunctionGraph) -> bool {
                         || x86_simd_shuffle::lift_duplicate(&instruction).is_some()
                         || x86_simd_shuffle::lift_extensions(&instruction).is_some()
                         || x86_simd::lift_round(&instruction).is_some()
+                        || x86_simd::lift_sse4_float(&instruction).is_some()
                         || x86_simd::lift_packed_convert(&instruction).is_some()
                         || x86_vex::lifts(&instruction)
                         || x86_core::loads_mxcsr(&instruction)

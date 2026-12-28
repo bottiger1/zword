@@ -490,6 +490,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::PackedShiftLeft { bits, .. }
             | Value::Binary { bits, .. }
             | Value::PackedBinary { bits, .. }
+            | Value::PackedBlend { bits, .. }
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
@@ -632,6 +633,18 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let left = self.value(left)?;
                 let right = self.value(right)?;
                 packed(*op, left, right, *bits, *lane_bits)?
+            }
+            Value::PackedBlend {
+                left,
+                right,
+                mask,
+                lane_bits,
+                ..
+            } => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                let mask = self.value(mask)?;
+                crate::decompile::eval::packed_blend(*lane_bits, left, right, mask)
             }
             Value::Select {
                 condition,
@@ -2780,6 +2793,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::Arm32Select8 { .. } => "arm32_select8",
         Value::Binary { .. } => "binary",
         Value::PackedBinary { .. } => "packed_binary",
+        Value::PackedBlend { .. } => "packed_blend",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
         Value::X87 { .. } => "x87",
