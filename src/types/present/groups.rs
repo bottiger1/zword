@@ -1,0 +1,540 @@
+//! A variable of its own for each pointer type a register holds one after
+//! another (the readable view).
+//!
+//! The stored text has one `uint64_t` variable for all values of a register:
+//!
+//! ```c
+//! v1 = p->next;
+//! if (v1 == 0) return 0;
+//! v1 = find(k);
+//! return *(uint32_t*)(v1 + 8);
+//! ```
+//!
+//! Two types for one variable cancel ([`flow`]), and it stays a number. Here
+//! its values are split first into the groups that no reader sees both of
+//! (`decompile::value_groups::parts`), and the types are asked for each. Where
+//! two groups are pointers of two types, each type has a variable of its own;
+//! the values without a type stay together. The groups of other variables, and
+//! the text of a function without such a variable, stay as they are.
+//!
+//! The other layers read the stored lines, so what comes out is a list of edits
+//! of those. No line is added: a new variable is declared where it gets its one
+//! value, or beside others in a line that declares `uint64_t`s; without either
+//! the variable stays whole.
+
+use super::*;
+use crate::decompile::{
+    tokens::Token,
+    value_groups::{Parts, may_declare, parts},
+};
+
+/// A replaced byte range of a stored line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Change {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// The new name of each group of a variable, `None` for the one it has.
+type Names = BTreeMap<usize, Option<String>>;
+
+/// The types of the variables of some lines, under the header of a text shown
+/// before.
+type TypesUnder<'a> = dyn Fn(&[SourceLine], &Applied) -> Option<Applied> + 'a;
+
+/// What the types show of `lines`, a whole function, with the variables split
+/// that get types so. `shown` gives what they show of the lines it is given,
+/// `types` only the pointer types the variables of those are declared with,
+/// under a header like that of the text it gets.
+///
+/// The last lines `shown` is given have to be those of the answer: it tells the
+/// session the types of their stack objects (`flow::World::keep_stack_types`).
+pub(super) fn apply(
+    set: &AnnotationSet,
+    entry: u64,
+    lines: &[SourceLine],
+    held: Option<&str>,
+    types: &TypesUnder,
+    shown: &dyn Fn(&[SourceLine]) -> Option<Applied>,
+) -> Option<Applied> {
+    let whole = shown(lines)?;
+    let types = |lines: &[SourceLine]| types(lines, &whole);
+    let Some((changes, expected)) = planned(set, entry, lines, held, &whole, &types) else {
+        return Some(whole);
+    };
+    let split = changed(lines, &changes);
+    // Each has the type it was split for, and the text rests on no more.
+    let applied = shown(&split).filter(|applied| {
+        (expected.iter()).all(|(name, kind)| applied.declared.get(name) == kind.as_ref())
+            && applied.unproven == whole.unproven
+            && applied.prototype == whole.prototype
+            && applied.declares == whole.declares
+    });
+    let Some(applied) = applied else {
+        return shown(lines);
+    };
+    let edits = (applied.edits.iter().zip(&changes).zip(&split))
+        .map(|((edits, changes), line)| joined(changes, edits, &line.text))
+        .collect();
+    Some(Applied { edits, ..applied })
+}
+
+/// The changes of `lines` that split variables, and the type each of the names
+/// is to be declared with. `None` where no variable is split; one
+/// that `whole`, what is shown without that, declares has its type as it is.
+#[allow(clippy::type_complexity)]
+fn planned(
+    set: &AnnotationSet,
+    entry: u64,
+    lines: &[SourceLine],
+    held: Option<&str>,
+    whole: &Applied,
+    types: &dyn Fn(&[SourceLine]) -> Option<Applied>,
+) -> Option<(Vec<Vec<Change>>, Vec<(String, Option<String>)>)> {
+    let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    let mut found = parts(&texts);
+    // A name or a type a user gave is the whole variable's.
+    found.retain(|part| {
+        let key = format!("0x{entry:x}/{}", part.name);
+        held != Some(part.name.as_str())
+            && set.get(annotations::VARIABLE_NAME, &key).is_none()
+            && set.get(store::VARIABLE, &key).is_none()
+            && !whole.declared.contains_key(&part.name)
+    });
+    if found.is_empty() {
+        return None;
+    }
+    let taken = crate::annotations::value_names::taken(set, entry);
+    let highest = (texts.iter())
+        .flat_map(|line| line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        .filter_map(|word| word.strip_prefix('v')?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let fresh = || {
+        (highest.saturating_add(1)..)
+            .map(|n| format!("v{n}"))
+            .filter(|n| !taken(n))
+    };
+    // Each group by itself, for the types that reach it.
+    let mut names = fresh();
+    let each: Vec<Names> = (found.iter())
+        .map(|part| {
+            let own = part.given.or_else(|| part.sets.keys().next().copied());
+            (part.sets.keys())
+                .map(|&group| (group, (Some(group) != own).then(|| names.next()).flatten()))
+                .collect()
+        })
+        .collect();
+    let changes = changes(&texts, &found, &each, false)?;
+    let tried = changed(lines, &changes);
+    let trial = types(&tried)?;
+    let tried: Vec<String> = tried.into_iter().map(|line| line.text).collect();
+    let mut names = fresh();
+    let mut split: Vec<(Parts, Names, Vec<(String, Option<String>)>)> = Vec::new();
+    for (part, each) in found.into_iter().zip(each) {
+        let mut kinds: BTreeMap<usize, Option<&String>> = (each.iter())
+            .map(|(&group, name)| {
+                let name = name.as_ref().unwrap_or(&part.name);
+                let rests = (trial.rests.get(name)).is_some_and(|on| rests(&tried, on, name));
+                (group, trial.declared.get(name).filter(|_| rests))
+            })
+            .collect();
+        // A value nothing reads has no variable of a type for itself.
+        let read: BTreeSet<&String> = (kinds.iter())
+            .filter(|(group, _)| part.reads.contains_key(group))
+            .filter_map(|(_, kind)| *kind)
+            .collect();
+        for kind in kinds.values_mut() {
+            *kind = kind.filter(|kind| read.contains(kind));
+        }
+        if read.len() < 2 {
+            continue;
+        }
+        // The value the declaration gives keeps the name, or else those
+        // without a type, or else the first.
+        let own = match part.given {
+            Some(group) => kinds.get(&group).copied()?,
+            None => (kinds.values().find(|kind| kind.is_none()))
+                .or_else(|| kinds.values().next())
+                .copied()?,
+        };
+        let mut by_kind: BTreeMap<Option<&String>, Option<String>> = BTreeMap::from([(own, None)]);
+        for &kind in kinds.values() {
+            by_kind.entry(kind).or_insert_with(|| names.next());
+        }
+        let expected = (by_kind.iter())
+            .map(|(kind, name)| {
+                let name = name.as_ref().unwrap_or(&part.name).clone();
+                (name, kind.cloned())
+            })
+            .collect();
+        let new: Names = (kinds.iter())
+            .map(|(&group, kind)| (group, by_kind[kind].clone()))
+            .collect();
+        // One that cannot be declared stays whole.
+        if self::changes(
+            &texts,
+            std::slice::from_ref(&part),
+            std::slice::from_ref(&new),
+            true,
+        )
+        .is_some()
+        {
+            split.push((part, new, expected));
+        }
+    }
+    if split.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut names = Vec::new();
+    let mut expected = Vec::new();
+    for (part, new, kinds) in split {
+        found.push(part);
+        names.push(new);
+        expected.extend(kinds);
+    }
+    let changes = self::changes(&texts, &found, &names, true)?;
+    Some((changes, expected))
+}
+
+/// What gives the groups of `found` their names and declares the new ones, for
+/// each line of `texts`. `None` where a name finds no place for that; without
+/// `strict` it is declared at its first value then, to ask for its type alone.
+fn changes(
+    texts: &[String],
+    found: &[Parts],
+    names: &[Names],
+    strict: bool,
+) -> Option<Vec<Vec<Change>>> {
+    let mut out: Vec<Vec<Change>> = vec![Vec::new(); texts.len()];
+    let mut listed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (part, names) in found.iter().zip(names) {
+        for (line, start, group) in &part.places {
+            if let Some(Some(name)) = names.get(group) {
+                out[*line].push(Change {
+                    start: *start,
+                    end: start + part.name.len(),
+                    text: name.clone(),
+                });
+            }
+        }
+        let new: BTreeSet<&String> = names.values().flatten().collect();
+        for name in new {
+            let of = |lines: &BTreeMap<usize, Vec<usize>>| -> Vec<usize> {
+                (names.iter())
+                    .filter(|(_, other)| other.as_ref() == Some(name))
+                    .flat_map(|(group, _)| lines.get(group).cloned().unwrap_or_default())
+                    .collect()
+            };
+            let (sets, reads) = (of(&part.sets), of(&part.reads));
+            let first = *sets.iter().min()?;
+            let alone = matches!(sets[..], [at] if may_declare(texts, at, &reads));
+            let list = match plain_list(&texts[part.home]) {
+                true => Some(part.home),
+                false => leading_list(texts, part.home),
+            };
+            match list {
+                Some(list) if !alone => listed.entry(list).or_default().push(name.clone()),
+                None if !alone && strict => return None,
+                _ => {
+                    let start = texts[first].len() - texts[first].trim_start().len();
+                    out[first].push(Change {
+                        start,
+                        end: start,
+                        text: "uint64_t ".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    for (line, names) in listed {
+        let end = texts[line].rfind(';')?;
+        out[line].push(Change {
+            start: end,
+            end,
+            text: format!(", {}", names.join(", ")),
+        });
+    }
+    for changes in &mut out {
+        changes.sort_by_key(|change| (change.start, change.end));
+    }
+    Some(out)
+}
+
+/// Whether `line` is `uint64_t v1, v2;`.
+fn plain_list(line: &str) -> bool {
+    (line.trim().strip_prefix("uint64_t "))
+        .and_then(|rest| rest.strip_suffix(';'))
+        .is_some_and(|names| {
+            (names.split(", ")).all(|name| {
+                name.strip_prefix('v')
+                    .is_some_and(|digits| digits.parse::<u32>().is_ok())
+            })
+        })
+}
+
+/// The first of the declarations a body starts with, above `home`, that is a
+/// [`plain_list`].
+fn leading_list(texts: &[String], home: usize) -> Option<usize> {
+    let header = texts[..home]
+        .iter()
+        .rposition(|line| line.ends_with(") {") && !line.starts_with(' '))?;
+    (header + 1..home)
+        .find(|&line| plain_list(&texts[line]) && texts[line].starts_with("    uint64_t"))
+}
+
+/// Whether the type found for the variable `name` of `texts` is that of its
+/// value, by what it rests `on`: no call states another for it, and a value it
+/// is given has it or a line takes it so. The function's result alone does not
+/// say it, `if (v1 == 0) return v1;` returns any null as one, nor does a line
+/// that only a null comes to.
+fn rests(texts: &[String], on: &flow::Rests, name: &str) -> bool {
+    !on.against && (on.value || (on.uses.iter()).any(|&at| !null_at(texts, at, name)))
+}
+
+/// Whether the tests above line `at`, or in it, say that `name` is 0 there.
+fn null_at(texts: &[String], at: usize, name: &str) -> bool {
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let own = condition(&texts[at]);
+    if own.is_some_and(|(tested, rest)| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        rest.split(|c| !word(c)).any(|part| part == name) && says_null(tested, name, true)
+    }) {
+        return true;
+    }
+    let sets = format!("{name} = ");
+    let mut within = depth(&texts[at]);
+    let mut at = at;
+    while at > 0 {
+        at -= 1;
+        let line = texts[at].as_str();
+        let here = depth(line);
+        let text = line.trim_start();
+        // Another value, or another way to come here.
+        if text.contains(&sets) || text.ends_with(':') || !line.starts_with(' ') {
+            return false;
+        }
+        if here > within {
+            continue;
+        }
+        let tested = condition(line);
+        if here < within {
+            within = here;
+            if tested.is_some_and(|(tested, rest)| rest == "{" && says_null(tested, name, true)) {
+                return true;
+            }
+            if text == "} else {" {
+                let mut above = texts[..at].iter().rev();
+                let opens = above.find(|line| depth(line) == here && line.ends_with('{'));
+                if opens
+                    .and_then(|line| condition(line))
+                    .is_some_and(|(tested, _)| says_null(tested, name, false))
+                {
+                    return true;
+                }
+            }
+        } else if let Some((tested, rest)) = tested
+            && leaves(rest)
+            && says_null(tested, name, false)
+        {
+            return true;
+        } else if text == "}" && at > 0 && leaves(texts[at - 1].trim_start()) {
+            let mut above = texts[..at].iter().rev();
+            let opens = above.find(|line| depth(line) == here);
+            if opens
+                .and_then(|line| condition(line))
+                .is_some_and(|(tested, _)| says_null(tested, name, false))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the statement `text` goes elsewhere.
+fn leaves(text: &str) -> bool {
+    ["return ", "return;", "goto ", "break;", "continue;"]
+        .iter()
+        .any(|word| text.starts_with(word))
+}
+
+/// `if (a) b;` or `if (a) {`: the condition and what follows it.
+fn condition(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let line = line.strip_prefix("} else ").unwrap_or(line);
+    let tested = line.strip_prefix("if (")?;
+    let mut open = 1;
+    let end = tested.bytes().position(|byte| {
+        open += i32::from(byte == b'(') - i32::from(byte == b')');
+        open == 0
+    })?;
+    Some((&tested[..end], tested[end + 1..].trim_start()))
+}
+
+/// Whether `name` is 0 where `tested` came out as `held`.
+fn says_null(tested: &str, name: &str, held: bool) -> bool {
+    let (all, any) = if held { (" && ", "||") } else { (" || ", "&&") };
+    !tested.contains(any)
+        && tested.split(all).any(|one| match held {
+            true => one == format!("{name} == 0") || one.strip_prefix('!') == Some(name),
+            false => one == format!("{name} != 0") || one == name,
+        })
+}
+
+/// `lines` with `changes` made.
+fn changed(lines: &[SourceLine], changes: &[Vec<Change>]) -> Vec<SourceLine> {
+    // The variable each new name was split from: its tokens are of that one
+    // wherever they stand.
+    let from: HashMap<&str, &Token> = (lines.iter().zip(changes))
+        .flat_map(|(line, changes)| changes.iter().map(move |change| (line, change)))
+        .filter_map(|(line, change)| {
+            let token = (line.tokens.iter()).find(|token| {
+                let start = token.start as usize;
+                (start, start + usize::from(token.len)) == (change.start, change.end)
+            })?;
+            Some((change.text.as_str(), token))
+        })
+        .collect();
+    (lines.iter().zip(changes))
+        .map(|(line, changes)| {
+            let mut out = line.clone();
+            if changes.is_empty() {
+                return out;
+            }
+            for change in changes.iter().rev() {
+                out.text
+                    .replace_range(change.start..change.end, &change.text);
+            }
+            // What is put in where a token ends is not part of it.
+            let moved = |at: usize, end: bool| {
+                (changes.iter())
+                    .filter(|change| {
+                        change.end < at || change.end == at && !(end && change.start == at)
+                    })
+                    .fold(at, |at, change| {
+                        at + change.text.len() + change.start - change.end
+                    })
+            };
+            for token in &mut out.tokens {
+                let start = token.start as usize;
+                let end = moved(start + usize::from(token.len), true);
+                let start = moved(start, false);
+                token.start = u32::try_from(start).unwrap_or(u32::MAX);
+                token.len = u16::try_from(end.saturating_sub(start)).unwrap_or(u16::MAX);
+            }
+            listed_tokens(&mut out, changes, &from);
+            out
+        })
+        .collect()
+}
+
+/// Gives the names `changes` add to the list `line` tokens like those they have
+/// elsewhere (`from`).
+fn listed_tokens(line: &mut SourceLine, changes: &[Change], from: &HashMap<&str, &Token>) {
+    let Some(last) = changes
+        .last()
+        .filter(|change| change.text.starts_with(", "))
+    else {
+        return;
+    };
+    let Some(end) = line.text.rfind(';') else {
+        return;
+    };
+    let mut at = end - last.text.len();
+    for name in last.text.split(", ").skip(1) {
+        at += ", ".len();
+        if let Some(&token) = from.get(name) {
+            let mut token = token.clone();
+            token.start = u32::try_from(at).unwrap_or(u32::MAX);
+            token.len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+            line.tokens.push(token);
+        }
+        at += name.len();
+    }
+    line.tokens.sort_by_key(|token| token.start);
+}
+
+/// `edits` of `text`, a line with `changes` made, as edits of the line before
+/// them; the changes no edit covers are edits too.
+fn joined(changes: &[Change], edits: &[LineEdit], text: &str) -> Vec<LineEdit> {
+    if changes.is_empty() {
+        return edits.to_vec();
+    }
+    // Where each change stands in `text`, and how far it moves what follows.
+    let mut placed: Vec<(usize, usize, &Change)> = Vec::new();
+    let mut gone = 0;
+    let mut come = 0;
+    for change in changes {
+        let start = change.start + come - gone;
+        placed.push((start, start + change.text.len(), change));
+        come += change.text.len();
+        gone += change.end - change.start;
+    }
+    let before = |at: usize| {
+        let (mut gone, mut come) = (0, 0);
+        for &(_, end, change) in placed.iter().filter(|(_, end, _)| *end <= at) {
+            debug_assert!(end <= at);
+            come += change.text.len();
+            gone += change.end - change.start;
+        }
+        at + gone - come
+    };
+    // What touches is one edit.
+    let mut spans: Vec<(usize, usize)> = (placed.iter().map(|&(start, end, _)| (start, end)))
+        .chain(edits.iter().map(|edit| (edit.start, edit.end)))
+        .collect();
+    spans.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    (joined.into_iter())
+        .map(|(start, end)| {
+            let inside: Vec<&LineEdit> = (edits.iter())
+                .filter(|edit| start <= edit.start && edit.end <= end)
+                .collect();
+            let of_change = placed
+                .iter()
+                .find(|change| start <= change.0 && change.1 <= end);
+            if let ([edit], None) = (&inside[..], of_change) {
+                return LineEdit {
+                    start: before(start),
+                    end: before(end),
+                    ..(*edit).clone()
+                };
+            }
+            let mut shown = String::new();
+            let mut last = start;
+            for edit in &inside {
+                if edit.start < last {
+                    continue;
+                }
+                shown.push_str(text.get(last..edit.start).unwrap_or_default());
+                shown.push_str(&edit.text);
+                last = edit.end;
+            }
+            shown.push_str(text.get(last..end).unwrap_or_default());
+            // A change at the start of the span starts at its own place.
+            let from = (placed.iter())
+                .find(|change| change.0 == start)
+                .map_or_else(|| before(start), |(.., change)| change.start);
+            LineEdit {
+                start: from,
+                end: before(end),
+                text: shown,
+                kind: inside.first().map_or("value", |edit| edit.kind),
+                was: text.get(start..end).unwrap_or_default().to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "groups_tests.rs"]
+mod tests;

@@ -1192,6 +1192,37 @@ fn placed(types: &mut Types, lines: &[&str]) -> (LineTypes, Vec<(String, Ty)>) {
     (lines.collect(), whole)
 }
 
+/// The null of a `Dog *` is any type's, so the lines that only it comes to
+/// have the type of what takes the pointer elsewhere, a `Puppy *`.
+#[test]
+fn a_copy_rests_on_the_type_its_source_has_on_every_line() {
+    let rests = |value: &str| {
+        let mut types = takers().sign(0x400, Some(named(value)), &[]);
+        let lines: Vec<SourceLine> = [
+            "void sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_400();",
+            "    if (v1 == 0) {",
+            "        uint64_t v2 = v1;",
+            "        return v2;",
+            "    }",
+            "    sub_300(v1);",
+            "}",
+        ]
+        .iter()
+        .map(|line| stored(line, None))
+        .collect();
+        let mut graph = Graph::default();
+        graph
+            .bodies
+            .insert(0x1000, Arc::new(Body::read(&lines, 0x1000, 8)));
+        let mut propagator = Propagator::new(&graph, &mut types, 8);
+        let solved = propagator.solve(0x1000, Mode::Full, MAX_DEPTH).unwrap();
+        (solved.facts["v2"].ty.clone(), solved.rests["v2"].value)
+    };
+    assert_eq!(rests("Dog"), (named("Puppy"), false));
+    assert_eq!(rests("Puppy"), (named("Puppy"), true));
+}
+
 /// `sub_100` takes a `Dog *`, `sub_200` a `Cat *`, `sub_300` a `Puppy *`.
 fn takers() -> Types {
     Types::default()

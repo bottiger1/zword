@@ -1725,6 +1725,21 @@ pub struct Solved {
     /// null. What takes the variable says nothing, as
     /// any of these converts to `void *`.
     pub numbers: BTreeMap<String, Fact>,
+    /// What the types of `facts` rest on.
+    pub rests: BTreeMap<String, Rests>,
+}
+
+/// What says that a variable is of the type found for it, rather than of
+/// another that converts to it or that a conversion makes of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rests {
+    /// A value it is given is of that type.
+    pub value: bool,
+    /// A call it holds the result of is stated to return another type.
+    pub against: bool,
+    /// The lines that take it as that type: as an argument, or stored to a
+    /// place of it. A `return` of it is none: a null is returned as anything.
+    pub uses: Vec<usize>,
 }
 
 enum Evaluated {
@@ -2799,6 +2814,72 @@ impl Solver<'_, '_> {
         self.numbers.take().unwrap_or_default()
     }
 
+    /// What the type `ty` found for the variable `name` rests on.
+    fn rests(&mut self, name: &str, ty: &Ty, found: &Found) -> Option<Rests> {
+        let body = self.body;
+        let var = body.vars.get(name)?;
+        let mut rests = Rests::default();
+        for place in &var.places {
+            match place.event {
+                Event::Write(at) => {
+                    let write = var.writes.get(at)?;
+                    // A copy has the type its source has on every line, not
+                    // one it has on some.
+                    let line = match write {
+                        Write::Copy(_) => 0,
+                        _ => place.line,
+                    };
+                    match (self.evaluate(write, found, line), write) {
+                        (Evaluated::Typed(given), _) => {
+                            rests.value |=
+                                self.facts.same(&given.ty, ty) || self.facts.begins(&given.ty, ty);
+                        }
+                        (_, Write::Result(call)) => {
+                            rests.against |= (self.stated_result(*call, found, place.line))
+                                .is_some_and(|stated| {
+                                    !matches!(stated, Ty::Void) && !self.facts.same(&stated, ty)
+                                });
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Sink(at) => {
+                    let sink = var.sinks.get(at)?;
+                    if *sink != Sink::Returned
+                        && (self.taken(name, sink, found, place.line))
+                            .is_some_and(|taken| self.facts.same(&taken.ty, ty))
+                    {
+                        rests.uses.push(place.line);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(rests)
+    }
+
+    /// The type stated for what the call returns, one that travels or not.
+    fn stated_result(&mut self, call: usize, found: &Found, line: usize) -> Option<Ty> {
+        let body = self.body;
+        match &body.calls[call].callee {
+            Callee::At(callee) => Some(self.facts.callee_return(*callee)?.ty),
+            Callee::Pointer(value) => {
+                let (pointer, _) = self.called_pointer(value, found, line)?;
+                self.facts.pointed_return(&pointer)
+            }
+            Callee::Slot { table, offset } => {
+                if let Some((member, _)) = self.member_function(table, *offset, found, line) {
+                    return self.facts.pointed_return(&member);
+                }
+                let object = body.object(table)?;
+                let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
+                    return None;
+                };
+                self.facts.virtual_return(&object.ty, *offset)
+            }
+        }
+    }
+
     /// Whether the function called is known, and nothing says what it returns
     /// or it is a `void *`.
     fn unstated_result(&mut self, call: usize) -> bool {
@@ -3300,7 +3381,19 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         }
     }
     let numbers = solver.pointers_to_numbers(&found, &conflicts);
+    let rests = (found.vars.iter())
+        .filter_map(|(name, fact)| Some((name.clone(), solver.rests(name, &fact.ty, &found)?)))
+        // Those are found by what is written to them.
+        .chain(numbers.keys().map(|name| {
+            let rests = Rests {
+                value: true,
+                ..Rests::default()
+            };
+            (name.clone(), rests)
+        }))
+        .collect();
     Solved {
+        rests,
         facts: found.vars,
         lines: found.lines,
         numbers,

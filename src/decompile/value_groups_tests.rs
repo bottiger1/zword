@@ -261,3 +261,36 @@ fn a_bound_of_a_loop_is_a_reader() {
         "{now}"
     );
 }
+
+#[test]
+fn the_groups_of_a_whole_function() {
+    let text = |note: &str| {
+        body_of(&format!(
+            "
+    uint64_t v2;
+    v2 = first(a);
+    use(v2); /* v2 */
+    v2 = next(v2{note});
+    use(a, v2);"
+        ))
+    };
+    let found = parts(&text(""));
+    assert_eq!(found.len(), 1);
+    let part = &found[0];
+    assert_eq!((part.name.as_str(), part.home, part.given), ("v2", 1, None));
+    let [first, next] = [part.places[0].2, part.places[3].2];
+    assert_ne!(first, next);
+    let expected = [
+        (2, 4, first),
+        (3, 8, first),
+        (3, 16, first),
+        (4, 4, next),
+        (4, 14, first),
+        (5, 11, next),
+    ];
+    assert_eq!(part.places, expected);
+    assert_eq!(part.sets, [(first, vec![2]), (next, vec![4])].into());
+    assert_eq!(part.reads, [(first, vec![3, 4]), (next, vec![5])].into());
+    // A note beside a new value may speak of either.
+    assert_eq!(parts(&text(" /* v2 */")), []);
+}

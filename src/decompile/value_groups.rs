@@ -332,6 +332,107 @@ fn declares_for(body: &[String], at: usize, used: &[usize]) -> bool {
         })
 }
 
+/// The groups of values of one variable that one line declares `uint64_t`, in
+/// the lines of a whole function.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Parts {
+    pub name: String,
+    /// The line that declares it, and the group of the value it gives there.
+    pub home: usize,
+    pub given: Option<usize>,
+    /// Where each line names it but for `home` without a value, with the
+    /// group: line, first byte, group.
+    pub places: Vec<(usize, usize, usize)>,
+    /// The lines that give a value of each group, and those that read one.
+    pub sets: BTreeMap<usize, Vec<usize>>,
+    pub reads: BTreeMap<usize, Vec<usize>>,
+}
+
+/// The `uint64_t` variables of the function `lines` whose values fall into two
+/// groups or more that no reader sees both of. One a reader of which may come
+/// to without a value is none of them.
+pub(crate) fn parts(lines: &[String]) -> Vec<Parts> {
+    let Some(range) = body(lines) else {
+        return Vec::new();
+    };
+    let start = range.start;
+    let header = &lines[start - 1];
+    let text = &lines[range];
+    let candidates: Vec<(String, usize)> = (wide(text, header).into_iter())
+        .filter(|(name, _)| {
+            let sets = format!("{name} = ");
+            text.iter().filter(|line| line.contains(&sets)).count() > 1
+                && !lines[..start].iter().any(|line| mentions(line, name))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Some(flow) = Flow::of(text) else {
+        return Vec::new();
+    };
+    (candidates.into_iter())
+        .filter_map(|(name, home)| {
+            let groups = Groups::of(text, &flow, &name)?;
+            let kinds: BTreeSet<usize> = groups.sets.values().copied().collect();
+            if kinds.len() < 2 || !groups.open.is_empty() {
+                return None;
+            }
+            let mut parts = Parts {
+                name,
+                home: start + home,
+                given: groups.sets.get(&home).copied(),
+                places: Vec::new(),
+                sets: BTreeMap::new(),
+                reads: BTreeMap::new(),
+            };
+            for (&at, line) in &groups.lines {
+                // A note beside a new value: of which it speaks is not said.
+                if line.noted && line.set.is_some() {
+                    return None;
+                }
+                if let Some(place) = line.set {
+                    let group = groups.sets[&at];
+                    parts.places.push((start + at, place, group));
+                    parts.sets.entry(group).or_default().push(start + at);
+                }
+                let Some(&group) = groups.read.get(&at) else {
+                    continue;
+                };
+                let read = match line.noted {
+                    true => all_places(&text[at], &parts.name),
+                    false => line.reads.clone(),
+                };
+                let read = read.into_iter().map(|place| (start + at, place, group));
+                parts.places.extend(read);
+                parts.reads.entry(group).or_default().push(start + at);
+            }
+            parts.places.sort_unstable();
+            Some(parts)
+        })
+        .collect()
+}
+
+/// Whether the one statement `at` of the function `lines` that sets a variable
+/// may declare it ([`declares_for`]), where no jump goes past it to a line
+/// behind it in its block, which C++ refuses.
+pub(crate) fn may_declare(lines: &[String], at: usize, used: &[usize]) -> bool {
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let own = depth(&lines[at]);
+    let rest = (lines[at + 1..].iter()).take_while(|line| {
+        line.trim().is_empty()
+            || depth(line) >= own
+            || line.trim_end().ends_with(':') && !line.starts_with('}')
+    });
+    lines[at].trim_end().ends_with(';')
+        && !lines[at].trim_start().starts_with("if ")
+        && declares_for(lines, at, used)
+        && !rest.into_iter().any(|line| {
+            let line = super::text_flow::code(line);
+            line.ends_with(':')
+        })
+}
+
 /// Give each group of values of a variable that its readers take at a size of
 /// their own a variable, where others are read otherwise.
 pub(super) fn split(lines: &mut Vec<String>, bools: &Bools) {

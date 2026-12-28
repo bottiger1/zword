@@ -437,6 +437,14 @@ impl Context<'_> {
                 .is_some_and(|retyped| retyped.own == Own::Pointer)
     }
 
+    /// The pointer types the text declares variables with.
+    pub(super) fn declared_pointers(&self) -> BTreeMap<String, String> {
+        (self.retyped.iter())
+            .filter(|(_, retyped)| retyped.own == Own::Pointer)
+            .map(|(name, retyped)| (name.clone(), c::render(&retyped.ty, "")))
+            .collect()
+    }
+
     /// `f` run for what it finds alone: what the page says of itself stays
     /// as it was.
     pub(super) fn quietly<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {

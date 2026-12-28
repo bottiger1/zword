@@ -267,6 +267,14 @@ fn variable_names(set: &AnnotationSet, entry: u64) -> HashSet<String> {
     names
 }
 
+/// Whether the program, or a name or type given to the function at `entry`, has
+/// a name.
+pub(crate) fn taken(set: &AnnotationSet, entry: u64) -> impl Fn(&str) -> bool {
+    let program = program_names(set, true);
+    let variables = variable_names(set, entry);
+    move |name| program.contains(name) || variables.contains(name)
+}
+
 /// The names zword gave in the stored text `lines`: its numbered values
 /// and its stack slots.
 fn given(lines: &[SourceLine]) -> BTreeSet<&str> {
