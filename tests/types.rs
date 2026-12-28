@@ -2108,6 +2108,70 @@ fn both_images_as(scratch: &Path, name: &str, readable: bool) -> [TextOf; 2] {
     })
 }
 
+/// `typed_consts`: `int put(Cell *cell, int amount, float weight);` and then
+/// `int put(Cell *const cell, const int amount, const float weight) {` are one
+/// function, whose parameters have their names and types. A class with a copy
+/// constructor of its own arrives by address, whatever its size: the register
+/// is not shown as the class.
+#[test]
+fn a_parameter_const_in_one_place_only_is_named_and_typed() {
+    let scratch = fixtures::Scratch::new("types-consts");
+    let input = scratch.0.join("in");
+    for name in ["consts", "consts-od"] {
+        let [dll, pdb] = ["dll", "pdb"]
+            .map(|ending| fixture(&format!("../typed_consts/{name}.{ending}"), &input));
+        let store = scratch.0.join(name);
+        let files = [dll.to_str().unwrap(), pdb.to_str().unwrap()];
+        let loaded = run(&store, &["types-load", files[0], files[1]]);
+        // At `/Od` the records of parameters do not say that they are some.
+        let problems = loaded["debug_file"]["problems"].as_array().unwrap();
+        let unpaired: Vec<&str> = (problems.iter())
+            .filter_map(|problem| problem.as_str()?.split(": ").next())
+            .collect();
+        match name {
+            "consts" => assert_eq!(unpaired, ["index_of"], "{loaded}"),
+            _ => assert!(unpaired.is_empty(), "{loaded}"),
+        }
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (function, parameters, body) in [
+            (
+                "Cell::add",
+                "(struct Cell *this, int by, struct Cell *after) {",
+                "this->next = after;",
+            ),
+            (
+                "put",
+                "(struct Cell *cell, int amount, float weight) {",
+                "cell->count = amount;",
+            ),
+            (
+                "differ",
+                "(int from, int to, const struct Cell *cell) {",
+                "cell->count",
+            ),
+            (
+                "wait_for",
+                "(int turns, struct Cell *cell) {",
+                "-= cell->count;",
+            ),
+            (
+                "total",
+                "(const int first, struct Cell *const cell) {",
+                "cell->count",
+            ),
+        ] {
+            let shown = run(&store, &["decompile", id, function, "--readable"]);
+            let text = shown["pseudocode"].as_str().unwrap_or_default();
+            assert!(text.contains(parameters), "{name} {function}: {text}");
+            assert!(text.contains(body), "{name} {function}: {text}");
+        }
+        let shown = run(&store, &["decompile", id, "index_of", "--readable"]);
+        let text = shown["pseudocode"].as_str().unwrap_or_default();
+        assert!(text.contains("index_of("), "{name}: {text}");
+        assert!(!text.contains("Handle"), "{name}: {text}");
+    }
+}
+
 /// `typed_kept`: memory a function returns as `void *` is what the member it
 /// is stored to says, also where two calls give the one variable. A `void *`
 /// member, one of a union, a value that is a number too and a store on one
