@@ -1058,7 +1058,6 @@ fn marks_in_copied_lines_are_counted() {
         if (b == 0) goto L_10;
         g(1);
         h(1);
-        return 1;
     } else {
         h(2);
     L_10:

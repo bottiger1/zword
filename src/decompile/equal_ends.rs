@@ -1,0 +1,709 @@
+//! An arm or an end that stands at several places of the text stands there
+//! once (the `--readable` view, [`super::guesses`]).
+//!
+//! The layout copies a short tail to the places that run it, so that the text
+//! needs no `goto`. Where the copies are the arms of tests that follow each
+//! other, one condition leads to the one copy ([`equal_arms`]); where every
+//! way through an `if` ends in the copy, it goes behind the `if`
+//! ([`shared_end`], [`exit_behind`]):
+//!
+//! ```c
+//! if (a) { X } else { if (b) { X } else { Y } }     if (a || b) { X } else { Y }
+//! if (a) { if (b) { Y } else { X } } else { X }     if (a && b) { Y } else { X }
+//! if (a) { A; T } else { B; T }                     if (a) { A } else { B } T
+//! if (a) { A; T return; } B; T return;              if (a) { A } else { B } T return;
+//! ```
+//!
+//! Every path makes the tests it made and then runs the statements it ran, in
+//! the same order. Copies are equal line by line, remarks included, and each
+//! name in them is the same variable at both places. One with a label is left
+//! alone: a jump may come to it.
+//!
+//! What stands between two tests may be one assignment, which then is a part
+//! of the second: `if (a || (v = e) != 0)`. `if (a) { if (b) { X } }` is
+//! `if (a && b) { X }` ([`nested`]).
+
+use std::collections::BTreeMap;
+
+use crate::types::register_locals::all_writes;
+
+use super::guesses::{code_ranges, declaration};
+use super::jump_tests::{
+    Given, Join, assigned, both, condition, find_ifs, is_type, kind_of, made, opposed,
+};
+use super::tail_copies::{
+    Item, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
+    printed, remark, seen, tree_of,
+};
+use super::truth::Bools;
+
+/// Copies taken out of one function.
+const MAX_ROUNDS: usize = 256;
+/// Bytes a joined condition may have, and more for each line of the copy that
+/// goes with it, up to so many lines.
+const CONDITION: usize = 160;
+const CONDITION_PER_LINE: usize = 20;
+const CONDITION_LINES: usize = 10;
+/// Lines of a tail for which the code before it goes one level in, and how
+/// many of those for each line of the tail.
+const LONG_TAIL: usize = 3;
+const MOVED_PER_LINE: usize = 6;
+/// What a remark behind the brace of a head starts with while the text is a
+/// tree.
+const HELD: &str = " /*\u{1}";
+
+/// Print equal arms and ends of the function `lines` once. How often each
+/// variable was given a value in the copies that went.
+pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, usize> {
+    let none = BTreeMap::new();
+    if lines.len() > MAX_LINES
+        || !lines.iter().any(|line| line.contains("if ("))
+        || lines.iter().any(|line| line.contains('\u{1}'))
+    {
+        return none;
+    }
+    let Some(at) = declaration(lines) else {
+        return none;
+    };
+    let mut held: Vec<String> = lines[at..].to_vec();
+    for line in &mut held[1..] {
+        hold(line);
+    }
+    let Some(mut tree) = tree_of(&held[0], &held[1..]) else {
+        return none;
+    };
+    let mut changed = false;
+    for _ in 0..MAX_ROUNDS {
+        let mut ifs = Vec::new();
+        find_ifs(&tree, &mut Vec::new(), &mut ifs);
+        // The inmost first.
+        let next = ifs.iter().rev().find_map(|(path, index)| {
+            equal_arms(&tree, path, *index, bools)
+                .or_else(|| shared_end(&tree, path, *index, bools))
+                .or_else(|| exit_behind(&tree, path, *index, bools))
+                .or_else(|| nested(&tree, path, *index, bools))
+        });
+        let Some(next) = next else {
+            break;
+        };
+        tree = next;
+        changed = true;
+    }
+    if !changed {
+        return none;
+    }
+    chain(&mut tree);
+    let mut body = printed(&tree);
+    body.push("}".to_owned());
+    for line in &mut body {
+        release(line);
+    }
+    let mut writes = all_writes(&lines[at..]);
+    lines.truncate(at + 1);
+    lines.extend(body);
+    for (name, left) in all_writes(&lines[at..]) {
+        if let Some(count) = writes.get_mut(&name) {
+            *count = count.saturating_sub(left);
+        }
+    }
+    writes
+}
+
+/// `if (c) {  // r` as `if (c) /* r */ {`: a head the tree knows.
+fn hold(line: &mut String) {
+    let ranges = code_ranges(line);
+    let Some(code) = ranges.last() else {
+        return;
+    };
+    let (code, rest) = line.split_at(code.end);
+    if let Some(head) = code.strip_suffix(" {  ")
+        && let Some(text) = rest.strip_prefix("//")
+        && !text.contains("*/")
+    {
+        *line = format!("{head}{HELD}{text}*/ {{");
+    }
+}
+
+fn release(line: &mut String) {
+    if let Some((head, rest)) = line.split_once(HELD)
+        && let Some(text) = rest.strip_suffix("*/ {")
+    {
+        *line = format!("{head} {{  //{text}");
+    }
+}
+
+/// The condition of a head and its remark.
+fn tested(head: &str) -> Option<(&str, &str)> {
+    let (head, note) = match head.split_once(HELD) {
+        Some((head, note)) => (head, note.strip_suffix("*/")?),
+        None => (head, ""),
+    };
+    Some((condition(head)?, note))
+}
+
+/// What stands behind a head for the remarks `notes` of what it tests.
+fn notes(notes: &[&str]) -> String {
+    let mut text = String::new();
+    for (at, note) in notes.iter().enumerate() {
+        if !note.is_empty() && !notes[..at].contains(note) {
+            if !text.is_empty() {
+                text.push(';');
+            }
+            text.push_str(note);
+        }
+    }
+    match text.as_str() {
+        "" => text,
+        _ => format!("{HELD}{text}*/"),
+    }
+}
+
+/// `else { if (a) .. }` as `else if (a) ..`.
+fn chain(list: &mut [Item]) {
+    for item in list {
+        match item {
+            Item::If { then_, else_, .. } => {
+                chain(then_);
+                let Some(else_) = else_ else {
+                    continue;
+                };
+                chain(else_);
+                if let [Item::If { chained, short, .. }] = else_.as_mut_slice() {
+                    (*chained, *short) = (true, false);
+                }
+            }
+            Item::Block { body, .. } => chain(body),
+            _ => {}
+        }
+    }
+}
+
+/// Whether two lists print the same lines.
+fn equal(one: &[Item], other: &[Item]) -> bool {
+    one.len() == other.len()
+        && one.iter().zip(other).all(|pair| match pair {
+            (
+                Item::If {
+                    head, then_, else_, ..
+                },
+                Item::If {
+                    head: other_head,
+                    then_: other_then,
+                    else_: other_else,
+                    ..
+                },
+            ) => {
+                head == other_head
+                    && equal(then_, other_then)
+                    && match (else_, other_else) {
+                        (None, None) => true,
+                        (Some(one), Some(other)) => equal(one, other),
+                        _ => false,
+                    }
+            }
+            (
+                Item::Block {
+                    head, body, close, ..
+                },
+                Item::Block {
+                    head: other_head,
+                    body: other_body,
+                    close: other_close,
+                    ..
+                },
+            ) => head == other_head && close == other_close && equal(body, other_body),
+            (one, other) => one == other,
+        })
+}
+
+fn labelled(list: &[Item]) -> bool {
+    list.iter().any(|item| {
+        matches!(item, Item::Label(_)) || lists(item).into_iter().any(|inner| labelled(inner))
+    })
+}
+
+/// A list of the tree, and the index of an item in it.
+type Place<'a> = (&'a [(usize, usize)], usize);
+
+/// Whether the lists `one` and `other` at two places are copies of each other:
+/// the same lines, and so none with a label, which stands once. `apart` are the
+/// names that are not the same variable at both.
+fn copies(
+    tree: &Vec<Item>,
+    (one, here): (&[Item], Place<'_>),
+    (other, there): (&[Item], Place<'_>),
+    apart: &mut Vec<String>,
+) -> bool {
+    if !equal(one, other)
+        || one.iter().all(remark)
+        || one.iter().any(|item| matches!(item, Item::Case(_)))
+    {
+        return false;
+    }
+    let (mut read, mut made) = (Vec::new(), Vec::new());
+    mentions(one, &mut read, &mut made);
+    read.sort_unstable();
+    read.dedup();
+    read.retain(|name| !made.contains(name));
+    for name in read {
+        let (at, to) = (
+            seen(tree, here.0, here.1, &name),
+            seen(tree, there.0, there.1, &name),
+        );
+        if at != to {
+            apart.push(name);
+        }
+    }
+    true
+}
+
+fn inner(path: &[(usize, usize)], index: usize, slot: usize) -> Path {
+    let mut path = path.to_vec();
+    path.push((index, slot));
+    path
+}
+
+const NONE: &Vec<Item> = &Vec::new();
+
+/// What a list starts with: an assignment or nothing, its remark, and the
+/// index of the `if` behind it.
+fn second(list: &[Item]) -> Option<(Option<Given<'_>>, &str, usize)> {
+    match list {
+        [Item::If { .. }, ..] => Some((None, "", 0)),
+        [Item::Line(text), Item::If { .. }, ..] => {
+            let end = code_ranges(text).last()?.end;
+            let (text, note) = match text[end..].strip_prefix("//") {
+                Some(note) => (text[..end].trim_end(), note),
+                None => (text.as_str(), ""),
+            };
+            Some((Some(assigned(text)?), note, 1))
+        }
+        _ => None,
+    }
+}
+
+/// The copy, its slot and whether it runs where the first test holds; the list
+/// with the second test, its path and the index it starts at.
+type Way<'a> = (&'a [Item], usize, bool, &'a [Item], Path, usize);
+
+/// `if (a) { X } else { v = e; if (b) { X } else { Y } }` and the forms with
+/// the arms the other way round, and `if (a) { X } if (b) { X } else { Y }`
+/// where control never runs off the end of `X`.
+fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Vec<Item>> {
+    let list = list_at(tree, path);
+    let Item::If {
+        head,
+        then_,
+        else_,
+        chained,
+        ..
+    } = &list[index]
+    else {
+        return None;
+    };
+    let (first, first_note) = tested(head)?;
+    let mut ways: Vec<Way<'_>> = Vec::new();
+    match else_ {
+        Some(else_) => {
+            ways.push((then_, 0, true, else_, inner(path, index, 1), 0));
+            ways.push((else_, 1, false, then_, inner(path, index, 0), 0));
+        }
+        // (Two guards of a line each read as well as one.)
+        None if leaves(then_) && printed(then_).len() > 1 => {
+            let behind = &list[index + 1..];
+            ways.push((then_, 0, true, behind, path.clone(), index + 1));
+        }
+        None => {}
+    }
+    for (copy, slot, holds, arm, place, start) in ways {
+        let Some((before, note, at)) = second(arm) else {
+            continue;
+        };
+        let Item::If {
+            head: test,
+            then_: one,
+            else_: other,
+            ..
+        } = &arm[at]
+        else {
+            continue;
+        };
+        let Some((test, test_note)) = tested(test) else {
+            continue;
+        };
+        // What stands behind the second `if` of an arm runs where control does
+        // not leave by the copy.
+        let behind = if else_.is_some() { &arm[at + 1..] } else { &[] };
+        let other = other.as_ref().unwrap_or(NONE);
+        for (again, rest, own, runs) in [(one, other, 0, true), (other, one, 1, false)] {
+            let mut apart = Vec::new();
+            if !copies(
+                tree,
+                (copy, (&inner(path, index, slot), 0)),
+                (again, (&inner(&place, start + at, own), 0)),
+                &mut apart,
+            ) || !apart.is_empty()
+            {
+                continue;
+            }
+            if !behind.is_empty() {
+                let made: Vec<String> = rest.iter().flat_map(declares).collect();
+                let (mut read, mut again) = (Vec::new(), Vec::new());
+                mentions(behind, &mut read, &mut again);
+                if !leaves(copy)
+                    || (made.iter()).any(|name| read.contains(name) || again.contains(name))
+                {
+                    continue;
+                }
+            }
+            let next = made(
+                tree,
+                path,
+                index,
+                &Join {
+                    items: if else_.is_some() { 1 } else { at + 2 },
+                    label: None,
+                    first: (first, holds),
+                    second: (test, runs),
+                    before,
+                    home: copy,
+                    rest: rest.iter().chain(behind).cloned().collect(),
+                    chained: *chained,
+                    note: notes(&[first_note, note, test_note]),
+                    room: CONDITION + CONDITION_PER_LINE * printed(copy).len().min(CONDITION_LINES),
+                    bools: Some(bools),
+                },
+            );
+            if next.is_some() {
+                return next;
+            }
+        }
+    }
+    None
+}
+
+/// `if (a) { if (b) { X } }`.
+fn nested(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Vec<Item>> {
+    let Item::If {
+        head,
+        then_,
+        else_: None,
+        chained,
+        ..
+    } = &list_at(tree, path)[index]
+    else {
+        return None;
+    };
+    let [
+        Item::If {
+            head: second,
+            then_: arm,
+            else_: None,
+            ..
+        },
+    ] = then_.as_slice()
+    else {
+        return None;
+    };
+    let ((first, first_note), (second, second_note)) = (tested(head)?, tested(second)?);
+    let head = both(first, second, &|name| {
+        kind_of(tree, path, index, name, Some(bools))
+    })?;
+    if head.len() > CONDITION {
+        return None;
+    }
+    let mut next = tree.clone();
+    let mut item = Item::If {
+        head: head + &notes(&[first_note, second_note]),
+        then_: arm.clone(),
+        else_: None,
+        short: false,
+        chained: *chained,
+    };
+    settle(&mut item, &|_| None)?;
+    list_at_mut(&mut next, path)?[index] = item;
+    Some(next)
+}
+
+/// The ends of `list`, which control runs off of where `leaving` is false: the
+/// path of each list that is one.
+fn ends(list: &[Item], leaving: bool, path: &mut Path, found: &mut Vec<Path>) {
+    if let Some(Item::If {
+        then_,
+        else_: Some(else_),
+        ..
+    }) = list.last()
+    {
+        for (slot, arm) in [then_, else_].into_iter().enumerate() {
+            path.push((list.len() - 1, slot));
+            ends(arm, leaving, path, found);
+            path.pop();
+        }
+    } else if leaving || !leaves(list) {
+        found.push(path.clone());
+    }
+}
+
+/// Make `item`, an `if` whose arms lost their ends, one the text has: with no
+/// empty arm, and one statement on the line of the `if`.
+fn settle(item: &mut Item, kinds: &dyn Fn(&str) -> Option<String>) -> Option<()> {
+    let Item::If {
+        head,
+        then_,
+        else_,
+        short,
+        chained,
+    } = item
+    else {
+        return None;
+    };
+    if else_.as_ref().is_some_and(Vec::is_empty) {
+        *else_ = None;
+    }
+    if then_.is_empty() {
+        let (test, note) = tested(head)?;
+        let turned = opposed(test, kinds)? + &notes(&[note]);
+        (*head, *then_) = (turned, else_.take()?);
+    }
+    *short = else_.is_none() && !*chained && !head.contains(HELD) && one_line(head, then_);
+    Some(())
+}
+
+/// Whether `arm` prints on the line of its `if`, `head`: one statement that
+/// declares nothing, on no very long line.
+pub(super) fn one_line(head: &str, arm: &[Item]) -> bool {
+    matches!(arm, [line @ Item::Line(text)]
+        if head.len() + text.len() < CONDITION && !remark(line) && declares(line).is_empty())
+}
+
+/// Whether nothing stands behind the last label or `case` of `list`.
+fn ends_in_label(list: &[Item]) -> bool {
+    (list.iter().rfind(|item| !remark(item)))
+        .is_some_and(|item| matches!(item, Item::Label(_) | Item::Case(_)))
+}
+
+/// `tree` without the last `count` items of each of the lists `ends`, which
+/// stand in the `if` at `index` of the list at `path`.
+fn cut(
+    tree: &Vec<Item>,
+    ends: &[Path],
+    count: usize,
+    (path, index): (&Path, usize),
+    bools: &Bools,
+) -> Option<Vec<Item>> {
+    let mut next = tree.clone();
+    let mut ways: Vec<(Path, usize)> = Vec::new();
+    for end in ends {
+        let list = list_at_mut(&mut next, end)?;
+        list.truncate(list.len() - count);
+        // (C has no label at the end of a block.)
+        if ends_in_label(list) {
+            return None;
+        }
+        for length in path.len()..end.len() {
+            let way = (end[..length].to_vec(), end[length].0);
+            if !ways.contains(&way) {
+                ways.push(way);
+            }
+        }
+    }
+    ways.sort_by_key(|(way, _)| std::cmp::Reverse(way.len()));
+    for (way, at) in ways {
+        settle(&mut list_at_mut(&mut next, &way)?[at], &|name| {
+            kind_of(tree, path, index, name, Some(bools))
+        })?;
+    }
+    Some(next)
+}
+
+/// The type of the variable `name` where the line at `at` of the list at `home`
+/// is `T name = e;`.
+fn declared_apart<'a>(
+    tree: &'a Vec<Item>,
+    name: &str,
+    (home, at): &(Path, usize),
+) -> Option<&'a str> {
+    let Item::Line(text) = &list_at(tree, home)[*at] else {
+        return None;
+    };
+    let (kind, given, _) = assigned(text)?;
+    (given == name && is_type(kind.trim_end())).then_some(kind)
+}
+
+/// `if (a) { A; T } else { B; T }`: `T` goes behind. It stands at each end
+/// control runs off of, or at each at all.
+fn shared_end(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Vec<Item>> {
+    let list = list_at(tree, path);
+    let Item::If {
+        else_: Some(_),
+        chained,
+        ..
+    } = &list[index]
+    else {
+        return None;
+    };
+    let leaving = leaves(&list[..=index]);
+    let mut found = Vec::new();
+    ends(&list[..=index], leaving, &mut path.clone(), &mut found);
+    let (home, others) = found.split_first()?;
+    if others.is_empty() {
+        return None;
+    }
+    let whole = list_at(tree, home);
+    let behind = &list[index + 1..];
+    let (mut later, mut again) = (Vec::new(), Vec::new());
+    mentions(behind, &mut later, &mut again);
+    // Whether a variable can be declared in this list. (C++ has no jump over a
+    // declaration with a value.)
+    let free = |name: &String| {
+        !later.contains(name)
+            && !again.contains(name)
+            && seen(tree, path, index, name).is_none()
+            && !labelled(behind)
+            && !behind.iter().any(|item| matches!(item, Item::Case(_)))
+    };
+    let mut best = None;
+    for count in 1..=whole.len() {
+        let start = whole.len() - count;
+        let tail = &whole[start..];
+        let mut apart = Vec::new();
+        if !others.iter().all(|other| {
+            let list = list_at(tree, other);
+            list.len() >= count
+                && copies(
+                    tree,
+                    (tail, (home, start)),
+                    (&list[list.len() - count..], (other, list.len() - count)),
+                    &mut apart,
+                )
+        }) {
+            break;
+        }
+        // Variables the arms declare in front of the tail.
+        let (mut read, mut made) = (Vec::new(), Vec::new());
+        mentions(tail, &mut read, &mut made);
+        read.retain(|name| {
+            !made.contains(name)
+                && seen(tree, home, start, name).is_some_and(|(at, _)| at.len() > path.len())
+        });
+        read.sort_unstable();
+        read.dedup();
+        if !(tail.iter().flat_map(declares)).all(|name| free(&name))
+            || !apart.iter().all(|name| read.contains(name))
+        {
+            continue;
+        }
+        let given: Option<Vec<_>> = (read.iter())
+            .map(|name| {
+                let places: Vec<(Path, usize)> = (found.iter())
+                    .map(|end| {
+                        let list = list_at(tree, end);
+                        seen(tree, end, list.len() - count, name)
+                            .filter(|(at, _)| at.len() > path.len())
+                    })
+                    .collect::<Option<_>>()?;
+                let kind = declared_apart(tree, name, places.first()?)?;
+                (free(name)
+                    && numbered(name)
+                    && (places.iter()).all(|place| declared_apart(tree, name, place) == Some(kind)))
+                .then(|| (format!("{kind}{name};"), places))
+            })
+            .collect();
+        let Some(given) = given else {
+            continue;
+        };
+        let lines = printed(tail).len();
+        if given.len() < lines && !(*chained && lines < LONG_TAIL) {
+            best = Some((count, given));
+        }
+    }
+    let (count, given) = best?;
+    let tail = whole[whole.len() - count..].to_vec();
+    let mut next = tree.clone();
+    for (_, places) in &given {
+        for (home, at) in places {
+            if let Item::Line(text) = &mut list_at_mut(&mut next, home)?[*at]
+                && let Some((kind, _, _)) = assigned(text)
+            {
+                *text = text[kind.len()..].to_owned();
+            }
+        }
+    }
+    let mut next = cut(&next, &found, count, (path, index), bools)?;
+    // The declarations stand in front of the `if`, of labels before it too.
+    let labels = (list[..index].iter().rev())
+        .take_while(|item| matches!(item, Item::Label(_)))
+        .count();
+    if !given.is_empty() && index > labels && matches!(list[index - labels - 1], Item::Case(_)) {
+        return None;
+    }
+    let into = list_at_mut(&mut next, path)?;
+    into.splice(index + 1..index + 1, tail);
+    into.splice(
+        index - labels..index - labels,
+        given.into_iter().map(|(line, _)| Item::Line(line)),
+    );
+    Some(next)
+}
+
+/// `if (a) { A; T } B; T` where control leaves by `T`: it stays where it stands
+/// last, and `B` is the other arm.
+fn exit_behind(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Vec<Item>> {
+    let list = list_at(tree, path);
+    let Item::If {
+        then_, else_: None, ..
+    } = &list[index]
+    else {
+        return None;
+    };
+    if !leaves(then_) {
+        return None;
+    }
+    let end = (index + 2..=list.len()).find(|&end| leaves(&list[index + 1..end]))?;
+    let home = inner(path, index, 0);
+    let count = (1..=then_.len().min(end - index - 1))
+        .take_while(|&count| {
+            let mut apart = Vec::new();
+            copies(
+                tree,
+                (&then_[then_.len() - count..], (&home, then_.len() - count)),
+                (&list[end - count..end], (path, end - count)),
+                &mut apart,
+            ) && apart.is_empty()
+        })
+        .last()?;
+    let moved = &list[index + 1..end - count];
+    let long = printed(&list[end - count..end]).len();
+    let (mut read, mut again) = (Vec::new(), Vec::new());
+    mentions(&list[end - count..], &mut read, &mut again);
+    if !moved.is_empty()
+        && (long < LONG_TAIL
+            || printed(moved).len() > long * MOVED_PER_LINE
+            // A jump back to it would find its variables gone.
+            || labelled(moved)
+            || moved.iter().any(|item| matches!(item, Item::Case(_)))
+            || (moved.iter().flat_map(declares))
+                .any(|name| read.contains(&name) || again.contains(&name)))
+    {
+        return None;
+    }
+    let mut next = tree.clone();
+    let into = list_at_mut(&mut next, path)?;
+    let moved: Vec<Item> = into.drain(index + 1..end - count).collect();
+    let Item::If { then_, else_, .. } = &mut into[index] else {
+        return None;
+    };
+    then_.truncate(then_.len() - count);
+    if ends_in_label(then_) {
+        return None;
+    }
+    *else_ = Some(moved);
+    settle(&mut into[index], &|name| {
+        kind_of(tree, path, index, name, Some(bools))
+    })?;
+    Some(next)
+}
+
+#[cfg(test)]
+#[path = "equal_ends_tests.rs"]
+mod tests;

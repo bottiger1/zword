@@ -381,7 +381,7 @@ pub fn finish_view(
     if view.readable {
         let quiet = shaped["pseudocode"].as_str().map(str::to_owned);
         let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
-        crate::decompile::guesses::apply_answer_framed(
+        let joined = crate::decompile::guesses::apply_answer_framed(
             &mut shaped,
             stack.as_ref(),
             convention,
@@ -393,7 +393,7 @@ pub fn finish_view(
             && let Some(text) = shaped["pseudocode"].as_str()
         {
             let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-            let rows = crate::types::register_locals::rename(&mut lines, &locals);
+            let rows = crate::types::register_locals::rename(&mut lines, &locals, &joined);
             if !rows.is_empty() {
                 let end = if text.ends_with('\n') { "\n" } else { "" };
                 shaped["pseudocode"] = json!(lines.join("\n") + end);
