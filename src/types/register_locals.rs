@@ -20,6 +20,7 @@
 
 mod proof;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{
@@ -212,13 +213,16 @@ struct Flow {
     reads: Vec<u64>,
     /// Those of them it computes with: not the stack pointer, the flags or
     /// what only gives the address of an operand in memory.
-    terms: Vec<u64>,
+    terms: OnceCell<Vec<u64>>,
     /// The registers each instruction writes.
     writes: Vec<u64>,
     /// Whether the low half of a register is another value than the whole.
     wide: bool,
-    /// Every way from one instruction to the next that is no plain step.
+    /// Every way from one instruction to the next that is no plain step, in
+    /// the order of the first.
     edges: Vec<(usize, usize)>,
+    /// The same, to and from, in the order of the first.
+    ways_in: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,6 +274,14 @@ fn copy(instruction: &Instruction, wide: bool) -> Option<(usize, usize)> {
             ))
         })
         .flatten()
+}
+
+/// Of ways in the order of their first ends, the other ends of those of `at`.
+fn ways(all: &[(usize, usize)], at: usize) -> impl Iterator<Item = usize> + '_ {
+    let first = all.partition_point(|(one, _)| *one < at);
+    (all[first..].iter())
+        .take_while(move |(one, _)| *one == at)
+        .map(|(_, other)| *other)
 }
 
 /// Whether an instruction reads or writes an operand in memory.
@@ -514,11 +526,6 @@ impl Flow {
         let masks: Vec<(u64, u64)> = (reads.iter().zip(&written))
             .map(|(reads, writes)| (mask(reads), mask(writes)))
             .collect();
-        let terms = (code.iter().zip(&masks))
-            .map(|(instruction, (reads, _))| {
-                reads & !(1 << RSP | 1 << FLAGS | mask(&address(&mut info, instruction)))
-            })
-            .collect();
         let mut live = vec![0u64; code.len()];
         let mut starts = vec![0u64; blocks.len()];
         loop {
@@ -540,12 +547,16 @@ impl Flow {
                 break;
             }
         }
-        let edges = (blocks.iter())
+        let mut edges: Vec<(usize, usize)> = (blocks.iter())
             .filter(|block| block.end > block.first)
             .flat_map(|block| (block.next.iter()).map(|&next| (block.end - 1, blocks[next].first)))
             .collect();
+        edges.sort_by_key(|(from, _)| *from);
+        let mut ways_in: Vec<(usize, usize)> = edges.iter().map(|&(from, to)| (to, from)).collect();
+        ways_in.sort_by_key(|(to, _)| *to);
         Some(Self {
             edges,
+            ways_in,
             code,
             at,
             before,
@@ -555,7 +566,7 @@ impl Flow {
             inputs,
             joins_of,
             reads: masks.iter().map(|(reads, _)| *reads).collect(),
-            terms,
+            terms: OnceCell::new(),
             writes: masks.iter().map(|(_, writes)| *writes).collect(),
             wide,
         })
@@ -798,10 +809,24 @@ impl Flow {
         })
     }
 
+    /// The registers the instruction at `at` computes with.
+    fn computes_with(&self, at: usize) -> u64 {
+        self.terms.get_or_init(|| {
+            let mut info = InstructionInfoFactory::new();
+            (self.code.iter().zip(&self.reads))
+                .map(|(instruction, reads)| {
+                    (address(&mut info, instruction).into_iter())
+                        .fold(reads & !(1 << RSP | 1 << FLAGS), |of, one| of & !(1 << one))
+                })
+                .collect()
+        })[at]
+    }
+
     /// The values the instruction at `at` computes with.
     fn terms(&self, at: usize) -> impl Iterator<Item = Value> + '_ {
+        let terms = self.computes_with(at);
         (self.before[at].iter().flatten().enumerate())
-            .filter(move |(register, _)| self.terms[at] >> register & 1 != 0)
+            .filter(move |(register, _)| terms >> register & 1 != 0)
             .map(|(_, value)| *value)
     }
 
@@ -954,7 +979,7 @@ impl Flow {
             _ => return false,
         };
         let held = pair.map(|register| {
-            let register = index(register).filter(|of| self.terms[at] >> of & 1 != 0)?;
+            let register = index(register).filter(|of| self.computes_with(at) >> of & 1 != 0)?;
             Some(self.before[at]?[register])
         });
         held[0].is_some() && held[0] == held[1]
@@ -1206,11 +1231,8 @@ impl Flow {
 
     /// The instructions that run right after the one at `at`.
     fn follows(&self, at: usize) -> Vec<usize> {
-        let mut next: Vec<usize> = (self.edges.iter())
-            .filter(|(from, _)| *from == at)
-            .map(|(_, to)| *to)
-            .collect();
-        if at + 1 < self.code.len() && !self.edges.iter().any(|(_, to)| *to == at + 1) {
+        let mut next: Vec<usize> = ways(&self.edges, at).collect();
+        if at + 1 < self.code.len() && ways(&self.ways_in, at + 1).next().is_none() {
             next.push(at + 1);
         }
         next
@@ -1218,10 +1240,7 @@ impl Flow {
 
     /// The instructions that run right before the one at `at`.
     fn leads(&self, at: usize) -> Vec<usize> {
-        let mut before: Vec<usize> = (self.edges.iter())
-            .filter(|(_, to)| *to == at)
-            .map(|(from, _)| *from)
-            .collect();
+        let mut before: Vec<usize> = ways(&self.ways_in, at).collect();
         if before.is_empty() && at > 0 {
             before.push(at - 1);
         }
@@ -2032,7 +2051,6 @@ fn read<'t>(
     }
     solver.solve();
     let mut found: Vec<Found> = Vec::new();
-    let mut doubts: Vec<bool> = Vec::new();
     for (was, given) in &solver.given {
         let values: BTreeSet<Value> = given.iter().flatten().copied().collect();
         if given.iter().any(BTreeSet::is_empty) {
@@ -2170,14 +2188,11 @@ fn read<'t>(
         if flow.greater(&joined) {
             continue;
         }
-        let unsure =
-            flow.lent(record, &joined) || flow.selected(&joined) || flow.beside_source(&joined);
         found.push(Found {
             was,
             local,
             values: joined,
         });
-        doubts.push(unsure);
     }
     // Two values of one variable, both still to be read: the name would say
     // of neither which.
@@ -2203,12 +2218,14 @@ fn read<'t>(
                 })
         })
         .collect();
-    // Last, so that a name less brings no other one.
-    let mut keep = alone
-        .iter()
-        .zip(&doubts)
-        .map(|(alone, doubt)| *alone && !doubt);
-    found.retain(|_| keep.next() == Some(true));
+    // The doubts come last, so that a name less brings no other one.
+    let mut alone = alone.into_iter();
+    found.retain(|one| {
+        alone.next() == Some(true)
+            && !flow.lent(&locals[one.local], &one.values)
+            && !flow.selected(&one.values)
+            && !flow.beside_source(&one.values)
+    });
     Reading { found, places }
 }
 
