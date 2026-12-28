@@ -995,6 +995,31 @@ fn a_call_gives_the_number_its_prototype_returns() {
     }
 }
 
+/// The PDB writes `void cosf(void)` of the runtime's routine in assembly. The
+/// value read from XMM0 is still that of its call.
+#[test]
+fn a_runtime_routine_in_assembly_gives_its_number() {
+    for call in ["    uint64_t v3 = sub_6000(rdx);", "    sub_6000(rdx);"] {
+        let shown = flagged_texts(
+            Abi::WIN64,
+            &[("0x6000", "void cosf(void)")],
+            &[("0x6000", "assembly")],
+            0x5000,
+            &[],
+            &[
+                "void sub_5000(uint64_t rcx, uint64_t rdx) {",
+                call,
+                "    float v4 = _mm_cvtss_f32((__m128)__result_xmm0());",
+                "    *(float*)(rcx + 8) = v4;",
+                "}",
+            ],
+            Some(&Code(&[], true)),
+        );
+        assert!(shown[1].starts_with("    float v4 = cosf("), "{shown:?}");
+        assert_eq!(shown[2], "", "{shown:?}");
+    }
+}
+
 /// A `void *` of which one member is a `float` is no array of `float`: its
 /// members are at the offsets in bytes. A pointer the function steps
 /// through by a variable keeps its element.

@@ -2009,8 +2009,10 @@ impl Context<'_> {
             if places.is_empty() || at == index {
                 continue;
             }
-            // The value a `void` function's text still returns: `return;`.
+            // The value a `void` function's text still returns: `return;`. Not
+            // that of `if (v1 == 0) return v1;`, which reads it too.
             if void
+                && places.len() == 1
                 && return_keyword(code).is_some_and(|keyword| {
                     code[keyword + "return".len()..]
                         .trim()
@@ -2061,10 +2063,23 @@ impl Context<'_> {
                     })
             });
             // A value given in a block around the read, between the call and
-            // it, is the one read: only a `case` leads past it.
+            // it, is the one read: only a `case` leads past it. So is one
+            // before the read where the next round of every loop that leads
+            // back to it gives that value again.
+            let again = |write: usize, read: usize| {
+                let blocks = order.blocks.iter().zip(&order.loops);
+                let mut loops = blocks
+                    .filter(|&(_, &looped)| looped)
+                    .map(|(block, _)| block);
+                read < index
+                    && loops.all(|&(open, close)| {
+                        let around = |line: usize| (open..=close).contains(&line);
+                        !(around(index) && around(read)) || around(write)
+                    })
+            };
             reads.retain(|&read| {
                 !writes.iter().any(|&write| {
-                    (index + 1..read).contains(&write)
+                    ((index + 1..read).contains(&write) || write < read && again(write, read))
                         && innermost(&order, write)
                             .is_none_or(|(open, close)| (open..close).contains(&read))
                         && !codes[write..read].iter().any(|code| {

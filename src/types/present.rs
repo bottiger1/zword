@@ -1989,10 +1989,11 @@ fn apply_under(
             context.placed_floats(line, &mut line_edits);
             context.left_over_integers(line, &mut line_edits);
             context.float_tail(line, &mut line_edits);
-            if context.void_calls.contains_key(&edits.len()) {
+            if context.float_call(line, edits.len(), &mut line_edits) {
+                // The call gives its number, and nothing reads RAX after it,
+                // also of a routine in assembly, which the PDB calls `void`.
+            } else if context.void_calls.contains_key(&edits.len()) {
                 context.void_call(line, edits.len(), &mut line_edits);
-            } else if context.float_call(line, edits.len(), &mut line_edits) {
-                // The call gives its number, and nothing reads RAX after it.
             } else {
                 context.void_result(
                     line,
@@ -17306,6 +17307,54 @@ mod tests {
         ] {
             let (_, unproven) = returned_as("int", &["    uint64_t v1;", "    double d1;", body]);
             assert_eq!(unproven, expected, "{body}");
+        }
+    }
+
+    /// The test before a `return` reads the value the `void` function itself
+    /// does not return.
+    #[test]
+    fn a_void_call_keeps_the_variable_a_test_reads() {
+        for (line, kept) in [
+            ("    if ((uint32_t)v1 == 0) return /*?*/ v1;", true),
+            ("    if (v1 != 0) return v1;", true),
+            ("    if (rsi == 0) return /*?*/ v1;", false),
+            ("    return v1;", false),
+        ] {
+            let body = ["    uint64_t v1 = sub_2700(3);", line, "    sub_2700(4);"];
+            let (shown, _) = returned_as("void", &body);
+            let text = shown.join("\n");
+            assert_eq!(text.contains("uint64_t v1 = "), kept, "{text}");
+        }
+    }
+
+    /// In a loop the next round gives the variable a value before it is read
+    /// again, or reads what the call left.
+    #[test]
+    fn a_void_call_in_a_loop_keeps_what_the_next_round_reads() {
+        // Where the value tested is given again: in each round, only around
+        // the inner loop, or never.
+        for (outer, inner, kept) in [
+            ("        ;", "            v1 = sub_2800(3);", false),
+            ("        v1 = sub_2800(3);", "            ;", true),
+            ("        ;", "            ;", true),
+        ] {
+            let body = [
+                "    uint64_t v1;",
+                "    v1 = 0;",
+                "    while (*(uint32_t*)(rdi + 0x20) != 0) {",
+                outer,
+                "        while (*(uint32_t*)(rdi + 0x24) != 0) {",
+                inner,
+                "            if ((uint32_t)v1 == 3) return v1;",
+                "            v1 = sub_2700(4);",
+                "            sub_2700(5);",
+                "        }",
+                "    }",
+                "    return v1;",
+            ];
+            let (shown, _) = returned_as("void", &body);
+            let text = shown.join("\n");
+            assert_eq!(text.contains("v1 = note(4)"), kept, "{text}");
         }
     }
 
