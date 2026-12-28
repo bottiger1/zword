@@ -131,6 +131,11 @@ impl<'t> Scan<'t> {
         self.of_kind(Kind::Comment)
     }
 
+    /// Where the string and character literals stand, quotes included.
+    pub(crate) fn literals(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.of_kind(Kind::Literal)
+    }
+
     fn of_kind(&self, kind: Kind) -> impl Iterator<Item = Range<usize>> + '_ {
         (self.tokens.iter())
             .filter(move |(found, _)| *found == kind)

@@ -101,7 +101,7 @@
 //! types parameters and `this`, and names a virtual call by its object's
 //! static type's slot function); they hand their counts to [`apply`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use serde_json::{Value, json};
@@ -325,6 +325,11 @@ pub struct Guesses {
     /// Marks in lines the view shows more than once
     /// ([`super::tail_copies`]). Only the count line says it.
     written_again: usize,
+    /// The structures the text no longer defines, each with the one that
+    /// stands for it ([`super::shared_structs`]).
+    shared: HashMap<String, String>,
+    /// The loaded types the text shows ([`Self::with_references`]).
+    used_types: Vec<String>,
 }
 
 impl Guesses {
@@ -369,6 +374,9 @@ impl Guesses {
         self.references = references(types);
         self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
         self.signed = types["signature"].is_object() || types[SIGNATURE_NOT_APPLIED] == true;
+        self.used_types = (types["types_used"].as_array().into_iter().flatten())
+            .filter_map(|used| Some(used["name"].as_str()?.to_owned()))
+            .collect();
         self
     }
 
@@ -575,6 +583,7 @@ pub fn apply_framed_with(
             crate::types::signs::complements(lines, header);
         }
         super::compound::apply(lines);
+        guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
     }
     guesses
 }
@@ -708,6 +717,13 @@ pub fn apply_answer_framed(
             out.push('\n');
         }
         answer["pseudocode"] = json!(out);
+    }
+    if !guesses.shared.is_empty()
+        && let Some(types) = answer
+            .get_mut("decompilation")
+            .and_then(|decompilation| decompilation.get_mut("library_types"))
+    {
+        super::shared_structs::rename_in(types, &guesses.shared);
     }
     // Said to the passes over the text alone.
     if let Some(types) = answer.get_mut("types").and_then(Value::as_object_mut) {
