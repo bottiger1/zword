@@ -1,17 +1,19 @@
-//! Structures of one function with the same body, written once in the
-//! readable view.
+//! Structures of one function in the readable view: those with the same body
+//! are written once, those the text does not name are left out.
 //!
-//! The printer lays out a structure for each group of pointers, so two groups
-//! read at the same offsets give two definitions that differ in the name
-//! alone. The first one stays, under its own name, and stands for the others.
-//! A comment above it says so: the same accesses are no proof of one class.
+//! The printer lays out a structure for each group of pointers. Where such a
+//! pointer has got a loaded type, nothing may name its structure any more.
+//! Two groups read at the same offsets give two definitions that differ in
+//! the name alone. The first one the text names stays, under its own name,
+//! and stands for the others. A comment above it says so: the same accesses
+//! are no proof of one class.
 //!
 //! Other passes ask which structure a pointer has, so this one runs behind
 //! them. It only takes structures the printer laid out, and none a loaded
 //! type has the name of: a user may have saved one as it was printed, and
 //! named its members.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use serde_json::Value;
@@ -19,9 +21,9 @@ use serde_json::Value;
 use super::guesses::ident_byte;
 use super::scan::Scan;
 
-/// Writes the structures `lines` defines with one body once. The names that
-/// went, each with the one that stands for it. `used` are the loaded types the
-/// text shows.
+/// Leaves out the structures `lines` defines and does not name, and writes
+/// those with one body once. Returns the names another structure stands for,
+/// each with that one's. `used` are the loaded types the text shows.
 pub(super) fn apply(lines: &mut Vec<String>, used: &[String]) -> HashMap<String, String> {
     let mut gone: HashMap<String, String> = HashMap::new();
     let mut structures = structures(lines);
@@ -30,6 +32,12 @@ pub(super) fn apply(lines: &mut Vec<String>, used: &[String]) -> HashMap<String,
             .iter()
             .any(|used| used.strip_prefix("struct ").unwrap_or(used) == name)
     });
+    let named = named(lines, &structures);
+    for index in (0..structures.len()).rev() {
+        if !named[index] {
+            leave_out(lines, &mut structures, index);
+        }
+    }
     let mut groups = vec![1usize; structures.len()];
     // What points to one of two structures gets the same body as what points
     // to the other when they have become one.
@@ -52,12 +60,8 @@ pub(super) fn apply(lines: &mut Vec<String>, used: &[String]) -> HashMap<String,
             names.insert(structures[index].0.clone(), structures[kept].0.clone());
         }
         for &(_, index) in again.iter().rev() {
-            let (_, range) = structures.remove(index);
+            leave_out(lines, &mut structures, index);
             groups.remove(index);
-            lines.drain(range.clone());
-            for (_, later) in &mut structures[index..] {
-                *later = later.start - range.len()..later.end - range.len();
-            }
         }
         for line in lines.iter_mut() {
             rename(line, &names);
@@ -78,6 +82,62 @@ pub(super) fn apply(lines: &mut Vec<String>, used: &[String]) -> HashMap<String,
         }
     }
     gone
+}
+
+/// Takes a definition out of the text and of the list.
+fn leave_out(lines: &mut Vec<String>, structures: &mut Vec<(String, Range<usize>)>, index: usize) {
+    let (_, range) = structures.remove(index);
+    lines.drain(range.clone());
+    for (_, later) in &mut structures[index..] {
+        *later = later.start - range.len()..later.end - range.len();
+    }
+}
+
+/// Which of `structures` the text names outside of their definitions, in its
+/// comments and literals too, or in the definition of one it names.
+fn named(lines: &[String], structures: &[(String, Range<usize>)]) -> Vec<bool> {
+    let index: HashMap<&str, usize> = structures
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| (name.as_str(), index))
+        .collect();
+    let within = |lines: &[String]| -> HashSet<usize> {
+        (lines.iter())
+            .filter(|line| line.contains("s_"))
+            .flat_map(|line| words(line).filter_map(|word| index.get(&line[word]).copied()))
+            .collect()
+    };
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for (_, range) in structures {
+        open.extend(within(&lines[at..range.start]));
+        at = range.end;
+    }
+    open.extend(within(&lines[at..]));
+    let mut named = vec![false; structures.len()];
+    while let Some(index) = open.pop() {
+        if !std::mem::replace(&mut named[index], true) {
+            let range = &structures[index].1;
+            open.extend(within(&lines[range.start + 1..range.end]));
+        }
+    }
+    named
+}
+
+/// The words of `text`: names, numbers and keywords.
+fn words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < bytes.len() && !ident_byte(bytes[at]) {
+            at += 1;
+        }
+        let start = at;
+        while at < bytes.len() && ident_byte(bytes[at]) {
+            at += 1;
+        }
+        (start < at).then_some(start..at)
+    })
 }
 
 /// The structures of the text that hold nothing but what the printer lays
@@ -153,24 +213,10 @@ pub(super) fn rename(text: &mut String, names: &HashMap<String, String>) {
         return;
     }
     let literals: Vec<Range<usize>> = Scan::of(text).literals().collect();
-    let bytes = text.as_bytes();
-    let mut places: Vec<(Range<usize>, &String)> = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        let start = at;
-        while at < bytes.len() && ident_byte(bytes[at]) {
-            at += 1;
-        }
-        if let Some(name) = names.get(&text[start..at])
-            && !literals.iter().any(|literal| literal.contains(&start))
-        {
-            places.push((start..at, name));
-        }
-        at = at.max(start + 1);
-        while !text.is_char_boundary(at) {
-            at += 1;
-        }
-    }
+    let places: Vec<(Range<usize>, &String)> = words(text)
+        .filter_map(|word| Some((word.clone(), names.get(&text[word])?)))
+        .filter(|(word, _)| !literals.iter().any(|literal| literal.contains(&word.start)))
+        .collect();
     for (place, name) in places.into_iter().rev() {
         text.replace_range(place, name);
     }
@@ -284,6 +330,59 @@ void f(struct s_1000_1 *rcx, struct s_1000_2 *rdx) {{\n}}"
     }
 
     #[test]
+    fn a_structure_nothing_names_is_left_out() {
+        let one =
+            |number: u32, member: &str| format!("struct s_1000_{number} {{\n    {member};\n}};\n");
+        let word = "uint64_t field_0";
+        let body = |line: &str| format!("void f(struct Item *rcx) {{\n    {line}\n}}");
+        let shown = |text: String| {
+            let text = applied(&text).0;
+            let left: Vec<u32> = (1..9)
+                .filter(|number| text.contains(&format!("struct s_1000_{number} {{")))
+                .collect();
+            let groups = text.lines().find(|line| line.starts_with("// "));
+            (left, groups.map(|line| line[3..4].to_owned()))
+        };
+        let three = one(1, word) + &one(2, word) + &one(3, word);
+        // One group left has no comment; the first one named stands for all.
+        for (line, left, groups) in [
+            ("rcx->count = 1;", vec![], None),
+            ("struct s_1000_2 *v1 = 0;", vec![2], None),
+            (
+                "g((struct s_1000_3 *)rcx, (struct s_1000_2 *)rcx);",
+                vec![2],
+                Some("2"),
+            ),
+            ("g(rcx /* struct s_1000_3* */);", vec![3], None),
+            ("rcx->count = 1; // as s_1000_1", vec![1], None),
+            ("g(\"s_1000_3\");", vec![3], None),
+            ("g(xs_1000_3, s_1000_30);", vec![], None),
+        ] {
+            let groups = groups.map(str::to_owned);
+            assert_eq!(shown(three.clone() + &body(line)), (left, groups), "{line}");
+        }
+        // Named by the definition of another: of one that is named, of one
+        // that is not, of a ring of two, of itself, and of one with a member
+        // the printer does not write.
+        let to = |number: u32| format!("struct s_1000_{number} *field_0");
+        let chain = one(1, &to(2)) + &one(2, &to(3)) + &one(3, word);
+        assert_eq!(
+            shown(chain.clone() + &body("struct s_1000_1 *v1 = 0;")).0,
+            [1, 2, 3]
+        );
+        assert_eq!(
+            shown(chain.clone() + &body("struct s_1000_2 *v1 = 0;")).0,
+            [2, 3]
+        );
+        assert_eq!(shown(chain + &body("return;")).0, [0; 0]);
+        let ring = one(1, &to(2)) + &one(2, &to(1)) + &one(3, &to(3));
+        assert_eq!(shown(ring.clone() + &body("return;")).0, [0; 0]);
+        assert_eq!(shown(ring + &body("struct s_1000_2 *v1 = 0;")).0, [1, 2]);
+        let own = one(1, "struct s_1000_2 *next") + &one(2, word);
+        assert_eq!(shown(own + &body("return;")).0, [1, 2]);
+    }
+
+    #[test]
     fn what_points_to_them_becomes_one_too() {
         let (text, gone) = applied(
             "struct s_1000_1 {
@@ -384,10 +483,13 @@ struct s_1000_1 {
     #[test]
     fn the_readable_view_does_it_and_its_types_follow() {
         let mut answer = serde_json::json!({
-            "pseudocode": TEXT.to_owned() + "\n",
+            "pseudocode": format!("struct s_1000_5 {{\n    uint64_t field_0;\n}};\n{TEXT}\n"),
             "types": {"substitutions": [{"was": "struct s_1000_2 *rdx"}]},
             "complete_text": true,
-            "decompilation": {"library_types": {"inferred": [{"type": "struct s_1000_2 *"}]}},
+            "decompilation": {"library_types": {"inferred": [
+                {"type": "struct s_1000_2 *"},
+                {"type": "struct s_1000_5 *"},
+            ]}},
         });
         crate::decompile::guesses::apply_answer_framed(&mut answer, None, None, &[]);
         let text = answer["pseudocode"].as_str().unwrap();
@@ -395,6 +497,9 @@ struct s_1000_1 {
         assert!(!text.contains("struct s_1000_2"), "{text}");
         let types = &answer["decompilation"]["library_types"];
         assert_eq!(types["inferred"][0]["type"], "struct s_1000_1 *");
+        // Of one left out nothing takes the place.
+        assert!(!text.contains("s_1000_5"), "{text}");
+        assert_eq!(types["inferred"][1]["type"], "struct s_1000_5 *");
         // What the text without the types says.
         let was = &answer["types"]["substitutions"][0]["was"];
         assert_eq!(was, "struct s_1000_2 *rdx");
