@@ -475,3 +475,14 @@ fn a_float_in_part_of_a_register_does_not_cost_the_others_their_names() {
     assert!(text.contains("sink(rest);"), "{text}");
     assert!(text.contains("return rest;"), "{text}");
 }
+
+/// Of four floats held over calls two are in the lowest singles of XMM8 and
+/// XMM9, whose numbers the reader did not know: nothing had a name.
+#[test]
+fn floats_in_parts_of_xmm8_and_xmm9_do_not_cost_the_others_their_names() {
+    let text = library("four").text("four");
+    has(&text, &["sink(rest);", "return rest;"]);
+    for line in ["float one = part_of(", " rest = ", " * one"] {
+        assert!(text.contains(line), "no `{line}` in\n{text}");
+    }
+}

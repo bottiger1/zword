@@ -1776,14 +1776,15 @@ pub fn register_name(machine: Machine, number: u16) -> Option<&'static str> {
 
 /// The register a live range of an x64 local names, and whether it is another
 /// part of an XMM register than the lowest: 162 to 193 (`CV_AMD64_XMM0_0` to
-/// `CV_AMD64_XMM7_3`) are the four singles of each of XMM0 to XMM7.
+/// `CV_AMD64_XMM7_3`) are the four singles of each of XMM0 to XMM7, 260 to 291
+/// (`CV_AMD64_XMM8_0` to `CV_AMD64_XMM15_3`) those of XMM8 to XMM15.
 fn range_register(number: u16) -> Option<(&'static str, bool)> {
-    match number.checked_sub(162) {
-        Some(part @ 0..32) => {
-            register_name(Machine::X64, 154 + part / 4).map(|name| (name, part % 4 != 0))
-        }
-        _ => register_name(Machine::X64, number).map(|name| (name, false)),
-    }
+    let (part, whole) = match number {
+        162..=193 => (number - 162, 154),
+        260..=291 => (number - 260, 252),
+        _ => return register_name(Machine::X64, number).map(|name| (name, false)),
+    };
+    register_name(Machine::X64, whole + part / 4).map(|name| (name, part % 4 != 0))
 }
 
 /// CV_ALLREG_VFRAME: x86 "virtual frame", not a machine register.
@@ -4910,7 +4911,13 @@ mod tests {
         assert_eq!(range_register(193), Some(("xmm7", true)));
         assert_eq!(range_register(161), Some(("xmm7", false)));
         assert_eq!(range_register(328), Some(("rax", false)));
-        for unknown in [0, 194, 260, 291, u16::MAX] {
+        assert_eq!(range_register(259), Some(("xmm15", false)));
+        assert_eq!(range_register(260), Some(("xmm8", false)));
+        assert_eq!(range_register(263), Some(("xmm8", true)));
+        assert_eq!(range_register(268), Some(("xmm10", false)));
+        assert_eq!(range_register(288), Some(("xmm15", false)));
+        assert_eq!(range_register(291), Some(("xmm15", true)));
+        for unknown in [0, 194, 209, 292, 307, u16::MAX] {
             assert_eq!(range_register(unknown), None, "{unknown}");
         }
         assert_eq!(register_name(Machine::X64, 186), None);

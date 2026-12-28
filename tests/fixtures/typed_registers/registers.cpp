@@ -521,3 +521,21 @@ API int shared(node *p) {
     sink(whole);
     return rest;
 }
+
+// Four floats live over the calls: two of them have XMM8 and XMM9.
+API int four(node *p) {
+    int whole = next(p->value);
+    float one = part_of(whole);
+    float two = part_of(whole + 1);
+    float three = part_of(whole + 2);
+    float four = part_of(whole + 3);
+    int rest = next(whole + 4);
+    sink_float(one);
+    sink_float(two);
+    sink_float(three);
+    sink_float(four);
+    sink(rest);
+    sink_float(one * two + three * four);
+    sink(whole);
+    return rest;
+}
