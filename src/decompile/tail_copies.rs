@@ -297,7 +297,8 @@ fn item(line: &str, lines: &mut &[String], depth: usize) -> Option<Item> {
         let open = line.find('(')?;
         let close = closing(line, open, &ranges)?;
         let statement = line[close + 1..].strip_prefix(' ')?;
-        // (Not `if (a) if (b) x;`.)
+        // (Not `if (a) if (b) x;`. Of `if (a) x; y;` only `x;` is the arm:
+        // the tree does not print that line, and so the text has no tree.)
         let inner = [simple(statement)?].to_vec();
         return Some(Item::If {
             head: line[..=close].to_owned(),
@@ -310,7 +311,62 @@ fn item(line: &str, lines: &mut &[String], depth: usize) -> Option<Item> {
     simple(line)
 }
 
-/// A line that is one statement, or a remark.
+/// The statements that stand on the line `text`, without a loop or a `switch`.
+fn statements(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut depth = 0_usize;
+    for range in code_ranges(text) {
+        for part in text[range].chars() {
+            match part {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => {
+                    out.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(last) = out.last_mut() {
+                last.push(part);
+            }
+        }
+    }
+    // (What a statement ends with is behind the last `;`.)
+    let end = out.pop().unwrap_or_default();
+    if !end.trim().is_empty() {
+        out.push(end);
+    }
+    for statement in &mut out {
+        *statement = statement.trim().to_owned();
+    }
+    out
+}
+
+/// Whether `text` can be the arm of an `if` without braces. A call of a
+/// function without a result that ends its caller is one line and two
+/// statements, `f(x); return;`.
+pub(super) fn one_statement(text: &str) -> bool {
+    !text.starts_with("//") && statements(text).len() == 1
+}
+
+/// Whether `text`, a line with several statements, is a row of plain ones: one
+/// that ends in no jump but a `return`, and has no `else` or label.
+fn row(text: &str) -> bool {
+    const LAST: [&str; 4] = ["return", "break", "continue", "goto"];
+    let all = statements(text);
+    let Some((last, first)) = all.split_last() else {
+        return true;
+    };
+    let labelled = |text: &str| {
+        let name = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        name.len() < text.len() && name.starts_with(':') && !name.starts_with("::")
+    };
+    !all.iter().any(|text| labelled(text) || word(text, "else"))
+        && (first.is_empty() || !LAST[1..].iter().any(|jump| word(last, jump)))
+        && !(first.iter()).any(|text| LAST.iter().any(|jump| word(text, jump)))
+}
+
+/// A line of statements without a block, or a remark.
 fn simple(line: &str) -> Option<Item> {
     const OTHERS: [&str; 11] = [
         "if", "else", "while", "for", "do", "switch", "case", "default", "asm", "__try", "__except",
@@ -326,6 +382,7 @@ fn simple(line: &str) -> Option<Item> {
         || OTHERS.iter().any(|other| word(line, other))
         || line.contains("__jump_indirect")
         || line.contains("&&L_")
+        || !row(line)
         // `goto` in another form than `goto L;`.
         || jump(line).is_none()
             && (line.match_indices("goto ")).any(|(at, _)| in_code(&ranges, at))
@@ -441,7 +498,9 @@ fn print_if(item: &Item, depth: usize, before: &str, out: &mut Vec<String>) {
     else {
         return;
     };
-    if let ([Item::Line(text)], None, true, "") = (then_.as_slice(), else_, *short, before) {
+    if let ([Item::Line(text)], None, true, "") = (then_.as_slice(), else_, *short, before)
+        && one_statement(text)
+    {
         return put(out, depth, &format!("{head} {text}"));
     }
     put(out, depth, &format!("{before}{head} {{"));

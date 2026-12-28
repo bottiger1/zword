@@ -626,7 +626,8 @@ fn beside(test: &str, name: &str, value: &str) -> Option<String> {
     })
 }
 
-/// Whether `text`, a value, has no call, no assignment and nothing volatile.
+/// Whether `text`, a value, has no call, no assignment and no cast to a
+/// volatile type. (That a variable or a member is one, it does not say.)
 fn reads_only(text: &str) -> bool {
     let code: String = (code_ranges(text).into_iter())
         .map(|range| &text[range])

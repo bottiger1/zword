@@ -33,7 +33,7 @@ use super::jump_tests::{
 };
 use super::tail_copies::{
     Item, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
-    printed, remark, seen, tree_of,
+    one_statement, printed, remark, seen, tree_of,
 };
 use super::truth::Bools;
 
@@ -351,6 +351,8 @@ fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Opt
                 let (mut read, mut again) = (Vec::new(), Vec::new());
                 mentions(behind, &mut read, &mut again);
                 if !leaves(copy)
+                    // (C++ has no jump over a declaration with a value.)
+                    || !made.is_empty() && labelled(behind)
                     || (made.iter()).any(|name| read.contains(name) || again.contains(name))
                 {
                     continue;
@@ -473,7 +475,7 @@ fn settle(item: &mut Item, kinds: &dyn Fn(&str) -> Option<String>) -> Option<()>
 /// declares nothing, on no very long line.
 pub(super) fn one_line(head: &str, arm: &[Item]) -> bool {
     matches!(arm, [line @ Item::Line(text)]
-        if head.len() + text.len() < CONDITION && !remark(line) && declares(line).is_empty())
+        if head.len() + text.len() < CONDITION && one_statement(text) && declares(line).is_empty())
 }
 
 /// Whether nothing stands behind the last label or `case` of `list`.

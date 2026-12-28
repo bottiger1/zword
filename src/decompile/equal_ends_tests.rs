@@ -528,6 +528,82 @@ fn the_opposite_of_an_order_holds_for_a_nan() {
 }
 
 #[test]
+fn an_order_joined_with_another_test_holds_for_a_nan() {
+    // Where `v1` is no number the first text runs `g`, and so does the second.
+    becomes(
+        "
+    float v1 = k(b);
+    if (v1 < 4) {
+        g(1);
+        h(b);
+    } else {
+        if (v1 < 9) {
+            k(a);
+        } else {
+            g(1);
+            h(b);
+        }
+    }",
+        "
+    float v1 = k(b);
+    if (v1 < 4 || !(v1 < 9)) {
+        g(1);
+        h(b);
+    } else {
+        k(a);
+    }",
+    );
+}
+
+#[test]
+fn copies_that_differ_inside_an_if_are_none() {
+    stays(
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(1);
+        } else {
+            h(1);
+        }
+        return 1;
+    } else {
+        if (b == 2) {
+            if (b == 1) {
+                g(2);
+            } else {
+                h(1);
+            }
+            return 1;
+        } else {
+            k(a);
+        }
+    }",
+    );
+    stays(
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(1);
+        } else {
+            h(1);
+        }
+        return 1;
+    } else {
+        if (b == 2) {
+            if (b == 1) {
+                g(1);
+            } else {
+                h(2);
+            }
+            return 1;
+        } else {
+            k(a);
+        }
+    }",
+    );
+}
+
+#[test]
 fn an_end_of_both_arms_goes_behind() {
     becomes(
         "
@@ -994,5 +1070,143 @@ fn the_count_line_says_what_the_copies_had() {
     assert_eq!(
         lines[0],
         "// guesses: 1 marked /*~*/ (compare without NaNs 2, less 1 in copies joined)"
+    );
+}
+
+#[test]
+fn a_call_with_its_return_keeps_the_braces() {
+    // Without them the `return` would run where the test does not hold.
+    becomes(
+        "
+    if (a != 0) {
+        if (b == 7) {
+            g(a); return;
+        }
+    }
+    k(a);",
+        "
+    if (a != 0 && b == 7) {
+        g(a); return;
+    }
+    k(a);",
+    );
+    becomes(
+        "
+    if (a == 0) {
+        g(1);
+        h(b);
+        g(b); return;
+    } else {
+        if (b == 7) {
+            g(1);
+            h(b);
+            g(b); return;
+        } else {
+            k(a); return;
+        }
+    }",
+        "
+    if (a == 0 || b == 7) {
+        g(1);
+        h(b);
+        g(b); return;
+    } else {
+        k(a); return;
+    }",
+    );
+    // The end goes behind; the call and the `return` of the other arm stay.
+    becomes(
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(a); return;
+        }
+        k(a);
+        g(1);
+        h(b);
+        return;
+    }
+    g(1);
+    h(b);
+    return;",
+        "
+    if (a == 0) {
+        if (b == 1) {
+            g(a); return;
+        }
+        k(a);
+    }
+    g(1);
+    h(b);
+    return;",
+    );
+}
+
+#[test]
+fn a_declaration_gets_no_label_behind_it() {
+    // `L_1` stood outside of the block of `v1`: a jump to it from in front of
+    // `v1` would not pass its value.
+    stays(
+        "
+    if (a == 0) {
+        g(1);
+        return 1;
+    } else {
+        if (b == 7) {
+            g(1);
+            return 1;
+        } else {
+            if (a == 3) goto L_1;
+            uint32_t v1 = k(a);
+            h(v1);
+        }
+    L_1:
+        h(b);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_function_with_try_is_left_alone() {
+    stays(
+        "
+    try {
+        if (a == 0) {
+            if (b == 7) {
+                g(1);
+            }
+        }
+    } catch (...) {
+        h(b);
+    }
+    return 0;",
+    );
+    stays(
+        "
+    __try {
+        if (a == 0) {
+            if (b == 7) {
+                g(1);
+            }
+        }
+    } __except (1) {
+        h(b);
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_line_with_more_than_its_arm_is_not_read() {
+    // `return` runs whatever `a` is, and is no part of the arm.
+    stays(
+        "
+    if (a == 0) {
+        if (b == 7) {
+            g(1);
+        }
+    }
+    if (a == 2) g(a); return;",
     );
 }

@@ -2,7 +2,7 @@
 //! statements of the text with the jump, in the same order.
 
 use super::super::guesses;
-use super::{apply, declared, drop_jumps_to_next};
+use super::{apply, declared, drop_jumps_to_next, one_statement};
 
 /// `body` as a function; the lines with their indentation.
 fn function(header: &str, body: &str) -> Vec<String> {
@@ -727,5 +727,80 @@ fn a_comparison_declares_nothing() {
         ("uint64_t v1 = a < v2;", vec!["v1"]),
     ] {
         assert_eq!(declared(line), names, "{line}");
+    }
+}
+
+#[test]
+fn two_statements_need_braces() {
+    for one in [
+        "f(x);",
+        "v1 = \"a;b\"; // c;",
+        "return f(x); /* ; */",
+        "f([] { a; b; });",
+        "goto L_1;",
+    ] {
+        assert!(one_statement(one), "{one}");
+    }
+    for more in [
+        "f(x); return;",
+        "a; b",
+        "f(x); return; /* tail call */",
+        "a; else b;",
+        "// a",
+    ] {
+        assert!(!one_statement(more), "{more}");
+    }
+}
+
+#[test]
+fn a_call_with_its_return_stands_in_braces_at_the_place_of_a_jump() {
+    becomes(
+        "void f(uint32_t a, uint32_t b) {",
+        "
+    if (a == 1) goto L_10;
+    g(1);
+    if (b == 1) goto L_10;
+    g(2);
+    return;
+L_10:
+    h(b); return;",
+        "
+    if (a == 1) {
+        h(b); return;
+    }
+    g(1);
+    if (b == 1) {
+        h(b); return;
+    }
+    g(2);
+    return;",
+    );
+}
+
+#[test]
+fn a_line_with_more_than_its_arm_is_not_read() {
+    // C runs `return` in the first and `h` in the second whatever `a` is, and
+    // the text of the other passes has no such line.
+    for line in [
+        "if (a == 2) g(1); return;",
+        "if (a == 2) g(1); else h(1);",
+        "L_7: g(1);",
+        "g(1); break;",
+        "return; g(1);",
+    ] {
+        stays(
+            "void f(uint32_t a, uint32_t b) {",
+            &format!(
+                "
+    if (a == 1) goto L_10;
+    {line}
+    if (b == 1) goto L_10;
+    g(2);
+    return;
+L_10:
+    h(b);
+    return;"
+            ),
+        );
     }
 }
