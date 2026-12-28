@@ -102,6 +102,8 @@ fn planned(
             && set.get(store::VARIABLE, &key).is_none()
             && !whole.declared.contains_key(&part.name)
     });
+    let hopeful = hopeful(&texts, &found, whole);
+    found.retain(|part| hopeful.contains(&part.name));
     if found.is_empty() {
         return None;
     }
@@ -283,6 +285,66 @@ fn leading_list(texts: &[String], home: usize) -> Option<usize> {
         .rposition(|line| line.ends_with(") {") && !line.starts_with(' '))?;
     (header + 1..home)
         .find(|&line| plain_list(&texts[line]) && texts[line].starts_with("    uint64_t"))
+}
+
+/// The variables of `found` whose groups may get two types, by what is known of
+/// the whole ones: types that disagree are offered for it, or one is and a value
+/// of it comes from another (`v1 = *(uint64_t*)v1;`), whose type is found with
+/// that of the first. So is a value of one that comes from such a variable. The
+/// types of the groups cost as much as those of the function.
+fn hopeful(texts: &[String], found: &[Parts], whole: &Applied) -> BTreeSet<String> {
+    let words = |text: &str| -> Vec<String> {
+        (text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+            .filter(|word| word.starts_with('v'))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The variables each line gives a value, and those it is made of.
+    let made: Vec<(String, Vec<String>)> = (texts.iter())
+        .filter_map(|line| {
+            let (to, value) = line.split_once(" = ")?;
+            Some((words(to).pop()?, words(value)))
+        })
+        .collect();
+    let from = |start: BTreeSet<String>| {
+        let mut all = start;
+        loop {
+            let before = all.len();
+            for (to, value) in &made {
+                if !all.contains(to) && value.iter().any(|word| all.contains(word)) {
+                    all.insert(to.clone());
+                }
+            }
+            if all.len() == before {
+                return all;
+            }
+        }
+    };
+    let gets = |part: &Parts, all: &BTreeSet<String>| {
+        (made.iter())
+            .any(|(to, value)| *to == part.name && value.iter().any(|word| all.contains(word)))
+    };
+    let mut hopeful: BTreeSet<String> = (found.iter())
+        .map(|part| &part.name)
+        .filter(|name| whole.several.contains(*name))
+        .cloned()
+        .collect();
+    loop {
+        let all = from(hopeful.clone());
+        let before = hopeful.len();
+        hopeful.extend(
+            (found.iter())
+                .filter(|part| {
+                    !all.is_empty() && gets(part, &all)
+                        || whole.offered.contains(&part.name)
+                            && gets(part, &from([part.name.clone()].into()))
+                })
+                .map(|part| part.name.clone()),
+        );
+        if hopeful.len() == before {
+            return hopeful;
+        }
+    }
 }
 
 /// Whether the type found for the variable `name` of `texts` is that of its

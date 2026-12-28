@@ -1725,6 +1725,11 @@ pub struct Solved {
     /// null. What takes the variable says nothing, as
     /// any of these converts to `void *`.
     pub numbers: BTreeMap<String, Fact>,
+    /// The variables a value or a use offers a type.
+    pub offered: std::collections::BTreeSet<String>,
+    /// Variables whose values, and what takes them, have more than one type,
+    /// those of `numbers` with them.
+    pub several: std::collections::BTreeSet<String>,
     /// What the types of `facts` rest on.
     pub rests: BTreeMap<String, Rests>,
 }
@@ -1782,6 +1787,8 @@ struct Pass {
     conflicts: BTreeMap<String, Vec<Ty>>,
     always: BTreeMap<String, Fact>,
     made: BTreeMap<String, Fact>,
+    offered: std::collections::BTreeSet<String>,
+    several: std::collections::BTreeSet<String>,
 }
 
 /// Where a type is shown to hold of a variable.
@@ -2751,12 +2758,14 @@ impl Solver<'_, '_> {
         found
     }
 
-    /// See [`Solved::numbers`].
+    /// See [`Solved::numbers`], and the variables with a value of one of its
+    /// types and another offer.
     fn pointers_to_numbers(
         &mut self,
         found: &Found,
         conflicts: &BTreeMap<String, Vec<Ty>>,
-    ) -> BTreeMap<String, Fact> {
+        offered: &std::collections::BTreeSet<String>,
+    ) -> (BTreeMap<String, Fact>, std::collections::BTreeSet<String>) {
         let body = self.body;
         let open: Vec<(&String, &Evidence)> = body
             .vars
@@ -2811,7 +2820,30 @@ impl Solver<'_, '_> {
             }
             self.numbers.get_or_insert_default().extend(added);
         }
-        self.numbers.take().unwrap_or_default()
+        let mut several = std::collections::BTreeSet::new();
+        // One typed on single lines is none of `open`.
+        for (name, var) in &body.vars {
+            if var.writes.len() < 2
+                || var.mixed
+                || self.typed.contains(name)
+                || found.vars.contains_key(name)
+            {
+                continue;
+            }
+            let mut kinds: Vec<Ty> = Vec::new();
+            for write in &var.writes {
+                if let Evaluated::Typed(fact) = self.evaluate(write, found, 0)
+                    && self.facts.to_number(&fact.ty)
+                    && !kinds.iter().any(|kind| self.facts.same(kind, &fact.ty))
+                {
+                    kinds.push(fact.ty);
+                }
+            }
+            if kinds.len() + usize::from(offered.contains(name)) > 1 {
+                several.insert(name.clone());
+            }
+        }
+        (self.numbers.take().unwrap_or_default(), several)
     }
 
     /// What the type `ty` found for the variable `name` rests on.
@@ -3079,12 +3111,18 @@ impl Solver<'_, '_> {
                 .chain(known.sinks.iter().flatten())
                 .cloned()
                 .collect();
+            if !everything.is_empty() {
+                next.offered.insert(name.clone());
+            }
             let ways = self.ways(name, var);
             let mut held: Vec<Held> = Vec::new();
             for fact in &everything {
                 if !held.iter().any(|held| self.facts.same(&held.ty, &fact.ty)) {
                     held.push(self.held(&known, ways.as_deref(), &fact.ty));
                 }
+            }
+            if held.len() > 1 {
+                next.several.insert(name.clone());
             }
             let mut by_line = ways
                 .as_deref()
@@ -3331,11 +3369,15 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         }
     }
     let mut conflicts;
+    let mut offered;
+    let mut several;
     let mut always;
     let mut made;
     loop {
         let mut next = solver.pass(&found, true);
         conflicts = next.conflicts;
+        offered = next.offered;
+        several = next.several;
         always = next.always;
         made = next.made;
         next.found.vars.retain(|name, fact| {
@@ -3380,7 +3422,8 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
             Returned::Other => every = false,
         }
     }
-    let numbers = solver.pointers_to_numbers(&found, &conflicts);
+    let (numbers, others) = solver.pointers_to_numbers(&found, &conflicts, &offered);
+    several.extend(others);
     let rests = (found.vars.iter())
         .filter_map(|(name, fact)| Some((name.clone(), solver.rests(name, &fact.ty, &found)?)))
         // Those are found by what is written to them.
@@ -3397,6 +3440,8 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         facts: found.vars,
         lines: found.lines,
         numbers,
+        offered,
+        several,
         conflicts,
         returned: returned.filter(|_| every),
         always,
