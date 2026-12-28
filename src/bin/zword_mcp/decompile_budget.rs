@@ -201,6 +201,68 @@ fn fitting_prefix(
     Ok(prefix)
 }
 
+/// The lists of a decompile answer's `types`.
+const TYPE_LISTS: [&str; 4] = [
+    "substitutions",
+    "propagated",
+    "types_used",
+    "frame_variables",
+];
+
+/// Leaves the lists of `types` out of every page but the first, and out of a
+/// first one that does not fit `budget` where they take more than half of it:
+/// the count of each stays, and where the list is. They tell of the whole
+/// function, the same on each page.
+pub(super) fn list_types_once(value: &mut Value, offset: usize, budget: usize) -> Result<()> {
+    if offset == 0 && json_bytes(value)? <= budget {
+        return Ok(());
+    }
+    let Some(types) = value.get_mut("types").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let bytes = json_bytes(types)?;
+    let large = bytes > budget / 2;
+    if offset == 0 && !large {
+        return Ok(());
+    }
+    let mut counts = serde_json::Map::new();
+    for name in TYPE_LISTS {
+        let count = match types.get(name) {
+            Some(Value::Array(rows)) => json!(rows.len()),
+            Some(Value::Object(rows)) => match rows.get("count") {
+                Some(count) => count.clone(),
+                None => json!(rows.len()),
+            },
+            _ => continue,
+        };
+        types.remove(name);
+        counts.insert(name.into(), count);
+    }
+    if counts.is_empty() {
+        return Ok(());
+    }
+    // The first counts each place; its list has a row for each kind.
+    if let Some(count) = types.remove("substitution_count") {
+        counts.insert("substitutions".into(), count);
+    }
+    types.insert("not_listed".into(), Value::Object(counts));
+    types.insert(
+        "lists".into(),
+        json!(if large {
+            format!(
+                "detail full has them: {bytes} bytes, more than half of this reply (raise \
+                 max_reply_bytes for them)"
+            )
+        } else {
+            "the page of offset 0 has them, and any page with detail full".to_owned()
+        }),
+    );
+    if offset != 0 {
+        types.remove("note");
+    }
+    Ok(())
+}
+
 /// Cuts a reply over `budget` after a line of the function. `shown` says which
 /// lines of the text are none: they are kept with the next one that is, and
 /// do not count in the offsets.
@@ -327,6 +389,52 @@ pub(super) fn fit_decompile_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lists_of_types_come_once() {
+        let mut whole = json!({
+            "pseudocode": "a\n".repeat(400),
+            "types": {
+                "applied": true, "note": "n", "substitution_count": 9,
+                "substitutions": [{"shown": "int", "was": "uint32_t"}, {"shown": "p"}],
+                "propagated": {"count": 3, "variables": [1, 2]},
+                "frame_variables": {"here": "struct place here"},
+            },
+        });
+        let bytes = json_bytes(&whole["types"]).unwrap();
+        let listed = |offset, budget| {
+            let mut value = whole.clone();
+            list_types_once(&mut value, offset, budget).unwrap();
+            value["types"].clone()
+        };
+        assert_eq!(listed(0, 2 * bytes), whole["types"]);
+        let counts = json!({"substitutions": 9, "propagated": 3, "frame_variables": 1});
+        let later = listed(7, 2 * bytes);
+        assert_eq!(
+            later,
+            json!({
+                "applied": true, "not_listed": counts,
+                "lists": "the page of offset 0 has them, and any page with detail full",
+            })
+        );
+        // More than half of the reply: the first page has none either.
+        for offset in [0, 7] {
+            let large = listed(offset, 2 * bytes - 2);
+            assert_eq!(large["not_listed"], counts);
+            assert!(large["lists"].as_str().unwrap().starts_with("detail full"));
+            assert_eq!(large.get("note").is_some(), offset == 0);
+        }
+        // But where the reply has room for all of it.
+        whole["pseudocode"] = json!("a\n");
+        let fits = json_bytes(&whole).unwrap();
+        assert!(bytes > fits / 2);
+        let mut value = whole.clone();
+        list_types_once(&mut value, 0, fits).unwrap();
+        assert_eq!(value, whole);
+        let mut plain = json!({"types": {"applied": false}});
+        list_types_once(&mut plain, 7, 9).unwrap();
+        assert_eq!(plain, json!({"types": {"applied": false}}));
+    }
 
     fn continuation() -> Value {
         json!({

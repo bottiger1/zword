@@ -992,6 +992,26 @@ fn the_pages_of_a_function_are_parts_of_one_text() {
                 }
             }
         }
+        // The first page lists what the types show, the next ones count it, and
+        // every page of a full answer lists it.
+        let mut page = |offset: usize, detail: &str| {
+            server.call(
+                "decompile",
+                json!({"path": "pages.dll", "name": function, "pdb": false, "detail": detail,
+                       "max_bytes": 1000, "offset": offset, "max_reply_bytes": 60_000}),
+            )["types"]
+                .clone()
+        };
+        let first = page(0, "brief");
+        assert!(first["substitutions"].is_array(), "{first}");
+        assert!(first.get("not_listed").is_none(), "{first}");
+        let second = page(9, "brief");
+        assert!(second.get("substitutions").is_none(), "{second}");
+        assert_eq!(
+            second["not_listed"]["substitutions"], first["substitution_count"],
+            "{second}"
+        );
+        assert_eq!(page(9, "full")["substitutions"], first["substitutions"]);
         // The line records of the same text.
         let rows = |offset: usize, bytes: usize| {
             let (offset, bytes) = (offset.to_string(), bytes.to_string());
