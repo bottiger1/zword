@@ -6,6 +6,7 @@
 //! returns in memory of the caller.
 
 use super::*;
+use crate::decompile::stack_arguments::{Kind, Received};
 use crate::decompile::stack_types::{ObjectType, Scalar};
 use std::collections::BTreeMap;
 
@@ -86,6 +87,57 @@ impl Context<'_> {
         // Past the registers the text lists the stack slots, of either kind:
         // a float has one where the eight registers for them are taken.
         (position < 6 || floats <= 8).then_some(position)
+    }
+
+    /// The parameters of the prototype `signature` that arrive on the stack
+    /// and fit in a slot, under the names the header has for them.
+    pub(super) fn stack_parameters(&self, signature: &Signature) -> BTreeMap<i64, Received> {
+        let mut out = BTreeMap::new();
+        for (place, index) in self.parameter_registers(signature) {
+            let Some(offset) = place
+                .strip_prefix("stack_")
+                .and_then(|offset| i64::from_str_radix(offset, 16).ok())
+            else {
+                continue;
+            };
+            let Some((_, declared)) = signature.params.get(index) else {
+                continue;
+            };
+            let ty = self.strip(declared);
+            let kind = match &ty {
+                Ty::Base { encoding, .. } => match encoding {
+                    Encoding::Signed | Encoding::SignedChar => Kind::Integer { signed: true },
+                    Encoding::Unsigned | Encoding::UnsignedChar => Kind::Integer { signed: false },
+                    Encoding::Float => Kind::Float,
+                    Encoding::Bool => Kind::Bool,
+                    Encoding::Other => continue,
+                },
+                Ty::Named {
+                    kind: DefKind::Enum,
+                    ..
+                } => Kind::Enumeration,
+                Ty::Pointer {
+                    reference: true, ..
+                } => Kind::Reference,
+                Ty::Pointer { .. } => Kind::Pointer,
+                _ => continue,
+            };
+            let Some(bytes) = self.size_of(&ty).filter(|size| (1..=8).contains(size)) else {
+                continue;
+            };
+            let name = self.display(place);
+            if name == place {
+                continue;
+            }
+            let received = Received {
+                name,
+                spelling: c::render(&ty, ""),
+                bytes: bytes as i64,
+                kind,
+            };
+            out.insert(offset, received);
+        }
+        out
     }
 
     /// The types of the stack objects whose addresses the calls of the

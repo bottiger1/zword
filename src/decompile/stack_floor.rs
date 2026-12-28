@@ -90,6 +90,9 @@ pub struct StackFacts {
     /// pointer, that the prototypes of its callees give
     /// (`super::stack_types`).
     pub typed: std::collections::BTreeMap<i64, super::stack_types::ObjectType>,
+    /// The parameters its prototype passes on the stack, by their slots
+    /// (`super::stack_arguments`).
+    pub received: std::collections::BTreeMap<i64, super::stack_arguments::Received>,
     /// Where the stack pointer is when the function allocates a number of
     /// bytes it computes (`alloca`): the bottom of the part of the frame
     /// whose size is known, below which the text names no byte.
