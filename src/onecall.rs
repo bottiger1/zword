@@ -979,6 +979,9 @@ pub struct Session<'a> {
     /// The locals a PDB names in the text last shown, for the end of its
     /// readable view (`crate::types::register_locals`).
     pub(crate) local_names: RefCell<crate::types::register_locals::Names>,
+    /// Which lines of the text last shown are stored ones; `None` before a
+    /// view shows a text.
+    pub shown_lines: RefCell<Option<shown_lines::ShownLines>>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1121,6 +1124,7 @@ impl<'a> Session<'a> {
             stack_types: RefCell::new(None),
             given_way: RefCell::new(None),
             local_names: RefCell::default(),
+            shown_lines: RefCell::new(None),
         }
     }
 
@@ -7082,6 +7086,9 @@ pub mod debugger;
 
 /// Excerpts of saved pseudocode around listed uses.
 pub mod excerpt;
+
+/// The stored lines a shown text's lines stand for.
+pub mod shown_lines;
 
 /// Data symbols: section, decompilability, and the simple pointee, for
 /// `find_function`, `function_at` and `resolve_data`.

@@ -22,6 +22,7 @@
 //! A binary without annotations gets its answer unchanged, byte for byte.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -40,7 +41,7 @@ use crate::{
     },
     function_index::NameQuery,
     libsig::{self, stored::Applied},
-    onecall::{self, Session, Subject},
+    onecall::{self, Session, Subject, shown_lines::ShownLines},
 };
 
 /// Bytes of a comment shown in a row or appended to a pseudocode line.
@@ -342,6 +343,12 @@ pub fn finish_view(
         shaped["renumbered"] = given.summary();
     }
     leave_out_structures(&mut shaped);
+    // Up to here each layer shows one line for each stored line.
+    session.shown_lines.replace(
+        shaped["pseudocode"]
+            .as_str()
+            .map(|text| ShownLines::each(text.split_terminator('\n').count())),
+    );
     if let Some(named) = named {
         named.apply(session, &mut shaped);
     }
@@ -359,7 +366,7 @@ pub fn finish_view(
     }
     // An export prints its rows line for line, and declares them itself.
     if !view.rows {
-        declare_frame_variables(&mut shaped);
+        declare_frame_variables(session, &mut shaped);
     }
     if view.readable {
         let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
@@ -382,10 +389,15 @@ pub fn finish_view(
                 shaped["names"]["debug_info"] = json!(rows);
             }
         }
+        if let Some(text) = shaped["pseudocode"].as_str() {
+            shown_lines(&session.shown_lines, |lines| {
+                lines.rewritten(text.split_terminator('\n').count());
+            });
+        }
     }
     if view.annotations && !view.rows {
         say_open_reviews(session, &mut shaped);
-        say_stale_variables(&mut shaped);
+        say_stale_variables(&session.shown_lines, &mut shaped);
     }
     shaped
 }
@@ -393,7 +405,7 @@ pub fn finish_view(
 /// Say at the start of every page of a function's text which of its variables
 /// have a name or a type that is not applied: one line for those saved on a
 /// text that differs, one for those whose text cannot be read.
-fn say_stale_variables(shaped: &mut Value) {
+fn say_stale_variables(shown: &RefCell<Option<ShownLines>>, shaped: &mut Value) {
     let stale = shaped["annotations"]["stale_variables"].clone();
     let Some(rows) = stale["saved"].as_array() else {
         return;
@@ -431,14 +443,22 @@ fn say_stale_variables(shaped: &mut Value) {
             format!("the text of {function} it was saved on cannot be read in this store")
         };
         say_first(
+            shown,
             shaped,
             &format!("// not applied, {reason}: {}", parts.join(", ")),
         );
     }
 }
 
+/// Note a change to the lines of the text shown.
+fn shown_lines(shown: &RefCell<Option<ShownLines>>, change: impl FnOnce(&mut ShownLines)) {
+    if let Some(lines) = shown.borrow_mut().as_mut() {
+        change(lines);
+    }
+}
+
 /// Put `line` at the start of the text shown.
-fn say_first(shaped: &mut Value, line: &str) {
+fn say_first(shown: &RefCell<Option<ShownLines>>, shaped: &mut Value, line: &str) {
     if let Some(text) = shaped["pseudocode"].as_str() {
         // The `// partial:` line stays the first.
         let at = if text.starts_with("// partial:") {
@@ -448,6 +468,7 @@ fn say_first(shaped: &mut Value, line: &str) {
         };
         let (head, rest) = text.split_at(at);
         shaped["pseudocode"] = json!(format!("{head}{line}\n{rest}"));
+        shown_lines(shown, |lines| lines.insert(usize::from(at > 0), 1));
     }
 }
 
@@ -467,7 +488,7 @@ fn say_open_reviews(session: &Session<'_>, shaped: &mut Value) {
     };
     shaped["review"] = review;
     if shaped["offset"].as_u64().unwrap_or(0) == 0 {
-        say_first(shaped, &line);
+        say_first(&session.shown_lines, shaped, &line);
     }
 }
 
@@ -493,7 +514,7 @@ fn leave_out_structures(shaped: &mut Value) {
 }
 
 /// Declare in a whole text under loaded types the frame slots the types name.
-fn declare_frame_variables(shaped: &mut Value) {
+fn declare_frame_variables(session: &Session<'_>, shaped: &mut Value) {
     if !crate::decompile::guesses::is_whole(shaped) {
         return;
     }
@@ -504,13 +525,18 @@ fn declare_frame_variables(shaped: &mut Value) {
         return;
     };
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    declare_in(&mut lines, variables);
+    let (at, count) = declare_in(&mut lines, variables);
+    shown_lines(&session.shown_lines, |lines| lines.insert(at, count));
     shaped["pseudocode"] = json!(lines.join("\n") + "\n");
 }
 
 /// Declare those of `variables` (`types.frame_variables`: name, declaration)
-/// that the whole text `lines` names, after its function's header.
-pub(crate) fn declare_in(lines: &mut Vec<String>, variables: &serde_json::Map<String, Value>) {
+/// that the whole text `lines` names, after its function's header. Returns
+/// the line they start at and how many there are.
+pub(crate) fn declare_in(
+    lines: &mut Vec<String>,
+    variables: &serde_json::Map<String, Value>,
+) -> (usize, usize) {
     let mut code = lines.iter().enumerate();
     let mut definition = false;
     let header = code.find(|(_, line)| {
@@ -521,7 +547,7 @@ pub(crate) fn declare_in(lines: &mut Vec<String>, variables: &serde_json::Map<St
         opens
     });
     let Some((header, _)) = header else {
-        return;
+        return (0, 0);
     };
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut stated: BTreeSet<&str> = BTreeSet::new();
@@ -539,7 +565,9 @@ pub(crate) fn declare_in(lines: &mut Vec<String>, variables: &serde_json::Map<St
         .filter(|(name, _)| used.contains(name.as_str()) && !stated.contains(name.as_str()))
         .filter_map(|(_, declaration)| Some(format!("    {};", declaration.as_str()?)))
         .collect();
+    let count = declared.len();
     lines.splice(header + 1..header + 1, declared);
+    (header + 1, count)
 }
 
 /// Make the continuation of a decompile answer ask for the verbose text
@@ -609,6 +637,7 @@ impl QuietPage {
         if let Some(text) = shaped["pseudocode"].as_str() {
             if let Some(line) = self.partial_line(session) {
                 shaped["pseudocode"] = json!(format!("{line}\n{text}"));
+                shown_lines(&session.shown_lines, |lines| lines.insert(0, 1));
             }
         } else if shaped["lines"].is_array()
             && let Some(line) = self.partial_line(session)
@@ -649,8 +678,9 @@ impl QuietPage {
             return Vec::new();
         }
         let mut out = String::with_capacity(text.len());
-        if let Some(line) = self.partial_line(session) {
-            out.push_str(&line);
+        let partial = self.partial_line(session);
+        if let Some(line) = &partial {
+            out.push_str(line);
             out.push('\n');
         }
         let projected: Vec<Option<String>> = lines
@@ -658,6 +688,10 @@ impl QuietPage {
             .zip(shown)
             .map(|(line, shown)| quiet::project(line, shown))
             .collect();
+        shown_lines(&session.shown_lines, |lines| {
+            lines.retain(|at| projected[at].is_some());
+            lines.insert(0, usize::from(partial.is_some()));
+        });
         let (projected, slots) = if readable && whole {
             let shown = crate::decompile::private_stores::leave_out(
                 &lines,
@@ -2224,7 +2258,7 @@ mod tests {
                 "annotations": {"stale_variables": stale},
                 "pseudocode": "// partial: a reason\nvoid f() {\n}\n",
             });
-            say_stale_variables(&mut shaped);
+            say_stale_variables(&RefCell::new(None), &mut shaped);
             assert_eq!(
                 shaped["pseudocode"],
                 "// partial: a reason\n\

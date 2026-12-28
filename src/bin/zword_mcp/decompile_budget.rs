@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
+use zword::onecall::shown_lines::ShownLines;
 
 const FOLLOW_NEXT: &str = "Follow next_call to read the remaining lines.";
 
@@ -143,13 +144,18 @@ fn required_for_retry(bytes: usize, budget: usize, budget_in_reply: bool) -> usi
 }
 
 struct Prefix {
+    /// Lines of the page read with the ones kept.
     count: usize,
+    /// Rows of evidence, or lines of text, kept.
+    shown: usize,
     text_end: usize,
     first_required: usize,
 }
 
+/// The longest prefix that fits, from the bytes and the end of each line and
+/// the page's lines read up to it, zero where the text is not cut after it.
 fn fitting_prefix(
-    costs: impl Iterator<Item = Result<(usize, usize)>>,
+    costs: impl Iterator<Item = Result<(usize, usize, usize)>>,
     offset: usize,
     empty_size: usize,
     has_lines_returned: bool,
@@ -158,37 +164,45 @@ fn fitting_prefix(
     let first = offset.checked_add(1).context("decompile offset overflow")?;
     let mut prefix = Prefix {
         count: 0,
+        shown: 0,
         text_end: 0,
         first_required: 0,
     };
     let mut cumulative = 0;
     for (index, cost) in costs.enumerate() {
-        let (encoded, end) = cost?;
+        let (encoded, end, count) = cost?;
         cumulative += encoded;
-        let count = index + 1;
+        if count == 0 {
+            continue;
+        }
         let next = offset
             .checked_add(count)
             .context("decompile offset overflow")?;
         let cursor_extra = 2 * (digits(next) - digits(first));
         let count_extra = usize::from(has_lines_returned) * (digits(count) - 1);
         let required = empty_size + cumulative + cursor_extra + count_extra;
-        if count == 1 {
+        if prefix.first_required == 0 {
             prefix.first_required = required;
         }
         if required > budget {
             break;
         }
         prefix.count = count;
+        prefix.shown = index + 1;
         prefix.text_end = end;
     }
     Ok(prefix)
 }
 
+/// Cuts a reply over `budget` after a line of the function. `shown` says which
+/// lines of the text are none: they are kept with the next one that is, and
+/// do not count in the offsets.
 pub(super) fn fit_decompile_reply(
     mut value: Value,
     offset: usize,
     budget: usize,
     continuation: Value,
+    shown: Option<&ShownLines>,
 ) -> Result<Value> {
     let next_offset = ordinal(&value["next_offset"]);
     if let Some(next) = next_offset {
@@ -220,8 +234,8 @@ pub(super) fn fit_decompile_reply(
         );
     };
     let body = value[key].take();
-    let row_count = if let Some(rows) = body.as_array() {
-        rows.len()
+    let (row_count, read) = if let Some(rows) = body.as_array() {
+        (rows.len(), Vec::new())
     } else {
         let text = body.as_str().context("decompile pseudocode must be text")?;
         let displayed = text.bytes().filter(|&byte| byte == b'\n').count();
@@ -231,12 +245,16 @@ pub(super) fn fit_decompile_reply(
                 ordinal(&value["decompilation"]["line_count"])
                     .and_then(|end| end.checked_sub(offset))
             });
-        if (!text.is_empty() && !text.ends_with('\n'))
-            || expected.is_some_and(|count| count != displayed)
-        {
-            return retry_reply(&value, continuation, offset, budget, None);
+        let read = match shown {
+            Some(shown) => shown.read(displayed, expected).map(<[usize]>::to_vec),
+            None => expected
+                .is_none_or(|count| count == displayed)
+                .then(|| (1..=displayed).collect()),
+        };
+        match read {
+            Some(read) if text.is_empty() || text.ends_with('\n') => (displayed, read),
+            _ => return retry_reply(&value, continuation, offset, budget, None),
         }
-        displayed
     };
     if row_count <= 1 {
         return retry_reply(
@@ -260,19 +278,20 @@ pub(super) fn fit_decompile_reply(
                 .iter()
                 .take(row_count - 1)
                 .enumerate()
-                .map(|(index, row)| Ok((json_bytes(row)? + usize::from(index != 0), 0)));
+                .map(|(index, row)| Ok((json_bytes(row)? + usize::from(index != 0), 0, index + 1)));
             let prefix = fitting_prefix(costs, offset, empty_size, has_lines_returned, budget)?;
-            rows.truncate(prefix.count);
+            rows.truncate(prefix.shown);
             (prefix, Value::Array(rows))
         }
         Value::String(mut text) => {
-            let costs = text
-                .split_inclusive('\n')
-                .take(row_count - 1)
-                .scan(0, |end, line| {
-                    *end += line.len();
-                    Some(json_bytes(line).map(|size| (size - 2, *end)))
-                });
+            let costs =
+                text.split_inclusive('\n')
+                    .zip(read.windows(2))
+                    .scan(0, |end, (line, read)| {
+                        *end += line.len();
+                        let count = if read[0] < read[1] { read[0] } else { 0 };
+                        Some(json_bytes(line).map(|size| (size - 2, *end, count)))
+                    });
             let prefix = fitting_prefix(costs, offset, empty_size, has_lines_returned, budget)?;
             text.truncate(prefix.text_end);
             (prefix, Value::String(text))
@@ -280,8 +299,10 @@ pub(super) fn fit_decompile_reply(
         _ => unreachable!("decompile page must have evidence lines or text"),
     };
     if prefix.count == 0 {
-        let required =
-            original_required.min(required_for_retry(prefix.first_required, budget, true));
+        let required = match prefix.first_required {
+            0 => original_required,
+            first => original_required.min(required_for_retry(first, budget, true)),
+        };
         return retry_reply(&value, continuation, offset, budget, Some(required));
     }
 
@@ -338,7 +359,7 @@ mod tests {
         set_clipped(&mut expected, 9, 1, exact_budget)?;
         exact_budget = json_bytes(&expected)?;
         set_clipped(&mut expected, 9, 1, exact_budget)?;
-        let fitted = fit_decompile_reply(value.clone(), 9, exact_budget, continuation())?;
+        let fitted = fit_decompile_reply(value.clone(), 9, exact_budget, continuation(), None)?;
         assert_eq!(fitted, expected);
         assert_eq!(json_bytes(&fitted)?, exact_budget);
         assert_eq!(fitted["next_offset"], 10);
@@ -347,7 +368,7 @@ mod tests {
             exact_budget
         );
         assert_eq!(fitted["decompilation"]["artifact_id"], "f".repeat(64));
-        let retry = fit_decompile_reply(value, 9, exact_budget - 1, continuation())?;
+        let retry = fit_decompile_reply(value, 9, exact_budget - 1, continuation(), None)?;
         assert_eq!(retry["retry"]["arguments"]["offset"], 9);
         assert_eq!(retry["required_bytes"], exact_budget);
         assert!(retry.get("next_offset").is_none());
@@ -368,14 +389,14 @@ mod tests {
             "next_call": {"tool": "decompile", "arguments": {"offset": 100}},
             "decompilation": {"line_count": 400, "artifact_id": "a".repeat(64)},
         });
-        let small = fit_decompile_reply(value.clone(), 99, 1024, continuation())?;
+        let small = fit_decompile_reply(value.clone(), 99, 1024, continuation(), None)?;
         assert_eq!(small["lines"], json!([value["lines"][0]]));
         assert!(small.get("lines_returned").is_none());
         assert_eq!(small["next_offset"], 100);
         assert_eq!(small["next_call"]["arguments"]["offset"], 100);
         assert_eq!(small["next_call"]["arguments"]["annotations"], false);
         assert_eq!(small["next_call"]["arguments"]["detail"], "full");
-        let full = fit_decompile_reply(value.clone(), 99, 16384, continuation())?;
+        let full = fit_decompile_reply(value.clone(), 99, 16384, continuation(), None)?;
         assert_eq!(full["lines"], value["lines"]);
         assert_eq!(full["next_offset"], 101);
         assert_eq!(full["next_call"]["arguments"]["offset"], 101);
@@ -399,7 +420,7 @@ mod tests {
     fn oversized_single_line_and_multiline_mismatch_retry_same_offset() -> Result<()> {
         let one = json!({"lines": [{"text": "b".repeat(3000)}], "next_offset": null});
         let original_size = json_bytes(&one)?;
-        let retry = fit_decompile_reply(one, 12, 1024, continuation())?;
+        let retry = fit_decompile_reply(one, 12, 1024, continuation(), None)?;
         assert_eq!(retry["offset"], 12);
         assert_eq!(retry["required_bytes"], original_size);
         assert_eq!(retry["retry"]["arguments"]["offset"], 12);
@@ -412,7 +433,7 @@ mod tests {
         });
         let mut expected_retry = continuation();
         expected_retry["arguments"]["with_evidence"] = json!(false);
-        let retry = fit_decompile_reply(mismatch, 12, 1024, expected_retry.clone())?;
+        let retry = fit_decompile_reply(mismatch, 12, 1024, expected_retry.clone(), None)?;
         expected_retry["arguments"]["compact_evidence"] = json!(true);
         expected_retry["arguments"]["offset"] = json!(12);
         expected_retry["arguments"]["max_reply_bytes"] = json!(1024);
@@ -432,7 +453,7 @@ mod tests {
             json!({"status": "not_found", "targets": []}),
         ] {
             assert_eq!(
-                fit_decompile_reply(value.clone(), 0, 1024, continuation())?,
+                fit_decompile_reply(value.clone(), 0, 1024, continuation(), None)?,
                 value
             );
         }
@@ -445,9 +466,9 @@ mod tests {
             "lines": [{"text": "a".repeat(12000)}, {"text": "b".repeat(12000)}],
             "next_offset": null,
         });
-        let retry = fit_decompile_reply(value.clone(), 0, 1024, continuation())?;
+        let retry = fit_decompile_reply(value.clone(), 0, 1024, continuation(), None)?;
         let minimum = ordinal(&retry["required_bytes"]).context("required retry bytes")?;
-        let page = fit_decompile_reply(value, 0, minimum, continuation())?;
+        let page = fit_decompile_reply(value, 0, minimum, continuation(), None)?;
         assert_eq!(json_bytes(&page)?, minimum);
         assert_eq!(page["next_offset"], 1);
         assert_eq!(page["next_call"]["arguments"]["max_reply_bytes"], minimum);
@@ -471,12 +492,87 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"text": "tail".repeat(2000)}));
-        let reply = fit_decompile_reply(value.clone(), 90, budget, continuation())?;
+        let reply = fit_decompile_reply(value.clone(), 90, budget, continuation(), None)?;
         assert_eq!(reply, expected);
         assert_eq!(reply["next_offset"], 100);
-        let tighter = fit_decompile_reply(value, 90, budget - 1, continuation())?;
+        let tighter = fit_decompile_reply(value, 90, budget - 1, continuation(), None)?;
         assert_eq!(tighter["lines_returned"], 9);
         assert_eq!(tighter["next_offset"], 99);
+        Ok(())
+    }
+
+    /// Lines the reader of a function's text gets with it go with the next
+    /// line of the function and count in no offset.
+    #[test]
+    fn lines_that_are_not_the_function_s_count_in_no_offset() -> Result<()> {
+        let code: Vec<String> = (0..60)
+            .map(|index| format!("    v{index} = {index};\n"))
+            .collect();
+        let value = json!({
+            "status": "complete",
+            "offset": 95,
+            "complete_text": true,
+            "lines_returned": 60,
+            "next_offset": null,
+            "pseudocode": code.concat(),
+            "decompilation": {"line_count": 155},
+        });
+        let note = format!("// {}\n", "n".repeat(300));
+        let mut noted = value.clone();
+        noted["pseudocode"] = json!(format!(
+            "{note}{note}{}    int a;\n{}",
+            code[0],
+            code[1..].concat()
+        ));
+        let mut shown = ShownLines::each(60);
+        shown.insert(0, 2);
+        shown.insert(3, 1);
+        let added = 2 * (note.len() + 1) + "    int a;\n".len() + 1;
+        for budget in [900, 950, 951, 952, 953, 1000] {
+            let plain = fit_decompile_reply(
+                value.clone(),
+                95,
+                budget,
+                continuation(),
+                Some(&ShownLines::each(60)),
+            )?;
+            assert_eq!(
+                plain,
+                fit_decompile_reply(value.clone(), 95, budget, continuation(), None)?
+            );
+            let page = fit_decompile_reply(
+                noted.clone(),
+                95,
+                budget + added,
+                continuation(),
+                Some(&shown),
+            )?;
+            assert_eq!(page["next_offset"], plain["next_offset"]);
+            assert_eq!(page["lines_returned"], plain["lines_returned"]);
+            let kept = plain["lines_returned"].as_u64().unwrap() as usize;
+            assert!((2..60).contains(&kept), "{plain}");
+            assert_eq!(
+                page["pseudocode"],
+                format!(
+                    "{note}{note}{}    int a;\n{}",
+                    code[0],
+                    code[1..kept].concat()
+                )
+            );
+            assert!(json_bytes(&page)? <= budget + added);
+        }
+
+        // No page is cut before the first line of the function and what
+        // goes with it.
+        let retry = fit_decompile_reply(noted.clone(), 95, 900, continuation(), Some(&shown))?;
+        assert!(retry.get("pseudocode").is_none());
+        let required = ordinal(&retry["required_bytes"]).context("required retry bytes")?;
+        let page = fit_decompile_reply(noted.clone(), 95, required, continuation(), Some(&shown))?;
+        assert_eq!(json_bytes(&page)?, required);
+        assert_eq!(page["next_offset"], 96);
+        // Without what says which lines they are nothing is cut.
+        let retry = fit_decompile_reply(noted, 95, 1500, continuation(), None)?;
+        assert!(retry.get("next_offset").is_none());
         Ok(())
     }
 }

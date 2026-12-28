@@ -627,7 +627,7 @@ impl OneCallTarget {
                 view,
                 shape,
             );
-            zword::classes::present::show_definitions(&mut result);
+            zword::classes::present::show_definitions(&session, &mut result);
             if tool == onecall::Tool::Decompile {
                 zword::tables::show::attach(&session, &mut result);
             }
