@@ -1413,9 +1413,8 @@ fn aggregate_of(ty: &Ty, r: &dyn Resolver) -> Option<TypeDef> {
 /// State of one [`member_at_checked`] lookup.
 ///
 /// Two memos keep a lookup linear in the distinct aggregates it reaches:
-/// each named struct or union is resolved (cloned out of the resolver) once,
-/// and a (struct or union, offset) pair whose search found nothing is not
-/// searched again — in a union of k identical unions, the first member's
+/// each named struct or union is resolved once, and a (struct or union,
+/// offset) pair whose search found nothing is not searched again — in a union of k identical unions, the first member's
 /// failure answers the other k - 1. A failure is remembered only when no
 /// part of its search was cut by the depth limit or the step budget, since
 /// those depend on where the pair was reached. The step budget still bounds
@@ -1499,9 +1498,8 @@ impl Search<'_> {
                         None => {
                             let def = self
                                 .r
-                                .lookup(kind, &key.1)
-                                .filter(|d| !d.declaration_only)
-                                .map(Rc::new);
+                                .definition(kind, &key.1)
+                                .filter(|d| !d.declaration_only);
                             self.defs.insert(key.clone(), def.clone());
                             def
                         }

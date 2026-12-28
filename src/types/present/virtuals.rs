@@ -5,6 +5,8 @@
 //! the object, so the call reads `v5->__vftable->name(v5)`, by the member
 //! function that has the entry in the class `v5` points to.
 
+use std::rc::Rc;
+
 use super::bases::is_base;
 use super::{Context, LineEdit, PathStep, fields, members, own};
 use crate::annotations::inferred_names::{group, identifiers};
@@ -29,7 +31,7 @@ struct Entry {
 impl Context<'_> {
     /// The classes at the start of `ty`, itself first, down to the one that
     /// brings the table there, or None where the types show none.
-    fn table_at_start(&self, ty: &Ty, left: &mut usize) -> Option<Vec<TypeDef>> {
+    fn table_at_start(&self, ty: &Ty, left: &mut usize) -> Option<Vec<Rc<TypeDef>>> {
         *left = left.checked_sub(1)?;
         let def = self
             .aggregate(ty)
@@ -88,7 +90,7 @@ impl Context<'_> {
         for class in self.table_at_start(&to, &mut { MAX_CLASSES })? {
             let mut here = class
                 .virtuals
-                .into_iter()
+                .iter()
                 .filter(|function| function.offset == offset);
             let (function, more) = (here.next(), here.next());
             match (&named, function) {
@@ -100,7 +102,7 @@ impl Context<'_> {
                 {
                     return None;
                 }
-                (None, function) => named = function,
+                (None, function) => named = function.cloned(),
                 _ => {}
             }
         }
@@ -120,9 +122,12 @@ impl Context<'_> {
         (self.table_at_start(ty, &mut { MAX_CLASSES }))
             .into_iter()
             .flatten()
-            .flat_map(|class| class.virtuals)
-            .filter(|function| function.name == name)
-            .map(|function| function.signature)
+            .flat_map(|class| {
+                (class.virtuals.iter())
+                    .filter(|function| function.name == name)
+                    .map(|function| function.signature.clone())
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -131,7 +136,7 @@ impl Context<'_> {
     /// itself. Without the bases that begin where the object does, whose
     /// table it is too.
     fn object_with_table(&self, def: &TypeDef, offset: u64) -> Option<(Vec<PathStep>, Option<Ty>)> {
-        let mut class = def.clone();
+        let mut class = Rc::new(def.clone());
         let mut offset = offset;
         let mut path: Vec<PathStep> = Vec::new();
         // The steps up to the last that leads past the start of a class.

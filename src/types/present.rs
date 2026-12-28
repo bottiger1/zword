@@ -68,6 +68,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -11993,16 +11994,16 @@ impl flow::Stated for Context<'_> {
         let mut at = *outer;
         for _ in 0..16 {
             let Some(base) = self.aggregate(&at).and_then(|def| {
-                def.fields
-                    .into_iter()
+                (def.fields.iter())
                     .find(|field| field.offset == 0 && field.name.starts_with("__base_"))
+                    .map(|field| field.ty.clone())
             }) else {
                 return false;
             };
-            if self.canonical(&base.ty, 0) == inner {
+            if self.canonical(&base, 0) == inner {
                 return true;
             }
-            at = base.ty;
+            at = base;
         }
         false
     }
@@ -12852,12 +12853,12 @@ impl Context<'_> {
         ty
     }
 
-    fn aggregate(&self, ty: &Ty) -> Option<TypeDef> {
+    fn aggregate(&self, ty: &Ty) -> Option<Rc<TypeDef>> {
         match self.strip(ty) {
             Ty::Named {
                 kind: kind @ (DefKind::Struct | DefKind::Union),
                 name,
-            } => self.resolvers.lookup(kind, &name),
+            } => self.resolvers.definition(kind, &name),
             _ => None,
         }
     }

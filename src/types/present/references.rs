@@ -561,7 +561,7 @@ impl Context<'_> {
                 else {
                     return None;
                 };
-                let first = self.first_member(&self.aggregate(&to)?, member, 0)?;
+                let first = self.first_member(&*self.aggregate(&to)?, member, 0)?;
                 return (first && self.at_start(&to, ty, bases, 0).as_deref() == Some(""))
                     .then(|| format!("*{pointer}"));
             }
@@ -828,7 +828,7 @@ impl Context<'_> {
                 rest = rest.strip_prefix('.')?;
             }
             let length = name_end(rest.as_bytes(), 0);
-            let member = self.member_named(&self.aggregate(&ty)?, &rest[..length], 0)?;
+            let member = self.member_named(&*self.aggregate(&ty)?, &rest[..length], 0)?;
             ty = member;
             // A member of a `const` object is one unless it is `mutable`,
             // which no debug information says.
@@ -863,7 +863,7 @@ impl Context<'_> {
         }
         let mut found = (def.fields.iter())
             .filter(|field| field.name.starts_with("__base_"))
-            .filter_map(|field| self.member_named(&self.aggregate(&field.ty)?, name, depth + 1));
+            .filter_map(|field| self.member_named(&*self.aggregate(&field.ty)?, name, depth + 1));
         let ty = found.next()?;
         found.next().is_none().then_some(ty)
     }

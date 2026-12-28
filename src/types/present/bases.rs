@@ -6,6 +6,8 @@
 //! bases have one member of the name and nothing else that is called so. Only
 //! a PDB says that.
 
+use std::rc::Rc;
+
 use super::{Context, PathStep, path_text};
 use crate::types::layout::ScaledStep;
 use crate::types::model::{DefKind, Ty, TypeDef};
@@ -63,7 +65,7 @@ impl Context<'_> {
             if field.name == name {
                 count += 1;
             } else if is_base(&field.name) {
-                count += self.members_named(&self.aggregate(&field.ty)?, name, left)?;
+                count += self.members_named(&*self.aggregate(&field.ty)?, name, left)?;
             } else if field.name.is_empty()
                 && let Some(inner) = self.aggregate(&field.ty)
             {
@@ -93,11 +95,11 @@ impl Context<'_> {
             return path;
         }
         let mut dropped = vec![false; path.len()];
-        let mut here = Some(def.clone());
+        let mut here = Some(Rc::new(def.clone()));
         // Arrays between the class and the next member.
         let mut array: Option<Ty> = None;
         // The class the run of bases starts in, and its first step.
-        let mut run: Option<(TypeDef, usize)> = None;
+        let mut run: Option<(Rc<TypeDef>, usize)> = None;
         for (at, step) in path.iter().enumerate() {
             let Some(name) = step.member() else {
                 if let Some(ty) = array.take() {

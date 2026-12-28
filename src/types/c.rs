@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
 use crate::types::layout::{self, FieldAttr};
 use crate::types::model::{
@@ -35,6 +36,12 @@ pub const MAX_RENDER_MEMBERS: usize = 256;
 /// identifiers are type names.
 pub trait Resolver {
     fn lookup(&self, kind: DefKind, name: &str) -> Option<TypeDef>;
+
+    /// [`Resolver::lookup`] of what is only read. Resolvers that hold
+    /// definitions override it to avoid cloning them.
+    fn definition(&self, kind: DefKind, name: &str) -> Option<Rc<TypeDef>> {
+        self.lookup(kind, name).map(Rc::new)
+    }
 
     /// Size, alignment and `declaration_only` of a struct, union or enum,
     /// for layout. The default calls [`Resolver::lookup`]; resolvers that

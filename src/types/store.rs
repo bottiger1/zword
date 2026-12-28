@@ -8,7 +8,7 @@
 //! `crate::interop`; the entry's `origin` names the format and the file) or
 //! `builtin` (the built-in library).
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use serde_json::{Map, Value, json};
 
@@ -1302,8 +1302,11 @@ pub struct SetResolver<'a> {
     set: &'a AnnotationSet,
     /// Its names are those of a function's text ([`in_text`]).
     in_text: bool,
-    memo: RefCell<HashMap<(DefKind, String), Option<TypeDef>>>,
+    memo: RefCell<Definitions>,
 }
+
+/// What was found for each name asked for.
+type Definitions = HashMap<(DefKind, String), Option<Rc<TypeDef>>>;
 
 /// Definitions a resolver memoises before it starts again.
 const MAX_MEMO: usize = 4096;
@@ -1341,6 +1344,10 @@ impl<'a> SetResolver<'a> {
 
 impl Resolver for SetResolver<'_> {
     fn lookup(&self, kind: DefKind, name: &str) -> Option<TypeDef> {
+        self.definition(kind, name).map(|def| TypeDef::clone(&def))
+    }
+
+    fn definition(&self, kind: DefKind, name: &str) -> Option<Rc<TypeDef>> {
         let key = (kind, name.to_owned());
         if let Some(found) = self.memo.borrow().get(&key) {
             return found.clone();
@@ -1356,7 +1363,7 @@ impl Resolver for SetResolver<'_> {
             if self.in_text {
                 in_text::def(self.set, &mut def);
             }
-            Some(def)
+            Some(Rc::new(def))
         });
         let mut memo = self.memo.borrow_mut();
         if memo.len() >= MAX_MEMO {
@@ -1402,6 +1409,12 @@ impl Resolver for Resolvers<'_> {
         self.stored
             .lookup(kind, name)
             .or_else(|| self.builtin.lookup(kind, name))
+    }
+
+    fn definition(&self, kind: DefKind, name: &str) -> Option<Rc<TypeDef>> {
+        self.stored
+            .definition(kind, name)
+            .or_else(|| self.builtin.definition(kind, name))
     }
 
     fn layout_of(&self, kind: DefKind, name: &str) -> Option<(Option<u64>, Option<u32>, bool)> {
