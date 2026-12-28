@@ -335,6 +335,10 @@ pub struct Tree {
     /// Whether that rests on a call's result being made from what the
     /// call is handed, which the text states too.
     pub bounded_through_calls: bool,
+    /// Printed stores of unknown reach taken to stay within the object of
+    /// the frame their address starts in (`hide_saves`), which the text
+    /// states.
+    pub stores_within_objects: u32,
     /// Microsoft x64 parameter spills to their home slots, which are not
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
@@ -2935,6 +2939,9 @@ struct Plan {
     return_slot_stores: u32,
     bounded_stores: u32,
     bounded_through_calls: bool,
+    /// Other printed stores that could reach the return address only by
+    /// leaving the object of the frame their address starts in.
+    stores_within_objects: u32,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
     /// Loads of read-only image data printed at each reader as the literal
@@ -3088,10 +3095,13 @@ fn hide_saves(
     // below the saves (`buf[i] = x`, a pointer stepped through it or kept
     // in memory) is taken to stay within the object, as it does in any
     // valid C or C++ source, and the text says so; one through the frame
-    // pointer or another address at or above the saves is not. Loads are
-    // left as they are: a save one may read stays shown.
+    // pointer or another address at or above the saves is not. So is one
+    // whose address is followed less far, where no other frame address can
+    // be in it (`local_origins`). Loads are left as they are: a save one may
+    // read stays shown.
     let (mut return_slot_stores, mut bounded_stores) = (0_u32, 0_u32);
     let mut bounded_through_calls = false;
+    let mut stores_within_objects = 0_u32;
     // Whether every access whose reach is not known starts from an object
     // that is no save (`local_origins`).
     let mut within_locals = false;
@@ -3128,10 +3138,11 @@ fn hide_saves(
                 _ => None,
             })
             .collect();
-        within_locals = local_origins(
+        let in_objects = local_origins(
             function, calls, convention, &frame, &memory, &stored, &saved, &accesses,
         );
-        for &Access { store, addr, reach } in &accesses {
+        within_locals = in_objects.iter().all(|&(local, _)| local);
+        for (&Access { store, addr, reach }, &(_, all)) in accesses.iter().zip(&in_objects) {
             if !store || !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
             }
@@ -3141,6 +3152,8 @@ fn hide_saves(
             {
                 bounded_stores += 1;
                 bounded_through_calls |= through_calls;
+            } else if all {
+                stores_within_objects += 1;
             } else {
                 return_slot_stores += 1;
             }
@@ -3414,6 +3427,7 @@ fn hide_saves(
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
+        stores_within_objects,
     }
 }
 
@@ -3448,8 +3462,11 @@ pub enum PrivateKind {
     Parked,
 }
 
-/// Whether every access of `accesses` starts from objects of the frame, none
-/// a save of `saves` or the return address: the frame addresses it is made
+/// Whether each access of `accesses` starts from objects of the frame, none
+/// a save of `saves` or the return address, and whether no other frame address
+/// can be in what it is made from: those objects are found and lie below the
+/// saves, and so is each frame address the function computes with
+/// ([`computed_with`]). The frame addresses an access is made
 /// from ([`object_origins`]) each are an address the function hands to a
 /// call (in a register or a slot it never reads), one in what it loads or stores at a constant offset or right after
 /// it (`*++p`), or one in the first element from such an address. Any other stack address (`fp - 2` of
@@ -3467,9 +3484,9 @@ fn local_origins(
     stored: &[ValueId],
     saves: &[(i64, i64)],
     accesses: &[Access],
-) -> bool {
+) -> Vec<(bool, bool)> {
     if accesses.is_empty() {
-        return true;
+        return Vec::new();
     }
     let sp = frame.sp;
     // Where each known object address is, with the bytes accessed there.
@@ -3527,22 +3544,92 @@ fn local_origins(
             _ => true,
         })
         .collect();
-    accesses.iter().all(|access| {
-        object_origins(function, calls, access.addr, sp, memory, &stored).is_some_and(|origins| {
-            origins.iter().all(|&(origin, element)| {
-                // The compiler of the Microsoft x64 convention has no way to
-                // name a place of the frame but by an object there.
-                !kept(origin)
-                    && (convention == CallConvention::MicrosoftX64
-                        || objects
-                            .range(..=origin)
-                            .next_back()
-                            .is_some_and(|(&object, &bytes)| {
-                                open.contains(&object) || origin - object <= bytes.max(element)
-                            }))
-            })
+    let in_object = |&(origin, element): &(i64, i64)| {
+        // The compiler of the Microsoft x64 convention has no way to
+        // name a place of the frame but by an object there.
+        !kept(origin)
+            && (convention == CallConvention::MicrosoftX64
+                || objects
+                    .range(..=origin)
+                    .next_back()
+                    .is_some_and(|(&object, &bytes)| {
+                        open.contains(&object) || origin - object <= bytes.max(element)
+                    }))
+    };
+    let lowest = saves.iter().fold(0, |low, &(at, _)| low.min(at));
+    // Whether every frame address the function computes with, stores or hands
+    // to a call is one of an object: no part of another is in any value then.
+    let of_object = |id: ValueId| {
+        object_origins(function, calls, id, sp, memory, &stored).is_some_and(|found| {
+            (found.origins.iter()).all(|origin| origin.0 < lowest && in_object(origin))
         })
-    })
+    };
+    let only_objects = computed_with(function, calls, sp)
+        .into_iter()
+        .filter(|&id| holds_address(function, id, sp))
+        .all(of_object);
+    let local = |access: &Access| {
+        let Some(Origins { origins, cut }) =
+            object_origins(function, calls, access.addr, sp, memory, &stored)
+        else {
+            return (false, false);
+        };
+        let local = origins.iter().all(in_object);
+        let all = only_objects
+            && local
+            && !cut
+            && !origins.is_empty()
+            && origins.iter().all(|&(origin, _)| origin < lowest);
+        (local, all)
+    };
+    accesses.iter().map(local).collect()
+}
+
+/// The values `function` does more with than to add to them, choose between
+/// them or read and write at them: those it stores, hands to a call, narrows,
+/// shifts, takes off another. What one of them holds may be in parts anywhere.
+fn computed_with(function: &Function, calls: &CallTable, sp: VarId) -> HashSet<ValueId> {
+    let mut found = HashSet::new();
+    for (id, value) in function.values.iter().enumerate() {
+        match &value.op {
+            Op::Phi { .. }
+            | Op::Select { .. }
+            | Op::Load { .. }
+            | Op::Bin(BinaryOp::Add, ..)
+            | Op::Flags { .. }
+            | Op::CallResult { .. } => {}
+            // A loop that counts up to a frame address has the distance.
+            Op::Cond { flags, .. } | Op::FlagBit { flags, .. } => {
+                if let Op::Flags { a, b, .. } = function.value(*flags).op {
+                    found.extend([a, b]);
+                }
+            }
+            Op::Store { v, .. } => {
+                found.insert(*v);
+            }
+            // What is taken off a frame address lowers it.
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                if holds_address(function, *b, sp) {
+                    found.extend([*a, *b]);
+                }
+            }
+            Op::Call(site) => {
+                match (calls.of_value(id as ValueId)).filter(|call| fixed_arguments(call)) {
+                    Some(call) => found.extend(call.args.iter().map(|arg| arg.value)),
+                    None => found.extend(
+                        (site.args.iter())
+                            .filter(|arg| arg.loc != ArgLoc::Register(sp))
+                            .map(|arg| arg.value),
+                    ),
+                }
+                found.extend(site.stack.iter().copied());
+            }
+            op => op.for_each_operand(|operand| {
+                found.insert(operand);
+            }),
+        }
+    }
+    found
 }
 
 /// The entry stack offsets the address `addr` is computed from, each with
@@ -3562,8 +3649,16 @@ fn object_origins(
     sp: VarId,
     memory: &FrameMemory,
     stored: &[ValueId],
-) -> Option<Vec<(i64, i64)>> {
+) -> Option<Origins> {
     origins_in(function, calls, addr, sp, memory, stored, false)
+}
+
+/// See [`object_origins`].
+struct Origins {
+    origins: Vec<(i64, i64)>,
+    /// Whether the address may be made from a frame address that is taken for
+    /// an index: one cut to fewer bits, masked or taken off (`sp - __chkstk()`).
+    cut: bool,
 }
 
 /// [`object_origins`]; `inside` when it is asked of a term of a sum with a
@@ -3576,7 +3671,7 @@ fn origins_in(
     memory: &FrameMemory,
     stored: &[ValueId],
     inside: bool,
-) -> Option<Vec<(i64, i64)>> {
+) -> Option<Origins> {
     let constant = |id: ValueId| match function.value(id) {
         value if value.bits != 64 => None,
         value => match value.op {
@@ -3585,6 +3680,7 @@ fn origins_in(
         },
     };
     let mut origins = Vec::new();
+    let mut cut = false;
     let mut seen = HashSet::new();
     let mut steps = 0_usize;
     let mut pointers = vec![addr];
@@ -3647,8 +3743,10 @@ fn origins_in(
             if inside {
                 return None;
             }
-            let from_there = |id: ValueId| {
-                origins_in(function, calls, id, sp, memory, stored, true).is_some_and(|origins| {
+            let mut from_there = |id: ValueId| {
+                origins_in(function, calls, id, sp, memory, stored, true).is_some_and(|found| {
+                    cut |= found.cut;
+                    let origins = found.origins;
                     !origins.is_empty() && origins.iter().all(|&(origin, _)| origin == minus)
                 })
             };
@@ -3667,8 +3765,11 @@ fn origins_in(
             inner.remove(walked);
         }
         if let Some(base) = base {
-            for (id, _) in inner {
+            for (id, negated) in inner {
                 element = element.max(scale(function, id));
+                cut |= holds_address(function, id, sp)
+                    || negated
+                        && matches!(function.value(id).op, Op::Call(_) | Op::CallResult { .. });
             }
             origins.push((base.checked_add(total)?, element));
             continue;
@@ -3679,11 +3780,12 @@ fn origins_in(
             }
             // What is taken off a pointer is an index.
             if negated {
+                cut |= holds_address(function, id, sp);
                 continue;
             }
             match &function.value(id).op {
                 // An index: a frame address does not fit.
-                Op::Ext { .. } => {}
+                Op::Ext { .. } => cut |= holds_address(function, id, sp),
                 // Any frame address stored may be read back.
                 Op::Load { .. } => pointers.extend(stored.iter().copied()),
                 Op::CallResult { call, .. } => pointers.push(*call),
@@ -3704,11 +3806,35 @@ fn origins_in(
                     }
                 }
                 // Joins, vector lanes, masks: from any operand.
-                op => op.for_each_operand(|operand| pointers.push(operand)),
+                op => {
+                    cut |= matches!(op, Op::Bin(binary, ..) if *binary != BinaryOp::Or)
+                        && holds_address(function, id, sp);
+                    op.for_each_operand(|operand| pointers.push(operand));
+                }
             }
         }
     }
-    Some(origins)
+    Some(Origins { origins, cut })
+}
+
+/// Whether `id` is computed from a frame address, not counting what it reads
+/// from memory, gets from a call or compares. True past [`MAX_ORIGIN_VALUES`].
+fn holds_address(function: &Function, id: ValueId, sp: VarId) -> bool {
+    let mut work = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_ORIGIN_VALUES || entry_stack_offset(function, id, sp).is_some() {
+            return true;
+        }
+        match &function.value(id).op {
+            Op::Load { .. } | Op::Call(_) | Op::CallResult { .. } | Op::Cmp { .. } => {}
+            op => op.for_each_operand(|operand| work.push(operand)),
+        }
+    }
+    false
 }
 
 /// What the index `id` counts by: the constants it is multiplied by, or the
@@ -3864,6 +3990,9 @@ struct Saves {
     /// Whether one of those addresses was taken from a call's result as
     /// made from what the call is handed.
     bounded_through_calls: bool,
+    /// Other printed stores that could reach the return address only by
+    /// leaving the object of the frame their address starts in.
+    stores_within_objects: u32,
 }
 
 /// The stack objects the frame address `addr` may point into, as the
@@ -4834,6 +4963,7 @@ fn plan(
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
+        stores_within_objects,
     } = hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
     // spills to their home slots are left out and the slots read as the
@@ -4903,6 +5033,7 @@ fn plan(
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
+        stores_within_objects,
         homes,
         variadic,
         constant_loads,
@@ -9597,6 +9728,7 @@ fn build_layout(
         return_slot_stores: builder.plan.return_slot_stores,
         bounded_stores: builder.plan.bounded_stores,
         bounded_through_calls: builder.plan.bounded_through_calls,
+        stores_within_objects: builder.plan.stores_within_objects,
         for_loops: Vec::new(),
         early_loads,
         shapes: std::rc::Rc::clone(&prepared.shapes),
