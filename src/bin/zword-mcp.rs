@@ -5292,7 +5292,7 @@ impl Zword {
                     if tool == "decompile" {
                         describe_line_tokens(&mut value);
                         if shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief) {
-                            decompile_budget::list_types_once(&mut value, reply_offset, budget)?;
+                            decompile_budget::list_whole_once(&mut value, reply_offset, budget)?;
                         }
                         let mut continuation = retry(&binary_id);
                         if let Some(address) = value["address"]

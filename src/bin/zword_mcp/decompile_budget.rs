@@ -201,64 +201,103 @@ fn fitting_prefix(
     Ok(prefix)
 }
 
-/// The lists of a decompile answer's `types`.
-const TYPE_LISTS: [&str; 4] = [
-    "substitutions",
-    "propagated",
-    "types_used",
-    "frame_variables",
+/// The lists of a decompile answer's `types` and `classes`: the object, the
+/// path to one below it, and the list.
+const WHOLE_LISTS: [(&str, &str, &str); 13] = [
+    ("types", "", "substitutions"),
+    ("types", "", "propagated"),
+    ("types", "", "types_used"),
+    ("types", "", "frame_variables"),
+    ("classes", "", "virtual_calls"),
+    ("classes", "", "vtables"),
+    ("classes", "", "type_descriptors"),
+    ("classes", "", "unresolved"),
+    ("classes", "fields", "definition"),
+    ("classes", "fields", "guessed"),
+    ("classes", "fields", "kept_stated_types"),
+    ("classes", "fields", "known_layouts"),
+    ("classes", "fields", "loaded_types_not_used"),
 ];
 
-/// Leaves the lists of `types` out of every page but the first, and out of a
-/// first one that does not fit `budget` where they take more than half of it:
-/// the count of each stays, and where the list is. They tell of the whole
-/// function, the same on each page.
-pub(super) fn list_types_once(value: &mut Value, offset: usize, budget: usize) -> Result<()> {
+/// Leaves the lists of `types` and `classes` out of every page but the first,
+/// and out of a first one that does not fit `budget` where the two take more
+/// than half of it: the count of each stays, and where the list is. They tell
+/// of the whole function, the same on each page.
+pub(super) fn list_whole_once(value: &mut Value, offset: usize, budget: usize) -> Result<()> {
     if offset == 0 && json_bytes(value)? <= budget {
         return Ok(());
     }
-    let Some(types) = value.get_mut("types").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    let bytes = json_bytes(types)?;
+    let mut bytes = 0;
+    for key in ["types", "classes"] {
+        if let Some(object) = value.get(key) {
+            bytes += json_bytes(object)?;
+        }
+    }
     let large = bytes > budget / 2;
     if offset == 0 && !large {
         return Ok(());
     }
-    let mut counts = serde_json::Map::new();
-    for name in TYPE_LISTS {
-        let count = match types.get(name) {
-            Some(Value::Array(rows)) => json!(rows.len()),
-            Some(Value::Object(rows)) => match rows.get("count") {
-                Some(count) => count.clone(),
-                None => json!(rows.len()),
-            },
-            _ => continue,
+    for key in ["types", "classes"] {
+        let Some(object) = value.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
         };
-        types.remove(name);
-        counts.insert(name.into(), count);
-    }
-    if counts.is_empty() {
-        return Ok(());
-    }
-    // The first counts each place; its list has a row for each kind.
-    if let Some(count) = types.remove("substitution_count") {
-        counts.insert("substitutions".into(), count);
-    }
-    types.insert("not_listed".into(), Value::Object(counts));
-    types.insert(
-        "lists".into(),
-        json!(if large {
-            format!(
-                "detail full has them: {bytes} bytes, more than half of this reply (raise \
-                 max_reply_bytes for them)"
-            )
-        } else {
-            "the page of offset 0 has them, and any page with detail full".to_owned()
-        }),
-    );
-    if offset != 0 {
-        types.remove("note");
+        let mut counts = serde_json::Map::new();
+        for (_, below, name) in WHOLE_LISTS.iter().filter(|(of, ..)| *of == key) {
+            let holder = if below.is_empty() {
+                Some(&mut *object)
+            } else {
+                object.get_mut(*below).and_then(Value::as_object_mut)
+            };
+            let Some(holder) = holder else {
+                continue;
+            };
+            let count = match holder.get(*name) {
+                Some(Value::Array(rows)) if rows.is_empty() => continue,
+                Some(Value::Array(rows)) => json!(rows.len()),
+                Some(Value::Object(rows)) => match rows.get("count") {
+                    Some(count) => count.clone(),
+                    None => json!(rows.len()),
+                },
+                _ => continue,
+            };
+            holder.remove(*name);
+            let path = match *below {
+                "" => (*name).to_owned(),
+                below => format!("{below}.{name}"),
+            };
+            counts.insert(path, count);
+        }
+        if counts.is_empty() {
+            continue;
+        }
+        // The first counts each place; its list has a row for each kind.
+        if key == "types"
+            && let Some(count) = object.remove("substitution_count")
+        {
+            counts.insert("substitutions".into(), count);
+        }
+        if counts.contains_key("unresolved") {
+            object.remove("unresolved_note");
+        }
+        object.insert("not_listed".into(), Value::Object(counts));
+        object.insert(
+            "lists".into(),
+            json!(if large {
+                format!(
+                    "detail full has them: types and classes take {bytes} bytes, more than half \
+                     of this reply (raise max_reply_bytes for them)"
+                )
+            } else {
+                "the page of offset 0 has them, and any page with detail full".to_owned()
+            }),
+        );
+        // The note of a layer still preparing says that it is left out.
+        if offset != 0 && object.get("status") != Some(&json!("preparing")) {
+            object.remove("note");
+            if let Some(fields) = object.get_mut("fields").and_then(Value::as_object_mut) {
+                fields.remove("note");
+            }
+        }
     }
     Ok(())
 }
@@ -391,7 +430,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_lists_of_types_come_once() {
+    fn the_lists_of_the_whole_function_come_once() {
         let mut whole = json!({
             "pseudocode": "a\n".repeat(400),
             "types": {
@@ -404,7 +443,7 @@ mod tests {
         let bytes = json_bytes(&whole["types"]).unwrap();
         let listed = |offset, budget| {
             let mut value = whole.clone();
-            list_types_once(&mut value, offset, budget).unwrap();
+            list_whole_once(&mut value, offset, budget).unwrap();
             value["types"].clone()
         };
         assert_eq!(listed(0, 2 * bytes), whole["types"]);
@@ -429,10 +468,50 @@ mod tests {
         let fits = json_bytes(&whole).unwrap();
         assert!(bytes > fits / 2);
         let mut value = whole.clone();
-        list_types_once(&mut value, 0, fits).unwrap();
+        list_whole_once(&mut value, 0, fits).unwrap();
         assert_eq!(value, whole);
+        // The same for the classes; an empty list stays, and what is no list.
+        let classes = json!({
+            "applied": true, "note": "n", "substitutions": 4, "this_line": "// this: A",
+            "virtual_calls": [], "vtables": [{"name": "A::vftable"}, {"name": "B::vftable"}],
+            "unresolved": [{"slot": 1}], "unresolved_note": "u",
+            "signature": {"symbol": "f(int)"},
+            "fields": {"struct": "Class_A", "note": "n", "definition": ["struct Class_A {", "};"]},
+        });
+        let both = json!({"pseudocode": "a\n".repeat(400), "types": whole["types"].clone(),
+            "classes": classes});
+        let sum = bytes + json_bytes(&classes).unwrap();
+        let listed = |offset, budget| {
+            let mut value = both.clone();
+            list_whole_once(&mut value, offset, budget).unwrap();
+            value
+        };
+        assert_eq!(listed(0, 2 * sum), both);
+        let later = listed(7, 2 * sum);
+        let where_ = "the page of offset 0 has them, and any page with detail full";
+        assert_eq!(
+            later["classes"],
+            json!({
+                "applied": true, "substitutions": 4, "this_line": "// this: A",
+                "virtual_calls": [], "signature": {"symbol": "f(int)"},
+                "fields": {"struct": "Class_A"},
+                "not_listed": {"vtables": 2, "unresolved": 1, "fields.definition": 2},
+                "lists": where_,
+            })
+        );
+        assert_eq!(later["types"]["lists"], where_);
+        let mut waits = both.clone();
+        waits["classes"]["status"] = json!("preparing");
+        list_whole_once(&mut waits, 7, 2 * sum).unwrap();
+        assert_eq!(waits["classes"]["note"], "n");
+        // Neither takes half alone, both together do.
+        let first = listed(0, 2 * sum - 2);
+        for key in ["types", "classes"] {
+            assert!(first[key]["not_listed"].is_object(), "{first}");
+            assert_eq!(first[key]["note"], "n");
+        }
         let mut plain = json!({"types": {"applied": false}});
-        list_types_once(&mut plain, 7, 9).unwrap();
+        list_whole_once(&mut plain, 7, 9).unwrap();
         assert_eq!(plain, json!({"types": {"applied": false}}));
     }
 
