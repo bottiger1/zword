@@ -1349,6 +1349,11 @@ pub struct Function {
     /// prints as `float v = f(..)`.
     #[serde(skip)]
     pub scalar_results: Vec<(u64, u16)>,
+    /// The addresses of the calls whose result in RAX was left out, as they
+    /// return a scalar in XMM0 (`call_results::forget_integer_results`), and
+    /// whether that scalar joins those of other calls before it is used.
+    #[serde(skip)]
+    pub forgotten_results: Vec<(u64, bool)>,
     /// The stores of x86 atomic read-modify-writes the text prints as
     /// atomic operations (`x86_atomic::mark`). Filled before the text is
     /// made; not stored.
