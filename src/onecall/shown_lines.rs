@@ -50,6 +50,11 @@ impl ShownLines {
         self.insert(0, front);
     }
 
+    /// What a part of the text shows is not what the whole does.
+    pub fn cannot_be_cut(&mut self) {
+        self.read.clear();
+    }
+
     /// For each line of a text of `shown` lines, the stored lines read with
     /// it; `None` where the text or the page has another number of lines.
     pub fn read(&self, shown: usize, stored: Option<usize>) -> Option<&[usize]> {
@@ -79,5 +84,8 @@ mod tests {
         assert_eq!(lines.read(5, Some(4)), Some(&[0, 1, 2, 3, 4][..]));
         lines.rewritten(7);
         assert_eq!(lines.read(7, Some(4)), None);
+        lines.rewritten(4);
+        lines.cannot_be_cut();
+        assert_eq!(lines.read(4, Some(4)), None);
     }
 }

@@ -369,6 +369,11 @@ pub fn finish_view(
         declare_frame_variables(session, &mut shaped);
     }
     if view.readable {
+        // The guesses of a whole text are not made on a part of it: the page
+        // after a cut would be another text.
+        let quiet = crate::decompile::guesses::is_whole(&shaped)
+            .then(|| shaped["pseudocode"].as_str().map(str::to_owned))
+            .flatten();
         let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
         crate::decompile::guesses::apply_answer_framed(
             &mut shaped,
@@ -391,7 +396,11 @@ pub fn finish_view(
         }
         if let Some(text) = shaped["pseudocode"].as_str() {
             shown_lines(&session.shown_lines, |lines| {
-                lines.rewritten(text.split_terminator('\n').count());
+                if quiet.is_some_and(|quiet| quiet != text) {
+                    lines.cannot_be_cut();
+                } else {
+                    lines.rewritten(text.split_terminator('\n').count());
+                }
             });
         }
     }
