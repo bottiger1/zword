@@ -168,7 +168,7 @@ fn structures(lines: &[String]) -> Vec<(String, Range<usize>)> {
 }
 
 /// Whether `name` is `s_<entry>_<n>`.
-fn inferred(name: &str) -> bool {
+pub(crate) fn inferred(name: &str) -> bool {
     name.strip_prefix("s_")
         .and_then(|rest| rest.split_once('_'))
         .is_some_and(|(entry, number)| {

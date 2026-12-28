@@ -144,7 +144,7 @@ mod scan_tests;
 pub mod sccp;
 mod set_once;
 mod shared_ends;
-mod shared_structs;
+pub(crate) mod shared_structs;
 mod signed_halves;
 pub mod simplify;
 pub mod ssa_build;

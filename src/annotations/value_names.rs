@@ -9,6 +9,10 @@
 //! no layer ever sees one word for both. The names of the image itself are
 //! left out when the text is made (`emit_text::numbers_of_names`).
 //!
+//! So it is with the structures zword finds: a user who saves `s_1000_1` as
+//! the text prints it, perhaps with more members, has a type of that name, and
+//! where the text shows it the structure of the text is `s_1000_101`.
+//!
 //! The other generated names have no such twin: `sub_`, `g_` and `L_` are
 //! addresses, `field_`, `obj_`, `slot_` and `pad_` are members, and the
 //! structure `frame` is made of the text shown, where no other `frame` is
@@ -23,14 +27,14 @@ use serde_json::{Value, json};
 use super::{
     AnnotationSet, FUNCTION_NAME, GLOBAL_NAME, VARIABLE_NAME, inferred_names::identifiers,
 };
-use crate::decompile::{SourceLine, tokens::TokenKind};
+use crate::decompile::{SourceLine, shared_structs::inferred, tokens::TokenKind};
 use crate::onecall::{self, Session};
 use crate::types::store;
 
 /// What the names of stack slots start with.
 const SLOTS: [&str; 2] = ["local_", "home_"];
 
-const NOTE: &str = "The program has a function, object, type or enumerator of the name the stored text gives this value, so the value is shown by another one. was is the stored name, which annotation keys use.";
+const NOTE: &str = "The program or a saved type has the name the stored text gives this value or structure, so it is shown by another one. was is the stored name, which annotation keys use.";
 
 /// The values of one function shown by other names than the stored ones.
 #[derive(Debug)]
@@ -186,9 +190,17 @@ fn number(name: &str) -> Option<u64> {
         .flatten()
 }
 
-/// Whether zword may give a value or a stack slot this name.
+/// The number of the structure `s_1000_8`, and what is before it.
+fn structure(name: &str) -> Option<(&str, u64)> {
+    let (start, number) = name.rsplit_once('_')?;
+    (inferred(name)).then_some((start, number.parse().ok()?))
+}
+
+/// Whether zword may give a value, a stack slot or a structure this name.
 fn generated(name: &str) -> bool {
-    number(name).is_some() || SLOTS.iter().any(|slot| name.starts_with(slot))
+    number(name).is_some()
+        || structure(name).is_some()
+        || SLOTS.iter().any(|slot| name.starts_with(slot))
 }
 
 /// The names of the program that read as one zword gives: those of the
@@ -275,8 +287,8 @@ pub(crate) fn taken(set: &AnnotationSet, entry: u64) -> impl Fn(&str) -> bool {
     move |name| program.contains(name) || variables.contains(name)
 }
 
-/// The names zword gave in the stored text `lines`: its numbered values
-/// and its stack slots.
+/// The names zword gave in the stored text `lines`: its numbered values, its
+/// stack slots and its structures.
 fn given(lines: &[SourceLine]) -> BTreeSet<&str> {
     let mut names = BTreeSet::new();
     for line in lines {
@@ -290,6 +302,12 @@ fn given(lines: &[SourceLine]) -> BTreeSet<&str> {
                 names.insert(name);
             }
         }
+        names.extend(
+            words(&line.text)
+                .filter(|range| line.text[..range.start].ends_with("struct "))
+                .map(|range| &line.text[range])
+                .filter(|name| structure(name).is_some()),
+        );
     }
     names
 }
@@ -368,11 +386,20 @@ fn find(session: &Session<'_>, answer: &Value, types: bool) -> Option<GivenWay> 
         names: BTreeMap::new(),
     };
     for name in clashes {
-        let other = match number(name) {
-            Some(number) => (0..16)
-                .map(|power| format!("v{}", above.saturating_mul(10u64.pow(power)) + number))
-                .find(free)?,
-            None => (2..100)
+        let numbered = |start: &str, above: u64, number: u64| {
+            (0..16)
+                .map(|power| {
+                    above
+                        .saturating_mul(10u64.pow(power))
+                        .saturating_add(number)
+                })
+                .map(|number| format!("{start}{number}"))
+                .find(free)
+        };
+        let other = match (number(name), structure(name)) {
+            (Some(number), _) => numbered("v", above, number)?,
+            (None, Some((start, number))) => numbered(&format!("{start}_"), 100, number)?,
+            (None, None) => (2..100)
                 .map(|number| format!("{name}_{number}"))
                 .find(free)?,
         };

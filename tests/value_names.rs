@@ -378,3 +378,48 @@ fn a_page_shows_the_names_of_the_whole() {
         }
     }
 }
+
+/// A user saves a structure under the name the text prints for one of its own,
+/// with the members of `v6` in the source, and types a variable with it.
+#[test]
+fn a_type_saved_under_a_printed_name_is_not_the_structure_of_the_text() {
+    let fixture = Fixture::of("stripped.so", None);
+    let image = fixture.image.to_str().unwrap();
+    for view in VIEWS {
+        let text = fixture.text("types", view);
+        assert!(text.contains("struct s_11f0_1 {"), "{text}");
+        assert!(text.contains("v6->field_8"), "{text}");
+    }
+    let plain = VIEWS.map(|view| fixture.text("types", view));
+    let own = "struct s_11f0_1 { float x; float y; };";
+    fixture.run(&["types-define", image, "--c", own]);
+    // The text does not use it yet.
+    assert_eq!(VIEWS.map(|view| fixture.text("types", view)), plain);
+    fixture.run(&[
+        "types-apply",
+        image,
+        "--address",
+        "0x11f0",
+        "--variable",
+        "v2",
+        "--type",
+        "struct s_11f0_1 *",
+    ]);
+    for view in VIEWS {
+        let text = fixture.text("types", view);
+        assert!(!text.contains("struct s_11f0_1 {"), "{text}");
+        assert!(text.contains("struct s_11f0_1 *v2 = "), "{text}");
+        assert!(text.contains("v2->x = "), "{text}");
+        assert!(text.contains("struct s_11f0_101 {"), "{text}");
+        assert!(text.contains("struct s_11f0_101 *v6 = "), "{text}");
+        assert!(text.contains("v6->field_8"), "{text}");
+    }
+    let answer = fixture.answer("types", &[]);
+    assert_eq!(
+        answer["renumbered"]["values"],
+        serde_json::json!([{"name": "s_11f0_101", "was": "s_11f0_1"}]),
+        "{answer}"
+    );
+    let none = fixture.text("types", &["--no-types"]);
+    assert_eq!(none, plain[0]);
+}
