@@ -693,6 +693,43 @@ fn a_function_that_returns_an_integer_keeps_it_over_the_call() {
     assert!(result_kept_at(blocks(vec![ret()]), &[0x9000]).is_empty());
 }
 
+/// `if (!k) return 5; int r = count(s); if (c) note(s); return r;`: GCC joins
+/// both ways before one `ret`. The 5 made on one of them says that the
+/// function returns an integer, so what `count` left is kept over `note`.
+#[test]
+fn one_result_made_for_a_joined_return_says_that_it_is_an_integer() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let blocks = |other: Vec<Effect>| {
+        let count = Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9001 },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        };
+        vec![
+            block(
+                0,
+                &[0x10, 0x20],
+                vec![write("rcx", read("rdi")), branch(0x20, Some("e"))],
+            ),
+            block(
+                0x10,
+                &[0x30],
+                vec![count, call(CallConvention::SysvAmd64, None)],
+            ),
+            block(0x20, &[0x30], other),
+            block(0x30, &[], vec![ret()]),
+        ]
+    };
+    let five = || write("rax", constant(5));
+    assert_eq!(result_kept_at(blocks(vec![five()]), &[0x9000]), [0x11]);
+    // Read by an instruction, or never made: `note` may return a number.
+    let stored = vec![five(), write("rcx", read("rax"))];
+    assert!(result_kept_at(blocks(stored), &[0x9000]).is_empty());
+    let nothing = vec![write("rcx", read("rdx"))];
+    assert!(result_kept_at(blocks(nothing), &[0x9000]).is_empty());
+}
+
 /// `if (k) return half(x);` beside `return 5;` in a function without a
 /// return there: RAX holds what it held at the entry, which is no result,
 /// also where another return shows that the function returns an integer.

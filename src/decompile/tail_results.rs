@@ -72,9 +72,40 @@ pub(crate) fn made_for_the_return(
     convention: CallConvention,
     keeps: &dyn Fn(u64) -> Option<u8>,
 ) -> bool {
+    let (made, every) = makers(ir, block, before, keeps);
+    every && !made.is_empty() && only_returned(ir, &made, convention, keeps)
+}
+
+/// Whether some value RAX may hold before the instruction at `before` of the
+/// block at `block` was made for the function's return, as
+/// [`made_for_the_return`] says of all: `mov eax, 5` that joins what a call
+/// left before one `ret`. The function returns an integer then.
+pub(crate) fn one_made_for_the_return(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    convention: CallConvention,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let (made, _) = makers(ir, block, before, keeps);
+    made.iter()
+        .any(|&made| only_returned(ir, &[made], convention, keeps))
+}
+
+/// The instructions (block and index) that made a value for RAX and nothing
+/// else ([`makes_a_result`]) which it may hold before the instruction at
+/// `before` of the block at `block`, and whether it holds one of theirs on
+/// every path.
+fn makers(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> (Vec<(usize, usize)>, bool) {
     let position = positions(ir);
     let from = predecessors(ir, &position);
     // Back to each instruction that wrote RAX.
+    let mut every = true;
     let mut made = Vec::new();
     let mut whole = vec![false; ir.blocks.len()];
     let mut work = vec![(block, before)];
@@ -92,9 +123,9 @@ pub(crate) fn made_for_the_return(
             {
                 made.push((block, last));
             }
-            Some(_) => return false,
+            Some(_) => every = false,
             // The value RAX had at the entry, or on no path at all.
-            None if from[block].is_empty() || ir.blocks[block].start == ir.entry => return false,
+            None if from[block].is_empty() || ir.blocks[block].start == ir.entry => every = false,
             None => {
                 for &earlier in &from[block] {
                     if !std::mem::replace(&mut whole[earlier], true) {
@@ -104,6 +135,18 @@ pub(crate) fn made_for_the_return(
             }
         }
     }
+    (made, every)
+}
+
+/// Whether nothing but a return may read what the instructions `made` left
+/// in RAX.
+fn only_returned(
+    ir: &FunctionIr,
+    made: &[(usize, usize)],
+    convention: CallConvention,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let position = positions(ir);
     // The numbers a call without a prototype may take in AL. It passes as
     // many floats as the callee reads or more; a variadic one spills all.
     let counts: Vec<u64> = made
@@ -145,7 +188,7 @@ pub(crate) fn made_for_the_return(
             }
         }
     }
-    !made.is_empty()
+    true
 }
 
 fn positions(ir: &FunctionIr) -> BTreeMap<u64, usize> {

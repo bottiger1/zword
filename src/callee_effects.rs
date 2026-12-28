@@ -964,8 +964,8 @@ pub(crate) enum LeavesResult {
 /// set it, which removes a stack argument. After a call of another an
 /// instruction that is no return reads that value, and so does a return
 /// where RAX was set for it alone
-/// (`decompile::tail_results::made_for_the_return`), here or at another
-/// return: the function returns an integer then. Where else only a
+/// (`decompile::tail_results::made_for_the_return`), or on one path to
+/// another return: the function returns an integer then. Where else only a
 /// return may read it, RAX stays what the call left there, its result as
 /// far as the return can tell: the callee may return in XMM0.
 pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult>) {
@@ -987,7 +987,8 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
         LeavesResult::Unknown { floats } => Some(*floats),
         _ => Some(u8::MAX),
     };
-    // Whether some return hands back what RAX was set to for it alone.
+    // Whether some return hands back, on some path, what RAX was set to for
+    // it alone.
     let integer = std::cell::OnceCell::new();
     let returns_integer = |convention: CallConvention| {
         *integer.get_or_init(|| {
@@ -996,7 +997,7 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
                 returns.any(|(at, instruction)| {
                     (instruction.effects.iter())
                         .any(|effect| matches!(effect, Effect::Return { .. }))
-                        && crate::decompile::tail_results::made_for_the_return(
+                        && crate::decompile::tail_results::one_made_for_the_return(
                             ir, position, at, convention, &passed,
                         )
                 })
