@@ -424,3 +424,94 @@ fn edits_of_a_changed_line_are_edits_of_the_stored_one() {
         assert!(joined.windows(2).all(|two| two[0].end <= two[1].start));
     }
 }
+
+/// `v1` holds a `struct conn *` first, then what `line` gives it.
+fn beside(lines: &[&str]) -> String {
+    let mut body = TWO[..3].to_vec();
+    body[0] = "    uint64_t v1, v5;";
+    body.push("    if (*(uint32_t*)v1 == 7) return 4;");
+    body.extend(lines);
+    body.push("    if (v1 == rdx) return 2;");
+    body.push("    return 3;");
+    shown(&body)
+}
+
+#[test]
+fn a_type_beside_a_value_without_one_has_a_variable() {
+    for value in [
+        "    v1 = sub_9000(rdx);",
+        "    v1 = *(uint64_t*)(rdx + 0x20);",
+        "    v1 = rdx;",
+        // Loaded or returned: another number than the one it takes.
+        "    v1 = *(uint64_t*)(v1 + 0x20);",
+        "    v1 = sub_9000(v1);",
+        "    v1 = (*(uint64_t(**)(uint64_t))rdx)(v1);",
+    ] {
+        let text = beside(&[value]);
+        for expected in [
+            "uint64_t v1, v5;",
+            "struct conn *v6 = ",
+            "if (v6->state != 0) return 1;",
+            "    v1 = ",
+            "if (v1 == (uint32_t)n) return 2;",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+    }
+}
+
+/// What is loaded through a value has a type once that value has one.
+#[test]
+fn a_type_found_by_the_split_gives_the_next_one() {
+    let text = shown(&[
+        "    uint64_t v1, v5;",
+        "    v1 = sub_9000(rdx);",
+        "    if (v1 == rdx) return 1;",
+        "    v5 = sub_9000(5);",
+        "    if (v5 == rdx) return 1;",
+        "    v1 = *(uint64_t*)(rcx + 8);",
+        "    if (*(uint32_t*)(v1 + 4) != 0) return 2;",
+        "    v5 = *(uint64_t*)(v1 + 8);",
+        "    if (*(uint32_t*)(v5 + 4) != 0) return 3;",
+        "    return *(uint32_t*)v5;",
+    ]);
+    assert_eq!(text.matches("struct conn *v").count(), 2, "{text}");
+}
+
+/// A byte result is found by what stands above it.
+#[test]
+fn what_is_left_above_a_byte_keeps_the_variable() {
+    let body = |last: &str| {
+        shown(&[
+            "    uint64_t v1;",
+            "    v1 = sub_9000(rdx);",
+            "    if (v1 == rdx) return 1;",
+            "    v1 = *(uint64_t*)(rcx + 8);",
+            "    if (*(uint32_t*)(v1 + 4) != 0) return 0;",
+            "    if (*(uint32_t*)v1 == 7) return 1;",
+            last,
+        ])
+    };
+    let merged = body("    return (v1 & 0xffffffffffffff00) | 1;");
+    assert!(!merged.contains("struct conn *v"), "{merged}");
+    let plain = body("    return 1;");
+    assert!(plain.contains("struct conn *v2 = "), "{plain}");
+}
+
+#[test]
+fn a_number_made_of_the_pointer_stays_with_it() {
+    for lines in [
+        &["    v1 = v1 & 0xfffffffffffffff8;"][..],
+        &["    v1 = (uint64_t)(uint32_t)v1;"],
+        &["    v1 = v1 - rdx;"],
+        &["    v1 = (rdx - v1) >> 3;"],
+        &["    v1 &= 0xfffffffffffffff8;"],
+        &["    v1 = *(uint64_t*)(rdx + 0x20) ^ v1;"],
+        &["    v1 = __rol8(v1, 3);"],
+        &["    v5 = v1 | 1;", "    v1 = v5;"],
+        &["    v5 = rdx;", "    v5 += v1;", "    v1 = v5 + 8;"],
+    ] {
+        let text = beside(lines);
+        assert!(!text.contains("struct conn *v"), "{lines:?}\n{text}");
+    }
+}

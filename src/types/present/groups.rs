@@ -12,10 +12,13 @@
 //!
 //! Two types for one variable cancel ([`flow`]), and it stays a number. Here
 //! its values are split first into the groups that no reader sees both of
-//! (`decompile::value_groups::parts`), and the types are asked for each. Where
-//! two groups are pointers of two types, each type has a variable of its own;
+//! (`decompile::value_groups::parts`), and the types are asked for each. Each
+//! pointer type that some of them have, but not all, has a variable of its own;
 //! the values without a type stay together. The groups of other variables, and
 //! the text of a function without such a variable, stay as they are.
+//!
+//! One type beside values without one is not enough where these may be made of
+//! the pointer: `v1 = f(k); ... v1 = v1 & ~7;` stays one number.
 //!
 //! The other layers read the stored lines, so what comes out is a list of edits
 //! of those. No line is added: a new variable is declared where it gets its one
@@ -102,8 +105,9 @@ fn planned(
             && set.get(store::VARIABLE, &key).is_none()
             && !whole.declared.contains_key(&part.name)
     });
-    let hopeful = hopeful(&texts, &found, whole);
-    found.retain(|part| hopeful.contains(&part.name));
+    // A group may get a type where one is offered for the whole variable. The
+    // types of the groups cost as much as those of the function.
+    found.retain(|part| whole.offered.contains(&part.name));
     if found.is_empty() {
         return None;
     }
@@ -150,7 +154,21 @@ fn planned(
         for kind in kinds.values_mut() {
             *kind = kind.filter(|kind| read.contains(kind));
         }
-        if read.len() < 2 {
+        // One type beside values without: not where one of them is made of
+        // another, as `v1 & ~7` is, nor for what is left above a byte.
+        let one = read.first().copied();
+        let above = format!("({} & 0xffffffffffffff00)", part.name);
+        let above = || {
+            (kinds.iter())
+                .filter(|(_, kind)| kind.is_some())
+                .filter_map(|(group, _)| part.reads.get(group))
+                .flatten()
+                .any(|&at| texts[at].contains(&above))
+        };
+        if one.is_none()
+            || kinds.values().all(|kind| *kind == one)
+            || read.len() == 1 && (made_of_itself(&texts, &part.name) || above())
+        {
             continue;
         }
         // The value the declaration gives keeps the name, or else those
@@ -287,63 +305,127 @@ fn leading_list(texts: &[String], home: usize) -> Option<usize> {
         .find(|&line| plain_list(&texts[line]) && texts[line].starts_with("    uint64_t"))
 }
 
-/// The variables of `found` whose groups may get two types, by what is known of
-/// the whole ones: types that disagree are offered for it, or one is and a value
-/// of it comes from another (`v1 = *(uint64_t*)v1;`), whose type is found with
-/// that of the first. So is a value of one that comes from such a variable. The
-/// types of the groups cost as much as those of the function.
-fn hopeful(texts: &[String], found: &[Parts], whole: &Applied) -> BTreeSet<String> {
-    let words = |text: &str| -> Vec<String> {
-        (text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
-            .filter(|word| word.starts_with('v'))
-            .map(str::to_owned)
-            .collect()
-    };
-    // The variables each line gives a value, and those it is made of.
-    let made: Vec<(String, Vec<String>)> = (texts.iter())
-        .filter_map(|line| {
-            let (to, value) = line.split_once(" = ")?;
-            Some((words(to).pop()?, words(value)))
+/// Whether a value of the variable `name` may be a number made of another one
+/// of its values, itself or by way of other variables: neither a load nor what
+/// a function of the program returned comes between.
+fn made_of_itself(texts: &[String], name: &str) -> bool {
+    let made: Vec<(&str, Vec<&str>)> = (texts.iter())
+        .flat_map(|line| assigned(line))
+        .map(|(to, value)| {
+            let of = if fetched(value) {
+                Vec::new()
+            } else {
+                named(value)
+            };
+            (to, of)
         })
         .collect();
-    let from = |start: BTreeSet<String>| {
-        let mut all = start;
-        loop {
-            let before = all.len();
-            for (to, value) in &made {
-                if !all.contains(to) && value.iter().any(|word| all.contains(word)) {
-                    all.insert(to.clone());
-                }
-            }
-            if all.len() == before {
-                return all;
-            }
-        }
-    };
-    let gets = |part: &Parts, all: &BTreeSet<String>| {
-        (made.iter())
-            .any(|(to, value)| *to == part.name && value.iter().any(|word| all.contains(word)))
-    };
-    let mut hopeful: BTreeSet<String> = (found.iter())
-        .map(|part| &part.name)
-        .filter(|name| whole.several.contains(*name))
-        .cloned()
-        .collect();
+    let mut from = BTreeSet::from([name]);
     loop {
-        let all = from(hopeful.clone());
-        let before = hopeful.len();
-        hopeful.extend(
-            (found.iter())
-                .filter(|part| {
-                    !all.is_empty() && gets(part, &all)
-                        || whole.offered.contains(&part.name)
-                            && gets(part, &from([part.name.clone()].into()))
-                })
-                .map(|part| part.name.clone()),
-        );
-        if hopeful.len() == before {
-            return hopeful;
+        let before = from.len();
+        for (to, value) in &made {
+            if value.iter().any(|word| from.contains(word)) {
+                if *to == name {
+                    return true;
+                }
+                from.insert(to);
+            }
         }
+        if from.len() == before {
+            return false;
+        }
+    }
+}
+
+/// The names in `text`, those of types with them.
+fn named(text: &str) -> Vec<&str> {
+    (text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()))
+        .collect()
+}
+
+/// What a line gives a value, by its last name, and the rest of the line
+/// behind the `=`: `v1 = 3;`, `v1 += 3;`, `if (v2) frame.slot_8 = 3;`.
+fn assigned(line: &str) -> Vec<(&str, &str)> {
+    (line.match_indices("= "))
+        .filter_map(|(at, _)| {
+            let before = &line[..at];
+            let compares = before.ends_with(['=', '!', '<', '>'])
+                && !before.ends_with("<<")
+                && !before.ends_with(">>");
+            let to = *named(before).last()?;
+            let ends = before.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            (!compares && ends.ends_with(to)).then_some((to, &line[at + 2..]))
+        })
+        .collect()
+}
+
+/// Whether `value` as a whole is loaded, or what a function of the program or
+/// one called through a pointer returned.
+fn fetched(value: &str) -> bool {
+    let mut value = value.to_owned();
+    while let Some(start) = value.find("/*") {
+        let Some(end) = value[start..].find("*/") else {
+            return false;
+        };
+        value.replace_range(start..start + end + 2, "");
+    }
+    // Past the `(` that begins it to behind its `)`.
+    let past = |text: &str| -> Option<usize> {
+        let mut depth = 0usize;
+        for (at, c) in text.char_indices() {
+            match c {
+                '"' | '\'' => return None,
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = value.trim().trim_end_matches(';').trim();
+    let mut loaded = false;
+    loop {
+        if let Some(behind) = rest.strip_prefix('*') {
+            loaded = true;
+            rest = behind.trim_start();
+            continue;
+        }
+        let cast = rest
+            .starts_with('(')
+            .then(|| past(rest))
+            .flatten()
+            .filter(|&end| {
+                let inside = &rest[1..end - 1];
+                inside.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && inside.chars().all(|c| word(c) || c == ' ' || c == '*')
+                    && !rest[end..].trim().is_empty()
+            });
+        let Some(end) = cast else { break };
+        rest = rest[end..].trim_start();
+    }
+    let own = rest.trim_start_matches(word);
+    let name = &rest[..rest.len() - own.len()];
+    if name.is_empty() {
+        let Some(end) = past(rest).filter(|_| rest.starts_with('(')) else {
+            return false;
+        };
+        rest = rest[end..].trim();
+        // `(*v1)(rcx)`
+        return match past(rest).filter(|_| rest.starts_with('(')) {
+            Some(end) => rest[end..].trim().is_empty(),
+            None => rest.is_empty() && loaded,
+        };
+    }
+    match past(own).filter(|_| own.starts_with('(')) {
+        Some(end) => name.starts_with("sub_") && own[end..].trim().is_empty(),
+        None => own.is_empty() && loaded,
     }
 }
 

@@ -431,8 +431,6 @@ pub struct Applied {
     naming: globals::Naming,
     /// The pointer types the variables of the text are declared with.
     declared: BTreeMap<String, String>,
-    /// The variables whose values and readers have more than one type.
-    several: BTreeSet<String>,
     /// The variables offered a type.
     offered: BTreeSet<String>,
     /// What the types the values of variables give them rest on.
@@ -1912,7 +1910,6 @@ fn apply_under(
             prototype: (false, false),
             naming: globals::Naming::default(),
             declared: context.declared_pointers(),
-            several: travelled.solved.several.clone(),
             offered: travelled.solved.offered.clone(),
             rests: travelled.solved.rests.clone(),
         });
@@ -2501,7 +2498,6 @@ fn apply_under(
         prototype,
         naming,
         declared: context.declared_pointers(),
-        several: travelled.solved.several.clone(),
         offered: travelled.solved.offered.clone(),
         rests: travelled.solved.rests.clone(),
     })
