@@ -22,6 +22,9 @@
 //! What stands between two tests may be one assignment, which then is a part
 //! of the second: `if (a || (v = e) != 0)`. `if (a) { if (b) { X } }` is
 //! `if (a && b) { X }` ([`nested`]).
+//!
+//! A loop whose test stands twice, or in it as its first statement, has it in
+//! its head ([`early_tests`]).
 
 use std::collections::BTreeMap;
 
@@ -32,7 +35,7 @@ use super::jump_tests::{
     Given, Join, assigned, both, condition, find_ifs, is_type, kind_of, made, opposed,
 };
 use super::tail_copies::{
-    Item, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
+    Item, Kind, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
     one_statement, printed, remark, seen, tree_of,
 };
 use super::truth::Bools;
@@ -89,6 +92,7 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         tree = next;
         changed = true;
     }
+    changed |= early_tests(&mut tree, &mut Vec::new(), bools);
     if !changed {
         return none;
     }
@@ -156,6 +160,97 @@ fn notes(notes: &[&str]) -> String {
         "" => text,
         _ => format!("{HELD}{text}*/"),
     }
+}
+
+/// `if (c) { do { S } while (c); }` and `while (true) { if (!c) break; S }` as
+/// `while (c) { S }`. Whether any was in `list`, which stands at `path`.
+///
+/// Each way runs `c` once before each `S` and once before control leaves, a
+/// call or an assignment in it too, and `continue` goes to it.
+fn early_tests(tree: &mut Vec<Item>, path: &mut Path, bools: &Bools) -> bool {
+    let mut changed = false;
+    for index in 0..list_at(tree, path).len() {
+        let item = &list_at(tree, path)[index];
+        if let Some(next) = tested_twice(item).or_else(|| tested_first(tree, path, index, bools))
+            && let Some(list) = list_at_mut(tree, path)
+        {
+            // (`else if` that is no `if` any more is one in the `else`.)
+            list[index] = next;
+            changed = true;
+        }
+        for slot in 0..lists(&list_at(tree, path)[index]).len() {
+            path.push((index, slot));
+            changed |= early_tests(tree, path, bools);
+            path.pop();
+        }
+    }
+    changed
+}
+
+fn tested_twice(item: &Item) -> Option<Item> {
+    let Item::If {
+        head,
+        then_,
+        else_: None,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let [
+        Item::Block {
+            kind: Kind::Loop,
+            head: first,
+            body,
+            close,
+        },
+    ] = then_.as_slice()
+    else {
+        return None;
+    };
+    let test = condition(head)?;
+    (first == "do" && *close == format!("}} while ({test});")).then(|| Item::Block {
+        kind: Kind::Loop,
+        head: format!("while ({test})"),
+        body: body.clone(),
+        close: "}".to_owned(),
+    })
+}
+
+fn tested_first(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Item> {
+    let Item::Block {
+        kind: Kind::Loop,
+        head,
+        body,
+        close,
+    } = &list_at(tree, path)[index]
+    else {
+        return None;
+    };
+    let [
+        Item::If {
+            head: test,
+            then_,
+            else_: None,
+            ..
+        },
+        rest @ ..,
+    ] = body.as_slice()
+    else {
+        return None;
+    };
+    if head != "while (true)" || rest.is_empty() || *then_ != [Item::Line("break;".to_owned())] {
+        return None;
+    }
+    let test = opposed(condition(test)?, &|name| {
+        kind_of(tree, path, index, name, Some(bools))
+    })?;
+    Some(Item::Block {
+        kind: Kind::Loop,
+        head: format!("while ({})", condition(&test)?),
+        body: rest.to_vec(),
+        close: close.clone(),
+    })
 }
 
 /// `else { if (a) .. }` as `else if (a) ..`.

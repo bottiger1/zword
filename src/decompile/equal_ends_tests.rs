@@ -1210,3 +1210,134 @@ fn a_line_with_more_than_its_arm_is_not_read() {
     if (a == 2) g(a); return;",
     );
 }
+
+#[test]
+fn a_loop_whose_test_stands_twice_has_it_once() {
+    becomes(
+        "
+    if (a < b) {
+        do {
+            a = k(a);
+            if (a == 3) continue;
+            if (a == 4) break;
+            g(a);
+        } while (a < b);
+    }
+    return a;",
+        "
+    while (a < b) {
+        a = k(a);
+        if (a == 3) continue;
+        if (a == 4) break;
+        g(a);
+    }
+    return a;",
+    );
+    // A call runs as often.
+    becomes(
+        "
+    if (a == 1) {
+        g(1);
+    } else if (k(a) != 0) {
+        do {
+            g(a);
+        } while (k(a) != 0);
+    }
+    return a;",
+        "
+    if (a == 1) {
+        g(1);
+    } else {
+        while (k(a) != 0) {
+            g(a);
+        }
+    }
+    return a;",
+    );
+}
+
+#[test]
+fn a_loop_with_more_around_it_keeps_its_test() {
+    // `h` runs only where the first test held.
+    stays(
+        "
+    if (a < b) {
+        do {
+            a = k(a);
+        } while (a < b);
+        h(a);
+    }
+    return a;",
+    );
+    stays(
+        "
+    if (a < b) {
+        do {
+            a = k(a);
+        } while (a < b);
+    } else {
+        h(a);
+    }
+    return a;",
+    );
+    stays(
+        "
+    if (a < b) {
+        do {
+            a = k(a);
+        } while (a <= b);
+    }
+    return a;",
+    );
+}
+
+#[test]
+fn a_loop_that_leaves_first_has_its_test_in_the_head() {
+    becomes(
+        "
+    while (true) {
+        if (a == 7 || b < 3) break;
+        a = k(a);
+        if (a == 3) continue;
+        g(a);
+    }
+    return a;",
+        "
+    while (a != 7 && !(b < 3)) {
+        a = k(a);
+        if (a == 3) continue;
+        g(a);
+    }
+    return a;",
+    );
+    // The test may be of a class.
+    stays(
+        "
+    while (true) {
+        if (s->on) break;
+        g(a);
+    }
+    return a;",
+    );
+    // The assignment runs each time.
+    stays(
+        "
+    while (true) {
+        a = k(a);
+        if (a == 7) break;
+        g(a);
+    }
+    return a;",
+    );
+    stays(
+        "
+    while (true) {
+        if (a == 7) {
+            h(a);
+            break;
+        }
+        g(a);
+    }
+    return a;",
+    );
+}
