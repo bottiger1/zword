@@ -575,3 +575,38 @@ fn what_a_void_call_leaves_keeps_no_variable() {
         assert!(!text.contains("v1"), "{text}");
     }
 }
+
+/// `if (v1->flag) v1 = act();`: the condition reads the variable before the
+/// call, and in a loop the next round after it.
+#[test]
+fn a_test_before_a_void_call_reads_nothing_it_leaves() {
+    let body = |around: [&str; 2]| {
+        let texts = [
+            "void sub_2000(uint64_t rcx, uint32_t rdx) {",
+            "    uint64_t v1 = *(uint64_t*)(rcx + 8);",
+            around[0],
+            "    if (*(uint32_t*)(v1 + 0x58) != 0) v1 = sub_7000(rdx);",
+            around[1],
+            "    *(uint32_t*)rcx = 0;",
+            "}",
+        ];
+        let prototypes = [
+            ("0x2000", "void f(struct conn *c, int n)"),
+            ("0x7000", "void act(int n)"),
+        ];
+        let world = Some(&Lossy as &dyn flow::World);
+        flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world).join("\n")
+    };
+    let text = body(["    if (rdx > 2) {", "    }"]);
+    assert!(text.contains(" != 0) act(n);"), "{text}");
+    for around in [
+        ["    while (rdx != 0) {", "    }"],
+        ["    label_1:", "    if (rdx > 2) goto label_1;"],
+    ] {
+        let text = body(around);
+        assert!(text.contains("= act(n);"), "{text}");
+    }
+    // The call takes what the variable held.
+    let text = body(["    v1 = sub_7000(v1);", "    if (rdx > 2) return;"]);
+    assert!(text.contains(" != 0) act(n);"), "{text}");
+}
