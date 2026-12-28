@@ -515,7 +515,7 @@ fn undeclared(
 }
 
 /// `value` as a `kind`.
-fn converted(kind: &str, value: &str) -> String {
+pub(super) fn converted(kind: &str, value: &str) -> String {
     let cast = format!("({kind})");
     if !one(value) {
         return format!("{cast}({value})");
@@ -853,7 +853,7 @@ impl Test {
 }
 
 /// What the parentheses around all of `text` hold.
-fn whole(text: &str) -> Option<&str> {
+pub(super) fn whole(text: &str) -> Option<&str> {
     let end = text
         .strip_prefix('(')
         .and(closing(text, 0, &code_ranges(text)))?;
