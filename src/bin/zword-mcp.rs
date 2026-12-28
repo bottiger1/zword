@@ -5024,7 +5024,6 @@ impl Zword {
         // and to function listings, after the cache (see the cache key).
         let annotate = binary.annotations.unwrap_or(true);
         let present = annotate && (shape.is_some() || tool == "list_functions");
-        let max_bytes = arguments["max_bytes"].as_u64().map(|bytes| bytes as usize);
         let max_reply_bytes = arguments["max_reply_bytes"]
             .as_u64()
             .map(|bytes| bytes as usize);
@@ -5265,14 +5264,10 @@ impl Zword {
                     rows: false,
                     readable_rows: false,
                 };
-                value = zword::annotations::present::finish_view(
-                    &session,
-                    value,
-                    max_bytes,
-                    view,
-                    shape_answer,
-                );
+                value =
+                    zword::annotations::present::finish_view(&session, value, view, shape_answer);
                 zword::classes::present::show_definitions(&session, &mut value);
+                zword::annotations::present::cut_page(&session, &mut value);
                 if shape.is_some_and(|(tool, _)| tool == onecall::Tool::Decompile) {
                     zword::tables::show::attach(&session, &mut value);
                 }
@@ -10860,6 +10855,7 @@ impl Zword {
             compact_evidence: request.compact_evidence,
             assume_entry: request.assume_entry || special_entry,
             tables_first: detail == onecall::Detail::Brief,
+            cut_when_shown: true,
         };
         let mut arguments = if request.entry {
             json!({ "entry": true })

@@ -982,6 +982,9 @@ pub struct Session<'a> {
     /// Which lines of the text last shown are stored ones; `None` before a
     /// view shows a text.
     pub shown_lines: RefCell<Option<shown_lines::ShownLines>>,
+    /// The page the text last read whole is to be cut to
+    /// ([`DecompileOptions::cut_when_shown`]).
+    pub asked_page: RefCell<Option<shown_lines::AskedPage>>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1125,6 +1128,7 @@ impl<'a> Session<'a> {
             given_way: RefCell::new(None),
             local_names: RefCell::default(),
             shown_lines: RefCell::new(None),
+            asked_page: RefCell::new(None),
         }
     }
 
@@ -5304,6 +5308,11 @@ pub struct DecompileOptions {
     /// one. The answer then has no `function` row and no `index` summary,
     /// which only a full answer shows.
     pub tables_first: bool,
+    /// Return the whole function, and note in [`Session::asked_page`] the
+    /// page `offset` and `max_bytes` ask for: the caller shows the answer
+    /// through `annotations::present::finish_view` and cuts it with
+    /// `annotations::present::cut_page`, so that all pages are of one text.
+    pub cut_when_shown: bool,
 }
 
 impl Default for DecompileOptions {
@@ -5315,6 +5324,7 @@ impl Default for DecompileOptions {
             compact_evidence: false,
             assume_entry: false,
             tables_first: false,
+            cut_when_shown: false,
         }
     }
 }
@@ -5359,6 +5369,15 @@ fn attached(decompiled: Value) -> Value {
         {
             row[key] = value.clone();
         }
+    }
+    // The text attached is the stored one, and so must the rest be: names,
+    // types and classes can call a value by another name.
+    if let Some(arguments) = row
+        .pointer_mut("/next_call/arguments")
+        .and_then(Value::as_object_mut)
+    {
+        arguments.insert("annotations".into(), json!(false));
+        arguments.insert("classes".into(), json!(false));
     }
     if matches!(
         decompiled["address_match"].as_str(),
@@ -5444,6 +5463,7 @@ pub fn attach_decompilations(
             compact_evidence: false,
             assume_entry,
             tables_first: false,
+            cut_when_shown: false,
         };
         match decompile(session, subject, options) {
             Ok(value) => {
@@ -5517,6 +5537,7 @@ fn main_from_entry(session: &Session<'_>) -> Option<(u64, u64)> {
         compact_evidence: false,
         assume_entry: true,
         tables_first: false,
+        cut_when_shown: false,
     };
     let decompiled = decompile(session, &Subject::Address(entry), options).ok()?;
     let text = decompiled["pseudocode"].as_str()?;
@@ -5698,6 +5719,9 @@ fn decompile_function(
         (1..=MAX_DECOMPILE_BYTES).contains(&options.max_bytes),
         "max_bytes must be between 1 and {MAX_DECOMPILE_BYTES}"
     );
+    if options.cut_when_shown {
+        session.asked_page.replace(None);
+    }
     let mut function_row = Value::Null;
     let address_match;
     let mut index_row = Value::Null;
@@ -5876,9 +5900,16 @@ fn decompile_function(
     );
     let mut text = String::new();
     let mut evidence: Vec<Value> = Vec::new();
-    let mut at = options.offset;
+    // A page cut from the shown text is read with the rest of the function.
+    let start = if options.cut_when_shown {
+        0
+    } else {
+        options.offset
+    };
+    let mut at = start;
     let mut bytes = 0_usize;
-    let mut page = if options.offset == 0 {
+    let mut asked_end = None;
+    let mut page = if start == 0 {
         quick.decompilation
     } else {
         decomp_store::read_decompilation_page(
@@ -5886,7 +5917,7 @@ fn decompile_function(
             session.binary_id,
             entry,
             &artifact.artifact_id,
-            options.offset,
+            start,
             decomp_store::MAX_DECOMPILATION_PAGE_LINES,
         )?
     };
@@ -5976,11 +6007,16 @@ fn decompile_function(
                 line.text.len() + 1
             };
             // Always return at least one line, so paging makes progress.
-            if bytes + cost > options.max_bytes && at > options.offset {
-                full = true;
-                break 'pages;
+            if at >= options.offset && asked_end.is_none() {
+                if bytes + cost > options.max_bytes && at > options.offset {
+                    if !options.cut_when_shown {
+                        full = true;
+                        break 'pages;
+                    }
+                    asked_end = Some(at);
+                }
+                bytes += cost;
             }
-            bytes += cost;
             if let Some(row) = row {
                 evidence.push(row);
             } else {
@@ -6004,7 +6040,7 @@ fn decompile_function(
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
         artifact_id: artifact.artifact_id.clone(),
-        offset: options.offset,
+        offset: start,
         lines: returned,
     }));
     // Request/text completion is distinct from completeness of the inferred
@@ -6041,10 +6077,10 @@ fn decompile_function(
             "block_count": quick.graph.block_count,
             "cached": quick.graph.cached,
         },
-        "offset": options.offset,
-        "lines_returned": at - options.offset,
+        "offset": start,
+        "lines_returned": at - start,
         "next_offset": next_offset,
-        "complete_text": next_offset.is_none() && options.offset == 0,
+        "complete_text": next_offset.is_none() && start == 0,
     });
     // What the return type rests on: a strict consumer reads it instead of
     // the declaration.
@@ -6073,7 +6109,16 @@ fn decompile_function(
             result["decompilation"]["unmodeled_instruction_count"] = json!(total);
         }
     }
-    if let Some(offset) = next_offset {
+    if options.cut_when_shown {
+        *session.asked_page.borrow_mut() = Some(shown_lines::AskedPage {
+            offset: options.offset,
+            max_bytes: options.max_bytes,
+            end: asked_end,
+            grown: false,
+            next_call: Value::Null,
+        });
+    }
+    if let Some(offset) = next_offset.or(options.cut_when_shown.then_some(line_count)) {
         // The exact call that returns the next lines.
         let mut arguments = json!({
             "binary_id": session.binary_id,
@@ -6105,9 +6150,7 @@ fn decompile_function(
         result["pseudocode"] = json!(text);
     }
     result["next"] = json!(match next_offset {
-        Some(_) =>
-            "The function is longer than this call's byte budget. Repeat the call with offset \
-             set to next_offset, or raise max_bytes.",
+        Some(_) => MORE_LINES,
         None =>
             "This is the whole function. Pseudocode, the function boundary, and the graph are \
              inferred. Check analysis_status, decompilation.ir_status and graph.status; \
@@ -6117,6 +6160,10 @@ fn decompile_function(
     });
     Ok(result)
 }
+
+/// What an answer without all lines of its function says to do next.
+pub(crate) const MORE_LINES: &str = "The function is longer than this call's byte budget. Repeat \
+     the call with offset set to next_offset, or raise max_bytes.";
 
 /// The worst completeness state across the inferred native pipeline. A
 /// completed request may still contain partial, unsupported, or failed work.
@@ -10110,7 +10157,8 @@ mod tests {
         assert_eq!(
             attached[0]["next_call"],
             json!({"tool": "decompile", "arguments": {
-                "binary_id": binary_id, "address": "0x1000", "offset": 1, "assume_entry": true}})
+                "binary_id": binary_id, "address": "0x1000", "offset": 1, "assume_entry": true,
+                "annotations": false, "classes": false}})
         );
         for (row, address) in [(&attached[1], "0x1030"), (&attached[2], "0x1040")] {
             assert_eq!(

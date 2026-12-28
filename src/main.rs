@@ -458,9 +458,6 @@ struct OneCallTarget {
     /// of the image prints with it.
     #[arg(long)]
     pdb: bool,
-    /// The pseudocode budget of a decompile answer, for annotated lines.
-    #[arg(skip)]
-    annotated_bytes: Option<usize>,
     /// A decompile answer: whether `--verbose` was given (the default text
     /// already has every comment; its continuation keeps the flag).
     #[arg(skip)]
@@ -620,14 +617,12 @@ impl OneCallTarget {
                 rows: false,
                 readable_rows: false,
             };
-            result = zword::annotations::present::finish_view(
-                &session,
-                result,
-                self.annotated_bytes,
-                view,
-                shape,
-            );
+            result = zword::annotations::present::finish_view(&session, result, view, shape);
             zword::classes::present::show_definitions(&session, &mut result);
+            zword::annotations::present::cut_page(&session, &mut result);
+            if !classes && result["next_call"].is_object() {
+                result["next_call"]["arguments"]["classes"] = serde_json::json!(false);
+            }
             if tool == onecall::Tool::Decompile {
                 zword::tables::show::attach(&session, &mut result);
             }
@@ -4574,8 +4569,8 @@ fn run(command: Command) -> Result<()> {
                 // A brief answer shows no function row or index summary,
                 // so a declared start needs no function index.
                 tables_first: detail.detail()? == onecall::Detail::Brief,
+                cut_when_shown: true,
             };
-            target.annotated_bytes = Some(max_bytes);
             target.verbose = Some(verbose);
             target.readable = readable;
             target.quiet = quiet;

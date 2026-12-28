@@ -158,7 +158,7 @@ fn rendered_page(
         "pseudocode": text,
     });
     let page = crate::annotations::value_names::give_way(session, page, true);
-    let shown = crate::annotations::present::finish_in(session, page, None, true, |page| page);
+    let shown = crate::annotations::present::finish_in(session, page, true, |page| page);
     match shown["pseudocode"].as_str() {
         Some(text) if text.lines().count() == lines.len() => (
             text.lines().map(str::to_owned).collect(),

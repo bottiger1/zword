@@ -1041,7 +1041,7 @@ fn declaration_shown(
         rows: false,
         readable_rows: false,
     };
-    let answer = annotations::present::finish_view(session, answer, None, view, |answer| answer);
+    let answer = annotations::present::finish_view(session, answer, view, |answer| answer);
     if answer["complete_text"] != true || answer.get("renumbered").is_some() {
         return None;
     }

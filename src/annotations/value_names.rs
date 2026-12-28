@@ -429,7 +429,6 @@ fn find(session: &Session<'_>, answer: &Value, types: bool) -> Option<GivenWay> 
         &set,
         None,
         &mut whole,
-        None,
         types,
         &mut Default::default(),
     );

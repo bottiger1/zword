@@ -260,8 +260,7 @@ pub(super) fn fit_decompile_reply(
         };
         match read {
             Some(read) if text.is_empty() || text.ends_with('\n') => (displayed, read),
-            // Which lines a cut would leave to the next page is not known: the
-            // text is given whole or not at all.
+            // Which lines a cut would leave to the next page is not known.
             _ => {
                 let required = Some(original_required)
                     .filter(|&bytes| bytes <= super::page_budget::MAX_REPLY_BYTES);

@@ -14622,6 +14622,22 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
         let excerpt = &row["at_uses"];
         assert_eq!(row["complete_text"], false, "{found}");
         assert_eq!(excerpt["status"], status, "{found}");
+        // The rest of the row's text is the stored one too.
+        let arguments = &row["next_call"]["arguments"];
+        let rest = text_payload(&server.call("decompile", arguments.clone()));
+        let mut stored = arguments.clone();
+        stored["offset"] = json!(0);
+        let whole = text_payload(&server.call("decompile", stored));
+        assert_eq!(whole["complete_text"], true, "{whole}");
+        assert_eq!(
+            format!(
+                "{}{}",
+                row["pseudocode"].as_str().unwrap(),
+                rest["pseudocode"].as_str().unwrap()
+            ),
+            whole["pseudocode"],
+            "{found}"
+        );
         assert_eq!(excerpt["partial"].is_string(), types, "{found}");
     }
 }

@@ -168,17 +168,16 @@ impl<'a> Presenter<'a> {
             // `row_lines` prints it.
             partial_line: false,
         };
-        let shown =
-            crate::annotations::present::finish_view(session, answer, None, view, |answer| {
-                crate::classes::present::finish(
-                    session,
-                    Tool::Decompile,
-                    classes,
-                    self.layers.readable,
-                    answer,
-                    |answer| answer,
-                )
-            });
+        let shown = crate::annotations::present::finish_view(session, answer, view, |answer| {
+            crate::classes::present::finish(
+                session,
+                Tool::Decompile,
+                classes,
+                self.layers.readable,
+                answer,
+                |answer| answer,
+            )
+        });
         let partial = crate::annotations::present::partial_under_types(saved.status, &shown)
             .map(str::to_owned);
         let settled = crate::annotations::present::complete_under_types(saved.status, &shown);

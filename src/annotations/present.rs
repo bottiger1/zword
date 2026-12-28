@@ -175,7 +175,6 @@ pub(super) struct Summary {
     /// ([`DIFFERS`], [`NOT_READABLE`]), each with what was saved.
     stale: BTreeMap<(&'static str, String), Map<String, Value>>,
     tokens_missing: bool,
-    cut_lines: bool,
     error: Option<String>,
     library_substitutions: usize,
     library_seen: Vec<Value>,
@@ -215,15 +214,14 @@ impl Summary {
 }
 
 /// Annotate a one-call answer. `shape` turns the full answer into the
-/// requested detail; `max_bytes` is a decompilation's pseudocode budget.
+/// requested detail.
 pub fn finish(
     root: &Path,
     binary_id: &str,
     answer: Value,
-    max_bytes: Option<usize>,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
-    finish_with(root, binary_id, answer, max_bytes, true, shape)
+    finish_with(root, binary_id, answer, true, shape)
 }
 
 /// [`finish`], saying whether saved types (`crate::types`) are applied to
@@ -232,11 +230,10 @@ pub fn finish_with(
     root: &Path,
     binary_id: &str,
     answer: Value,
-    max_bytes: Option<usize>,
     types: bool,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
-    finish_inner(root, binary_id, None, answer, max_bytes, types, shape)
+    finish_inner(root, binary_id, None, answer, types, shape)
 }
 
 /// [`finish_with`] for an answer built in `session`: a decompilation's
@@ -245,7 +242,6 @@ pub fn finish_with(
 pub fn finish_in(
     session: &Session<'_>,
     answer: Value,
-    max_bytes: Option<usize>,
     types: bool,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
@@ -254,7 +250,6 @@ pub fn finish_in(
         session.binary_id,
         Some(session),
         answer,
-        max_bytes,
         types,
         shape,
     )
@@ -292,11 +287,26 @@ pub struct View {
 /// [`finish_in`] with the layers of `view`.
 pub fn finish_view(
     session: &Session<'_>,
-    answer: Value,
-    max_bytes: Option<usize>,
+    mut answer: Value,
     view: View,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
+    if let Some(asked) = session.asked_page.borrow_mut().as_mut()
+        && let Some(answer) = answer.as_object_mut()
+        && let Some(mut call) = answer.remove("next_call")
+    {
+        // The next page is one of the same text.
+        for (argument, shown, default) in [
+            ("annotations", view.annotations, true),
+            ("types", view.types, true),
+            ("readable", view.readable, false),
+        ] {
+            if shown != default {
+                call["arguments"][argument] = json!(shown);
+            }
+        }
+        asked.next_call = call;
+    }
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
     session
@@ -333,7 +343,7 @@ pub fn finish_view(
         None
     };
     let mut shaped = if view.annotations {
-        finish_in(session, answer, max_bytes, view.types, shape)
+        finish_in(session, answer, view.types, shape)
     } else {
         shape(answer)
     };
@@ -369,11 +379,7 @@ pub fn finish_view(
         declare_frame_variables(session, &mut shaped);
     }
     if view.readable {
-        // The guesses of a whole text are not made on a part of it: the page
-        // after a cut would be another text.
-        let quiet = crate::decompile::guesses::is_whole(&shaped)
-            .then(|| shaped["pseudocode"].as_str().map(str::to_owned))
-            .flatten();
+        let quiet = shaped["pseudocode"].as_str().map(str::to_owned);
         let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
         crate::decompile::guesses::apply_answer_framed(
             &mut shaped,
@@ -394,14 +400,8 @@ pub fn finish_view(
                 shaped["names"]["debug_info"] = json!(rows);
             }
         }
-        if let Some(text) = shaped["pseudocode"].as_str() {
-            shown_lines(&session.shown_lines, |lines| {
-                if quiet.is_some_and(|quiet| quiet != text) {
-                    lines.cannot_be_cut();
-                } else {
-                    lines.rewritten(text.split_terminator('\n').count());
-                }
-            });
+        if let (Some(quiet), Some(text)) = (quiet, shaped["pseudocode"].as_str()) {
+            note_rewritten(session, &quiet, text);
         }
     }
     if view.annotations && !view.rows {
@@ -409,6 +409,74 @@ pub fn finish_view(
         say_stale_variables(&session.shown_lines, &mut shaped);
     }
     shaped
+}
+
+/// Cut the answer of a function presented whole to the page its call asked
+/// for ([`Session::asked_page`]). Called when every layer that writes the text
+/// has, so that all pages of a function are parts of one text. A whole
+/// function whose stored text, and that text with its names and types, fit
+/// the bytes asked for is not cut.
+pub fn cut_page(session: &Session<'_>, answer: &mut Value) {
+    let Some(asked) = session.asked_page.borrow_mut().take() else {
+        return;
+    };
+    if asked.offset == 0 && asked.end.is_none() && !asked.grown {
+        return;
+    }
+    let Some(line_count) = answer["decompilation"]["line_count"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+    else {
+        return;
+    };
+    let next = if let Some(rows) = answer.get_mut("lines").and_then(Value::as_array_mut) {
+        // One row for each stored line.
+        let end = asked.end.unwrap_or(line_count);
+        rows.truncate(end);
+        rows.drain(..asked.offset.min(rows.len()));
+        (end < line_count).then_some(end)
+    } else if let Some(text) = answer["pseudocode"].as_str() {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let bytes: Vec<usize> = lines.iter().map(|line| line.len()).collect();
+        let mut shown = session.shown_lines.borrow_mut();
+        let shown = shown.get_or_insert_with(|| ShownLines::each(line_count));
+        if shown.read(lines.len(), Some(line_count)).is_none() {
+            shown.rewritten(&[], &lines);
+        }
+        let (page, next) = shown.page(asked.offset, asked.max_bytes, &bytes);
+        shown.cut_to(
+            page.clone(),
+            asked.offset,
+            next.unwrap_or(line_count) - asked.offset,
+        );
+        let text = lines[page].concat();
+        answer["pseudocode"] = json!(text);
+        next
+    } else {
+        return;
+    };
+    if asked.offset > 0 {
+        answer["offset"] = json!(asked.offset);
+        if let Some(answer) = answer.as_object_mut() {
+            answer.remove("partial_line");
+        }
+        say_stale_variables(&session.shown_lines, answer);
+    }
+    if answer.get("lines_returned").is_some() {
+        answer["lines_returned"] = json!(next.unwrap_or(line_count) - asked.offset);
+    }
+    answer["complete_text"] = json!(asked.offset == 0 && next.is_none());
+    if let Some(next) = next {
+        answer["next_offset"] = json!(next);
+        let mut call = asked.next_call;
+        if call.is_object() {
+            call["arguments"]["offset"] = json!(next);
+            answer["next_call"] = call;
+        }
+        if answer.get("next").is_some() {
+            answer["next"] = json!(onecall::MORE_LINES);
+        }
+    }
 }
 
 /// Say at the start of every page of a function's text which of its variables
@@ -463,6 +531,21 @@ fn say_stale_variables(shown: &RefCell<Option<ShownLines>>, shaped: &mut Value) 
 fn shown_lines(shown: &RefCell<Option<ShownLines>>, change: impl FnOnce(&mut ShownLines)) {
     if let Some(lines) = shown.borrow_mut().as_mut() {
         change(lines);
+    }
+}
+
+/// Note that a layer made the text `after` of `before`, without saying which
+/// lines it changed. Only a text that may be cut needs them.
+fn note_rewritten(session: &Session<'_>, before: &str, after: &str) {
+    if session.asked_page.borrow().is_none() {
+        session.shown_lines.replace(None);
+    } else if before != after {
+        shown_lines(&session.shown_lines, |lines| {
+            lines.rewritten(
+                &before.split_terminator('\n').collect::<Vec<_>>(),
+                &after.split_terminator('\n').collect::<Vec<_>>(),
+            );
+        });
     }
 }
 
@@ -702,11 +785,19 @@ impl QuietPage {
             lines.insert(0, usize::from(partial.is_some()));
         });
         let (projected, slots) = if readable && whole {
+            let before: Vec<String> = projected.iter().flatten().cloned().collect();
             let shown = crate::decompile::private_stores::leave_out(
                 &lines,
                 projected,
                 &|store, register, offset| session.saves_register(store, register, offset),
             );
+            // The `// partial:` line stays in front.
+            let texts = |lines: &[String]| -> String {
+                (partial.iter().chain(lines))
+                    .flat_map(|line| [line.as_str(), "\n"])
+                    .collect()
+            };
+            note_rewritten(session, &texts(&before), &texts(&shown.lines));
             (shown.lines, shown.slots)
         } else {
             (projected.into_iter().flatten().collect(), Vec::new())
@@ -902,7 +993,6 @@ fn finish_inner(
     binary_id: &str,
     session: Option<&Session<'_>>,
     answer: Value,
-    max_bytes: Option<usize>,
     types: bool,
     shape: impl FnOnce(Value) -> Value,
 ) -> Value {
@@ -950,11 +1040,17 @@ fn finish_inner(
         &set,
         library,
         &mut answer,
-        max_bytes,
         types,
         &mut summary,
     ) {
         summary.error = Some(format!("{error:#}"));
+    }
+    if let Some(session) = session
+        && let Some(asked) = session.asked_page.borrow_mut().as_mut()
+    {
+        asked.grown = answer["pseudocode"]
+            .as_str()
+            .is_some_and(|text| text.len() > asked.max_bytes);
     }
     let subject = answer.get("address").and_then(parse_hex);
     let carried: Vec<(&str, Value)> = CARRIED
@@ -1072,11 +1168,6 @@ fn finish_inner(
     if summary.tokens_missing {
         out["tokens"] = json!(
             "absent: this decompilation has no token spans, so names in the pseudocode are not replaced; comments are shown"
-        );
-    }
-    if summary.cut_lines {
-        out["paging"] = json!(
-            "Annotated lines are longer than stored lines, so this page holds fewer lines; next_offset counts stored lines as always."
         );
     }
     if let Some(error) = summary.error {
@@ -1240,7 +1331,6 @@ pub(super) fn rewrite_decompilation(
     set: &AnnotationSet,
     library: Option<&Applied>,
     answer: &mut Value,
-    max_bytes: Option<usize>,
     types: bool,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -1519,7 +1609,7 @@ pub(super) fn rewrite_decompilation(
     {
         return Ok(());
     }
-    summary.cut_lines = replace_pseudocode_page(answer, &rewritten, offset, max_bytes, types);
+    answer["pseudocode"] = json!(rewritten.join("\n") + "\n");
     Ok(())
 }
 
@@ -1693,56 +1783,6 @@ pub(crate) fn partial_under_types(
 /// The `// partial:` line of a text that is partial under the types applied.
 pub(crate) fn typed_partial_line(reason: &str) -> String {
     format!("// partial: {reason}")
-}
-
-fn replace_pseudocode_page(
-    answer: &mut Value,
-    rewritten: &[String],
-    offset: usize,
-    max_bytes: Option<usize>,
-    types: bool,
-) -> bool {
-    let budget = max_bytes.unwrap_or(usize::MAX);
-    let mut text = String::new();
-    let mut kept = 0;
-    for line in rewritten {
-        if text.len() + line.len() + 1 > budget && kept > 0 {
-            break;
-        }
-        text.push_str(line);
-        text.push('\n');
-        kept += 1;
-    }
-    let cut = kept < rewritten.len();
-    if cut {
-        let next_offset = offset + kept;
-        let assume_entry = answer["address_match"] == "assumed_entry";
-        if !answer["next_call"]["arguments"].is_object() {
-            answer["next_call"] = json!({
-                "tool": "decompile",
-                "arguments": {"binary_id": answer["binary_id"], "address": answer["address"]},
-            });
-        }
-        let arguments = answer["next_call"]["arguments"]
-            .as_object_mut()
-            .expect("a decompilation continuation has arguments");
-        arguments.insert("offset".into(), json!(next_offset));
-        if let Some(bytes) = max_bytes {
-            arguments.entry("max_bytes").or_insert(json!(bytes));
-        }
-        if assume_entry {
-            arguments.entry("assume_entry").or_insert(json!(true));
-        }
-        if !types {
-            arguments.entry("types").or_insert(json!(false));
-        }
-        answer["lines_returned"] = json!(kept);
-        answer["next_offset"] = json!(next_offset);
-        answer["complete_text"] = json!(false);
-        answer["next"] = json!("Repeat the call with next_offset to read the remaining lines.");
-    }
-    answer["pseudocode"] = json!(text);
-    cut
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2444,73 +2484,6 @@ mod tests {
             .unwrap();
         assert_eq!(row["stored"], "check(ctx);\n    return 1; // verified");
         assert_eq!(row["escaped"], true);
-    }
-
-    #[test]
-    fn annotation_growth_creates_a_continuation_for_a_previously_complete_page() {
-        let binary_id = "a".repeat(64);
-        let mut answer = json!({
-            "binary_id": binary_id,
-            "address": "0x1000",
-            "address_match": "assumed_entry",
-            "pseudocode": "a\nb\n",
-            "lines_returned": 2,
-            "complete_text": true,
-            "next_offset": null,
-            "next": "This is the whole function.",
-        });
-        let rewritten = ["αα", "b"].map(str::to_owned);
-
-        assert!(replace_pseudocode_page(
-            &mut answer,
-            &rewritten,
-            0,
-            Some(5),
-            false,
-        ));
-        assert_eq!(answer["pseudocode"], "αα\n");
-        assert_eq!(answer["lines_returned"], 1);
-        assert_eq!(answer["complete_text"], false);
-        assert_eq!(answer["next_offset"], 1);
-        assert_eq!(
-            answer["next_call"],
-            json!({"tool": "decompile", "arguments": {
-                "binary_id": binary_id, "address": "0x1000", "offset": 1,
-                "max_bytes": 5, "assume_entry": true, "types": false,
-            }}),
-        );
-        assert!(answer["next"].as_str().unwrap().contains("next_offset"));
-    }
-
-    #[test]
-    fn annotation_growth_moves_both_cursors_without_losing_call_arguments() {
-        let mut answer = json!({
-            "binary_id": "a".repeat(64),
-            "address": "0x1000",
-            "pseudocode": "a\nb\nc\n",
-            "lines_returned": 3,
-            "complete_text": false,
-            "next_offset": 25,
-            "next_call": {"tool": "decompile", "arguments": {
-                "binary_id": "a".repeat(64), "address": "0x1000", "offset": 25,
-                "detail": "full", "max_bytes": 6,
-            }},
-        });
-        let rewritten = ["αα", "b", "c"].map(str::to_owned);
-        let mut expected_call = answer["next_call"].clone();
-        expected_call["arguments"]["offset"] = json!(23);
-
-        assert!(replace_pseudocode_page(
-            &mut answer,
-            &rewritten,
-            22,
-            Some(6),
-            true,
-        ));
-        assert_eq!(answer["pseudocode"], "αα\n");
-        assert_eq!(answer["lines_returned"], 1);
-        assert_eq!(answer["next_offset"], 23);
-        assert_eq!(answer["next_call"], expected_call);
     }
 
     #[test]

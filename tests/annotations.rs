@@ -841,10 +841,10 @@ fn a_long_text_with_lines_in_front_is_cut_as_one_without() {
     }
 }
 
-/// The guesses of a readable text are made on the whole of it. Where the reply
-/// has no room for that, it names the call that gives it.
+/// The guesses of a readable text are made on the whole of it, and a page of
+/// it has them too.
 #[test]
-fn a_readable_text_too_long_for_the_reply_is_one_retry_away() {
+fn a_readable_text_too_long_for_the_reply_comes_in_pages() {
     let scratch = fixtures::Scratch::new("annotations-mcp-readable");
     let inputs = scratch.0.join("inputs");
     std::fs::create_dir_all(&inputs).unwrap();
@@ -857,14 +857,167 @@ fn a_readable_text_too_long_for_the_reply_is_one_retry_away() {
     let whole = zword(&store, &[&args[..], &["--readable"]].concat());
     assert_ne!(whole["pseudocode"], quiet["pseudocode"], "no guess is made");
     let mut server = Server::start(&store, &inputs);
-    let refused = server.call(
-        "decompile",
-        json!({"path": "long.elf", "address": "0x1000", "readable": true, "max_bytes": 100_000}),
-    );
-    assert_eq!(refused["error"], "reply_budget_too_small", "{refused}");
-    let retry = refused["retry"]["arguments"].clone();
-    assert_eq!(retry["max_reply_bytes"], refused["required_bytes"]);
-    let page = server.call("decompile", retry);
-    assert_eq!(page["complete_text"], true, "{page}");
-    assert_eq!(page["pseudocode"], whole["pseudocode"]);
+    let asked = json!({
+        "path": "long.elf", "address": "0x1000", "readable": true, "max_bytes": 100_000,
+    });
+    let (joined, pages) = joined_pages(|arguments| server.call("decompile", arguments), asked);
+    assert!(pages > 1);
+    assert_eq!(joined, whole["pseudocode"]);
+}
+
+/// The text of the pages `call` answers from `arguments` on, and how many
+/// they are.
+fn joined_pages(mut call: impl FnMut(Value) -> Value, arguments: Value) -> (String, usize) {
+    let mut arguments = arguments;
+    let (mut joined, mut pages) = (String::new(), 0);
+    let mut offset = 0;
+    loop {
+        let page = call(arguments);
+        let text = page["pseudocode"].as_str();
+        joined += text.unwrap_or_else(|| panic!("{page}"));
+        pages += 1;
+        assert_eq!(page["offset"].as_u64().unwrap_or(0), offset, "{page}");
+        let Some(next) = page["next_offset"].as_u64() else {
+            assert_eq!(page["complete_text"], pages == 1, "{page}");
+            assert!(page.get("next_call").is_none(), "{page}");
+            return (joined, pages);
+        };
+        assert_eq!(page["complete_text"], false, "{page}");
+        assert!(next > offset, "{page}");
+        offset = next;
+        arguments = page["next_call"]["arguments"].clone();
+        assert_eq!(arguments["offset"], next, "{page}");
+    }
+}
+
+/// What is decided over a whole function is so on each of its pages: which
+/// values of a register are a variable of their own, the objects of the frame
+/// and their names. The functions are those of fixture `shown_pages`.
+#[test]
+fn the_pages_of_a_function_are_parts_of_one_text() {
+    let scratch = fixtures::Scratch::new("annotations-one-text");
+    let inputs = scratch.0.join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shown_pages");
+    let [dll, pdb] = ["pages.dll", "pages.pdb"].map(|name| {
+        let target = inputs.join(name);
+        std::fs::copy(source.join(name), &target).unwrap();
+        target.to_str().unwrap().to_owned()
+    });
+    let store = scratch.0.join("store");
+    zword(&store, &["types-load", &dll, &pdb]);
+    let mut server = Server::start(&store, &inputs);
+    let (mut cut, mut cut_replies) = (0, 0);
+    for (function, said) in [
+        // The two pointers have a type each, and what is read last is the one
+        // `find_item` returned.
+        (
+            "two_kinds",
+            [
+                "struct node *v1 = find_node(k);",
+                "struct item *v3 = find_item(k);",
+                "use_item(v3, k);",
+            ],
+        ),
+        (
+            "in_frame",
+            ["struct place here;", "fill(&here, ", " = here.held;"],
+        ),
+        (
+            "looped",
+            [
+                "int __cdecl looped(int k, struct board *b)",
+                "items[",
+                "return ",
+            ],
+        ),
+    ] {
+        for view in [&[][..], &["--readable"], &["--quiet"], &["--no-types"]] {
+            let shown = |more: &[&str]| {
+                zword(
+                    &store,
+                    &[&["decompile", &dll, function, "--no-pdb"], view, more].concat(),
+                )
+            };
+            let whole = shown(&["--max-bytes", "1000000"]);
+            assert_eq!(whole["complete_text"], true, "{whole}");
+            let whole = whole["pseudocode"].as_str().unwrap();
+            if view == ["--readable"] {
+                for said in said {
+                    assert!(whole.contains(said), "{function} {said}: {whole}");
+                }
+            }
+            for percent in [12, 60, 80, 90, 97, 100, 103, 110, 125, 160] {
+                let bytes = whole.len() * percent / 100;
+                let read = |arguments: Value| {
+                    let offset = arguments["offset"].as_u64();
+                    if offset.is_some() {
+                        // The next page is asked for as the same text.
+                        let readable = arguments["readable"] == true;
+                        assert_eq!(readable, view == ["--readable"], "{arguments}");
+                        let types = arguments["types"] != false;
+                        assert_eq!(types, view != ["--no-types"], "{arguments}");
+                    }
+                    let (offset, bytes) = (offset.unwrap_or(0).to_string(), bytes.to_string());
+                    shown(&["--max-bytes", &bytes, "--offset", &offset])
+                };
+                let (joined, pages) = joined_pages(read, json!({}));
+                assert_eq!(joined, whole, "{function} {view:?} {percent}");
+                cut += usize::from(pages > 1);
+                if view != ["--readable"] && !view.is_empty() {
+                    continue;
+                }
+                for budget in ["max_bytes", "max_reply_bytes"] {
+                    // The reply has more in it than its text.
+                    let bytes = bytes + if budget == "max_bytes" { 0 } else { 3000 };
+                    let arguments = json!({
+                        "path": "pages.dll", "name": function, "pdb": false,
+                        "readable": !view.is_empty(), (budget): bytes,
+                    });
+                    let read = |arguments: Value| {
+                        let page = server.call("decompile", arguments);
+                        if page["error"] != "reply_budget_too_small" {
+                            return page;
+                        }
+                        // Followed as a client does.
+                        server.call("decompile", page["retry"]["arguments"].clone())
+                    };
+                    let (joined, pages) = joined_pages(read, arguments);
+                    assert_eq!(joined, whole, "{function} {view:?} {budget} {percent}");
+                    if budget == "max_bytes" {
+                        cut += usize::from(pages > 1);
+                    } else {
+                        cut_replies += usize::from(pages > 1);
+                    }
+                }
+            }
+        }
+        // The line records of the same text.
+        let rows = |offset: usize, bytes: usize| {
+            let (offset, bytes) = (offset.to_string(), bytes.to_string());
+            let more = ["--evidence", "--max-bytes", &bytes, "--offset", &offset];
+            zword(
+                &store,
+                &[&["decompile", &dll, function, "--no-pdb"], &more[..]].concat(),
+            )
+        };
+        let whole = rows(0, 1_000_000)["lines"].clone();
+        for bytes in [2_000, 6_000] {
+            let (mut joined, mut offset) = (Vec::new(), 0);
+            loop {
+                let page = rows(offset, bytes);
+                joined.extend(page["lines"].as_array().unwrap().iter().cloned());
+                let Some(next) = page["next_offset"].as_u64() else {
+                    break;
+                };
+                offset = next as usize;
+                assert_eq!(offset, joined.len(), "{function}");
+            }
+            assert!(offset > 0, "{function}");
+            assert_eq!(json!(joined), whole, "{function} {bytes}");
+        }
+    }
+    // The five sizes under the whole text, of three functions in six ways.
+    assert!(cut >= 90, "{cut}");
+    assert!(cut_replies > 0);
 }
