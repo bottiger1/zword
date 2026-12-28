@@ -228,7 +228,7 @@ struct ImageTables {
     /// as the analysis reads them.
     pe_x64_handler_kinds_unwind_in_code: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
     /// See [`Image::pe_x64_is_funclet`]: `None` when not known.
-    pe_x64_funclets: OnceLock<Option<BTreeSet<u64>>>,
+    pe_x64_funclets: OnceLock<Option<crate::funclets::Funclets>>,
     /// See [`Image::x64_transfers`].
     x64_transfers: OnceLock<crate::entered_by_call::Transfers>,
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
@@ -6187,11 +6187,17 @@ impl Image {
     /// starts at `address` in a PE x64 image, as its handler data says.
     /// `None` when the exception directory is not indexed.
     pub(crate) fn pe_x64_is_funclet(&self, address: u64) -> Option<bool> {
+        self.pe_x64_funclets()
+            .map(|funclets| funclets.contains_key(&address))
+    }
+
+    /// The funclets and filters of a PE x64 image, read once. `None` when the
+    /// exception directory is not indexed.
+    pub(crate) fn pe_x64_funclets(&self) -> Option<&crate::funclets::Funclets> {
         self.function_evidence
             .pe_x64_funclets
             .get_or_init(|| pe_eh::funclets(self).ok())
             .as_ref()
-            .map(|funclets| funclets.contains(&address))
     }
 
     /// The calls and jumps between the unwind rows of an x86-64 image, read

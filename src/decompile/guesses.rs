@@ -607,8 +607,52 @@ pub fn apply_framed_with(
         }
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
+        if let Some(part) = stack.and_then(|stack| stack.part.as_deref()) {
+            declare_part(lines, part);
+        }
     }
     guesses
+}
+
+/// Writes before the declaration what `part` of another function this one is
+/// the code of ([`StackFacts::part`]), and leaves out what the source has no
+/// name for: the parameters, where the body reads none of them, and the type
+/// of a block that is never left.
+///
+/// [`StackFacts::part`]: super::stack_floor::StackFacts::part
+pub(crate) fn declare_part(lines: &mut Vec<String>, part: &str) {
+    const NEVER: &str = "// return type: unknown (never returns)";
+    let Some(at) = declaration(lines) else {
+        return;
+    };
+    let Some(open) = lines[at].rfind('(') else {
+        return;
+    };
+    let parameters = lines[at][open + 1..].trim_end_matches(") {").to_owned();
+    let read = |name: &str| {
+        lines[at + 1..]
+            .iter()
+            .any(|line| super::unread_text::mentions(line, name))
+    };
+    let names: Vec<&str> = parameters
+        .split(", ")
+        .filter_map(|parameter| parameter.rsplit([' ', '*']).next())
+        .collect();
+    let registers = |name: &&str| ["rcx", "rdx", "r8", "r9"].contains(name);
+    let frame = match read("rdx") {
+        true => ", whose frame is rdx",
+        false => "",
+    };
+    if names.iter().all(registers) && !names.iter().any(|name| read(name)) {
+        lines[at].replace_range(open.., "() {");
+    }
+    if let Some(line) = lines[..at].iter().position(|line| line == NEVER)
+        && let Some(claimed) = lines[at].strip_prefix(UNCLAIMED)
+    {
+        lines[at] = claimed.to_owned();
+        lines[line] = "// never returns".to_owned();
+    }
+    lines.insert(at, format!("// {part}{frame}"));
 }
 
 /// The parameters the type layer's object `types` lists as references.

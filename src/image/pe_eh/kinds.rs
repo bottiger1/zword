@@ -23,7 +23,10 @@
 //!   own, and answers for an address inside an owner, or in a chained
 //!   fragment of one, from the owner's data.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use object::{Object, ReadRef, pe, read::ReadCache};
 
@@ -38,6 +41,7 @@ use super::{
     parse_scope_rows, prove_handler, rel32_target,
 };
 use crate::{
+    funclets::{Funclets, Part},
     handled_code::HandledCode,
     image::{
         BoundedObjectRead, Image, ImageInput, Segment, mapped_file_offset, pe_loader_write_ranges,
@@ -1129,6 +1133,8 @@ pub(crate) struct HandlerCallback {
     /// made for one function's exception handling. `false` for a destructor
     /// an FH4 record names with its object: an ordinary function.
     pub funclet: bool,
+    /// The part of the owner it is, as the record that names it says.
+    pub part: Part,
 }
 
 /// The callbacks the language handler data of every owner names, sorted by
@@ -1157,34 +1163,41 @@ pub(super) fn handler_callbacks(
 
 /// The starts of the code the compiler made for the exception handling of
 /// one function: the funclets of [`handler_callbacks`] and the filters of
-/// the C scope tables.
-pub(super) fn funclets(
-    image: &Image,
-    index: &KindIndex,
-) -> Result<std::collections::BTreeSet<u64>, &'static str> {
+/// the C scope tables, each with the functions whose handler data names it.
+pub(super) fn funclets(image: &Image, index: &KindIndex) -> Result<Funclets, &'static str> {
     let mut callbacks = Vec::new();
-    let mut found = std::collections::BTreeSet::new();
+    let mut filters = Vec::new();
     each_table(image, index, |entry, table| {
         callbacks_of(entry, table, &mut callbacks);
         if table.kind == ScopeKind::C {
             // The third word of a row is its filter, or 1 for none.
-            found.extend(
+            filters.extend(
                 table
                     .targets
                     .iter()
                     .filter(|target| target.bytes.len() == 16)
                     .map(|target| dword(&target.bytes, 8))
                     .filter(|&filter| filter > 1)
-                    .map(|filter| index.base + filter),
+                    .map(|filter| (index.base + filter, entry)),
             );
         }
     })?;
-    found.extend(
-        callbacks
-            .iter()
-            .filter(|callback| callback.funclet)
-            .map(|callback| callback.address),
-    );
+    let mut found = Funclets::new();
+    for (address, owner) in filters {
+        let owners = found.entry(address).or_default();
+        owners.insert((owner, Part::Filter));
+    }
+    let funclets: BTreeSet<u64> = callbacks
+        .iter()
+        .filter(|callback| callback.funclet)
+        .map(|callback| callback.address)
+        .collect();
+    for callback in &callbacks {
+        if funclets.contains(&callback.address) {
+            let owners = found.entry(callback.address).or_default();
+            owners.insert((callback.owner, callback.part));
+        }
+    }
     Ok(found)
 }
 
@@ -1214,28 +1227,36 @@ fn each_table(
 /// The callbacks `table`, the handler data of the function at `owner`,
 /// names.
 fn callbacks_of(owner: u64, table: &ScopeTable, callbacks: &mut Vec<HandlerCallback>) {
-    let mut add = |address: u64, funclet: bool| {
+    let mut add = |address: u64, funclet: bool, part: Part| {
         callbacks.push(HandlerCallback {
             address,
             owner,
             funclet,
+            part,
         });
     };
     if let Some(fh3) = &table.fh3 {
-        for &target in fh3.unwind_actions.iter().chain(&fh3.catch_functions) {
-            add(target, true);
+        for &target in &fh3.unwind_actions {
+            add(target, true, Part::Cleanup);
+        }
+        for &target in &fh3.catch_functions {
+            add(target, true, Part::Catch);
         }
     }
     if let Some(fh4) = &table.fh4 {
         for action in &fh4.unwind_actions {
-            add(action.target, !action.object_destructor);
+            let part = match action.object_destructor {
+                true => Part::Destructor,
+                false => Part::Cleanup,
+            };
+            add(action.target, !action.object_destructor, part);
         }
         for &target in &fh4.catch_functions {
-            add(target, true);
+            add(target, true, Part::Catch);
         }
     }
     for row in &table.terminations {
-        add(row.target, true);
+        add(row.target, true, Part::Finally);
     }
 }
 

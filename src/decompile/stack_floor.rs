@@ -64,6 +64,9 @@ pub struct StackFacts {
     /// until the image was asked: a part of a function runs in the frame of
     /// that function, whose slots these are then.
     pub entered_by_call: bool,
+    /// The part of another function this one is the code of
+    /// (`crate::funclets`); `None` until the image was asked.
+    pub part: Option<String>,
     /// [`lowest_stack_pointer`].
     pub lowest: i64,
     /// Whether the image is a Windows one, whose functions own the 32 bytes

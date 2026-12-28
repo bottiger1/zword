@@ -1246,6 +1246,11 @@ impl<'a> Session<'a> {
                 above |= !after.starts_with(" - ");
             }
         }
+        if facts.microsoft
+            && let Ok(Ok((_, image))) = self.kept_image()
+        {
+            facts.part = crate::funclets::told(image, facts.entry);
+        }
         if named && let Ok(Ok((_, image))) = self.kept_image() {
             facts.entered_by_call = crate::entered_by_call::shown(image, facts.entry, above);
             facts.unwound = image
