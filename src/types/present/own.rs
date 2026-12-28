@@ -2272,6 +2272,163 @@ impl Context<'_> {
         None
     }
 
+    /// Writes the address of a member given to a call as that of the member
+    /// at the same place whose type the callee's parameter points to:
+    /// `clear(&s->list.items.first)` for a `struct list *` as
+    /// `clear(&s->list)`.
+    pub(super) fn fitting_members(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = &line.text;
+        for token in &line.tokens {
+            let (TokenKind::Function, Some(EntityRef::Address { address })) =
+                (token.kind, token.entity)
+            else {
+                continue;
+            };
+            let Some(signature) = self.callee_signature(address) else {
+                continue;
+            };
+            let after = token.start as usize + usize::from(token.len);
+            if !matches!(self.abi.name, "sysv-x86_64" | "win64")
+                || self.folded(address)
+                || self.hidden_return(&signature) != Ok(None)
+                || !text[after..].starts_with('(')
+            {
+                continue;
+            }
+            let Some((spans, _)) = argument_list(text, after) else {
+                continue;
+            };
+            let win64 = self.abi.name == "win64";
+            for (index, (&(from, to), (_, ty))) in spans.iter().zip(&signature.params).enumerate() {
+                let number = calls::in_number_register(text[from..to].trim_start());
+                let paired = if win64 {
+                    let float = matches!(
+                        self.strip(ty),
+                        Ty::Base {
+                            encoding: Encoding::Float,
+                            size: 4 | 8,
+                            ..
+                        }
+                    );
+                    !number || float || index >= 4
+                } else {
+                    // The integer registers come first, a structure passed
+                    // by value as each it takes.
+                    index < 6 && !number && self.integer_register(ty)
+                };
+                if !paired {
+                    break;
+                }
+                let from = from + text[from..to].len() - text[from..to].trim_start().len();
+                // What a reference takes has rules of its own (`references`).
+                let Ty::Pointer {
+                    to: wanted,
+                    reference: false,
+                    ..
+                } = self.strip(ty)
+                else {
+                    continue;
+                };
+                if self.aggregate(&wanted).is_some()
+                    && let Some(shown) = members::edited(text, (from, to), edits)
+                    && let Some(fitting) = self.fitting_member(line, (from, to), &shown, &wanted)
+                {
+                    replace(edits, text, from, to, fitting, "field");
+                }
+            }
+        }
+    }
+
+    /// Whether an argument of type `ty` takes one integer register under
+    /// System V.
+    fn integer_register(&self, ty: &Ty) -> bool {
+        let ty = self.strip(ty);
+        self.size_of(&ty).is_some_and(|size| size <= 8)
+            && match ty {
+                Ty::Base { encoding, .. } => !matches!(encoding, Encoding::Float | Encoding::Other),
+                Ty::Pointer { .. } => true,
+                Ty::Named { kind, .. } => kind == DefKind::Enum,
+                _ => false,
+            }
+    }
+
+    /// `shown`, the address of a member through a pointer of the line, as
+    /// that of the member of type `wanted` there, where that is another.
+    fn fitting_member(
+        &self,
+        line: &SourceLine,
+        (from, to): (usize, usize),
+        shown: &str,
+        wanted: &Ty,
+    ) -> Option<String> {
+        let (base, path) = shown.strip_prefix('&')?.split_once("->")?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if !base.chars().all(plain) || !path.chars().all(|c| plain(c) || c == '.') {
+            return None;
+        }
+        let token = line.tokens.iter().find(|token| {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            from <= start && end <= to && self.display(&line.text[start..end]) == base
+        })?;
+        let start = token.start as usize;
+        let var = (self.vars).get(&line.text[start..start + usize::from(token.len)])?;
+        let Ty::Pointer { to: pointee, .. } = self.strip(&var.ty) else {
+            return None;
+        };
+        // The members named, each with where it ends in the text, then those
+        // at the start of the last.
+        let mut ty = *pointee;
+        let mut same = Vec::new();
+        let mut end = base.len() + "&->".len();
+        for name in path.split('.') {
+            let def = (self.aggregate(&ty)).filter(|def| def.kind == DefKind::Struct)?;
+            let field = (def.fields.iter())
+                .find(|field| crate::ident::display(&field.name) == name && field.bits.is_none())?;
+            if field.offset != 0 {
+                same.clear();
+            }
+            end += name.len();
+            ty = field.ty.clone();
+            same.push((shown[..end].to_owned(), ty.clone()));
+            end += 1;
+        }
+        for _ in 0..16 {
+            let Some(def) = (self.aggregate(&ty)).filter(|def| def.kind == DefKind::Struct) else {
+                break;
+            };
+            let mut first = (def.fields.iter())
+                .filter(|field| field.offset == 0 && self.size_of(&field.ty) != Some(0));
+            let (Some(field), None) = (first.next(), first.next()) else {
+                break;
+            };
+            if field.name.is_empty() || field.bits.is_some() {
+                break;
+            }
+            let (text, _) = same.last()?;
+            let text = format!("{text}.{}", crate::ident::display(&field.name));
+            ty = field.ty.clone();
+            same.push((text, ty.clone()));
+        }
+        let wanted = self.canonical(wanted, 0);
+        let mut fitting = (0..same.len()).filter(|&at| self.canonical(&same[at].1, 0) == wanted);
+        let mut at = fitting.next()?;
+        if fitting.next().is_some() {
+            return None;
+        }
+        // An object is given as its base without naming that.
+        let last = |text: &str| bases::is_base(text.rsplit(['.', '>']).next().unwrap_or(text));
+        while last(&same[at].0) {
+            at = at.checked_sub(1)?;
+        }
+        // The source has no name for a base on the way to the member.
+        let (_, members) = same[at].0.split_once("->")?;
+        if !(members.split('.')).all(|name| name.chars().all(plain) && !bases::is_base(name)) {
+            return None;
+        }
+        (same[at].0 != shown).then(|| same[at].0.clone())
+    }
+
     /// Leaves out what a `void` function's text returns: the header says that
     /// nobody reads it. A value whose computing does nothing else goes; a
     /// call that returns something is made, then `return;` but at the `last`
