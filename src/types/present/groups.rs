@@ -179,8 +179,16 @@ fn planned(
                 .or_else(|| kinds.values().next())
                 .copied()?,
         };
-        let mut by_kind: BTreeMap<Option<&String>, Option<String>> = BTreeMap::from([(own, None)]);
-        for &kind in kinds.values() {
+        // What a call that returns nothing is said to give, and nothing reads,
+        // keeps the name alone: the call then stands without it. Beside other
+        // values it may be all that is left of the variable.
+        let nothing = (part.given)
+            .filter(|group| whole.void_values.contains(&part.home) && part.sets[group].len() == 1);
+        let mut by_kind: BTreeMap<Option<&String>, Option<String>> = match nothing {
+            Some(_) => BTreeMap::new(),
+            None => BTreeMap::from([(own, None)]),
+        };
+        for (_, &kind) in (kinds.iter()).filter(|(group, _)| Some(**group) != nothing) {
             by_kind.entry(kind).or_insert_with(|| names.next());
         }
         let expected = (by_kind.iter())
@@ -190,7 +198,10 @@ fn planned(
             })
             .collect();
         let new: Names = (kinds.iter())
-            .map(|(&group, kind)| (group, by_kind[kind].clone()))
+            .map(|(&group, kind)| match Some(group) == nothing {
+                true => (group, None),
+                false => (group, by_kind[kind].clone()),
+            })
             .collect();
         // One that cannot be declared stays whole.
         if self::changes(

@@ -435,6 +435,8 @@ pub struct Applied {
     offered: BTreeSet<String>,
     /// What the types the values of variables give them rest on.
     rests: BTreeMap<String, flow::Rests>,
+    /// See [`Context::void_values`].
+    void_values: BTreeSet<usize>,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -608,6 +610,9 @@ struct Context<'a> {
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
+    /// The lines that declare a variable with such a call and are kept, as
+    /// others name the variable.
+    void_values: BTreeSet<usize>,
     /// By line, a call that gives the number the next line reads out of
     /// XMM0 ([`Self::plan_float_results`]): the range before it, and what
     /// stands there instead.
@@ -1610,6 +1615,7 @@ fn apply_under(
         parameter_names: HashMap::new(),
         slot_names: HashMap::new(),
         void_calls: HashMap::new(),
+        void_values: BTreeSet::new(),
         float_calls: HashMap::new(),
         byte_pointers: HashSet::new(),
         result_vars: HashMap::new(),
@@ -1912,6 +1918,7 @@ fn apply_under(
             declared: context.declared_pointers(),
             offered: travelled.solved.offered.clone(),
             rests: travelled.solved.rests.clone(),
+            void_values: BTreeSet::new(),
         });
     }
     let void = kept == Header::Prototype
@@ -2500,6 +2507,7 @@ fn apply_under(
         declared: context.declared_pointers(),
         offered: travelled.solved.offered.clone(),
         rests: travelled.solved.rests.clone(),
+        void_values: context.void_values,
     })
 }
 

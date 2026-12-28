@@ -1921,6 +1921,7 @@ impl Context<'_> {
     /// before it gets another value: the call stands alone.
     pub(super) fn plan_void_results(&mut self, function: &[SourceLine], void: bool) {
         self.void_calls.clear();
+        self.void_values.clear();
         let mut codes: Vec<Option<String>> = Vec::new();
         for (index, line) in function.iter().enumerate() {
             let calls = line.tokens.iter().any(|token| {
@@ -1939,14 +1940,22 @@ impl Context<'_> {
             if codes.is_empty() {
                 codes = self.result_codes(function);
             }
-            if let Some(range) = self.unread_result(function, &codes, index, void) {
-                self.void_calls.insert(index, range);
+            match self.unread_value(function, &codes, index, void) {
+                Some((range, true)) => {
+                    self.void_calls.insert(index, range);
+                }
+                // Other lines need the declaration.
+                Some((_, false)) => {
+                    self.void_values.insert(index);
+                }
+                None => {}
             }
         }
     }
 
     /// The range of `v = ` before the call that is the whole value of line
-    /// `index`, where nothing reads that value of `v`.
+    /// `index`, where nothing reads that value of `v` and no other line needs
+    /// it declared there.
     pub(super) fn unread_result(
         &self,
         function: &[SourceLine],
@@ -1954,6 +1963,20 @@ impl Context<'_> {
         index: usize,
         void: bool,
     ) -> Option<(usize, usize)> {
+        let (range, goes) = self.unread_value(function, codes, index, void)?;
+        goes.then_some(range)
+    }
+
+    /// The range of `v = ` before the call that is the whole value of line
+    /// `index`, where nothing reads that value of `v`, and whether it can go:
+    /// not where it declares `v` for other lines.
+    fn unread_value(
+        &self,
+        function: &[SourceLine],
+        codes: &[Option<String>],
+        index: usize,
+        void: bool,
+    ) -> Option<((usize, usize), bool)> {
         let code = codes[index].as_deref()?;
         let steps = own::moves(code);
         let [step] = steps.as_slice() else {
@@ -2037,12 +2060,7 @@ impl Context<'_> {
                 reads.push(at);
             }
         }
-        if step.declares {
-            // The declaration goes with it.
-            if others {
-                return None;
-            }
-        } else if !reads.is_empty() {
+        if !reads.is_empty() {
             let order = Order::new(codes);
             reads.retain(|&read| !order.only_before(codes, index, read));
             if order.jumps && !reads.is_empty() {
@@ -2115,7 +2133,7 @@ impl Context<'_> {
         let start = code.len() - code.trim_start().len();
         // `if (c) v = f();` keeps its condition.
         let from = if step.declares { start } else { step.place.0 };
-        Some((from, step.value.0))
+        Some(((from, step.value.0), !(step.declares && others)))
     }
 
     /// The lines of `function` that call a function declared to return a

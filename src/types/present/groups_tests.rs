@@ -515,3 +515,63 @@ fn a_number_made_of_the_pointer_stays_with_it() {
         assert!(!text.contains("struct conn *v"), "{lines:?}\n{text}");
     }
 }
+
+/// As [`Readable`], where each call overwrites RAX.
+struct Lossy;
+impl flow::World for Lossy {
+    fn text(&self, _entry: u64) -> Option<flow::Text> {
+        None
+    }
+
+    fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+
+    fn readable(&self) -> bool {
+        true
+    }
+
+    fn lost_over_call(&self, _entry: u64, _abi: &str) -> u32 {
+        crate::decompile::argument_losses::ALL
+    }
+}
+
+/// The declaration of a variable may give it what a `void` function left in
+/// RAX. `v1 = act();` is no C, so that value keeps no variable, whatever holds
+/// the others.
+#[test]
+fn what_a_void_call_leaves_keeps_no_variable() {
+    let body = |last: &[&str]| {
+        let mut texts = vec![
+            "uint64_t sub_2000(uint64_t rcx, uint32_t rdx) {",
+            "    uint64_t v5;",
+            "    uint64_t v1 = sub_7000(rdx);",
+            "    if (*(uint32_t*)(rcx + 4) != 0) return v1;",
+            "    v1 = *(uint64_t*)(rcx + 8);",
+            "    if (*(uint32_t*)(v1 + 4) != 0) return v1;",
+            "    if (*(uint32_t*)v1 == 7) return v1;",
+        ];
+        texts.extend(last);
+        texts.push("}");
+        let prototypes = [
+            ("0x2000", "void f(struct conn *c, int n)"),
+            ("0x7000", "void act(int n)"),
+            ("0x9000", "uint64_t number(int n)"),
+        ];
+        let world = Some(&Lossy as &dyn flow::World);
+        flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world).join("\n")
+    };
+    let number: &[&str] = &[
+        "    if (rdx == 5) {",
+        "        v1 = sub_9000(rdx);",
+        "        *(uint32_t*)rcx = v1;",
+        "    }",
+        "    return;",
+    ];
+    for last in [number, &["    return v1;"]] {
+        let text = body(last);
+        assert!(text.contains("struct conn *v"), "{text}");
+        assert!(text.contains("\n    act(n);"), "{text}");
+        assert!(!text.contains("v1"), "{text}");
+    }
+}
