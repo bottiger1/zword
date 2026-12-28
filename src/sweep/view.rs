@@ -182,10 +182,14 @@ impl<'a> Presenter<'a> {
         let partial = crate::annotations::present::partial_under_types(saved.status, &shown)
             .map(str::to_owned);
         let settled = crate::annotations::present::complete_under_types(saved.status, &shown);
+        let stale = Some(&shown["annotations"]["stale_variables"])
+            .filter(|stale| !stale.is_null())
+            .cloned();
         let Some(text) = shown["pseudocode"].as_str() else {
             return Shown {
                 partial,
                 settled,
+                stale,
                 ..Shown::default()
             };
         };
@@ -219,6 +223,7 @@ impl<'a> Presenter<'a> {
                 .with_references(&shown["types"]),
             partial,
             settled,
+            stale,
         }
     }
 }
@@ -240,6 +245,8 @@ pub(super) struct Shown {
     pub(super) partial: Option<String>,
     /// The types settle all the stored text is partial for.
     pub(super) settled: bool,
+    /// The names and types of variables that are not applied.
+    pub(super) stale: Option<Value>,
 }
 
 /// The lines of a row: each stored line through the layers' text `shown`,

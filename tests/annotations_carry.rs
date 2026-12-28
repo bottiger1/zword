@@ -129,6 +129,20 @@ impl Pair {
         zword(&self.scratch.0.join("store"), args)
     }
 
+    /// Run a command that writes a file and reports its progress line by line.
+    fn run_to(&self, args: &[&str], file: &Path) {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(args)
+            .arg("--store")
+            .arg(self.scratch.0.join("store"))
+            .arg("--output")
+            .arg(file)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {error}");
+    }
+
     fn annotate(&self, build: &Build, edits: &Value) {
         let edits = edits.to_string();
         let args = [
@@ -504,7 +518,7 @@ fn a_variable_of_another_revision_is_shown_where_the_text_is_the_same() {
         std::fs::remove_file(pack).unwrap();
         let shown = show(&pair.old, &moved);
         let note = format!(
-            "// not applied, saved on another text of {moved}: \
+            "// not applied, the text of {moved} it was saved on cannot be read in this store: \
              v1 (type {ty}), v2 (name running)"
         );
         let shown_text = text(&shown);
@@ -517,10 +531,22 @@ fn a_variable_of_another_revision_is_shown_where_the_text_is_the_same() {
         assert_eq!(
             stale["saved"],
             json!([
-                {"variable": "v1", "type": ty},
-                {"variable": "v2", "name": "running"},
+                {"variable": "v1", "type": ty, "text": "not_readable"},
+                {"variable": "v2", "name": "running", "text": "not_readable"},
             ])
         );
+        let page = pair.run(&["decompile", &pair.old.path, &moved, "--offset", "3"]);
+        assert_eq!(text(&page).lines().next(), Some(note.as_str()), "{page}");
+        let rows = pair.scratch.0.join("rows.tsv");
+        pair.run_to(&["sweep-export", &pair.old.path], &rows);
+        let rows = std::fs::read_to_string(&rows).unwrap();
+        let listed: Vec<Value> = rows
+            .lines()
+            .map(|row| serde_json::from_str(row.split('\t').nth(3).unwrap()).unwrap())
+            .filter(|details: &Value| !details["stale_variables"].is_null())
+            .collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0]["stale_variables"], stale);
     }
 }
 
