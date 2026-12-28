@@ -15,8 +15,8 @@
 //! Two locals with one value, as after `k = n;`, may have either name.
 //!
 //! A record can also be wrong: for `room = cap - used; if (room < 0) room = 0;`
-//! it may say `cap` of the difference. A variable that `Flow::beside_source`,
-//! `Flow::selected` or `Flow::lent` finds keeps its number.
+//! it may say `cap` of the difference. A variable that one of the checks at
+//! the end of `read` finds keeps its number.
 
 mod proof;
 
@@ -1044,6 +1044,23 @@ impl Flow {
                     || matches!(instruction.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
                         && instruction.op1_kind() == OpKind::Register
             })
+    }
+
+    /// The same for numbers, and none of `values` is passed or returned as it
+    /// is: for `at = 3 * n; at += p->n;` read as `at + 1` and `at + 5` the
+    /// compiler may add `3 * n + 1` and `3 * n + 5` to `p->n`, and the record
+    /// says `at` of `p->n`.
+    fn only_added(&self, values: &BTreeSet<Value>) -> bool {
+        let whole = |at: usize| {
+            let registers = match self.code[at].flow_control() {
+                FlowControl::Return => &[RAX][..],
+                _ if self.calls(at) => &ARGUMENTS[..],
+                _ => return false,
+            };
+            self.before[at]
+                .is_some_and(|state| registers.iter().any(|of| values.contains(&state[*of])))
+        };
+        self.only_indexed(values) && !(0..self.code.len()).any(whole)
     }
 
     /// Whether the code from `start` to `end` is entered at one place.
@@ -2222,6 +2239,7 @@ fn read<'t>(
     let mut alone = alone.into_iter();
     found.retain(|one| {
         alone.next() == Some(true)
+            && !(locals[one.local].kind == RegisterKind::Integer && flow.only_added(&one.values))
             && !flow.lent(&locals[one.local], &one.values)
             && !flow.selected(&one.values)
             && !flow.beside_source(&one.values)
@@ -2955,6 +2973,21 @@ mod tests {
         let rows = json!([int("n", &[("ecx", 8, 5)])]);
         let line = "uint32_t v1 = sub_1000(rcx) + 3;";
         assert_eq!(given(made, rows, &[(line, &[0, 5])]), []);
+    }
+
+    #[test]
+    fn a_number_each_reader_adds_to_may_be_part_of_the_variable() {
+        // mov ebx,[rcx]; lea ecx,[rdi+3]; add ecx,ebx; call f; ...; call f; ret
+        let with = |second: &[u8]| {
+            let first = b"\x8b\x19\x8d\x4f\x03\x01\xd9\xe8\xf4\xff\xff\xff";
+            let code = [first, second, b"\xe8\xea\xff\xff\xff\xc3"].concat();
+            let line = "uint32_t v1 = *(uint32_t*)rcx;";
+            given(&code, json!([int("n", &[("ebx", 2, 21)])]), &[(line, &[0])])
+        };
+        // lea ecx,[rdi+5]; add ecx,ebx
+        assert_eq!(with(b"\x8d\x4f\x05\x01\xd9"), []);
+        // mov ecx,ebx; nop
+        assert_eq!(with(b"\x89\xd9\x0f\x1f\x00"), one("v1", "n"));
     }
 
     #[test]

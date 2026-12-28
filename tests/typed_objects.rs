@@ -443,17 +443,9 @@ fn a_member_other_threads_change_is_read_as_often_as_the_code_does() {
         "while_used",
     ] {
         let text = Fixture::typed("waits_o2.dll").text(function, &["--no-pdb", "--readable"]);
-        // The others share the end of `if (count == 0)` with its second read.
-        let count = match function {
-            "wait_for" => "count",
-            _ => "v1",
-        };
-        assert!(
-            text.contains(&format!("return 0x3e8 / {count};")),
-            "{function}:\n{text}"
-        );
+        assert!(text.contains("return 0x3e8 / v1;"), "{function}:\n{text}");
         assert_eq!(
-            text.matches(&format!("{count} = queue.count;")).count(),
+            text.matches("v1 = queue.count;").count(),
             2,
             "{function}:\n{text}"
         );
