@@ -189,7 +189,7 @@ fn read_only(value: &str) -> bool {
 
 /// What `edits` make of `from..to` of `text`; None where one of them is only
 /// partly in it.
-fn edited(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<String> {
+pub(super) fn edited(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<String> {
     let mut out = String::new();
     let mut at = from;
     // What is inserted at either end belongs to it.

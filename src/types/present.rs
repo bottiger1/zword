@@ -4711,6 +4711,7 @@ impl Context<'_> {
             );
         }
         self.settle_sums(text, edits);
+        self.fitting_members(line, edits);
     }
 
     /// The insertions that pass a call's argument to a `bool` parameter of
