@@ -3713,13 +3713,33 @@ pub(crate) trait Stated {
     }
 }
 
+/// The functions a solve read, those of the solves inside it with them.
+#[derive(Debug, Clone, Default)]
+struct Texts {
+    texts: std::collections::BTreeSet<u64>,
+    /// One was refused at [`MAX_BODIES`].
+    cut: bool,
+}
+
+/// Functions a [`Propagator`] solved, for another one that differs from it
+/// in the text of the first function alone.
+#[derive(Default)]
+pub(crate) struct Solutions {
+    texts: HashMap<u64, Option<Arc<Text>>>,
+    solved: HashMap<(u64, Mode, usize), (Arc<Solved>, Texts)>,
+}
+
 /// Solves functions together (see the module documentation).
 pub(crate) struct Propagator<'w> {
     pub world: &'w dyn World,
     pub stated: &'w mut dyn Stated,
     pub pointer_bytes: u64,
     texts: HashMap<u64, Option<Arc<Text>>>,
-    solved: HashMap<(u64, Mode, usize), Arc<Solved>>,
+    solved: HashMap<(u64, Mode, usize), (Arc<Solved>, Texts)>,
+    /// What an earlier one of the same first function solved.
+    known: Solutions,
+    /// What each solve that is under way has read, the innermost last.
+    reads: Vec<Texts>,
     /// Functions read besides the first.
     pub read: usize,
     /// Reads refused at [`MAX_BODIES`].
@@ -3738,23 +3758,82 @@ impl<'w> Propagator<'w> {
             pointer_bytes,
             texts: HashMap::new(),
             solved: HashMap::new(),
+            known: Solutions::default(),
+            reads: Vec::new(),
             read: 0,
             cut: 0,
         }
     }
 
+    /// This one with what an earlier one `known` for the same first function
+    /// under the same types, whose text may have been another.
+    pub(crate) fn knowing(self, known: Solutions) -> Self {
+        Propagator { known, ..self }
+    }
+
+    /// What was solved without reading the function at `first`.
+    pub(crate) fn solutions(self, first: u64) -> Solutions {
+        let mut all = self.known;
+        let texts = self.texts.into_iter().filter(|(entry, _)| *entry != first);
+        all.texts.extend(texts);
+        let solved = (self.solved.into_iter())
+            .filter(|(_, (_, read))| !read.cut && !read.texts.contains(&first));
+        all.solved.extend(solved);
+        all
+    }
+
+    /// The functions read besides the one at `first`, with the artifact read
+    /// (none: not stored).
+    pub(crate) fn texts_read(&self, first: u64) -> Vec<(u64, Option<String>)> {
+        (self.texts.iter())
+            .filter(|(entry, _)| **entry != first)
+            .map(|(entry, text)| (*entry, text.as_ref().map(|text| text.artifact.clone())))
+            .collect()
+    }
+
+    /// What `key` was solved as before, where that is what it is solved as
+    /// now: from the texts it read, all of which there is room to read.
+    fn known(&mut self, key: (u64, Mode, usize)) -> Option<Arc<Solved>> {
+        if let Some((solved, read)) = self.solved.get(&key) {
+            if let Some(outer) = self.reads.last_mut() {
+                outer.texts.extend(&read.texts);
+                outer.cut |= read.cut;
+            }
+            return Some(solved.clone());
+        }
+        let (solved, read) = self.known.solved.get(&key)?.clone();
+        let new = (read.texts.iter()).filter(|entry| !self.texts.contains_key(entry));
+        if self.texts.is_empty() || self.read + new.count() > MAX_BODIES {
+            return None;
+        }
+        for &entry in &read.texts {
+            self.text(entry);
+        }
+        self.solved.insert(key, (solved.clone(), read));
+        Some(solved)
+    }
+
     fn text(&mut self, entry: u64) -> Option<Arc<Text>> {
+        if let Some(read) = self.reads.last_mut() {
+            read.texts.insert(entry);
+        }
         if let Some(known) = self.texts.get(&entry) {
             return known.clone();
         }
         if !self.texts.is_empty() && self.read >= MAX_BODIES {
             self.cut += 1;
+            if let Some(read) = self.reads.last_mut() {
+                read.cut = true;
+            }
             return None;
         }
         if !self.texts.is_empty() {
             self.read += 1;
         }
-        let found = self.world.text(entry).map(Arc::new);
+        let found = match self.known.texts.get(&entry) {
+            Some(known) => known.clone(),
+            None => self.world.text(entry).map(Arc::new),
+        };
         self.texts.insert(entry, found.clone());
         found
     }
@@ -3762,13 +3841,17 @@ impl<'w> Propagator<'w> {
     /// The function at `entry` solved in `mode`, reading at most `depth`
     /// calls further.
     pub(crate) fn solve(&mut self, entry: u64, mode: Mode, depth: usize) -> Option<Arc<Solved>> {
-        if let Some(known) = self.solved.get(&(entry, mode, depth)) {
-            return Some(known.clone());
+        let key = (entry, mode, depth);
+        if let Some(known) = self.known(key) {
+            return Some(known);
         }
         let text = self.text(entry)?;
         let stated = self.stated.variables(entry, &text.artifact);
         let signature = self.stated.signature(entry);
         let pointer_bytes = self.pointer_bytes;
+        let mut read = Texts::default();
+        read.texts.insert(entry);
+        self.reads.push(read);
         let mut facts = Function {
             propagator: self,
             entry,
@@ -3778,7 +3861,12 @@ impl<'w> Propagator<'w> {
             signature,
         };
         let solved = Arc::new(solve(&text.body, &mut facts, pointer_bytes));
-        self.solved.insert((entry, mode, depth), solved.clone());
+        let read = self.reads.pop().unwrap_or_default();
+        if let Some(outer) = self.reads.last_mut() {
+            outer.texts.extend(&read.texts);
+            outer.cut |= read.cut;
+        }
+        self.solved.insert(key, (solved.clone(), read));
         Some(solved)
     }
 

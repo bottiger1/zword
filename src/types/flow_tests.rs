@@ -1223,6 +1223,74 @@ fn a_copy_rests_on_the_type_its_source_has_on_every_line() {
     assert_eq!(rests("Puppy"), (named("Puppy"), true));
 }
 
+/// A function shown with other names is solved again, and those it calls only
+/// where they lead back to it.
+#[test]
+fn another_text_of_a_function_reads_the_others_once() {
+    let mut types =
+        Types::default()
+            .sign(0x400, Some(named("Dog")), &[])
+            .sign(0x401, Some(named("Cat")), &[]);
+    let graph = |result: &str, at: u64| {
+        Graph::default()
+            .add(
+                0x1000,
+                &[
+                    ("uint64_t sub_1000(uint64_t rdi) {", None),
+                    ("    uint64_t v1 = sub_500(rdi);", Some(0x500)),
+                    ("    uint64_t v2 = sub_600(rdi);", Some(0x600)),
+                    ("    if (v1 == v2) return 0;", None),
+                    (result, Some(at)),
+                    ("    return v3;", None),
+                    ("}", None),
+                ],
+            )
+            .add(
+                0x500,
+                &[
+                    ("uint64_t sub_500(uint64_t rdi) {", None),
+                    ("    uint64_t v1 = sub_400();", Some(0x400)),
+                    ("    return v1;", None),
+                    ("}", None),
+                ],
+            )
+            .add(
+                0x600,
+                &[
+                    ("uint64_t sub_600(uint64_t rdi) {", None),
+                    ("    uint64_t v1 = sub_1000(rdi);", Some(0x1000)),
+                    ("    return v1;", None),
+                    ("}", None),
+                ],
+            )
+    };
+    let facts = |solved: &super::Solved| {
+        let facts = (solved.facts.iter()).filter(|(name, _)| *name != "v3");
+        let facts = facts.map(|(name, fact)| (name.clone(), fact.ty.clone()));
+        facts.collect::<Vec<_>>()
+    };
+    let dog = graph("    uint64_t v3 = sub_400();", 0x400);
+    let mut propagator = Propagator::new(&dog, &mut types, 8);
+    let solved = propagator.solve(0x1000, Mode::Full, MAX_DEPTH).unwrap();
+    let both = |second: &str| {
+        vec![
+            ("v1".to_owned(), named("Dog")),
+            ("v2".to_owned(), named(second)),
+        ]
+    };
+    assert_eq!(facts(&solved), both("Dog"));
+    assert_eq!(propagator.read, 2);
+    let known = propagator.solutions(0x1000);
+
+    // What it knows, and not this graph, says what 0x500 returns.
+    let mut cat = graph("    uint64_t v3 = sub_401();", 0x401);
+    cat.bodies.remove(&0x500);
+    let mut propagator = Propagator::new(&cat, &mut types, 8).knowing(known);
+    let solved = propagator.solve(0x1000, Mode::Full, MAX_DEPTH).unwrap();
+    assert_eq!(facts(&solved), both("Cat"));
+    assert_eq!(propagator.read, 2);
+}
+
 /// `sub_100` takes a `Dog *`, `sub_200` a `Cat *`, `sub_300` a `Puppy *`.
 fn takers() -> Types {
     Types::default()

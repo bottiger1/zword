@@ -1329,8 +1329,10 @@ pub(crate) fn apply_read(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
+    let passes = std::cell::RefCell::new(Passes::default());
     let shown = |lines: &[SourceLine], function: &[SourceLine]| {
         apply_whole(
+            &passes,
             read,
             set,
             binary_id,
@@ -1351,6 +1353,7 @@ pub(crate) fn apply_read(
                 Header::Stored
             };
             apply_under(
+                &passes,
                 set,
                 binary_id,
                 entry,
@@ -1376,6 +1379,7 @@ pub(crate) fn apply_read(
 /// [`apply_read`] of the lines as they are.
 #[allow(clippy::too_many_arguments)]
 fn apply_whole(
+    passes: &std::cell::RefCell<Passes>,
     read: bool,
     set: &AnnotationSet,
     binary_id: &str,
@@ -1393,6 +1397,7 @@ fn apply_whole(
                       naming: &globals::Naming,
                       unread: &(BTreeSet<usize>, BTreeSet<String>)| {
         apply_under(
+            passes,
             set,
             binary_id,
             entry,
@@ -1499,6 +1504,7 @@ enum Header {
 /// with is asked for, and nothing else of the answer is filled in.
 #[allow(clippy::too_many_arguments)]
 fn apply_under(
+    passes: &std::cell::RefCell<Passes>,
     set: &AnnotationSet,
     binary_id: &str,
     entry: u64,
@@ -1749,58 +1755,76 @@ fn apply_under(
         .any(|kind| set.kind(kind).next().is_some());
     // A result is kept while every other function's text it read (or
     // found missing) is still the text the store holds for it.
-    let travelled = set.memo_while(
-        &format!(
-            "types.flow/{entry:x}/{artifact}/{}/{}/{}/{}",
-            function.len(),
-            // One artifact has several texts: with other names for some values
-            // (`annotations::value_names`), and with split ones ([`groups`]).
-            text_key(function),
-            neighbours.is_some(),
-            held.unwrap_or("")
-        ),
-        |known: &Travelled| {
-            known.texts.iter().all(|(other, read)| {
-                neighbours
-                    .and_then(|neighbours| neighbours.text(*other))
-                    .map(|text| text.artifact)
-                    == *read
-            })
-        },
-        || {
-            if !sources {
-                return Travelled {
-                    solved: flow::Solved::default(),
-                    read: 0,
-                    cut: 0,
-                    texts: Vec::new(),
-                };
-            }
-            let world = Here {
-                entry,
-                artifact,
-                body: body.clone(),
-                neighbours,
-                texts: std::sync::Mutex::new(Vec::new()),
-            };
-            let mut propagator = flow::Propagator::new(&world, &mut context, pointer_size);
-            let solved = propagator
-                .solve(entry, flow::Mode::Full, flow::MAX_DEPTH)
-                .map(|solved| (*solved).clone())
-                .unwrap_or_default();
-            let (read, cut) = (propagator.read, propagator.cut);
-            drop(propagator);
-            Travelled {
-                solved,
-                read,
-                cut,
-                texts: world
-                    .texts
-                    .into_inner()
-                    .unwrap_or_else(|error| error.into_inner()),
-            }
-        },
+    let key = format!(
+        "types.flow/{entry:x}/{artifact}/{}/{}/{}/{}",
+        function.len(),
+        // One artifact has several texts: with other names for some values
+        // (`annotations::value_names`), and with split ones ([`groups`]).
+        text_key(function),
+        neighbours.is_some(),
+        held.unwrap_or("")
     );
+    // Another pass of this one may have read the same text.
+    let before = passes.borrow().travelled.get(&key).cloned();
+    let travelled = before.unwrap_or_else(|| {
+        set.memo_while(
+            &key,
+            |known: &Travelled| {
+                known.texts.iter().all(|(other, read)| {
+                    neighbours
+                        .and_then(|neighbours| neighbours.text(*other))
+                        .map(|text| text.artifact)
+                        == *read
+                })
+            },
+            || {
+                if !sources {
+                    return Travelled {
+                        solved: flow::Solved::default(),
+                        read: 0,
+                        cut: 0,
+                        texts: Vec::new(),
+                    };
+                }
+                let world = Here {
+                    entry,
+                    artifact,
+                    body: body.clone(),
+                    neighbours,
+                };
+                let mut propagator = flow::Propagator::new(&world, &mut context, pointer_size)
+                    .knowing(std::mem::take(&mut passes.borrow_mut().solutions));
+                let solved = propagator
+                    .solve(entry, flow::Mode::Full, flow::MAX_DEPTH)
+                    .map(|solved| (*solved).clone())
+                    .unwrap_or_default();
+                let (read, cut) = (propagator.read, propagator.cut);
+                let texts = propagator.texts_read(entry);
+                passes.borrow_mut().solutions = propagator.solutions(entry);
+                Travelled {
+                    solved,
+                    read,
+                    cut,
+                    texts,
+                }
+            },
+        )
+    });
+    {
+        // What the solves of the other passes noted.
+        let mut passes = passes.borrow_mut();
+        for (name, source) in &passes.used_types {
+            let listed = context.used_types.len();
+            if listed < MAX_LISTED && !context.used_types.contains_key(name) {
+                (context.used_types).insert(name.clone(), source.clone());
+            }
+        }
+        let cut = context.member_lookups_cut.max(passes.member_lookups_cut);
+        context.member_lookups_cut = cut;
+        passes.member_lookups_cut = cut;
+        passes.used_types = context.used_types.clone();
+        passes.travelled.insert(key, travelled.clone());
+    }
     for (name, fact) in &travelled.solved.facts {
         context.vars.entry(name.clone()).or_insert_with(|| Var {
             name: None,
@@ -3007,6 +3031,19 @@ pub(crate) fn propagation_report(
     out
 }
 
+/// What the passes over one function share: they read other lines of it, or
+/// other names in them, and the same of every other function.
+#[derive(Default)]
+struct Passes {
+    solutions: flow::Solutions,
+    /// By the key it is kept with the set under.
+    travelled: HashMap<String, Arc<Travelled>>,
+    /// See [`Context::used_types`] and [`Context::member_lookups_cut`], as
+    /// solving noted them.
+    used_types: BTreeMap<String, String>,
+    member_lookups_cut: usize,
+}
+
 /// What [`flow`] found for the function shown.
 struct Travelled {
     solved: flow::Solved,
@@ -3078,8 +3115,6 @@ struct Here<'h> {
     artifact: &'h str,
     body: Arc<flow::Body>,
     neighbours: Option<&'h dyn flow::World>,
-    /// Every other function's text asked for, with the artifact read.
-    texts: std::sync::Mutex<Vec<(u64, Option<String>)>>,
 }
 
 impl flow::World for Here<'_> {
@@ -3090,12 +3125,7 @@ impl flow::World for Here<'_> {
                 body: self.body.clone(),
             });
         }
-        let text = self.neighbours?.text(entry);
-        self.texts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((entry, text.as_ref().map(|text| text.artifact.clone())));
-        text
+        self.neighbours?.text(entry)
     }
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
