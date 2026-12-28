@@ -607,6 +607,7 @@ pub fn apply_framed_with(
         }
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
+        super::quiet::mark_empty_arms(lines);
     }
     guesses
 }

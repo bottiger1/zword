@@ -98,6 +98,37 @@ pub fn project(stored: &SourceLine, shown: &str) -> Option<String> {
     Some(out)
 }
 
+/// What the `// partial:` line of a floating-point return value adds.
+const LEFT_OUT: &str = "any code that only computes it is left out";
+
+/// The comment in an arm that shows nothing below such a line.
+const EMPTY_ARM: &str = "/* may compute the result left out, see `partial` */";
+
+/// Say in each empty arm of the readable text `lines` whose `// partial:`
+/// line says that code is left out that the arm may be such code:
+/// `if (x > 0.0f) {`, `}`.
+pub(super) fn mark_empty_arms(lines: &mut Vec<String>) {
+    let left_out = |line: &String| line.starts_with("// partial: ") && line.contains(LEFT_OUT);
+    let Some(header) = super::truth::header(lines) else {
+        return;
+    };
+    if !lines[..header].iter().any(left_out) {
+        return;
+    }
+    let mut at = header + 1;
+    while at + 1 < lines.len() {
+        let indent = lines[at].len() - lines[at].trim_start().len();
+        if lines[at].ends_with('{')
+            && lines[at + 1].trim_start().starts_with('}')
+            && lines[at + 1].len() - lines[at + 1].trim_start().len() == indent
+        {
+            at += 1;
+            lines.insert(at, format!("{}{EMPTY_ARM}", " ".repeat(indent + 4)));
+        }
+        at += 1;
+    }
+}
+
 /// The line `// partial: <reason>` the quiet view prints first for a
 /// partial decompilation: the first recorded reason, where it is, and how
 /// many more reasons there are.
@@ -110,7 +141,8 @@ pub fn partial_line(first: &Unknown, more: usize) -> String {
     // What the text leaves out with it: nothing shown needs the code that
     // only computes the value, so that code is not shown either.
     if first.reason == super::listing::issue_reason(super::hir::IssueKind::FloatReturnNotRendered) {
-        text.push_str("; any code that only computes it is left out");
+        text.push_str("; ");
+        text.push_str(LEFT_OUT);
     }
     if more > 0 {
         text.push_str(&format!("; {more} more"));

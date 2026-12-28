@@ -304,3 +304,52 @@ fn a_switch_reads_the_int_itself() {
     assert!(text.contains("    switch (v1) {"), "{text}");
     assert!(text.contains("int32_t v1 = rdx->field_8;"), "{text}");
 }
+
+const JOINED: &str = "float_results/joined_results.dll";
+
+/// `test [rcx], ax` moved its mask into RAX: that is no result, so each path
+/// returns the number it computed.
+#[test]
+fn a_mask_a_test_read_is_no_result() {
+    let store = fixtures::Scratch::new("float_results_mask");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "weight_of", &[]));
+    assert!(text.contains("float weight_of("), "{text}");
+    assert!(!text.contains("is not rendered"), "{text}");
+    assert!(!text.contains("return /*?*/ 0x100;"), "{text}");
+    for value in ["return /*?*/ 0.0f;", "xmm1 + 1.0f", "v1 * xmm1;"] {
+        assert!(text.contains(value), "{value}\n{text}");
+    }
+    // The function that returns the mask, beside a volatile read.
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "mask_of", &[]));
+    assert!(text.contains("return /*?*/ 0x100;"), "{text}");
+    assert!(!text.contains("float mask_of("), "{text}");
+    // The counter, which the loop reads, is what this one returns.
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "place_of", &[]));
+    assert!(text.contains("uint64_t place_of("), "{text}");
+    assert!(!text.contains("return /*?*/ *r8;"), "{text}");
+}
+
+/// The number is what the one call returned, or the other.
+#[test]
+fn the_results_of_two_calls_are_joined() {
+    let store = fixtures::Scratch::new("float_results_two_calls");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "add_corrected", &[]));
+    assert!(!text.contains("unknown_xmm0"), "{text}");
+    assert!(text.contains("float v2 = sub_180001000(v1)"), "{text}");
+    assert!(
+        text.contains(" == 5) v2 = sub_180001020(rcx, v1)"),
+        "{text}"
+    );
+    assert!(text.contains(" == 7) v2 = v2 - rcx->field_8;"), "{text}");
+}
+
+/// The two calls wrote XMM0 too, which only a `xorps` that clears it reads:
+/// the integers they return stay the result.
+#[test]
+fn a_cleared_register_does_not_read_the_results_of_calls() {
+    let store = fixtures::Scratch::new("float_results_cleared");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "settled", &[]));
+    assert!(text.contains("uint64_t v1 = sub_"), "{text}");
+    assert!(text.contains("& 1) != 0) v1 = sub_"), "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+}
