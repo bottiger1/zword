@@ -177,7 +177,7 @@ pub(super) fn handler_callbacks(image: &Image) -> Result<Vec<HandlerCallback>, &
 
 /// The code the exception handling of the image's functions is made of (see
 /// [`kinds::funclets`]), read as [`handler_callbacks`] are.
-pub(super) fn funclets(image: &Image) -> Result<std::collections::BTreeSet<u64>, &'static str> {
+pub(super) fn funclets(image: &Image) -> Result<crate::funclets::Funclets, &'static str> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Ok(Default::default());
     }
