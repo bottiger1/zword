@@ -1,4 +1,4 @@
-use super::super::tests::{flagged_texts, set, set_with, shown_lines};
+use super::super::tests::{entry, flagged_texts, set, set_with, shown_lines};
 use super::*;
 
 /// Callees by address: how many parameters their code reads, and whether
@@ -548,6 +548,43 @@ fn a_member_of_a_base_has_its_own_name() {
             ],
         );
         assert!(shown[1].contains(wanted), "{offset}: {}", shown[1]);
+    }
+}
+
+/// The member a call is given is the one of the parameter's type, and a base
+/// is not named.
+#[test]
+fn the_member_of_the_type_a_callee_takes() {
+    let definitions = "struct mem { int *data; int room; }; struct list { struct mem mem; int n; }; \
+         struct own { struct list __base_0; int more; }; struct held { int x; struct list items; struct own own; };";
+    let shown = |parameter: &str, offset: &str| {
+        let mut set = set_with(definitions, "void f(struct held *p)");
+        let abi = Abi::SYSV_X86_64;
+        let prototype = format!("void take({parameter})");
+        let (name, signature) =
+            c::parse_prototype(&prototype, &abi, &store::SetResolver::new(&set)).unwrap();
+        let value = store::signature_to_json(Some(&name), &signature, store::DECLARED);
+        set.insert_for_tests(store::SIGNATURE, "0x6000", entry(value));
+        shown_lines(
+            &set,
+            &[
+                "void sub_1000(uint64_t rdi) {",
+                &format!("    sub_6000(rdi + {offset});"),
+                "}",
+            ],
+        )[1]
+        .clone()
+    };
+    for (parameter, offset, wanted) in [
+        ("struct list *l", "8", "(&p->items);"),
+        ("struct mem *m", "8", "(&p->items.mem);"),
+        ("int *x", "8", "(&p->items);"),
+        ("struct own *o", "0x20", "(&p->own);"),
+        ("struct list *l", "0x20", "(&p->own);"),
+        ("struct mem *m", "0x20", "(&p->own.__base_0.mem);"),
+    ] {
+        let text = shown(parameter, offset);
+        assert!(text.contains(wanted), "{parameter} at {offset}: {text}");
     }
 }
 
