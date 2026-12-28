@@ -33,6 +33,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::operand::{self, Operator};
 
+mod complements;
+
+pub(crate) use complements::complements;
+
 /// An integer type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Int {

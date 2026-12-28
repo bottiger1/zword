@@ -571,6 +571,9 @@ pub fn apply_framed_with(
     if whole {
         super::signed_halves::apply(lines);
         super::signed_halves::complements(lines);
+        if let Some(header) = super::truth::header(lines) {
+            crate::types::signs::complements(lines, header);
+        }
         super::compound::apply(lines);
     }
     guesses
