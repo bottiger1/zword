@@ -89,6 +89,31 @@ fn arms(text: &str, span: (usize, usize), depth: usize, out: &mut Vec<(usize, us
 /// each argument it takes: whether it is `%s` for characters of one byte.
 /// `None` where it has one no C library knows.
 fn conversions(text: &str) -> Option<Vec<bool>> {
+    let taken = taken(text)?;
+    Some(
+        taken
+            .into_iter()
+            .map(|taken| taken == Taken::Text)
+            .collect(),
+    )
+}
+
+/// What a conversion of a format takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Characters of one byte.
+    Text,
+    /// An integer or another pointer.
+    Integer,
+    Float,
+    /// `printf` takes a width for a `*`, and `scanf` nothing; `%n` is none a
+    /// text means by accident, but a library may refuse it; `100% done` has the
+    /// conversion `% d`, and is as likely given nothing.
+    Doubtful,
+}
+
+/// What each conversion of the format literal `text` starts with takes.
+fn taken(text: &str) -> Option<Vec<Taken>> {
     let end = literal_length(text).filter(|_| text.starts_with('"'))?;
     let mut rest = text[1..end - 1].chars().peekable();
     let mut out = Vec::new();
@@ -99,9 +124,11 @@ fn conversions(text: &str) -> Option<Vec<bool>> {
         if rest.next_if_eq(&'%').is_some() {
             continue;
         }
+        let mut spaced = false;
         while let Some(c) = rest.next_if(|c| "-+ #0123456789.*'".contains(*c)) {
+            spaced |= c == ' ';
             if c == '*' {
-                out.push(false);
+                out.push(Taken::Doubtful);
             }
         }
         let mut size = String::new();
@@ -114,11 +141,14 @@ fn conversions(text: &str) -> Option<Vec<bool>> {
                 {}
             }
         }
-        match rest.next()? {
-            's' => out.push(matches!(size.as_str(), "" | "h")),
-            c if "diouxXcCSpneEfFgGaA".contains(c) => out.push(false),
+        out.push(match rest.next()? {
+            's' if matches!(size.as_str(), "" | "h") => Taken::Text,
+            'n' => Taken::Doubtful,
+            c if "sdiouxXcCSpeEfFgGaA".contains(c) && spaced => Taken::Doubtful,
+            c if "sdiouxXcCSp".contains(c) => Taken::Integer,
+            c if "eEfFgGaA".contains(c) => Taken::Float,
             _ => return None,
-        }
+        });
     }
     Some(out)
 }
@@ -698,6 +728,69 @@ impl Context<'_> {
         }
     }
 
+    /// Takes the mark `/*?*/` off the arguments the format string of the call
+    /// listed at `after` of `text` has a conversion for. `signature`, the
+    /// prototype of the callee, ends in a `char *` and `...`: the callee keeps
+    /// every register for `va_arg`, so its code does not say how many arguments
+    /// it takes, and the format does. Those past the last conversion keep the
+    /// mark: a function of that prototype may join strings, and takes them all.
+    pub(super) fn format_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        out: &mut Vec<LineEdit>,
+    ) {
+        const MARK: &str = "/*?*/ ";
+        // Microsoft x64 passes each argument by its position in the list.
+        let Some(last) = signature.params.len().checked_sub(1).filter(|&last| {
+            self.abi.name == "win64"
+                && signature.variadic
+                && self.points_to_char(&signature.params[last].1)
+                && self.hidden_return(signature) == Ok(None)
+        }) else {
+            return;
+        };
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        let Some(&span) = spans.get(last) else {
+            return;
+        };
+        let (from, to) = bare(text, span);
+        let format = match placeholder(&text[from..to]) {
+            Some(address) => self.text_there(address),
+            None => {
+                let literal = &text[from..to];
+                let literal = cast_literal(literal).unwrap_or(literal);
+                (literal.starts_with('"') && literal_length(literal) == Some(literal.len()))
+                    .then(|| literal.to_owned())
+            }
+        };
+        let Some(taken) = format.as_deref().and_then(taken) else {
+            return;
+        };
+        // Of a list that is shorter, which argument is missing is not known.
+        if taken.contains(&Taken::Doubtful) || spans.len() < last + 1 + taken.len() {
+            return;
+        }
+        for (&(from, to), taken) in spans.iter().skip(last + 1).zip(taken) {
+            let start = to - text[from..to].trim_start().len();
+            let Some(value) = text[start..to].strip_prefix(MARK) else {
+                continue;
+            };
+            // Which register holds a number is another doubt.
+            let doubted = value.starts_with("/*") && !value.starts_with("/*low ");
+            if taken == Taken::Float || doubted || value.contains(" /* or ") {
+                continue;
+            }
+            let end = start + MARK.len();
+            if !out.iter().any(|edit| edit.start < end && start < edit.end) {
+                own::replace(out, text, start, end, String::new(), "argument");
+            }
+        }
+    }
+
     /// See the module's comment. `signature` is the function's own.
     pub(super) fn default_strings(
         &self,
@@ -944,6 +1037,17 @@ mod tests {
         assert_eq!(of(r#""%y %s""#), None);
         assert_eq!(of(r#"L"%s""#), None);
         assert_eq!(of("v1"), None);
+        use Taken::{Doubtful, Float, Integer, Text};
+        assert_eq!(
+            taken(r#""%s %I64d %ls %-5.2f %p""#).unwrap(),
+            [Text, Integer, Integer, Float, Integer]
+        );
+        assert_eq!(taken(r#""%*d""#).unwrap(), [Doubtful, Integer]);
+        assert_eq!(taken(r#""100% done""#).unwrap(), [Doubtful]);
+        assert_eq!(taken(r#""%d%n""#).unwrap(), [Integer, Doubtful]);
+        assert_eq!(taken(r#""%2$s %1$s""#), None);
+        assert_eq!(taken(r#""%Z""#), None);
+        assert_eq!(taken(r#""100%% %%d""#).unwrap(), []);
     }
 
     #[test]

@@ -751,3 +751,28 @@ fn a_direct_call_passes_on_what_the_function_received() {
         );
     }
 }
+
+/// `say` keeps every register it may have been given, so its code does not say
+/// how many a call passes: the conversions of the format string do. What the
+/// format does not take stays, and is marked where it was.
+#[test]
+fn a_format_string_says_which_arguments_its_call_has() {
+    for file in ["format_o1.dll", "format_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("five", "say_at(2, \"%d: %s of %s, %d\\n\", a, b, t->name, "),
+            ("looked_at", "say(\"%d and %d\\n\", a, b"),
+            ("one", "say(\"got %d\\n\", a"),
+            ("chosen", " : \"none\\n\", a, b"),
+            ("too_many", "say(\"only %d\\n\", a, t->name, t->kind + 1"),
+        ] {
+            let text = fixture.typed_text(function).replace("(uint32_t)", "");
+            assert!(text.contains(call), "{file} {function}: {text}");
+        }
+        let five = fixture.typed_text("five");
+        assert!(!five.contains("/*?*/"), "{file}: {five}");
+        // A `*` takes one too, and which is not worked out.
+        let stars = fixture.typed_text("stars");
+        assert!(stars.contains("/*?*/ b, "), "{file}: {stars}");
+    }
+}
