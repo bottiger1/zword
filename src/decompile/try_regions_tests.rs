@@ -103,7 +103,8 @@ fn a_run_of_calls_is_enclosed() {
 }
 
 /// A run that starts inside a block and ends after it takes in the whole
-/// block when nothing outside the region is in it.
+/// block when nothing outside the region is in it. Its test may run before the
+/// region, so it does not begin there.
 #[test]
 fn a_run_is_extended_to_whole_statements() {
     let mut lines = vec![
@@ -120,7 +121,7 @@ fn a_run_is_extended_to_whole_statements() {
         texts(&lines),
         [
             "uint64_t f(uint64_t a) {",
-            "    // try region 1 begins: handler 1",
+            "    // try region 1 covers the calls up to its end: handler 1",
             "    if (a) {",
             "        g();",
             "    }",
