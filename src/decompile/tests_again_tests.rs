@@ -318,12 +318,10 @@ fn other_ways_in_keep_the_jump() {
 /// For a number that is none, `a < b` and `a >= b` are both false.
 #[test]
 fn a_float_test_is_negated_as_a_whole() {
-    let float = PLAIN
-        .replace(
-            "    if (a != 0)",
-            "    float v1 = r(1);\n    if (v1 < 2.0f)",
-        )
-        .replacen("\n    float", "\n    float", 1);
+    let float = PLAIN.replace(
+        "    if (a != 0)",
+        "    float v1 = r(1);\n    if (v1 < 2.0f)",
+    );
     becomes(
         &float,
         "

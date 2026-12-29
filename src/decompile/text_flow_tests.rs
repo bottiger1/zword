@@ -90,3 +90,17 @@ fn a_body_with_a_line_not_read_has_no_order() {
     let body = "/* goto out; */\nf(\"} else {\"); // while (x) {\na = 1;";
     assert_eq!(reached(body, 0).unwrap(), [1, 2]);
 }
+
+#[test]
+fn a_return_behind_a_statement_ends_the_run() {
+    let body = "if (x) {\nf(x); return; /* tail call */\n}\na = 1;\ng(a); return h();\nb = 1;";
+    assert_eq!(reached(body, 0).unwrap(), [1, 3, 4]);
+    assert_eq!(reached(body, 1).unwrap(), Vec::<usize>::new());
+    assert_eq!(reached(body, 4).unwrap(), Vec::<usize>::new());
+    // A `return` in a literal is none, and one under a condition is not read
+    // as one of every run, nor as one of no other.
+    assert_eq!(reached("f(\"; return;\");\nb = 1;", 0).unwrap(), [1]);
+    assert_eq!(reached("if (x) f(); return;\nb = 1;", 0), None);
+    assert_eq!(reached("f(); if (x) return;\nb = 1;", 0), None);
+    assert_eq!(reached("f(); goto L_1;\nL_1:\nb = 1;", 0), None);
+}

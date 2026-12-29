@@ -229,7 +229,27 @@ impl Reader {
             self.push(Kind::Switch, at, Vec::new(), false);
             return Some(());
         }
+        if self.returns_behind(text) {
+            self.before.retain(|&from| from != at);
+            return Some(());
+        }
         self.simple(at, text)
+    }
+
+    /// Whether `text` is statements that run on and a `return`, the line of a
+    /// call that ends the function: `f(x); return;`.
+    fn returns_behind(&self, text: &str) -> bool {
+        let Some((last, rest)) = text.strip_suffix(';').and_then(|text| {
+            let end = text.rfind(';')?;
+            Some((text[end + 1..].trim(), &text[..=end]))
+        }) else {
+            return false;
+        };
+        after(last, "return").is_some()
+            && !last.contains(['{', '}'])
+            && rest
+                .split_inclusive(';')
+                .all(|part| self.plain(part.trim()))
     }
 
     /// Whether `text` is one statement that runs on.

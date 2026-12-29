@@ -888,3 +888,25 @@ fn a_function_pointer_in_brackets_is_no_cast() {
     (**(uint64_t*)rcx)(rcx);"
     );
 }
+
+#[test]
+fn a_line_that_ends_with_a_return_ends_the_run() {
+    let text = |last: &str| {
+        format!(
+            "    uint64_t v1 = rcx[1];
+    if (v1 == 0) {{
+        sub_1000(rcx); return; /* tail call */
+    }}
+    uint32_t v2 = rcx[2];
+    v1 = v2;
+    g_6000 = v2;{last}"
+        )
+    };
+    // The only reader stands before the copy.
+    assert_eq!(left(&text("")), text("").replace("\n    v1 = v2;", ""));
+    // The call before the `return;` reads it.
+    let read = text("\n    sub_1100(v1); return; /* tail call */");
+    assert_eq!(left(&read), read);
+    let read = text("\n    if (v2 == 3) {\n        sub_1100(v1); return;\n    }");
+    assert_eq!(left(&read), read);
+}
