@@ -29,8 +29,58 @@ pub(super) struct Taint {
     pub holder: u32,
     stack: u32,
     base: u32,
+    /// What is so on every path.
+    known: Known,
     /// Handed on by a jump: what the code returns, the one it came from does.
     tail: bool,
+}
+
+/// Registers of which something is known, one bit each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Known {
+    /// They hold an address in the data, and came by it in this function: by
+    /// its address, a copy, or a step along it.
+    inside: u32,
+    /// Of those, the ones that have made a step.
+    moved: u32,
+    /// They hold a number, no address.
+    number: u32,
+}
+
+impl Known {
+    fn masked(self, mask: u32) -> Self {
+        Self {
+            inside: self.inside & mask,
+            moved: self.moved & mask,
+            number: self.number & mask,
+        }
+    }
+
+    fn both(self, other: Self) -> Self {
+        Self {
+            inside: self.inside & other.inside,
+            moved: self.moved & other.moved,
+            number: self.number & other.number,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            inside: self.inside | other.inside,
+            moved: self.moved | other.moved,
+            number: self.number | other.number,
+        }
+    }
+
+    /// What is known of `from`, as of the registers `to`.
+    fn copied(self, from: Register, to: u32) -> Self {
+        let bits = |bits: u32| if bits & bit(from) != 0 { to } else { 0 };
+        Self {
+            inside: bits(self.inside),
+            moved: bits(self.moved),
+            number: bits(self.number),
+        }
+    }
 }
 
 impl Taint {
@@ -40,7 +90,16 @@ impl Taint {
             holder: self.holder | other.holder,
             stack: self.stack | other.stack,
             base: self.base | other.base,
+            known: self.known,
             tail: self.tail | other.tail,
+        }
+    }
+
+    /// What holds where two paths meet.
+    fn meet(self, other: Self) -> Self {
+        Self {
+            known: self.known.both(other.known),
+            ..self.join(other)
         }
     }
 
@@ -50,6 +109,7 @@ impl Taint {
             holder: self.holder & mask,
             stack: self.stack & mask,
             base: self.base & mask,
+            known: self.known.masked(mask),
             tail: false,
         }
     }
@@ -66,6 +126,7 @@ impl Taint {
             holder: bits(self.holder),
             stack: bits(self.stack),
             base: bits(self.base),
+            known: Known::default(),
             tail: false,
         }
     }
@@ -84,6 +145,8 @@ pub(super) struct Watched {
     pub data: Range<u64>,
     /// Places that hold an address in it, or in another of them.
     pub holders: Vec<Range<u64>>,
+    /// Slots of the global offset table that hold an address in it.
+    pub slots: Vec<u64>,
     /// Addresses just outside the data that code takes to index it from.
     pub near: Vec<u64>,
     pub image_base: u64,
@@ -116,6 +179,8 @@ pub(super) enum To {
 pub(super) struct Found {
     /// The first instruction that may write the data.
     pub writes: Option<u64>,
+    /// One of them does: its address is one in the data on every path.
+    pub sure: bool,
     /// Bytes of the data it stores to by their address.
     pub stores: Vec<Range<u64>>,
     pub handed: Vec<(To, Taint)>,
@@ -197,6 +262,85 @@ fn place(
     out
 }
 
+/// Whether the memory operand lies in the data for certain: behind a register
+/// that holds an address in it ([`Known::inside`]), by a number less than the
+/// data is long, or before one that has moved along it. A second register is
+/// an index only where it is multiplied or holds a number: `[rcx + rdx]` with
+/// an address in RDX may as well be a place of another array, RCX the way from
+/// one to the other.
+fn sure_place(
+    watched: &Watched,
+    known: Known,
+    (base, index, scale): (Register, Register, u32),
+    displacement: u64,
+) -> bool {
+    let has = |bits: u32, register: Register| register.is_gpr64() && bits & bit(register) != 0;
+    let through = |base: Register, index: Register, scale: u32| {
+        let length = watched.data.end - watched.data.start;
+        has(known.inside, base)
+            && (index == Register::None || scale > 1 || has(known.number, index))
+            && (displacement < length
+                || has(known.moved, base) && (displacement as i64).unsigned_abs() <= length)
+    };
+    through(base, index, scale) || scale == 1 && through(index, base, 1)
+}
+
+/// What is known after `one` of the register it leaves its result in.
+fn known_after(one: &Instruction, known: Known, watched: &Watched) -> Known {
+    let mut out = Known::default();
+    if one.op_count() == 0 || one.op0_kind() != OpKind::Register || !one.op0_register().is_gpr() {
+        return out;
+    }
+    let result = bit(one.op0_register());
+    // Four bytes hold a number: an image is loaded above them.
+    if one.op0_register().size() == 4 && !watched.fixed {
+        out.number = result;
+        return out;
+    }
+    if !one.op0_register().is_gpr64() {
+        return out;
+    }
+    let copy = |register: Register| known.copied(register, result);
+    let step = |by: u64| (by as i64).unsigned_abs() <= watched.data.end - watched.data.start;
+    let moved = |mut known: Known| {
+        known.moved = known.inside;
+        known
+    };
+    match one.mnemonic() {
+        Mnemonic::Lea if one.is_ip_rel_memory_operand() => {
+            if watched.data.contains(&one.ip_rel_memory_address()) {
+                out.inside = result;
+            }
+        }
+        Mnemonic::Lea => {
+            let place = (
+                one.memory_base(),
+                one.memory_index(),
+                one.memory_index_scale(),
+            );
+            if sure_place(watched, known, place, one.memory_displacement64()) {
+                (out.inside, out.moved) = (result, result);
+            }
+        }
+        Mnemonic::Mov if one.op1_kind() == OpKind::Register => out = copy(one.op1_register()),
+        Mnemonic::Mov => {
+            if one.is_ip_rel_memory_operand()
+                && watched.slots.contains(&one.ip_rel_memory_address())
+            {
+                out.inside = result;
+            }
+        }
+        // A step to the next element.
+        Mnemonic::Inc | Mnemonic::Dec => out = moved(copy(one.op0_register())),
+        Mnemonic::Add | Mnemonic::Sub if one.try_immediate(1).is_ok_and(step) => {
+            out = moved(copy(one.op0_register()));
+        }
+        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Imul | Mnemonic::Movsxd => out.number = result,
+        _ => {}
+    }
+    out
+}
+
 /// Walk the code `bytes` at `start`, entered with `entry`.
 pub(super) fn walk(
     bytes: &[u8],
@@ -221,6 +365,7 @@ pub(super) fn walk(
     let mut states: Vec<Option<Taint>> = vec![None; code.len()];
     let first = Taint {
         stack: entry.stack | bit(Register::RSP),
+        known: Known::default(),
         tail: false,
         ..entry
     };
@@ -248,7 +393,7 @@ pub(super) fn walk(
         let Some(slot) = states.get_mut(at) else {
             continue;
         };
-        let state = slot.map_or(state, |known| known.join(state));
+        let state = slot.map_or(state, |known| known.meet(state));
         if *slot == Some(state) {
             continue;
         }
@@ -308,7 +453,12 @@ pub(super) fn walk(
                     Some(to) => work.push((*to, state)),
                     // Another part of the function, or a call as the last act.
                     None if !state.is_clean() => {
-                        out.handed.push((To::Address(to), Taint { tail, ..state }));
+                        let given = Taint {
+                            tail,
+                            known: Known::default(),
+                            ..state
+                        };
+                        out.handed.push((To::Address(to), given));
                     }
                     None => {}
                 }
@@ -337,6 +487,24 @@ pub(super) fn walk(
             _ => {}
         }
     }
+    // Only now all paths have met.
+    if !out.cut {
+        out.sure = code.iter().zip(&states).any(|(one, state)| {
+            let state = state.unwrap_or_default();
+            state.known.inside != 0
+                && info.info(one).used_memory().iter().any(|memory| {
+                    writes(memory.access())
+                        && memory.memory_size().size() != 0
+                        && !matches!(memory.segment(), Register::FS | Register::GS)
+                        && sure_place(
+                            watched,
+                            state.known,
+                            (memory.base(), memory.index(), memory.scale()),
+                            memory.displacement(),
+                        )
+                })
+        });
+    }
     out
 }
 
@@ -360,6 +528,8 @@ fn hand(out: &mut Found, to: To, state: Taint, arguments: u32) -> Taint {
             given.holder |= state.stack & arguments;
         }
     }
+    // What it is given is for the code there to say.
+    given.known = Known::default();
     if !given.is_clean() && !out.handed.contains(&(to, given)) {
         out.handed.push((to, given));
     }
@@ -471,6 +641,7 @@ fn step(
                     || one.is_ip_rel_memory_operand()
                         && one.ip_rel_memory_address() == watched.image_base,
             ),
+            known: Known::default(),
             tail: false,
         };
     }
@@ -543,15 +714,85 @@ fn step(
             kept |= one_bit;
         }
     }
+    let known = known_after(one, state.known, watched);
     // The stack pointer stays one.
     let stack_pointer = bit(Register::RSP);
     let before = *state;
     *state = before
         .masked(!written | kept)
         .join(value.masked(written & !STACK & !narrow));
+    state.known = before.known.masked(!written).or(known);
     if written & stack_pointer != 0 {
         state.stack |= stack_pointer;
         state.to &= !stack_pointer;
         state.holder &= !stack_pointer;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the code at 0x1000 does with the data at 0x2000..0x2040.
+    fn found(code: &[u8]) -> (bool, bool) {
+        let watched = Watched {
+            data: 0x2000..0x2040,
+            holders: Vec::new(),
+            slots: Vec::new(),
+            near: Vec::new(),
+            image_base: 0,
+            fixed: false,
+        };
+        let returns = |_| Returned::default();
+        let found = walk(code, 0x1000, &watched, Taint::default(), true, &returns);
+        (found.writes.is_some(), found.sure)
+    }
+
+    #[test]
+    fn a_store_is_certain_where_its_address_is_in_the_data_on_every_path() {
+        // lea rax, [0x2000]; L: mov dword [rax], 1; add rax, 8; cmp rax, rcx;
+        // jne L; ret
+        let looped = [
+            0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0xc7, 0, 1, 0, 0, 0, 0x48, 0x83, 0xc0, 8, 0x48,
+            0x39, 0xc8, 0x75, 0xf1, 0xc3,
+        ];
+        assert_eq!(found(&looped), (true, true));
+        // lea rdx, [0x2000]; sub rcx, rdx; mov [rcx + rdx], al; ret: the place
+        // RCX pointed to.
+        let other = [
+            0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0, 0x48, 0x29, 0xd1, 0x88, 0x04, 0x11, 0xc3,
+        ];
+        assert_eq!(found(&other), (true, false));
+        // lea rax, [0x2000]; test ecx, ecx; je L; mov rax, r8; L: mov byte [rax], 1; ret
+        let either = [
+            0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0x85, 0xc9, 0x74, 3, 0x4c, 0x89, 0xc0, 0xc6, 0, 1,
+            0xc3,
+        ];
+        assert_eq!(found(&either), (true, false));
+        // lea rdx, [0x2000]; call 0x3000; mov [rsp + 0x20], eax;
+        // mov rcx, [rsp + 0x20]; mov byte [rcx], 1; ret
+        let handed = [
+            0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0, 0xe8, 0xf4, 0x1f, 0, 0, 0x89, 0x44, 0x24, 0x20,
+            0x48, 0x8b, 0x4c, 0x24, 0x20, 0xc6, 0x01, 1, 0xc3,
+        ];
+        assert_eq!(found(&handed), (true, false));
+        // movsxd rcx, ecx; shl rcx, 4; lea rax, [0x2000]; mov [rcx + rax + 8], edx; ret
+        let indexed = [
+            0x48, 0x63, 0xc9, 0x48, 0xc1, 0xe1, 4, 0x48, 0x8d, 0x05, 0xf2, 0x0f, 0, 0, 0x89, 0x54,
+            0x01, 8, 0xc3,
+        ];
+        assert_eq!(found(&indexed), (true, true));
+        // lea rax, [0x2000]; mov byte [rax - 8], 1; ret: before the data.
+        let before = [
+            0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0xc6, 0x40, 0xf8, 1, 0xc3,
+        ];
+        assert_eq!(found(&before), (true, false));
+        // lea rax, [0x2000]; add rax, 8; mov byte [rax - 8], 1; ret
+        let stepped = [
+            0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0x48, 0x83, 0xc0, 8, 0xc6, 0x40, 0xf8, 1, 0xc3,
+        ];
+        assert_eq!(found(&stepped), (true, true));
+        // The same without the store.
+        assert_eq!(found(&handed[..21]), (false, false));
     }
 }
