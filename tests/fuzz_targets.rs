@@ -46,8 +46,9 @@ fn every_parser_family_has_a_fuzz_target() {
     assert!(manifest.contains("\n[workspace]\n"));
     let root =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    // The name of this file is in its list of test programs.
     assert!(
-        !root.contains("fuzz"),
+        !root.replace("\"fuzz_targets\"", "").contains("fuzz"),
         "the root manifest must not build fuzz/"
     );
     let names = zword_fuzz::target_names();
