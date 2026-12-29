@@ -2267,11 +2267,7 @@ fn compute_record(
                 {
                     continue;
                 }
-                if let Some(&(table, slot)) = model
-                    .slot_functions
-                    .get(&address)
-                    .and_then(|held| held.first())
-                {
+                if let Some((table, slot)) = model.naming_slot(address) {
                     slot_names
                         .entry(address)
                         .or_insert_with(|| model.slot_name(table, slot));
@@ -2950,7 +2946,7 @@ fn virtual_layer(
         record = Arc::new(CallsRecord::default());
         let model = &model;
         Box::new(move |address| {
-            let &(table, slot) = model.slot_functions.get(&address)?.first()?;
+            let (table, slot) = model.naming_slot(address)?;
             Some(model.slot_name(table, slot))
         })
     };
