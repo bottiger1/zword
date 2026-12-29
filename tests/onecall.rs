@@ -3857,6 +3857,86 @@ fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
     }
 }
 
+/// `tests/fixtures/indexed_frame`: what the text shows by a name of its own
+/// is right only while no element of an array of the stack is one of those
+/// slots. In `biased_argument` and `biased_home` one is: `count[digit - '0']`
+/// is an element of the parameter that is read next, and the constant the
+/// compiler folds it to, 48 elements lower, is no object of the frame, so the
+/// functions are partial. Beside an index nobody bounds the header says that
+/// it stays inside its array (`beside_argument`). Where it is bounded, or
+/// nothing is shown apart from the frame, there is nothing to say.
+#[test]
+fn an_index_that_may_reach_a_named_slot_is_told() {
+    const CLAUSE: &str =
+        "an index added to the address of a stack object stays inside that object, not proven";
+    // What the readable view says where it leaves out the saves.
+    const SAVES: &str =
+        "an access through a computed stack address stays in the object it starts from";
+    const OUTSIDE: &str = "1 frame address with an index starts outside every object of the frame \
+                           and may reach a slot shown apart from it";
+    for file in ["indexed.dll", "indexed.so"] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/indexed_frame")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-indexed-{file}"), &bytes);
+        for (view, flags) in [("stored", "--verbose"), ("readable", "--readable")] {
+            let rows = sweep_export_with(&cold, "store", &format!("{view}.tsv"), &[flags]);
+            let row = |name: &str| {
+                rows.iter()
+                    .find(|row| {
+                        (row.2.lines()).any(|line| {
+                            line.contains(&format!(" {name}(")) && line.ends_with(") {")
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("{file} {view}: no {name}"))
+            };
+            // GCC keeps the structure of `biased_home` in the frame, with
+            // nothing shown apart from it.
+            let partial: &[&str] = match file {
+                "indexed.dll" => &["biased_argument", "biased_home"],
+                _ => &["biased_argument"],
+            };
+            for &name in partial {
+                let row = row(name);
+                assert_eq!(row.1, "partial", "{file} {view}: {}", row.2);
+                assert!(row.2.contains(OUTSIDE), "{file} {view}: {}", row.2);
+                assert!(!row.2.contains(CLAUSE), "{file} {view}: {}", row.2);
+            }
+            // These arrays are at the lowest byte of the frame. The only call
+            // of `probed` is the stack probe, made before the frame is
+            // allocated; the loop of `unrolled` steps its index before the
+            // stores; the landing pad of `handled` runs in its function's
+            // frame.
+            let told: &[&str] = match file {
+                "indexed.dll" => &["beside_argument", "probed", "unrolled"],
+                _ => &["beside_argument", "handled"],
+            };
+            for &name in told {
+                let row = row(name);
+                assert_eq!(row.1, "complete", "{file} {view}: {}", row.2);
+                assert!(!row.2.contains(OUTSIDE), "{file} {view}: {}", row.2);
+                // Once, in either way, and in the landing pad's own header.
+                let routines: Vec<&str> = (row.2.split("// landing pad "))
+                    .filter(|text| text.contains(" * 4"))
+                    .collect();
+                assert_eq!(routines.len(), if name == "handled" { 2 } else { 1 });
+                for text in routines {
+                    let said = text.matches(CLAUSE).count() + text.matches(SAVES).count();
+                    assert_eq!(said, 1, "{file} {view}: {text}");
+                }
+            }
+            for name in ["bounded_beside_argument", "alone"] {
+                let row = row(name);
+                assert_eq!(row.1, "complete", "{file} {view}: {}", row.2);
+                assert!(!row.2.contains(CLAUSE), "{file} {view}: {}", row.2);
+            }
+        }
+    }
+}
+
 /// `tests/fixtures/vcall_tables` (see its README): the table pointer in the
 /// register the call goes through (`mov rdx, [rcx]; call [rdx + 24]`) is a
 /// possible argument in both views, as C code that passes an operations
