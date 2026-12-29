@@ -480,6 +480,9 @@ impl Printer<'_> {
             let (_, _, bind) = self.folded[position];
             crate::decompile::calls::packed_conversion(self.function, bind)?;
             self.folded.remove(position);
+            if let Some(read) = &mut self.fold_read {
+                read.push(var);
+            }
             return Some((bind, true));
         }
         let returned = self.substitute.filter(|returned| returned.var() == var)?;
@@ -941,6 +944,14 @@ impl Printer<'_> {
             {
                 self.cite_gather(line, id, 0);
                 self.low_lane(line, source, bits, min);
+                return;
+            }
+            if value.bits == 128
+                && bits == 32
+                && let Some(piece) = super::vector::low_lane_piece(function, self.tree, id)
+            {
+                self.cite_gather(line, id, 0);
+                self.lane_operand(line, piece, bits, min);
                 return;
             }
         }

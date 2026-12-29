@@ -207,6 +207,9 @@ fn called(callee: &str) -> bool {
             name,
             "if" | "while" | "for" | "switch" | "return" | "sizeof"
         )
+        // These take numbers.
+        && !name.starts_with("_mm_set")
+        && !name.starts_with("_mm_cvt")
 }
 
 /// What stands before the parentheses in which `[start, end)` is a whole

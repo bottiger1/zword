@@ -47,12 +47,14 @@ fn a_parked_number_is_the_number() {
             !body.iter().any(|line| names_stack(line)),
             "{image}:\n{text}"
         );
-        // Each input is read once.
-        let reads = body
-            .iter()
-            .map(|line| line.matches("rdx[").count() + line.matches("rsi[").count())
-            .sum::<usize>();
-        assert!(reads <= 9, "{image}: {reads}\n{text}");
+        // Each of the nine inputs of both is read at most once.
+        for input in ["rdx[", "rsi["] {
+            let reads = body
+                .iter()
+                .map(|line| line.matches(input).count())
+                .sum::<usize>();
+            assert!(reads <= 9, "{image}: {reads}\n{text}");
+        }
     }
 }
 

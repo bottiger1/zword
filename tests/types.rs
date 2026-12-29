@@ -2277,6 +2277,82 @@ fn a_float_lane_is_the_parameter() {
     assert!(msvc("same_d").contains("return value;"));
 }
 
+/// `gathered_lanes/pair.cpp`: the floats g++ puts together in XMM0 to store
+/// them are still there when the function returns. Its prototype says that it
+/// returns nothing, and names the parameters.
+#[test]
+fn a_vector_a_void_function_leaves_is_no_result() {
+    let scratch = fixtures::Scratch::new("types-gathered-pair");
+    let image = fixture("../gathered_lanes/pair.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap();
+    for (name, holds) in [
+        (
+            "put_pair",
+            [
+                "\nvoid put_pair(struct Pair &p, float x, float y, int n) {",
+                "_mm_setr_ps(x, y * p.x, 0.0f, 0.0f)",
+            ],
+        ),
+        (
+            "put_both",
+            [
+                "\nvoid put_both(struct Pair &p, float x, float y) {",
+                "_mm_setr_ps(x, y, ",
+            ],
+        ),
+        ("fill", ["\nvoid fill(float *p, ", "_mm_setr_ps("]),
+    ] {
+        let shown = run(&store, &["decompile", id, name]);
+        let text = shown["pseudocode"].as_str().unwrap();
+        for holds in holds {
+            assert!(text.contains(holds), "no `{holds}` in\n{text}");
+        }
+        assert!(!text.contains("return /"), "{text}");
+        assert!(!text.contains("return _"), "{text}");
+        assert!(!text.contains("return v"), "{text}");
+    }
+}
+
+/// `gathered_lanes/named.cpp`: a `double` parameter moved into the high half of
+/// a vector is read for its low half alone, so it keeps the type and the name
+/// of its prototype.
+#[test]
+fn a_double_moved_into_the_high_half_stays_a_double() {
+    let scratch = fixtures::Scratch::new("types-gathered-named");
+    let image = fixture("../gathered_lanes/named.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap();
+    for (name, header, vector) in [
+        (
+            "set_high",
+            "\nvoid set_high(struct Two *p, double y) {",
+            "_mm_set_pd(y, p->a)",
+        ),
+        (
+            "scale_high",
+            "\nvoid scale_high(struct Two *p, int k, int m, double y) {",
+            "_mm_set_pd(y, v1 * p->a)",
+        ),
+        (
+            "add_high",
+            "\nvoid add_high(struct Two *p, int k, double y) {",
+            "_mm_add_pd(_mm_set_pd(y, p->a), ",
+        ),
+    ] {
+        let shown = run(&store, &["decompile", id, name]);
+        assert_eq!(shown["status"], "complete", "{shown}");
+        let text = shown["pseudocode"].as_str().unwrap();
+        for holds in [header, vector] {
+            assert!(text.contains(holds), "no `{holds}` in\n{text}");
+        }
+    }
+}
+
 /// `typed_refs`: under `T &r` the name is the object, so the address the
 /// code computes with is `&r`.
 #[test]

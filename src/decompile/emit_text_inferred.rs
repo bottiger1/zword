@@ -1385,6 +1385,12 @@ impl Printer<'_> {
             .is_some_and(|var| self.decls.var(var) == Some(Decl::String))
     }
 
+    /// Whether `id` is a variable or a parameter the text declares
+    /// `const char *`.
+    pub(super) fn declared_string(&self, id: ValueId) -> bool {
+        self.pointer_decl(id) == Some(Decl::String)
+    }
+
     /// The propagated-types layer: a choice between two strings, printed
     /// as the strings (`c ? "a" : "b"`). False when `id` is no such choice.
     pub(super) fn string_choice(

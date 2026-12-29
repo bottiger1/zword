@@ -97,14 +97,85 @@ fn mark(lines: &mut [String], objects: &[String]) {
     }
 }
 
-/// `lines` as this module's readers take them: see [`mark`].
+/// The vector types of `<immintrin.h>`.
+const VECTORS: [&str; 3] = ["__m128", "__m128d", "__m128i"];
+
+/// Stand for the brackets of a vector's lane, `v1[2]`, while this module
+/// reads the text: an index reads memory, a lane does not.
+const LANE: [char; 2] = ['\u{1}', '\u{2}'];
+
+/// Marks the lanes read in `lines` of the vectors the text declares, `v1[2]`,
+/// and of a register taken as one, `((__m128)xmm0)[1]`: see [`LANE`]. True
+/// where there are any.
+fn mark_lanes(lines: &mut [String]) -> bool {
+    let mut vectors = std::collections::HashSet::new();
+    for line in lines.iter().filter(|line| line.contains("__m128")) {
+        if line.trim_start().starts_with("extern ") {
+            continue;
+        }
+        for (at, word) in words(line).filter(|(_, word)| VECTORS.contains(word)) {
+            if let Some(names) = line[at + word.len()..].strip_prefix(' ') {
+                let end = names.find([';', '=', ')']).unwrap_or(names.len());
+                let names = names[..end].split(',').map(str::trim);
+                // `__m128 xmm0, float xmm1` ends at the next type.
+                vectors.extend(
+                    names
+                        .take_while(|name| identifier(name))
+                        .filter(|name| !name.ends_with(OF_PROGRAM))
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+    let mut any = false;
+    for line in lines {
+        let lanes: Vec<usize> = line
+            .match_indices('[')
+            .map(|(open, _)| open)
+            .filter(|&open| {
+                matches!(
+                    line.as_bytes().get(open + 1..open + 3),
+                    Some([b'0'..=b'3', b']'])
+                ) && lane_of(&line[..open], &vectors)
+            })
+            .collect();
+        any |= !lanes.is_empty();
+        for open in lanes {
+            line.replace_range(open..=open, "\u{1}");
+            line.replace_range(open + 2..=open + 2, "\u{2}");
+        }
+    }
+    any
+}
+
+/// Whether `before`, the text up to an index, ends in one of `vectors` or in
+/// a register taken as a vector.
+fn lane_of(before: &str, vectors: &std::collections::HashSet<String>) -> bool {
+    let place = before.strip_suffix(')').unwrap_or(before);
+    let start = place
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |at| at + 1);
+    let (front, name) = place.split_at(start);
+    if place.len() < before.len() {
+        register(name)
+            && VECTORS
+                .iter()
+                .any(|ty| front.ends_with(&format!("(({ty})")))
+    } else {
+        vectors.contains(name) && !front.ends_with(['.', '>'])
+    }
+}
+
+/// `lines` as this module's readers take them: see [`mark`] and
+/// [`mark_lanes`].
 fn marked(lines: &[String]) -> std::borrow::Cow<'_, [String]> {
     let objects = program_values(lines);
-    if objects.is_empty() {
+    if objects.is_empty() && !lines.iter().any(|line| line.contains("__m128")) {
         return lines.into();
     }
     let mut lines = lines.to_vec();
     mark(&mut lines, &objects);
+    mark_lanes(&mut lines);
     lines.into()
 }
 
@@ -115,7 +186,13 @@ pub(super) fn with_marks<T>(
 ) -> T {
     let objects = program_values(lines);
     mark(lines, &objects);
+    let lanes = mark_lanes(lines);
     let out = change(lines);
+    if lanes {
+        for line in lines.iter_mut().filter(|line| line.contains(LANE)) {
+            *line = line.replace(LANE[0], "[").replace(LANE[1], "]");
+        }
+    }
     if !objects.is_empty() {
         for line in lines.iter_mut().filter(|line| line.contains(OF_PROGRAM)) {
             *line = line.replace(OF_PROGRAM, "");
@@ -341,6 +418,11 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
         // `v1 = (uint32_t)v2;` of an `int32_t v2` is one.
         let value = (value.strip_prefix("(uint32_t)"))
             .filter(|value| numbered(value))
+            .unwrap_or(value);
+        // `v1 = (__m128)xmm0;` too.
+        let value = VECTORS
+            .iter()
+            .find_map(|ty| value.strip_prefix(&format!("({ty})")))
             .unwrap_or(value);
         let copy = identifier(value)
             && (numbered(value) || register(value) || own.iter().any(|own| own == value));
