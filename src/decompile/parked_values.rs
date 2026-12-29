@@ -65,7 +65,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::calls::{
-    CalleeSource, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS,
+    CalleeSource, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS, STACK_ARGUMENTS_BY_ADDRESS,
     entry_stack_offset_through as entry_stack_offset,
 };
 use super::condense_alias::Aliasing;
@@ -1380,6 +1380,7 @@ fn mark_arguments(search: &Search, slots: &mut [Slot], callees: &dyn CalleeSourc
                     Taken::Unknown
                 }
                 Some((reads, _)) if index < 32 && reads & (1 << index) != 0 => Taken::Read,
+                Some((reads, _)) if reads & STACK_ARGUMENTS_BY_ADDRESS != 0 => Taken::Unknown,
                 Some((_, false)) if index < 32 => continue,
                 _ => Taken::Unknown,
             };

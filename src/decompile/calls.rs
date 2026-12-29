@@ -42,6 +42,10 @@ pub const MAX_STACK_ARGUMENTS: usize = 16;
 /// In a mask of stack parameter slots a function reads: it reads one past
 /// the most a call shows.
 pub(super) const PAST_STACK_ARGUMENTS: u32 = 1 << MAX_STACK_ARGUMENTS;
+/// In the same mask: it takes the address of one of the slots (a structure
+/// passed by value that it indexes or hands on), so that which it reads is not
+/// known.
+pub(super) const STACK_ARGUMENTS_BY_ADDRESS: u32 = PAST_STACK_ARGUMENTS << 1;
 /// Stores walked back from a call while looking for its stack arguments.
 const MAX_STORE_WALK: usize = 256;
 /// Longest callee name printed.
@@ -4044,6 +4048,9 @@ pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource)
         }
         let Some(reads) = callees
             .stack_argument_reads(address, convention)
+            // What it takes by address is not listed: the call says so
+            // (`pipeline::drops_stack_argument`).
+            .map(|reads| reads & !STACK_ARGUMENTS_BY_ADDRESS)
             .filter(|&reads| reads != 0)
         else {
             continue;
@@ -5329,7 +5336,8 @@ fn read_arguments(
 /// The stack arguments of a direct call whose register arguments are its
 /// callee's own reads, all of them (`read_arguments`): the slots its callee
 /// loads, in order, each what the caller stored there, up to the last slot
-/// it loads. A slot the caller's stores do not show ends them; the call
+/// it loads, or as far as the caller wrote them where the callee takes the
+/// address of one. A slot the caller's stores do not show ends them; the call
 /// then does not show a stack argument its callee loads, and the function
 /// says so (`pipeline::dropped_stack_arguments`). A tail call's stack
 /// arguments are read where the jump is (`tail_stack_arguments`).
@@ -6964,7 +6972,8 @@ fn reads_past(
     // The stack slots it loads.
     let slots = callees
         .stack_argument_reads(address, convention)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        & !STACK_ARGUMENTS_BY_ADDRESS;
     let stacked = args
         .iter()
         .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
@@ -7455,7 +7464,8 @@ fn leftovers(
     // before them are as doubtful as without them.
     let loaded = reads_address(function, site, convention)
         .and_then(|address| callees.stack_argument_reads(address, convention))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        & !STACK_ARGUMENTS_BY_ADDRESS;
     let base = outgoing_stack_base(convention).unwrap_or(0);
     let placed = args
         .iter()

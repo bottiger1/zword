@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::calls::{Callee, CalleeSource};
+use super::calls::{Callee, CalleeSource, STACK_ARGUMENTS_BY_ADDRESS};
 use super::hir::{Function, Target, Terminator};
 use crate::ir::{
     CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Value,
@@ -510,7 +510,7 @@ pub(super) fn find(
                 .is_some_and(|prototype| !prototype.from_itanium_symbol())
                 || callees
                     .stack_argument_reads(target, convention)
-                    .is_some_and(|reads| reads != 0)
+                    .is_some_and(|reads| reads & !STACK_ARGUMENTS_BY_ADDRESS != 0)
             {
                 return None;
             }

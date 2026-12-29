@@ -2289,10 +2289,11 @@ fn tail_call_float_returns(
 /// register position before the stack arguments that holds nothing known
 /// (`calls::tail_stack_arguments`). The tail call gets the unrendered
 /// stack argument issue and the function is partial, rather than the
-/// argument left out. A call printed `(?)` lists no argument: the clause
+/// argument left out. A tail call printed `(?)` lists no argument: the clause
 /// it prints says it may take what the function received, which its stack
-/// arguments are. So is any call whose list stops before a stack argument
-/// the caller wrote only part of (`RecoveredCall::narrow_stack`).
+/// arguments are; those of an ordinary call lie in the caller's own frame. So
+/// is any call whose list stops before a stack argument the caller wrote only
+/// part of (`RecoveredCall::narrow_stack`).
 fn dropped_stack_arguments(
     function: &mut hir::Function,
     table: &mut CallTable,
@@ -3058,7 +3059,8 @@ fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource)
     if !matches!(
         convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
-    ) || (call.import.is_none()
+    ) || (call.tail
+        && call.import.is_none()
         && call.args.is_empty()
         && call.arity == Source::Heuristic
         && !call.hide_arguments)
@@ -3070,6 +3072,16 @@ fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource)
         callees.stack_argument_reads(address, convention),
     ) else {
         return false;
+    };
+    // Behind the first slot shown, the stores before an ordinary call say how
+    // many were written for it (`calls::further_argument_in_doubt`). Nothing
+    // says it at a jump.
+    let reads = if !call.tail
+        && (call.args.iter()).any(|arg| matches!(arg.place, calls::ArgPlace::Stack { .. }))
+    {
+        reads & !calls::STACK_ARGUMENTS_BY_ADDRESS
+    } else {
+        reads
     };
     let slot_bytes = calls::stack_argument_slot_bytes(convention);
     (0..i64::from(u32::BITS))
