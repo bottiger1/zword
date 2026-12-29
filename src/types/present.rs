@@ -5668,7 +5668,8 @@ impl Context<'_> {
     /// is returned (`/*?*/ uint64_t`), a PDB does ([`Self::proven_return`]):
     /// its type is shown unless `whole`, the function's text, leaves the
     /// result out ([`Self::result_missing`]) or returns more than the byte
-    /// of a `bool` ([`Self::returns_low_byte`]). The parameters are another
+    /// of a `bool` ([`Self::returns_low_byte`]). `void` also stands for a
+    /// vector the stored header does not know to be returned. The parameters are another
     /// question: which registers the function reads.
     fn return_type(
         &mut self,
@@ -5738,8 +5739,11 @@ impl Context<'_> {
         let stored = line.text[start..name_at].trim_end();
         let stored = stored.strip_suffix(" /*~*/").unwrap_or(stored);
         if nothing {
-            let stored = stored.strip_prefix("/*?*/ ").unwrap_or(stored);
-            if !matches!(stored, "auto" | "void") && !stored.contains("int") {
+            // What XMM0 is left with may be a vector: `/*?*/ /*xmm0*/ __m128`.
+            let left = stored.strip_prefix("/*?*/ ");
+            let vector = left.is_some_and(|left| left.starts_with("/*xmm0*/ __m128"));
+            let stored = left.unwrap_or(stored);
+            if !matches!(stored, "auto" | "void") && !stored.contains("int") && !vector {
                 return None;
             }
         } else {
@@ -7733,6 +7737,29 @@ impl Context<'_> {
                 was: text[start - through.len()..end + 1].to_owned(),
             });
         }
+        // The low half of a `double` read as a `float` of these bits, where a
+        // vector takes it for one of its lanes.
+        let half = match spelled.as_str() {
+            "__m128" => "_mm_cvtss_f32(",
+            _ => "_mm_cvtss_f32((__m128)",
+        };
+        let lane = |at: usize| {
+            text[..at].ends_with("_mm_setr_ps(")
+                || text[..at].ends_with(", ") && text[..at].contains("_mm_setr_ps(")
+        };
+        if size == 8
+            && text[..start].ends_with(half)
+            && text[end..].starts_with(')')
+            && lane(start - half.len())
+        {
+            return Some(LineEdit {
+                start: start - half.len(),
+                end: end + 1,
+                text: format!("__float_from_bits((uint32_t){bits}({shown}))"),
+                kind: "parameter",
+                was: text[start - half.len()..end + 1].to_owned(),
+            });
+        }
         // The register itself, where the code reads more than the scalar:
         // the lanes above it are the caller's, which the name would say
         // nothing of. The header no longer declares it, so a register the
@@ -8530,7 +8557,8 @@ impl Context<'_> {
     }
 
     /// [`truncated`](Self::truncated); only where `anywhere` also in a
-    /// variable's declaration, in a plain variable and behind a condition.
+    /// variable's declaration, in a plain variable, behind a condition and
+    /// beside a group in parentheses that computes with other operators.
     fn cut_off(&self, text: &str, start: usize, end: usize, bytes: u64, anywhere: bool) -> bool {
         let first = match anywhere {
             true => unconditional(text),
@@ -8601,7 +8629,13 @@ impl Context<'_> {
         }
         // Widening and narrowing keep the low bits; a call, a float
         // conversion or an operator that reads high bits does not.
-        let operators = rest.replace("->", "").replace("<<", "");
+        // In parentheses beside the value they make an operand of their own,
+        // whose value the type of this one does not change.
+        let beside = operand::code(text)
+            .filter(|_| anywhere)
+            .map(|code| groups_beside(&code[from..], start - from, end - from))
+            .unwrap_or_else(|| rest.to_owned());
+        let operators = beside.replace("->", "").replace("<<", "");
         !operators.contains(['<', '>', '/', '%', '?', '!', '=', ','])
             && !operators.contains("&&")
             && !operators.contains("||")
@@ -12586,6 +12620,29 @@ fn access_spelling(text: &str, start: usize) -> Option<&str> {
         .then_some(name)
 }
 
+/// `code` with an empty pair for each parenthesized group that does not hold
+/// `start..end`: `() + v1` of `(v2 >> 31) + v1`.
+fn groups_beside(code: &str, start: usize, end: usize) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut open = Vec::new();
+    for (at, byte) in code.char_indices() {
+        out.push(byte);
+        match byte {
+            '(' => open.push((at, out.len())),
+            ')' => {
+                if let Some((from, kept)) = open.pop()
+                    && !(from < start && end <= at)
+                {
+                    out.truncate(kept);
+                    out.push(')');
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// `part` without the printer's notes (`/* 0x4010 */`); `None` for a note
 /// that does not end.
 fn without_comments(part: &str) -> Option<String> {
@@ -13879,6 +13936,17 @@ mod tests {
     }
 
     #[test]
+    fn a_group_beside_a_value_is_an_operand_of_its_own() {
+        let beside = |code: &str| {
+            let at = code.find("v1").unwrap();
+            groups_beside(code, at, at + 2)
+        };
+        assert_eq!(beside("((v2 >> 31) & 1 | (v3)) + v1"), "() + v1");
+        assert_eq!(beside("((uint32_t)v1 + (v2 / 3)) >> 2"), "(()v1 + ()) >> 2");
+        assert_eq!(beside("(v2 < (v1 + 1)) + (v3)"), "(v2 < (v1 + 1)) + ()");
+    }
+
+    #[test]
     fn exact_members_are_named_and_the_rest_is_left_alone() {
         let set = set();
         assert_eq!(
@@ -14562,6 +14630,7 @@ mod tests {
             ("0x2000", "long fbits(float f)"),
             ("0x3000", "long fcmp(float f, long k)"),
             ("0x4000", "long dmix(long a, double d, double e)"),
+            ("0x5000", "float dlow(double d, double e)"),
         ] {
             let (name, sig) = c::parse_prototype(
                 prototype,
@@ -14603,6 +14672,22 @@ mod tests {
                 ][..],
                 &[
                     "    return a + (((uint128_t)__double_bits(d)) ^ 1) + (uint64_t)e;",
+                    "}",
+                ][..],
+            ),
+            // The low half of a `double` as a lane of a vector.
+            (
+                0x5000,
+                &[
+                    "float sub_5000(uint128_t xmm0, __m128 xmm1) {",
+                    "    __m128 v1 = _mm_setr_ps(_mm_cvtss_f32((__m128)xmm0), _mm_cvtss_f32(xmm1), 0.0f, 0.0f);",
+                    "    return v1[1];",
+                    "}",
+                ][..],
+                &[
+                    "    __m128 v1 = _mm_setr_ps(__float_from_bits((uint32_t)__double_bits(d)), \
+                     __float_from_bits((uint32_t)__double_bits(e)), 0.0f, 0.0f);",
+                    "    return v1[1];",
                     "}",
                 ][..],
             ),
@@ -16175,6 +16260,11 @@ mod tests {
             &["    int32_t v1 = *(int32_t*)rcx + rdx;", "    return v1;"][..],
             &["    int32_t v1;", "    v1 = rdx;", "    return v1;"],
             &["    *(uint32_t*)rcx = rdx - 1;", "    return 0;"],
+            // What is shifted stands beside the parameter.
+            &[
+                "    uint32_t v1 = ((*(uint32_t*)rcx >> 31) & 1) + rdx;",
+                "    return v1;",
+            ],
             &["    if ((uint32_t)rdx == 0) return rdx;", "    return 0;"],
             &[
                 "    int32_t v1 = 0;",
@@ -16192,6 +16282,11 @@ mod tests {
             // The value decides, not the place.
             &["    int32_t v1 = rdx / 3;", "    return v1;"],
             &["    int32_t v1 = rdx < 3;", "    return v1;"],
+            &["    int32_t v1 = (rdx + 1) >> 3;", "    return v1;"],
+            &[
+                "    int32_t v1 = ((rdx + (*(int32_t*)rcx)) / 3) + 1;",
+                "    return v1;",
+            ],
             &["    if (rdx == 0) return 1;", "    return 0;"],
             &["    if (rdx < 9) *(uint32_t*)rcx = 1;", "    return 0;"],
         ] {
