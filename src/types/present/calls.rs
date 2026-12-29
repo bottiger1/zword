@@ -705,11 +705,14 @@ impl Context<'_> {
     /// parameter as the byte the callee reads: `true` for `1`, what is
     /// written of the byte alone (`(v4 & ~0xff) | 1`), a value of one byte as
     /// it is, any other through `(uint8_t)`. `cut` takes the changes that
-    /// leave a part of the argument out.
+    /// leave a part of the argument out. `cast` converts to the parameter's
+    /// type where that is an enum of `bool`, for which a number has its own
+    /// name.
     pub(super) fn bool_argument(
         &self,
         text: &str,
         (from, to): (usize, usize),
+        cast: &str,
         out: &mut Vec<LineEdit>,
         cut: &mut Vec<LineEdit>,
     ) {
@@ -723,7 +726,14 @@ impl Context<'_> {
             was: text[start..end].to_owned(),
         };
         if let Some(value @ (0 | 1)) = low.literal {
-            cut.push(edit(from, to, if value == 1 { "true" } else { "false" }));
+            // An enumerator, where the parameter is an enum.
+            let shown = match (cast, value) {
+                ("", 1) => "true".to_owned(),
+                ("", _) => "false".to_owned(),
+                _ if literal_value(argument) == Some(value) => return,
+                _ => format!("{cast}{value}"),
+            };
+            cut.push(edit(from, to, &shown));
             return;
         }
         let start = from + low.from;
@@ -733,14 +743,15 @@ impl Context<'_> {
         }
         let byte = value.starts_with("(uint8_t)") && whole_cast(value)
             || is_identifier(value) && self.integer_widths.get(value) == Some(&1)
-            || self.is_byte(value);
+            || self.is_byte(value)
+            || super::bytes::truth(&format!("({value})"));
         if byte {
             return;
         }
         if is_identifier(value) {
-            out.push(edit(start, start, "(uint8_t)"));
+            out.push(edit(start, start, &format!("{cast}(uint8_t)")));
         } else {
-            out.push(edit(start, start, "(uint8_t)("));
+            out.push(edit(start, start, &format!("{cast}(uint8_t)(")));
             out.push(edit(to, to, ")"));
         }
     }
@@ -1527,8 +1538,28 @@ impl Context<'_> {
                 None => self.declares(register).then(|| self.display(register)),
             };
             if let (Some(size), Some(shown)) = (size, shown) {
+                // A `bool` parameter is what the low byte says.
+                let byte = |ty: &Ty| {
+                    self.truth_type(ty)
+                        && match value {
+                            Some(value) => {
+                                self.integer_widths.get(value) != Some(&1)
+                                    && !self.is_byte(&shown)
+                                    && literal_value(value).is_none_or(|value| value > 0xff)
+                            }
+                            None => (self.vars.get(register))
+                                .is_none_or(|own| self.size_of(&own.ty) != Some(1)),
+                        }
+                };
                 // The bits of a register the text has no number for.
-                let label = if number && !self.holds_number(value.unwrap_or(register), size) {
+                let label = if ty.is_some_and(byte) {
+                    let address = if integer { "(uint64_t)" } else { "" };
+                    let cast = match ty.map(|ty| (ty, self.strip(ty))) {
+                        Some((ty, Ty::Named { .. })) => format!("({})", c::render(ty, "")),
+                        _ => String::new(),
+                    };
+                    format!("{cast}(uint8_t){address}")
+                } else if number && !self.holds_number(value.unwrap_or(register), size) {
                     format!("/*{register}*/ ")
                 } else if integer {
                     "(uint64_t)".to_owned()

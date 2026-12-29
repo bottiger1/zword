@@ -207,6 +207,11 @@ impl Context<'_> {
         let sites = members::sites(line);
         for (open, _) in text.match_indices("(*") {
             if let Some((end, shown, function)) = self.virtual_call(text, open)
+                && let object = shown
+                    .split(&format!("->{TABLE}"))
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
                 && self.whole(open, end, edits)
                 && own::replace(edits, text, open, end, shown, "field")
                 && let Some(function) = function
@@ -231,9 +236,11 @@ impl Context<'_> {
                 {
                     own::replace(edits, text, start, stop, list, "argument");
                 } else {
+                    self.noted_arguments(text, end, &signature, edits);
                     self.fewer_arguments(text, end, &signature, true, edits);
                     self.zero_arguments(text, end, &signature, edits);
                 }
+                self.virtual_bytes(text, end, &object, &signature, edits);
             }
         }
     }
@@ -282,6 +289,120 @@ impl Context<'_> {
         }
         let callee = (flow::Called::Entry(offset), function.name.as_str(), sites);
         self.pointed_arguments(text, after, callee, &function.signature)
+    }
+
+    /// Whether the arguments at `spans` of a virtual call in `text` have a number
+    /// where the prototype `signature` of the slot has an integer, or the other
+    /// way round: that speaks against the slot being that function's.
+    fn speaks_against(&self, text: &str, spans: &[(usize, usize)], signature: &Signature) -> bool {
+        self.abi.name == "win64"
+            && (spans.iter().zip(&signature.params)).any(|(&(from, to), (_, ty))| {
+                super::calls::in_number_register(text[from..to].trim_start())
+                    != self.number(ty).is_some()
+            })
+    }
+
+    /// [`Self::hidden_return`] for the virtual function of `object` called at
+    /// `after` of `text`, where its prototype does not say it. Microsoft x64
+    /// returns every class from a member in memory, its address after the
+    /// object; System V lists the address first, where there is one.
+    pub(super) fn virtual_result(
+        &self,
+        text: &str,
+        after: usize,
+        object: &str,
+        signature: &Signature,
+    ) -> Result<Option<usize>, ()> {
+        if self.abi.name == "win64" {
+            return match signature.ret.as_ref().map(|ty| self.strip(ty)) {
+                Some(Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    name,
+                }) if !name.starts_with("__m")
+                    && signature.calling_convention.as_deref() != Some("vectorcall") =>
+                {
+                    Ok(Some(1))
+                }
+                _ => Err(()),
+            };
+        }
+        let spans = super::call_arguments(text, after).unwrap_or_default();
+        let place =
+            (spans.iter()).position(|&(from, to)| self.display(text[from..to].trim()) == object);
+        match place {
+            Some(0) => Ok(None),
+            Some(1) => Ok(Some(0)),
+            _ => Err(()),
+        }
+    }
+
+    /// Passes what the list of a virtual call has for a `bool` parameter of the
+    /// prototype `signature` of the slot as the byte the callee reads, as at a
+    /// direct call ([`Self::bool_arguments`]).
+    fn virtual_bytes(
+        &self,
+        text: &str,
+        after: usize,
+        object: &str,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let spans = super::call_arguments(text, after).unwrap_or_default();
+        if self.hidden_return(signature) == Ok(None) && self.speaks_against(text, &spans, signature)
+        {
+            return;
+        }
+        let (mut bytes, mut cut) = (Vec::new(), Vec::new());
+        self.bool_arguments(
+            text,
+            after,
+            (None, Some(object)),
+            signature,
+            &mut bytes,
+            &mut cut,
+        );
+        self.insert_conversions(bytes, edits);
+        own::replace_all(edits, text, cut);
+    }
+
+    /// Moves what the note of a virtual call names as only possible into its
+    /// list, where the prototype `signature` of the slot has a parameter in
+    /// that register ([`Self::possible_arguments`]).
+    fn noted_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        if signature.variadic || self.hidden_return(signature) != Ok(None) {
+            return;
+        }
+        let Some((mut spans, close)) = super::argument_list(text, after) else {
+            return;
+        };
+        if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
+            spans.clear();
+        }
+        // A number this function received is `float` in its header only where
+        // each use of the register is read as one, and this is none of those.
+        let received = |&(from, to): &(usize, usize)| {
+            let entry = &text[from..to];
+            (entry.split_once('=').map_or(entry, |(_, value)| value)).starts_with("xmm")
+        };
+        if self.speaks_against(text, &spans, signature)
+            || super::calls::note_entries(text, after).iter().any(received)
+        {
+            return;
+        }
+        let numbers = (spans.iter())
+            .filter(|&&(from, to)| super::calls::in_number_register(text[from..to].trim_start()))
+            .count();
+        let passed = self.possible_arguments(text, after, (&spans, close), numbers, signature);
+        let new: Vec<LineEdit> = passed.into_iter().flat_map(|entry| entry.edits).collect();
+        if (new.iter()).all(|edit| self.whole(edit.start, edit.end, edits)) {
+            edits.extend(new);
+        }
     }
 
     /// The variable `loaded` of `text` begins with, and the offsets of the

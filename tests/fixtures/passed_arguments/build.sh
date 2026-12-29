@@ -8,6 +8,10 @@
 # - handed_o1.dll (/O1) and handed_o2.dll (/O2) from handed.cpp, with their PDBs;
 # - behind_o1.so, behind_o2.so and behind_os.so from behind_gcc.cpp, with DWARF;
 # - fifth_o1.dll (/O1) and fifth_o2.dll (/O2) from fifth.cpp, with their PDBs;
+# - slots_o1.dll (/O1) and slots_o2.dll (/O2) from slots.cpp, with their PDBs;
+# - bytes_o1.dll (/O1) and bytes_o2.dll (/O2) from bytes.cpp, with their PDBs;
+# - small_o1.dll (/O1) and small_o2.dll (/O2) from small.cpp, with their PDBs, and
+#   small_o1.so and small_o2.so, with DWARF;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -24,6 +28,11 @@ gcc)
         g++-13 -O$level -g -ffile-prefix-map="$PWD"=. -fPIC -shared -nostdlib -fvisibility=hidden \
             -fno-exceptions -fno-stack-protector -fcf-protection=none \
             -Wl,--build-id=none -o behind_o$level.so behind_gcc.cpp
+    done
+    for level in 1 2; do
+        g++-13 -O$level -g -ffile-prefix-map="$PWD"=. -fPIC -shared -nostdlib -fvisibility=hidden \
+            -fno-exceptions -fno-stack-protector -fcf-protection=none \
+            -Wl,--build-id=none -o small_o$level.so small.cpp
     done
     for level in 2:numbers_gcc 0:numbers_o0; do
         gcc-13 -O${level%%:*} -fwrapv -fPIC -shared -nostdlib -fvisibility=hidden \
@@ -57,6 +66,27 @@ msvc)
             /INCREMENTAL:NO /OPT:NOICF /OPT:REF
     done
     rm -f handed.obj handed_types.pdb handed_o*.lib handed_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro slots.cpp /Fe:slots_o$level.dll \
+            /Fd:slots_types.pdb /link /DEBUG /PDB:slots_o$level.pdb \
+            /PDBALTPATH:slots_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    done
+    rm -f slots.obj slots_types.pdb slots_o*.lib slots_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro bytes.cpp /Fe:bytes_o$level.dll \
+            /Fd:bytes_types.pdb /link /DEBUG /PDB:bytes_o$level.pdb \
+            /PDBALTPATH:bytes_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    done
+    rm -f bytes.obj bytes_types.pdb bytes_o*.lib bytes_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro small.cpp /Fe:small_o$level.dll \
+            /Fd:small_types.pdb /link /DEBUG /PDB:small_o$level.pdb \
+            /PDBALTPATH:small_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    done
+    rm -f small.obj small_types.pdb small_o*.lib small_o*.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp

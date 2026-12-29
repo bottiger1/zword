@@ -4387,7 +4387,14 @@ impl Context<'_> {
         // The callee stands before its arguments, a member of any kind.
         let members = self.member_calls(line);
         for call in &members {
-            self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
+            self.bool_arguments(
+                text,
+                call.end,
+                (None, None),
+                &call.signature,
+                &mut arguments,
+                &mut cut,
+            );
             self.string_arguments(text, call.end, &call.signature, &mut prototyped);
             self.zero_arguments(text, call.end, &call.signature, &mut prototyped);
             self.float_arguments(text, call.end, &call.signature, &mut forwarded);
@@ -4634,6 +4641,7 @@ impl Context<'_> {
                         self.bool_arguments(
                             text,
                             start + original.len(),
+                            (callee, None),
                             &signature,
                             &mut arguments,
                             &mut cut,
@@ -4681,30 +4689,7 @@ impl Context<'_> {
                 _ => {}
             }
         }
-        // Each insertion stays outside every other edit.
-        arguments.retain(|insertion: &LineEdit| {
-            !edits
-                .iter()
-                .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
-        });
-        // The byte a parameter of a byte holds, passed as that byte
-        // (`f((uint8_t)rcx)`): nothing of the register above it is read.
-        for insertion in arguments.iter().filter(|edit| edit.text == "(uint8_t)") {
-            if let Some(edit) = edits
-                .iter_mut()
-                .find(|edit| edit.start == insertion.start && edit.kind == "register")
-                && edit.text == edit.was
-                && let Some(var) = self.vars.get(&edit.was)
-                && self.size_of(&var.ty) == Some(1)
-            {
-                edit.text = self.display(&edit.was);
-                edit.kind = "parameter";
-            }
-        }
-        if !arguments.is_empty() {
-            edits.extend(arguments);
-            edits.sort_by_key(|edit| (edit.start, edit.end));
-        }
+        self.insert_conversions(arguments, edits);
         // An argument no parameter takes goes with every edit inside it.
         // An edit inside a removed range goes with it; an insertion at
         // either end of the range belongs to the text kept beside it (the
@@ -4753,34 +4738,86 @@ impl Context<'_> {
         self.virtual_calls(line, edits);
         self.show_members(text, &members, edits);
         self.member_calls = members;
-        for change in cut {
-            own::replace(
-                edits,
-                text,
-                change.start,
-                change.end,
-                change.text,
-                change.kind,
-            );
-        }
+        own::replace_all(edits, text, cut);
         self.settle_sums(text, edits);
         self.fitting_members(line, edits);
     }
 
-    /// The insertions that pass a call's argument to a `bool` parameter of
-    /// the callee's prototype as the byte the callee reads (x86-64: the low
-    /// byte of the register), `f((uint8_t)rcx)`: C converts the argument
-    /// with `!= 0`, which differs wherever the bytes above are not zero.
+    /// Adds the `insertions` that convert arguments ([`Self::bool_arguments`])
+    /// to `edits`, each outside every other edit.
+    fn insert_conversions(&self, mut insertions: Vec<LineEdit>, edits: &mut Vec<LineEdit>) {
+        insertions.retain(|insertion: &LineEdit| {
+            !edits
+                .iter()
+                .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
+        });
+        // The byte a parameter of a byte holds, passed as that byte
+        // (`f((uint8_t)rcx)`): nothing of the register above it is read.
+        for insertion in insertions
+            .iter()
+            .filter(|edit| edit.text.ends_with("(uint8_t)"))
+        {
+            if let Some(edit) = edits
+                .iter_mut()
+                .find(|edit| edit.start == insertion.start && edit.kind == "register")
+                && edit.text == edit.was
+                && let Some(var) = self.vars.get(&edit.was)
+                && self.size_of(&var.ty) == Some(1)
+            {
+                edit.text = self.display(&edit.was);
+                edit.kind = "parameter";
+            }
+        }
+        if !insertions.is_empty() {
+            edits.extend(insertions);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+    }
+
+    /// Whether C converts a number to `ty` with `!= 0`: a `bool`, or an enum
+    /// whose underlying type is one.
+    fn truth_type(&self, ty: &Ty) -> bool {
+        match self.strip(ty) {
+            Ty::Base { encoding, .. } => encoding == Encoding::Bool,
+            Ty::Named {
+                kind: DefKind::Enum,
+                name,
+            } => (self.resolvers.lookup(DefKind::Enum, &name))
+                .and_then(|def| def.target)
+                .is_some_and(|target| {
+                    matches!(
+                        self.strip(&target),
+                        Ty::Base {
+                            encoding: Encoding::Bool,
+                            ..
+                        }
+                    )
+                }),
+            _ => false,
+        }
+    }
+
+    /// The insertions that pass a call's argument to a `bool` parameter
+    /// ([`Self::truth_type`]) of the callee's prototype as the byte the
+    /// callee reads (x86-64: the low byte of the register), `f((uint8_t)rcx)`:
+    /// C converts the argument with `!= 0`, which differs wherever the bytes
+    /// above are not zero.
     /// `after` is the end of the callee's name in `text`. An argument is
     /// matched to its parameter by the convention's places, also where the
     /// text's inferred argument list is longer or shorter than the
     /// prototype: Microsoft x64 by position (a float takes its position's
     /// slot); System V by counting the integer parameters, whose arguments
-    /// the text lists before the floating-point ones.
+    /// the text lists before the floating-point ones. The address of a result
+    /// in memory comes before them. Where the prototype does not say whether
+    /// there is one, `callee` reading an argument more than it has parameters
+    /// does, or, for the virtual function of `object`, its place; a list with
+    /// one more that nothing explains gets the mark `/*?*/` at each argument
+    /// that may be the `bool`.
     fn bool_arguments(
         &self,
         text: &str,
         after: usize,
+        (callee, object): (Option<u64>, Option<&str>),
         signature: &Signature,
         out: &mut Vec<LineEdit>,
         cut: &mut Vec<LineEdit>,
@@ -4789,25 +4826,38 @@ impl Context<'_> {
             return;
         }
         let positional = self.abi.name == "win64";
-        // The argument (by its index in the text) of each bool parameter.
+        let hidden = self.hidden_return(signature).or_else(|()| {
+            if let Some(object) = object {
+                return self.virtual_result(text, after, object, signature);
+            }
+            let count = signature.params.len();
+            let read = callee.and_then(|callee| self.callee_reads(callee, count..count, true));
+            match read {
+                Some(read) if read.count > count => Ok(Some(0)),
+                _ => Err(()),
+            }
+        });
+        let undecided = hidden.is_err();
+        let hidden = hidden.unwrap_or(None);
+        // The argument (by its index in the text) of each bool parameter,
+        // after that of the pointer to a result in memory.
         let mut bools = Vec::new();
-        let mut integers = 0usize;
+        let mut integers = usize::from(!positional && hidden.is_some());
         for (index, (_, ty)) in signature.params.iter().enumerate() {
             let stripped = self.strip(ty);
-            let boolean = matches!(
-                stripped,
-                Ty::Base {
-                    encoding: Encoding::Bool,
-                    ..
-                }
-            );
+            let boolean = self.truth_type(ty);
+            let cast = match stripped {
+                Ty::Named { .. } => format!("({})", c::render(ty, "")),
+                _ => String::new(),
+            };
             if positional {
                 if boolean {
-                    bools.push(index);
+                    let place = index + usize::from(hidden.is_some_and(|at| at <= index));
+                    bools.push((place, cast));
                 }
             } else if integer_class(ty, &self.abi, &self.resolvers, 0) {
                 if boolean {
-                    bools.push(integers);
+                    bools.push((integers, cast));
                 }
                 integers += 1;
             } else if !matches!(
@@ -4821,6 +4871,11 @@ impl Context<'_> {
                 break;
             }
         }
+        let taken = if positional {
+            signature.params.len()
+        } else {
+            integers
+        };
         if bools.is_empty() {
             return;
         }
@@ -4836,7 +4891,25 @@ impl Context<'_> {
         } else {
             spans.iter().position(floats).unwrap_or(spans.len())
         };
-        for index in bools {
+        if undecided && integer_arguments > taken {
+            let places: BTreeSet<usize> = (bools.iter())
+                .flat_map(|(place, _)| [*place, place + 1])
+                .collect();
+            for (from, to) in places.into_iter().filter_map(|place| spans.get(place)) {
+                let argument = text[*from..*to].trim_start();
+                if !argument.starts_with("/*?*/") && !more(argument.trim_end()) {
+                    let start = to - argument.len();
+                    out.push(LineEdit {
+                        start,
+                        end: start,
+                        text: "/*?*/ ".to_owned(),
+                        kind: "argument",
+                        was: String::new(),
+                    });
+                }
+            }
+        }
+        for (index, cast) in bools {
             if index >= integer_arguments {
                 continue;
             }
@@ -4846,18 +4919,19 @@ impl Context<'_> {
             if floats(&(from, to)) {
                 continue;
             }
-            let argument = text[from..to].trim();
+            let mut start = from + (text[from..to].len() - text[from..to].trim_start().len());
+            let mut argument = text[from..to].trim();
+            // `/*?*/ v1 /* or xmm1=v2 */`: the doubt is not the value's.
+            if let Some(rest) = argument.strip_prefix("/*?*/ ") {
+                start += argument.len() - rest.len();
+                argument = rest.split(members::OTHER_REGISTER).next().unwrap_or(rest);
+            }
             // `?` is the mark of a list that may go on, not a value.
-            if matches!(argument, "" | "?")
-                || ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
-                    .iter()
-                    .any(|cast| argument.starts_with(cast))
-            {
+            if argument.is_empty() || more(argument) || bytes::converted(argument) {
                 continue;
             }
-            let start = from + (text[from..to].len() - text[from..to].trim_start().len());
             let end = start + argument.len();
-            self.bool_argument(text, (start, end), out, cut);
+            self.bool_argument(text, (start, end), &cast, out, cut);
         }
     }
 }
@@ -6470,13 +6544,7 @@ impl Context<'_> {
                 continue;
             }
             // `bool_arguments` passes the byte a `bool` takes.
-            if matches!(
-                self.strip(ty),
-                Ty::Base {
-                    encoding: Encoding::Bool,
-                    ..
-                }
-            ) {
+            if self.truth_type(ty) {
                 continue;
             }
             let cast = format!("({})", c::render(ty, ""));
