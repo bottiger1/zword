@@ -16,8 +16,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal, Function,
     Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
-    PublicFunction, RegisterKind, RegisterLocal, RegisterRange, Signature, Ty, TypeDef, Variable,
-    Virtual, debug_name,
+    PublicFunction, RegisterKind, RegisterLocal, RegisterRange, ShortLiteral, Signature, Ty,
+    TypeDef, Variable, Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -605,6 +605,7 @@ struct Dbi {
     sym_records: u16,
     machine: u16,
     modules: std::ops::Range<usize>,
+    contributions: std::ops::Range<usize>,
     optional: std::ops::Range<usize>,
 }
 
@@ -649,11 +650,13 @@ fn parse_dbi(s: &[u8]) -> Result<Dbi, String> {
         return Err("DBI module substream runs past the stream".into());
     }
     let optional = if opt_end <= s.len() { p..opt_end } else { 0..0 };
+    let contributions = mod_end..mod_end.checked_add(sizes[1]).ok_or_else(short)?;
     Ok(Dbi {
         age,
         sym_records,
         machine,
         modules: start..mod_end,
+        contributions,
         optional,
     })
 }
@@ -3220,6 +3223,86 @@ fn literal_size(symbol: &[u8]) -> Option<(u64, bool)> {
     matches!(kind, b'0' | b'1').then_some((size, kind == b'0'))
 }
 
+/// What the linker placed of one section of an object file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Contribution {
+    address: u64,
+    size: u64,
+    /// `IMAGE_SCN_*` of the section it is from.
+    flags: u32,
+    /// Where the last byte of it and of all that start before it is, and one.
+    reach: u64,
+}
+
+/// The section contributions of the DBI substream `bytes`, by address, where
+/// `address` gives a section and an offset in it its place. None for a form
+/// that is not known.
+fn contributions(
+    bytes: &[u8],
+    address: impl Fn(u16, u32) -> Option<u64>,
+) -> Option<Vec<Contribution>> {
+    // `SectionContrib` and `SectionContrib2`.
+    let record = match u32_at(bytes, 0)? {
+        0xf12e_ba2d => 28,
+        0xf131_51e4 => 32,
+        _ => return None,
+    };
+    let records = bytes.get(4..)?.chunks_exact(record);
+    if !records.remainder().is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for entry in records {
+        let (section, offset) = (u16_at(entry, 0)?, u32_at(entry, 4)?);
+        if let Some(address) = address(section, offset) {
+            let size = u64::from(u32_at(entry, 8)?);
+            out.push(Contribution {
+                address,
+                size,
+                flags: u32_at(entry, 12)?,
+                reach: address.saturating_add(size),
+            });
+        }
+    }
+    out.sort_unstable();
+    let mut reach = 0;
+    for one in &mut out {
+        reach = one.reach.max(reach);
+        one.reach = reach;
+    }
+    Some(out)
+}
+
+/// Whether the literal of `size` bytes at `address` is a contribution of its
+/// own, and what is before it ends before it: the bytes between are fewer than
+/// its alignment asks for, so that they are no object of their own. `placed`
+/// has all contributions by address.
+fn stands_apart(placed: &[Contribution], address: u64, size: u64) -> bool {
+    const COMDAT: u32 = 0x1000;
+    const READ: u32 = 0x4000_0000;
+    const WRITE_OR_EXECUTE: u32 = 0xa000_0000;
+    let at = placed.partition_point(|one| one.address < address);
+    let Some(own) = placed.get(at) else {
+        return false;
+    };
+    if (own.address, own.size) != (address, size)
+        || placed
+            .get(at + 1)
+            .is_some_and(|next| next.address == address)
+        || own.flags & COMDAT == 0
+        || own.flags & READ == 0
+        || own.flags & WRITE_OR_EXECUTE != 0
+    {
+        return false;
+    }
+    let alignment = match own.flags >> 20 & 0xf {
+        power @ 1..=14 => 1u64 << (power - 1),
+        _ => return false,
+    };
+    let before = at.checked_sub(1).map(|before| placed[before].reach);
+    before.is_some_and(|end| end < address && address - end < alignment)
+}
+
 /// Read a PDB. When `layout` is None, the PDB's own section header stream
 /// (DBI optional debug header) gives the sections and the image base is 0:
 /// addresses are then RVAs, and a problem says so.
@@ -3596,10 +3679,18 @@ fn read_bounded(
             note_public(&mut unrecorded, address, raw);
         }
     }
+    let placed = (dbi.as_ref())
+        .and_then(|dbi| dbi_bytes.get(dbi.contributions.clone()))
+        .and_then(|bytes| contributions(bytes, |section, offset| ctx.address(section, offset)))
+        .unwrap_or_default();
     ctx.info.short_literals = literals
         .into_iter()
         .filter_map(|(address, literal)| match literal {
-            Some((size @ 1..=2, true)) => Some((address, size as u8)),
+            Some((size @ 1..=2, true)) => Some(ShortLiteral {
+                address,
+                size: size as u8,
+                apart: stands_apart(&placed, address, size),
+            }),
             _ => None,
         })
         .collect();
@@ -4255,6 +4346,53 @@ mod tests {
         ] {
             assert_eq!(literal_size(symbol.as_bytes()), size, "{symbol}");
         }
+    }
+
+    /// A literal of two bytes at 0x1010, aligned to 4, behind other data.
+    #[test]
+    fn a_literal_stands_apart_from_what_ends_before_it() {
+        const LITERAL: u32 = 0x4030_1040;
+        let apart = |before: &[(u32, u32)], (at, size, flags): (u32, u32, u32)| {
+            let mut bytes = 0xf12e_ba2du32.to_le_bytes().to_vec();
+            let before = before.iter().map(|&(at, size)| (at, size, 0x4030_0040));
+            for (at, size, flags) in before.chain([(at, size, flags)]) {
+                bytes.extend([2, 0, 0, 0]);
+                for word in [at, size, flags, 0, 0, 0] {
+                    bytes.extend(word.to_le_bytes());
+                }
+            }
+            let place = |section, offset: u32| (section == 2).then_some(u64::from(offset));
+            stands_apart(&contributions(&bytes, place).unwrap(), 0x1010, 2)
+        };
+        let own = (0x1010, 2, LITERAL);
+        assert!(apart(&[(0x1000, 0xd)], own));
+        assert!(apart(&[(0x100c, 1), (0x1000, 0xc)], own));
+        for before in [
+            // An array that ends there, also one that starts further before.
+            &[(0x1000, 0x10)][..],
+            &[(0x1000, 0x10), (0x1008, 4)],
+            &[(0x1000, 0x40), (0x1008, 4)],
+            // Four bytes nothing accounts for, and nothing before it.
+            &[(0x1000, 0xc)],
+            &[],
+            // Something else at the same place.
+            &[(0x1000, 0xd), (0x1010, 2)],
+            &[(0x1000, 0xd), (0x1010, 0)],
+        ] {
+            assert!(!apart(before, own), "{before:x?}");
+        }
+        // Not placed by itself, larger, writable, of no known alignment.
+        for own in [
+            (0x1010, 2, 0x4030_0040),
+            (0x100e, 4, LITERAL),
+            (0x1010, 8, LITERAL),
+            (0x1010, 2, 0xc030_1040),
+            (0x1010, 2, 0x4000_1040),
+        ] {
+            assert!(!apart(&[(0x1000, 0xd)], own), "{own:x?}");
+        }
+        assert_eq!(contributions(&[1, 2, 3, 4], |_, _| Some(0)), None);
+        assert_eq!(contributions(&[], |_, _| Some(0)), None);
     }
 
     /// The one body of the run-time library's `memcpy` and `memmove` takes the
