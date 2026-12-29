@@ -27,6 +27,8 @@ run. SHA-256:
 | `shared_o2.so` | `bb8dfc24e56345922ff789b4e36f37b11b25b0f92532a92205117714e8ca5f87` |
 | `shared_od.dll` | `81605b9728d8a990c0604ba18a149a74d25bd2a158b601b3d39b90303a2659ba` |
 | `shared_od.pdb` | `90d812c6eb85948910555f22eef863e432a030e3cc61b160fdb5a3b620e639e1` |
+| `bindings_od.dll` | `b15c53af16f77e66a6ced71f91788df5412dfc9fddea99f042e4f6b8d7c55bb9` |
+| `bindings_od.pdb` | `6ffc31b83818d44848d816c9c5427807763752cc1c91b64b6093798590a70b6b` |
 
 Locals in the frame whose types the debug information has: an object with a constructor, an array,
 two objects of two scopes (in the same bytes when optimized by g++), a union, scalars whose address
@@ -37,3 +39,6 @@ in the same bytes of the frame, those of two blocks and those of a block and of 
 `packed_o0.so` is `shared.cpp` at `-O0` with `-fstack-protector-strong`, for which g++ packs the frame.
 `hard_o0.so` and `part_o0.so` are `hard.cpp` at `-O0`: with `-fhardened` (g++-14), which turns the protector on and
 is not recorded, and with `-fno-stack-protector` and `o_void` optimized by its attribute.
+
+`bindings_od` is `bindings.cpp` by the same MSVC, `/Od /std:c++17`: structured bindings, whose parts the PDB names as
+variables of their own, given to callees that write the whole object; and variables that are what they look like.

@@ -662,6 +662,8 @@ fn the_only_object_has_its_type_where_no_second_one_fits() {
         parts: Vec::new(),
         settled: true,
         variable: None,
+        sole: false,
+        bounded: false,
         counted: false,
         fixed: false,
     };
@@ -720,4 +722,123 @@ fn an_address_converted_for_an_argument_is_one_of_an_object() {
         let text = body(other);
         assert!(text.contains("(uint64_t)&frame.obj_28"), "{text}");
     }
+}
+
+/// A frame of two variables the debug information names is those variables,
+/// unless something in the function depends on how they lie to each other.
+#[test]
+fn variables_of_the_debug_information_need_no_frame_structure() {
+    let variable = |name: &str, bytes: i64| super::stack_types::ObjectType {
+        spelled: format!("struct {name}_t"),
+        bytes,
+        scalars: Default::default(),
+        shared: Vec::new(),
+        parts: vec![(0, "struct base_t".to_owned(), "__base_0".to_owned())],
+        settled: true,
+        variable: Some((name.to_owned(), format!("struct {name}_t {name}"))),
+        sole: true,
+        bounded: true,
+        counted: false,
+        fixed: false,
+    };
+    // `two` has the place and the size vector instructions of `fill` may want.
+    // void f(void) { struct one_t one; struct two_t two; fill(&one, &two); ... }
+    let facts = || {
+        let mut facts = StackFacts {
+            entered_by_call: true,
+            lowest: -0x68,
+            microsoft: true,
+            calls: true,
+            ..StackFacts::default()
+        };
+        facts.typed.insert(-0x48, variable("one", 0xc));
+        facts.typed.insert(-0x38, variable("two", 0x10));
+        facts
+    };
+    let shown = |line: &str, facts: &StackFacts| {
+        let text = format!("void f(uint64_t rcx) {{\n    fill(rsp - 0x48, rsp - 0x38);\n{line}}}");
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let guesses = apply_framed_with(
+            &mut lines,
+            true,
+            &Guesses::default(),
+            Some(facts),
+            None,
+            &[],
+        );
+        let text = lines.join("\n");
+        let apart = text.contains("    struct one_t one;\n    struct two_t two");
+        assert_ne!(apart, text.contains("struct frame_f frame "), "{text}");
+        assert_eq!(guesses.count(Candidate::StackFrame), usize::from(!apart));
+        (apart, text)
+    };
+    let (_, text) = shown("", &facts());
+    assert_eq!(
+        text,
+        "void f(uint64_t rcx) {\n\
+         \x20   struct one_t one;\n\
+         \x20   struct two_t two __attribute__((aligned(16)));\n\
+         \x20   fill(&one, &two);\n\
+         }"
+    );
+    for (line, apart) in [
+        // The variable's own size, and a number no size in this frame is.
+        ("    memset(rsp - 0x38, 0, 0x10);\n", true),
+        ("    g(rsp - 0x48, 0x2000);\n", true),
+        ("    *(uint128_t*)(rsp - 0x38) = 0;\n", true),
+        // The variable and a structure in it; another structure may be larger.
+        ("    g(*(struct one_t*)(rsp - 0x48));\n", true),
+        ("    g(*(struct base_t*)(rsp - 0x48));\n", true),
+        ("    g(*(struct other_t*)(rsp - 0x48));\n", false),
+        // Both at once, and the bytes between them.
+        ("    memset(rsp - 0x48, 0, 0x20);\n", false),
+        ("    __stosq(rsp - 0x48, 0, 4);\n", false),
+        ("    *(uint128_t*)(rsp - 0x48) = 0;\n", false),
+        ("    *(uint32_t*)(rsp - 0x3c) = 0;\n", false),
+        // The next one by the address of the first.
+        ("    *(uint32_t*)(rsp - 0x48 + rcx * 4) = 0;\n", false),
+        (
+            "    uint64_t v1 = rsp - 0x48;\n    *(uint32_t*)(v1 + 0x10) = 0;\n",
+            false,
+        ),
+        ("    g(rsp - 0x48 + 0x10);\n", false),
+        ("    __opaque(\"xsave [rsp]\", memory);\n", false),
+        // Something else of the name.
+        ("    two(rcx);\n", false),
+    ] {
+        let (found, text) = shown(line, &facts());
+        assert_eq!(found, apart, "{text}");
+    }
+    let (_, text) = shown(
+        "    h(\"frame.two\", rsp - 0x38 /* frame.two */);\n",
+        &facts(),
+    );
+    assert!(text.contains("h(\"frame.two\", &two /* two */);"), "{text}");
+    let with = |change: &dyn Fn(&mut StackFacts)| {
+        let mut facts = facts();
+        change(&mut facts);
+        shown("", &facts).0
+    };
+    // What the text does not show: a store and an address in one of them,
+    // a store of both, an address beside them, a frame of unknown size.
+    assert!(with(&|facts| {
+        facts.stored.extend([(-0x48, 8), (-0x18, 8)]);
+        facts.addresses.extend([-0x48, 0x10]);
+    }));
+    assert!(!with(&|facts| facts.stored.extend([(-0x40, 0x10)])));
+    assert!(!with(&|facts| facts.addresses.extend([-0x20])));
+    assert!(!with(&|facts| facts.variable.extend([-0x68])));
+    // One in them that the text does not show: a callee may be given it.
+    assert!(!with(&|facts| facts.addresses.extend([-0x40])));
+    // Another variable has the bytes too, a callee may reach past its own, or
+    // no debug information says it.
+    assert!(!with(&|facts| {
+        facts.typed.get_mut(&-0x48).unwrap().bounded = false;
+    }));
+    assert!(!with(&|facts| {
+        facts.typed.get_mut(&-0x38).unwrap().sole = false;
+    }));
+    assert!(!with(&|facts| {
+        facts.typed.get_mut(&-0x38).unwrap().variable = None;
+    }));
 }

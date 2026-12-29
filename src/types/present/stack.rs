@@ -31,6 +31,21 @@ struct Given {
     line: usize,
 }
 
+/// What one argument that is the address of a place in the frame says of the
+/// bytes the callee reaches there.
+struct Reached {
+    line: usize,
+    offset: i64,
+    bytes: Bytes,
+}
+
+enum Bytes {
+    /// Those of an object of this type.
+    Object(Ty),
+    /// As many as a constant argument of `memset` and its like says.
+    Counted(i64),
+}
+
 /// The call that says so.
 struct Call {
     source: Source,
@@ -149,6 +164,7 @@ impl Context<'_> {
         solved: &flow::Solved,
     ) -> BTreeMap<i64, ObjectType> {
         let mut given: BTreeMap<i64, Vec<Given>> = BTreeMap::new();
+        let mut reached: Vec<Reached> = Vec::new();
         // The classes whose tables are stored at a place, None for the address
         // of anything else, and whether it is all of what a constant names.
         let mut stored: BTreeMap<i64, Vec<(usize, Option<Ty>, bool)>> = BTreeMap::new();
@@ -186,6 +202,7 @@ impl Context<'_> {
                     continue;
                 }
                 let name = self.function_name(callee).unwrap_or_default();
+                reached.extend(counted_bytes(&name, text, after, index));
                 let (class, own) = name.rsplit_once("::").unwrap_or_default();
                 let last = class.rsplit("::").next().unwrap_or_default();
                 let call = |source| Call {
@@ -196,7 +213,7 @@ impl Context<'_> {
                 };
                 if let Some(signature) = self.callee_signature(callee) {
                     let call = call(Source::Parameter);
-                    self.objects_given(text, after, &signature, &call, &mut given);
+                    self.objects_given(text, after, &signature, &call, &mut given, &mut reached);
                 } else if let Some((own, _)) = own.split_once("_copy_")
                     && own.trim_start_matches('~') == last
                 {
@@ -218,7 +235,7 @@ impl Context<'_> {
                         constructor: own == last,
                         ..call(Source::Copy)
                     };
-                    self.objects_given(text, after, &signature, &call, &mut given);
+                    self.objects_given(text, after, &signature, &call, &mut given, &mut reached);
                 }
             }
             if !text.contains("(*") {
@@ -242,7 +259,7 @@ impl Context<'_> {
                 line: index,
             };
             for (after, signature) in calls {
-                self.objects_given(text, after, &signature, &call, &mut given);
+                self.objects_given(text, after, &signature, &call, &mut given, &mut reached);
             }
         }
         for offset in stored.keys() {
@@ -255,7 +272,10 @@ impl Context<'_> {
                 uses.into_iter().map(move |used| (line, used))
             })
             .collect();
-        let declared = self.declared_objects();
+        let mut declared = self.declared_objects();
+        for (&offset, object) in &mut declared {
+            object.bounded = self.bounded(offset, object.bytes, &used, &reached);
+        }
         given.retain(|offset, _| {
             declared
                 .range(..=offset)
@@ -514,6 +534,7 @@ impl Context<'_> {
         signature: &Signature,
         call: &Call,
         given: &mut BTreeMap<i64, Vec<Given>>,
+        reached: &mut Vec<Reached>,
     ) {
         let Some(spans) = call_arguments(text, after) else {
             return;
@@ -546,7 +567,28 @@ impl Context<'_> {
             );
             Some((position, object, built, ends, call.source))
         });
+        // What stands in the text past the parameters the callee does not get.
+        let taken = signature.params.len() + usize::from(hidden.is_some());
+        if self.abi.name == "win64" && !signature.variadic && self.hidden_return(signature).is_ok()
+        {
+            reached.extend((spans.iter().skip(taken)).filter_map(|&(from, to)| {
+                Some(Reached {
+                    line: call.line,
+                    offset: noted_address(&text[from..to])?,
+                    bytes: Bytes::Counted(0),
+                })
+            }));
+        }
         for (position, ty, built, ends, source) in objects.chain(result) {
+            if let Some(offset) =
+                (spans.get(position)).and_then(|&(from, to)| noted_address(&text[from..to]))
+            {
+                reached.push(Reached {
+                    line: call.line,
+                    offset,
+                    bytes: Bytes::Object(ty.clone()),
+                });
+            }
             let Some(offset) = spans
                 .get(position)
                 .and_then(|&(from, to)| stack_address(&text[from..to]))
@@ -569,6 +611,103 @@ impl Context<'_> {
                 line: call.line,
             });
         }
+    }
+
+    /// Whether every callee that is given an address in the variable of the
+    /// debug information at `offset`, of `bytes` bytes, reaches no byte beside
+    /// it as far as the types tell. So each use of such an address is an
+    /// argument for an object that is a part of the variable: a larger one, a
+    /// `void *`, or a callee without a prototype may be about more. What the
+    /// debug information names as two variables can be the parts of one object
+    /// (`auto [first, second] = make();`): `make` is given the address of the
+    /// first for all of it, and a callee may go on from the first to the whole,
+    /// or from the second back to it. So no callee is given an address in a
+    /// variable that another one lies next to as two members do.
+    fn bounded(&self, offset: i64, bytes: i64, used: &[(usize, Use)], reached: &[Reached]) -> bool {
+        let Some(variable) = self.slots.get(&offset) else {
+            return false;
+        };
+        let end = offset.saturating_add(bytes);
+        let beside = self.slots.iter().any(|(&other, var)| {
+            other != offset
+                && match self
+                    .size_of(&var.ty)
+                    .and_then(|size| i64::try_from(size).ok())
+                {
+                    Some(size) if other < offset => {
+                        self.follows(other.saturating_add(size), offset, &variable.ty)
+                    }
+                    Some(_) => self.follows(end, other, &var.ty),
+                    None => true,
+                }
+        });
+        let within = |reached: &&Reached| match &reached.bytes {
+            Bytes::Counted(size) => *size <= end - reached.offset,
+            Bytes::Object(ty) => {
+                let size = self.size_of(ty).and_then(|size| i64::try_from(size).ok());
+                size.is_some_and(|size| size <= end - reached.offset)
+                    && !beside
+                    && self.has_part(&variable.ty, reached.offset - offset, ty, 0)
+            }
+        };
+        used.iter().all(|&(line, use_of)| match use_of {
+            Use::Address(at) if (offset..end).contains(&at) => {
+                let of = |other: &(usize, Use)| {
+                    other.0 == line && matches!(other.1, Use::Address(other) if other == at)
+                };
+                let uses = used.iter().filter(|other| of(other)).count();
+                let known = (reached.iter())
+                    .filter(|reached| reached.line == line && reached.offset == at)
+                    .filter(within);
+                known.count() >= uses
+            }
+            _ => true,
+        })
+    }
+
+    /// Whether a variable of `ty` at `at` is where a member of `ty` would be
+    /// after one that ends at `end`, at an alignment `ty` may have: one that
+    /// divides its size. A PDB does not say which it has.
+    fn follows(&self, end: i64, at: i64, ty: &Ty) -> bool {
+        let mut element = self.strip(ty);
+        while let Ty::Array { of, .. } = &element {
+            element = self.strip(of);
+        }
+        let Some(size) = self.size_of(&element) else {
+            return true;
+        };
+        // The stack pointer at entry is 8 below a multiple of 16.
+        [1, 2, 4, 8, 16].iter().any(|&align: &i64| {
+            size.is_multiple_of(align.unsigned_abs())
+                && (end + 8 + align - 1).div_euclid(align) * align == at + 8
+        })
+    }
+
+    /// Whether an object of `ty` has one of `part` at `at`, or is one.
+    fn has_part(&self, ty: &Ty, at: i64, part: &Ty, depth: usize) -> bool {
+        let ty = self.strip(ty);
+        if at == 0 && ty == *part {
+            return true;
+        }
+        if depth >= 16 {
+            return false;
+        }
+        if let Ty::Array { of, count } = &ty {
+            let size = self.size_of(of).and_then(|size| i64::try_from(size).ok());
+            let Some(size) = size.filter(|&size| size > 0) else {
+                return false;
+            };
+            let within = count.is_some_and(|count| i128::from(at / size) < i128::from(count));
+            return within && self.has_part(of, at % size, part, depth + 1);
+        }
+        self.aggregate(&ty).is_some_and(|def| {
+            def.fields.iter().any(|field| {
+                let from = i64::try_from(field.offset).ok();
+                let at = from.and_then(|from| at.checked_sub(from));
+                field.bits.is_none()
+                    && at.is_some_and(|at| at >= 0 && self.has_part(&field.ty, at, part, depth + 1))
+            })
+        })
     }
 
     /// Whether `ty` is a structure of known members and of a size the frame
@@ -627,6 +766,17 @@ impl Context<'_> {
             object.settled = true;
             object.fixed = self.qualifiers(&var.ty) != Some((false, false));
             object.variable = Some((own.clone(), c::render(&ty, &own)));
+            object.sole = !self.shared_slots.contains(&offset)
+                && self.slots.iter().all(|(&other, var)| {
+                    let ends = || {
+                        i64::try_from(self.size_of(&var.ty)?)
+                            .ok()
+                            .and_then(|bytes| other.checked_add(bytes))
+                    };
+                    other == offset
+                        || other >= offset + object.bytes
+                        || other < offset && ends().is_some_and(|end| end <= offset)
+                });
             objects.insert(offset, object);
         }
         objects
@@ -642,6 +792,8 @@ impl Context<'_> {
             shared: Vec::new(),
             settled: false,
             variable: None,
+            sole: false,
+            bounded: false,
             counted: false,
             fixed: false,
         };
@@ -1201,6 +1353,38 @@ fn stored_first(text: &str) -> Option<(i64, &str)> {
         None => format!("&{}", place.strip_suffix(".field_0").unwrap_or(place)),
     };
     Some((stack_address(&place)?, value))
+}
+
+/// [`stack_address`] of an argument with a note: `/*?*/ rsp - 0x28`.
+fn noted_address(argument: &str) -> Option<i64> {
+    stack_address(&crate::decompile::stack_objects::without_comments(argument))
+}
+
+/// The bytes `memset`, `memcpy`, `memmove` and `memcmp` (`name`) reach at the
+/// addresses in the frame they are given, where the size is a constant.
+fn counted_bytes(name: &str, text: &str, after: usize, line: usize) -> Vec<Reached> {
+    let places = match name {
+        "memset" => 1,
+        "memcpy" | "memmove" | "memcmp" => 2,
+        _ => return Vec::new(),
+    };
+    let Some(spans) = call_arguments(text, after).filter(|spans| spans.len() == 3) else {
+        return Vec::new();
+    };
+    let argument = |place: usize| &text[spans[place].0..spans[place].1];
+    let Some(bytes) = literal_value(argument(2).trim()).and_then(|size| i64::try_from(size).ok())
+    else {
+        return Vec::new();
+    };
+    (0..places)
+        .filter_map(|place| {
+            Some(Reached {
+                line,
+                offset: noted_address(argument(place))?,
+                bytes: Bytes::Counted(bytes),
+            })
+        })
+        .collect()
 }
 
 /// The offset of `rsp - 0x28` or of the variable `&local_28`, where that is
