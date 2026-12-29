@@ -3063,7 +3063,7 @@ fn a_frame_object_has_the_type_its_callee_takes() {
         assert!(draw.contains("    struct Vec b;"), "{draw}");
         // `z` is stored by itself in both objects.
         assert_eq!(draw.matches(".z = ").count(), 2, "{draw}");
-        assert!(draw.contains("line(frame.a, frame.b)"), "{draw}");
+        assert!(draw.contains("line(a, b)"), "{draw}");
         let look = text("look");
         assert!(look.contains("    struct Hit hit;"), "{look}");
         assert!(look.contains("hit.gait"), "{look}");
@@ -5994,8 +5994,8 @@ fn frame_locals_have_their_types() {
     for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
         assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
     }
-    assert!(text.contains("pair(&frame.both)"), "{text}");
-    assert!(text.contains("trio(&frame.three)"), "{text}");
+    assert!(text.contains("pair(&both)"), "{text}");
+    assert!(text.contains("trio(&three)"), "{text}");
     for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
         assert!(text.contains(member), "{member}: {text}");
     }
@@ -6005,6 +6005,35 @@ fn frame_locals_have_their_types() {
     for name in ["both", "three"] {
         assert!(!text.contains(name), "{name}: {text}");
     }
+}
+
+/// `bindings.cpp`, `/Od`: the PDB has the parts of `auto [corners, links] =
+/// make_mesh(n);` as two variables, but the callee writes both through the
+/// address of the first. Variables stand by themselves only where no callee
+/// may reach from one into the next.
+#[test]
+fn parts_of_one_object_stay_together() {
+    let scratch = fixtures::Scratch::new("types-typed-bindings");
+    let store = scratch.0.join("store");
+    let id = typed_frame(&scratch.0.join("in"), &store, "bindings_od");
+    for (name, together, given) in [
+        // The object a callee returns, a constructor's and a base's.
+        ("returned", true, "make_mesh(frame.corners, n)"),
+        ("constructed", true, "Ends::Ends(&frame.from, "),
+        ("wiped", true, "Wipe<Span>::wipe(&frame.from)"),
+        // A `void *` is to any number of bytes.
+        ("filled", true, "fill(&frame.from, n)"),
+        // A pointer may go on to the next element.
+        ("rowed", true, "show_cells(&frame.first, 1)"),
+        ("apart", false, "memset(&plane, 0, 0x10)"),
+    ] {
+        let text = readable(&store, &id, name);
+        assert!(text.contains(given), "{name}: no `{given}` in\n{text}");
+        assert_eq!(text.contains("struct frame_"), together, "{name}: {text}");
+    }
+    let text = readable(&store, &id, "apart");
+    assert!(text.contains("    struct Point from;"), "{text}");
+    assert!(text.contains("    struct Plane plane"), "{text}");
 }
 
 /// Bytes of the frame that hold one variable after another, `shared.cpp`: a

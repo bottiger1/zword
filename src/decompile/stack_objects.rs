@@ -1027,6 +1027,7 @@ pub fn apply(
         (edits, guessed)
     };
     let structure = frame.as_ref().is_some_and(|edits| edits.structure);
+    let variables = (frame.as_ref()).map_or_else(Vec::new, |edits| edits.variables.clone());
     write(
         stored,
         declaration,
@@ -1035,17 +1036,112 @@ pub fn apply(
     Made {
         guessed,
         frame: structure,
+        variables,
     }
 }
 
 /// What [`apply`] did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Made {
     /// The guesses: 1 for a frame structure.
     pub guessed: usize,
     /// Whether the variable `frame` of the text is the structure declared
     /// here. A program may have a `frame` of its own, and then none is.
     pub frame: bool,
+    /// Where the members of that structure are all variables of the debug
+    /// information and nothing asks how they lie to each other: the name and
+    /// the declaration of each.
+    pub variables: Vec<(String, String)>,
+}
+
+/// Declares `variables` ([`Made::variables`]) in place of the structure they
+/// are the members of. The last step of the text: what reads it before knows
+/// a place in the frame by the name `frame`. Returns whether it did; not
+/// where the text has one of the names for something else by now.
+pub(super) fn name_variables(lines: &mut Vec<String>, variables: &[(String, String)]) -> bool {
+    const FRAME: &str = "frame";
+    let declared = |line: &String| {
+        line.trim_start().starts_with("struct frame_") && line.contains(" frame __attribute__((")
+    };
+    let Some(at) = lines.iter().position(declared) else {
+        return false;
+    };
+    let Some(tag) = lines[at].trim_start().strip_prefix("struct ") else {
+        return false;
+    };
+    let head = format!("struct {} {{", tag.split(' ').next().unwrap_or_default());
+    let Some(from) = lines.iter().position(|line| *line == head) else {
+        return false;
+    };
+    let Some(length) = lines[from..].iter().position(|line| line.starts_with('}')) else {
+        return false;
+    };
+    let body = from + length + 1;
+    if body > at {
+        return false;
+    }
+    // Where each line names a member of the frame.
+    let mut members: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == at || (from..body).contains(&index) || line.starts_with("//") {
+            continue;
+        }
+        let ranges = code_ranges(line);
+        let mut places = Vec::new();
+        let mut start = 0;
+        while start < line.len() {
+            let Some(found) = line[start..].find(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            else {
+                break;
+            };
+            let word = start + found;
+            let length = line[word..]
+                .bytes()
+                .take_while(|&byte| ident_byte(byte))
+                .count();
+            start = word + length;
+            // A note names what the code does, a string does not.
+            let note = !in_code(&ranges, word);
+            if note
+                && !line[..word].rfind("/*").is_some_and(|open| {
+                    !line[open..word].contains("*/") && ranges.iter().any(|range| range.end == open)
+                })
+            {
+                continue;
+            }
+            let member = line[..word].ends_with(['.', '>']);
+            let name = &line[word..start];
+            if name == FRAME && !member {
+                let known = line[start..].strip_prefix('.').is_some_and(|path| {
+                    let length = path.bytes().take_while(|&byte| ident_byte(byte)).count();
+                    variables.iter().any(|(name, _)| *name == path[..length])
+                });
+                if known {
+                    places.push(word);
+                } else if !note {
+                    return false;
+                }
+            } else if !note
+                && variables.iter().any(|(own, _)| own == name)
+                && !(line[..word].ends_with(".") || line[..word].ends_with("->"))
+            {
+                return false;
+            }
+        }
+        members.push((index, places));
+    }
+    for (index, places) in members {
+        for place in places.into_iter().rev() {
+            lines[index].replace_range(place..place + FRAME.len() + 1, "");
+        }
+    }
+    lines.splice(
+        at..=at,
+        variables.iter().map(|(_, declaration)| declaration.clone()),
+    );
+    lines.drain(from..body);
+    settle_clauses(lines, &[]);
+    true
 }
 
 /// Put `edits` in the text.
@@ -1316,6 +1412,85 @@ impl Lone {
             edits.locals.push((ty.to_owned(), declarator.to_owned()));
         }
     }
+}
+
+/// Whether the frame needs no structure: all it holds are variables of the
+/// debug information, and nothing asks how they lie to each other. So every
+/// access is inside one of them, every address is given whole to a call,
+/// which the variable's own bytes are for, and the function's stores that the
+/// text may not show are inside one of them or of none.
+fn variables(
+    lines: &[String],
+    found: &[&Occurrence],
+    facts: &StackFacts,
+    fields: usize,
+    named: &BTreeMap<i64, super::stack_types::ObjectType>,
+) -> bool {
+    if fields != named.len()
+        || !facts.variable.is_empty()
+        || stack_locals::has_opaque(lines)
+        || !(named.values()).all(|object| {
+            object.variable.is_some() && object.sole && object.bounded && !object.counted
+        })
+    {
+        return false;
+    }
+    // The bytes from `at` to the end of the variable there.
+    let left = |at: i64| {
+        let (start, object) = named.range(..=at).next_back()?;
+        Some(start + object.bytes - at).filter(|&left| left > 0)
+    };
+    let inside = |at: i64, bytes: i64| left(at).is_some_and(|left| bytes <= left);
+    let outside = |at: i64, bytes: i64| {
+        (named.iter()).all(|(&start, object)| at + bytes <= start || at >= start + object.bytes)
+    };
+    found.iter().all(|occurrence| match &occurrence.kind {
+        Kind::Access { spelling, bytes } => match bytes {
+            Some(bytes) => inside(occurrence.offset, *bytes),
+            // A structure: the variable itself, or a part of it.
+            None => (named.range(..=occurrence.offset).next_back())
+                .is_some_and(|(start, object)| object.has(occurrence.offset - start, spelling)),
+        },
+        Kind::Address {
+            argument, reach, ..
+        } => {
+            *argument
+                && *reach == occurrence.offset
+                && left(*reach).is_some_and(|left| {
+                    // `memset(&a, 0, 0x60)` for this variable and the next.
+                    let line = &lines[occurrence.line];
+                    !constants(line).any(|value| value > left && value <= -*reach)
+                        && !["__stos", "__movs"].iter().any(|copy| line.contains(copy))
+                })
+        }
+        Kind::Register { .. } => false,
+    }) && (facts.addresses.iter()).all(|&at| {
+        // One the text does not show may be given to a callee.
+        let shown = found.iter().any(|occurrence| {
+            occurrence.offset == at
+                && matches!(
+                    occurrence.kind,
+                    Kind::Address { .. } | Kind::Access { bytes: None, .. }
+                )
+        });
+        at >= 0 || shown && left(at).is_some()
+    }) && (facts.stored.iter()).all(|&(at, bytes)| inside(at, bytes) || outside(at, bytes))
+}
+
+/// The constants of `line` that are no place in the frame.
+fn constants(line: &str) -> impl Iterator<Item = i64> + '_ {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    line.match_indices(word)
+        .filter(move |&(at, _)| !line[..at].ends_with(word))
+        .filter(move |&(at, _)| {
+            !["rsp - ", "rsp + "]
+                .iter()
+                .any(|before| line[..at].ends_with(before))
+        })
+        .filter_map(move |(at, _)| {
+            // A suffix (`0x20ULL`) is left.
+            number(&line[at..]).map(|(value, _)| value)
+        })
 }
 
 /// The frame bytes `found` names as one structure local.
@@ -1659,6 +1834,31 @@ fn structure_of(
     if let Some(alone) = alone {
         alone.declare(&mut edits, found, lines);
         return Some(edits);
+    }
+    if variables(lines, found, facts, fields.len(), &named) {
+        edits.variables = (named.iter())
+            .map(|(&start, object)| {
+                let place = start..start + object.bytes;
+                // Vector instructions want the alignment of the frame, here or
+                // in a callee: the types do not say which variables have it.
+                let whole = object.bytes >= 16 && (start + 8) % 16 == 0;
+                let vectors = found.iter().any(|occurrence| {
+                    place.contains(&occurrence.offset)
+                        && match occurrence.kind {
+                            Kind::Access { bytes, .. } => bytes.map_or(whole, |bytes| bytes >= 16),
+                            Kind::Address { .. } => whole,
+                            Kind::Register { .. } => false,
+                        }
+                });
+                let aligned = match vectors {
+                    true => " __attribute__((aligned(16)))",
+                    false => "",
+                };
+                let offset = offset_name(start);
+                let declaration = object.declaration(&offset);
+                (object.name(&offset), format!("    {declaration}{aligned};"))
+            })
+            .collect();
     }
     let gaps = if sized {
         "; a byte array ends where the code names the next byte, its size is not proven"

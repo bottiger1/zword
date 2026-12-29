@@ -23,6 +23,8 @@ fn hit() -> ObjectType {
         shared: Vec::new(),
         settled: true,
         variable: None,
+        sole: false,
+        bounded: false,
         counted: false,
         fixed: false,
     }
@@ -360,6 +362,8 @@ fn mix() -> ObjectType {
         shared: Vec::new(),
         settled: true,
         variable: None,
+        sole: false,
+        bounded: false,
         counted: false,
         fixed: false,
     }

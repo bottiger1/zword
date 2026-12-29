@@ -3,7 +3,8 @@
 # under Wine with msvc-wine, without the C runtime; frame_o{0,2}.so: by g++ 13
 # with its DWARF; shared_o{d,1,2} and shared_o{0,1,2}.so: shared.cpp the same
 # way; packed_o0.so: shared.cpp by g++ -O0 with the stack protector;
-# hard_o0.so and part_o0.so: hard.cpp, see there. MSVC needs its bin/x64 on PATH and WINEPREFIX set. Run from
+# hard_o0.so and part_o0.so: hard.cpp, see there; bindings_od.dll and .pdb:
+# bindings.cpp by the same MSVC, as C++17. MSVC needs its bin/x64 on PATH and WINEPREFIX set. Run from
 # a copy of this directory at /tmp/zword-fixtures/typed_frame (the PDB records
 # the path).
 set -eu
@@ -35,3 +36,8 @@ for file in frame shared; do
         rm -f $file.obj $name.lib $name.exp
     done
 done
+name=bindings_od
+cl /nologo /c /Od /GS- /std:c++17 /Z7 /Brepro /TP bindings.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+    /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll bindings.obj
+rm -f bindings.obj $name.lib $name.exp
