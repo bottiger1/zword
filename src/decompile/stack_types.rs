@@ -44,6 +44,41 @@ pub struct ObjectType {
     pub fixed: bool,
 }
 
+/// What a callee's parameter that is a pointer is to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointee {
+    /// As C spells it, `struct Point`.
+    pub spelled: String,
+    /// The type of `<stdint.h>` that this is another name of: `uint64_t` for
+    /// an `unsigned long` under System V.
+    pub exact: Option<&'static str>,
+    pub constant: bool,
+}
+
+/// The parameters of the operators and the instances of templates the
+/// function calls, by the callee's printed name and the place in its argument
+/// list. None for one that is no pointer.
+pub type Taken = BTreeMap<String, Vec<Option<Pointee>>>;
+
+impl Pointee {
+    /// Whether C++ makes a pointer to `own` one to this by itself.
+    pub(super) fn takes(&self, own: &str) -> bool {
+        // The `const` of `const char *` is not the pointer's.
+        let held = own.starts_with("const ") && !own.ends_with('*');
+        let own = if held { &own["const ".len()..] } else { own };
+        (!held || self.constant) && (self.spelled == "void" || self.is(own))
+    }
+
+    fn is(&self, own: &str) -> bool {
+        let name = |spelling: &str| {
+            let tags = ["struct ", "union ", "class "];
+            let name = tags.iter().find_map(|tag| spelling.strip_prefix(tag));
+            name.unwrap_or(spelling).replace(" *", "*")
+        };
+        self.exact == Some(own) || name(&self.spelled) == name(own)
+    }
+}
+
 /// The bytes of an object's place that the alignment of the frame can leave
 /// free after it.
 pub(super) const PADDING: i64 = 16;
@@ -54,6 +89,9 @@ pub struct Scalar {
     /// From the object: `m_from.x`, `rows[2]`.
     pub path: String,
     pub spelled: String,
+    /// The type it is declared with where `spelled` has only its width and
+    /// sign: `char`.
+    pub declared: Option<String>,
     pub bytes: i64,
     /// An enumeration, which C++ does not convert an integer to.
     pub enumeration: bool,
@@ -835,6 +873,52 @@ impl ObjectType {
             return name;
         }
         storage.access(&name, at, spelling, stored)
+    }
+
+    /// Whether C++ converts the address `at` in the object, as
+    /// [`Self::address`] spells it for a call, to a pointer to `pointee` by
+    /// itself. A class is also each class it begins with. Whether the base is
+    /// `private` is not known.
+    pub(super) fn taken_by(&self, at: i64, pointee: &Pointee) -> bool {
+        if self.fixed && !pointee.constant {
+            return false;
+        }
+        // The classes that begin the member `name`, which is the object.
+        let begins = |name: &str| {
+            let mut bases = self.parts.iter().filter(|(_, spelled, path)| {
+                path.strip_prefix(name).is_some_and(|rest| {
+                    rest.split('.').filter(|step| !step.is_empty()).all(|step| {
+                        step.strip_prefix("__base_")
+                            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                }) && pointee.is(spelled)
+            });
+            matches!((bases.next(), bases.next()), (Some((offset, ..)), None) if *offset == at)
+        };
+        let array = self.spelled.split_once('[');
+        if at == 0 && (pointee.spelled == "void" || array.is_none()) {
+            return pointee.takes(&self.spelled) || begins("");
+        }
+        // An array is the address of its first element: `int [2][3]` of an
+        // `int [3]`.
+        if let Some((own, count)) = array
+            && at == 0
+            && let Some((_, inner)) = count.split_once(']')
+            && !inner.is_empty()
+        {
+            return pointee.takes(&format!("{own}{inner}"));
+        }
+        if let Some((_, spelled, name)) = self.parts.iter().find(|(offset, ..)| *offset == at) {
+            return pointee.takes(spelled) || begins(name);
+        }
+        match self.scalars.get(&at) {
+            Some(scalar) => {
+                let own = scalar.declared.as_ref().unwrap_or(&scalar.spelled);
+                (pointee.constant || !scalar.qualified) && pointee.takes(own)
+            }
+            None if at == 0 => array.is_some_and(|(own, _)| pointee.takes(own.trim())),
+            None => pointee.takes("uint8_t"),
+        }
     }
 
     /// The spelling of the address `at` in the object `path` names, as a

@@ -947,6 +947,8 @@ pub struct StackTypes {
     pub objects: std::collections::BTreeMap<i64, crate::decompile::stack_types::ObjectType>,
     /// The parameters the shown prototype passes there.
     pub received: std::collections::BTreeMap<i64, crate::decompile::stack_arguments::Received>,
+    /// The parameters of the operators and the instances of templates it calls.
+    pub taken: crate::decompile::stack_types::Taken,
 }
 
 /// One call's view of a binary: where the store is, how to open the image,
@@ -1233,6 +1235,7 @@ impl<'a> Session<'a> {
         {
             facts.typed = types.objects;
             facts.received = types.received;
+            facts.taken = types.taken;
         }
         let (mut named, mut above) = (false, false);
         for line in text {

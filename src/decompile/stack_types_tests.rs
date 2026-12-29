@@ -5,6 +5,7 @@ fn hit() -> ObjectType {
     let scalar = |path: &str, spelled: &str, bytes| Scalar {
         path: path.to_owned(),
         spelled: spelled.to_owned(),
+        declared: None,
         bytes,
         enumeration: false,
         qualified: false,
@@ -341,6 +342,7 @@ fn mix() -> ObjectType {
                 let scalar = Scalar {
                     path: path.to_owned(),
                     spelled: spelled.to_owned(),
+                    declared: None,
                     bytes,
                     enumeration: spelled.starts_with("enum"),
                     qualified: false,
@@ -595,6 +597,7 @@ fn a_store_over_many_characters_stays() {
         let scalar = Scalar {
             path: format!("text[{at}]"),
             spelled: "int8_t".to_owned(),
+            declared: None,
             bytes: 1,
             enumeration: false,
             qualified: false,
@@ -641,4 +644,97 @@ fn an_enumeration_read_as_a_float_keeps_its_bits() {
         access("uint32_t", "    v1 = ", ";", false),
         "(uint32_t)frame.obj_40.kind"
     );
+}
+
+/// `struct Hit { int state; float at; void *what; }` begins
+/// `struct Seen : Hit { char mark; const int kept; Hit next; }`: which
+/// pointers C++ makes of `&seen` and of the address of a member by itself.
+#[test]
+fn a_pointer_converts_to_the_same_type_a_first_base_or_void() {
+    let mut seen = hit();
+    seen.spelled = "struct Seen".to_owned();
+    seen.bytes = 48;
+    let extra = |path: &str, spelled: &str, declared: &str, qualified| Scalar {
+        path: path.to_owned(),
+        spelled: spelled.to_owned(),
+        declared: Some(declared.to_owned()),
+        bytes: 4,
+        enumeration: false,
+        qualified,
+        constants: Default::default(),
+    };
+    seen.scalars
+        .insert(16, extra("mark", "int8_t", "char", false));
+    seen.scalars
+        .insert(20, extra("kept", "int32_t", "int", true));
+    seen.parts = vec![
+        (0, "struct Hit".to_owned(), "__base_0".to_owned()),
+        (24, "struct Hit".to_owned(), "next".to_owned()),
+    ];
+    let to = |spelled: &str, exact| Pointee {
+        spelled: spelled.to_owned(),
+        exact,
+        constant: false,
+    };
+    let taken = |object: &ObjectType, at, spelled| object.taken_by(at, &to(spelled, None));
+    for (at, spelled, converts) in [
+        (0, "struct Seen", true),
+        (0, "struct Hit", true),
+        (0, "void", true),
+        (0, "int", false),
+        (0, "struct Other", false),
+        (16, "char", true),
+        (16, "signed char", false),
+        (20, "int", false),
+        (24, "struct Hit", true),
+        (24, "struct Seen", false),
+        // `(uint8_t*)&seen + 0x11`.
+        (17, "void", true),
+        (17, "char", false),
+    ] {
+        assert_eq!(taken(&seen, at, spelled), converts, "{at} {spelled}");
+    }
+    assert!(!seen.taken_by(16, &to("signed char", Some("int8_t"))));
+    assert!(seen.taken_by(17, &to("unsigned char", Some("uint8_t"))));
+    // Two bases of one class: which one is ambiguous.
+    seen.parts[1].2 = "__base_1".to_owned();
+    assert!(!taken(&seen, 0, "struct Hit"));
+    // The class is no first base: `&seen` is moved.
+    seen.parts.remove(0);
+    assert!(!taken(&seen, 0, "struct Hit"));
+    // `const`, by itself and as a whole: only to a pointer to `const`.
+    let constant = |spelled| Pointee {
+        constant: true,
+        ..to(spelled, None)
+    };
+    assert!(seen.taken_by(20, &constant("int")));
+    seen.fixed = true;
+    assert!(!taken(&seen, 0, "struct Seen"));
+    assert!(seen.taken_by(0, &constant("struct Seen")));
+    // `char **` is no `const char **`.
+    assert!(!to("const char *", None).takes("char *"));
+    assert!(to("char *", None).takes("char*"));
+    let mut row = hit();
+    row.spelled = "union Bits [4]".to_owned();
+    row.scalars.clear();
+    assert!(taken(&row, 0, "union Bits"));
+    assert!(!row.taken_by(0, &to("unsigned char", Some("uint8_t"))));
+    row.spelled = "Count [4]".to_owned();
+    row.scalars = BTreeMap::from([(0, extra("[0]", "int32_t", "int", false))]);
+    assert!(taken(&row, 0, "int"));
+    assert!(!taken(&row, 0, "struct Hit"));
+    row.spelled = "int [4][2]".to_owned();
+    assert!(!taken(&row, 0, "int"));
+    assert!(taken(&row, 0, "int [2]"));
+    assert!(taken(&row, 0, "void"));
+    row.spelled = "struct Seen [2]".to_owned();
+    row.parts = vec![
+        (0, "struct Seen".to_owned(), "[0]".to_owned()),
+        (0, "struct Hit".to_owned(), "[0].__base_0".to_owned()),
+        (48, "struct Seen".to_owned(), "[1]".to_owned()),
+        (48, "struct Hit".to_owned(), "[1].__base_0".to_owned()),
+    ];
+    for at in [0, 48] {
+        assert!(taken(&row, at, "struct Seen") && taken(&row, at, "struct Hit"));
+    }
 }

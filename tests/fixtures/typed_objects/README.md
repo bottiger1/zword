@@ -8,6 +8,7 @@
 `.pdb`) is `mirrors.cpp` and `waits_o2.dll` `waits.cpp`, by the same MSVC with `/O2`; `once_od.dll` and
 `once_o2.dll` are `once.cpp`, with `/Od` and `/O2`, and `once_o2.so` by g++ 13 with `-O2 -g`.
 `carry_o1.dll` (with `.pdb`) and `carry_o2.so` are `carry.cpp`, by the same MSVC with `/O1` and by g++ 13 with `-O2 -g`;
+`ranges_o1.dll` (with `.pdb`) and `ranges_o2.so` are `ranges.cpp`, likewise;
 `reads_o1.dll` (with `.pdb`) and `reads_o1.so` are `reads.cpp`, with `/O1 /GR-` and `-O1 -g -fno-rtti`,
 and so are `names_o1.dll` and `names_o1.so` of `names.cpp` (`/utf-8`);
 `copies_o1.so` is `copies.cpp` by g++ with the same flags. `pads_o1.so` and `pads_o2.so` are `pads.cpp`
@@ -49,6 +50,9 @@ only; none is ever run. SHA-256:
 | `once_od.dll` | `1aef8b37017785b5b8b9c3670addba97534c50591e603fc0b90de5d959f94e9c` |
 | `once_od.pdb` | `85df1807e2e5d7125788341da256abf8bc4aff53e5ae288440210e3ccf54ca5c` |
 | `once_o2.so` | `a46b1ed8b7b49d9d41e49c28d772c0bb29175796778a71567747a365a6b56dbd` |
+| `ranges_o1.dll` | `73ba853ea184646edf84636cc2f2a028828ffe44912e67f96d196908711abadb` |
+| `ranges_o1.pdb` | `b7305f92f5a26e50d75247abaf1d39a3dcdaa38ec48e409cf525657290f48c6b` |
+| `ranges_o2.so` | `2120bbf20e20887cc7bbb0fb7bccd033eb9708b393de69264e39788d62f550e4` |
 | `reads_o1.dll` | `90e44038841fa439c6ad66bf35f1fa980eaeb2228dbd5dcfcab82f43b1ffd32b` |
 | `reads_o1.pdb` | `badc94557123dd6119e213f7e8b5234d3190e356e1a27062837ee5cea9887676` |
 | `reads_o1.so` | `2af12f654b915de4e5eb9e0e69575a186c1ccbbe11092759b837a60c330df70e` |

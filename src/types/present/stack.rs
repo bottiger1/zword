@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::decompile::stack_arguments::{Kind, Received};
-use crate::decompile::stack_types::{ObjectType, Scalar};
+use crate::decompile::stack_types::{ObjectType, Pointee, Scalar, Taken};
 use std::collections::BTreeMap;
 
 /// The largest object typed, in bytes, and the most members of one.
@@ -308,6 +308,96 @@ impl Context<'_> {
             })
             .chain(declared)
             .collect()
+    }
+
+    /// What the operators and the instances of templates that the function
+    /// calls take, where the types say so: a name no identifier ends. Two
+    /// callees of one name agree or say nothing.
+    pub(super) fn taken(&self, function: &[SourceLine]) -> Taken {
+        let mut taken = Taken::new();
+        for line in function {
+            if line.text.starts_with("//") || !line.text.contains("rsp") {
+                continue;
+            }
+            for token in &line.tokens {
+                let from = token.start as usize;
+                let Some(callee) = called(token) else {
+                    continue;
+                };
+                // As the text shows it in the end, but for a number behind it.
+                let name = crate::annotations::present::function_shown(self.set, callee)
+                    .or_else(|| self.function_name(callee))
+                    .or_else(|| {
+                        let own = line.text.get(from..from + usize::from(token.len))?;
+                        Some(own.to_owned())
+                    })
+                    .unwrap_or_default();
+                if name.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let signature = (!self.folded(callee))
+                    .then(|| self.callee_signature(callee))
+                    .flatten()
+                    .unwrap_or_default();
+                let mut found = Vec::new();
+                for (index, (_, ty)) in signature.params.iter().enumerate() {
+                    let Some(position) = self.printed_position(&signature, index) else {
+                        continue;
+                    };
+                    if found.len() <= position {
+                        found.resize(position + 1, None);
+                    }
+                    if let Ty::Pointer {
+                        to,
+                        reference: false,
+                        ..
+                    } = self.strip(ty)
+                    {
+                        let own = self.strip(&to);
+                        found[position] = Some(Pointee {
+                            spelled: c::render(&own, "").trim().to_owned(),
+                            exact: self.fixed_width(&own),
+                            constant: self.qualifiers(&to).is_some_and(|(constant, _)| constant),
+                        });
+                    }
+                }
+                taken
+                    .entry(name)
+                    .and_modify(|known: &mut Vec<Option<Pointee>>| {
+                        known.truncate(found.len());
+                        for (known, found) in known.iter_mut().zip(&found) {
+                            if known != found {
+                                *known = None;
+                            }
+                        }
+                    })
+                    .or_insert(found);
+            }
+        }
+        taken
+    }
+
+    /// The type of `<stdint.h>` that `ty` is another name of. `char` and
+    /// `wchar_t` are types of their own, and so is the one of `long` and
+    /// `long long` that `int64_t` is not.
+    fn fixed_width(&self, ty: &Ty) -> Option<&'static str> {
+        let Ty::Base { name, .. } = ty else {
+            return None;
+        };
+        let microsoft = self.abi.name == "win64";
+        Some(match name.as_str() {
+            "signed char" => "int8_t",
+            "unsigned char" => "uint8_t",
+            "short" => "int16_t",
+            "unsigned short" => "uint16_t",
+            "int" => "int32_t",
+            "unsigned int" => "uint32_t",
+            "long" if !microsoft => "int64_t",
+            "unsigned long" if !microsoft => "uint64_t",
+            "long long" if microsoft => "int64_t",
+            "unsigned long long" if microsoft => "uint64_t",
+            _ => return None,
+        })
     }
 
     /// Whether the text shows every use of the bytes at `offset` to be of an
@@ -617,6 +707,7 @@ impl Context<'_> {
         let scalar = |spelled: String, enumeration: bool| {
             Some(Scalar {
                 path: name.to_owned(),
+                declared: Some(c::render(&ty, "").trim().to_owned()).filter(|own| *own != spelled),
                 spelled,
                 bytes: i64::try_from(self.size_of(&ty)?).ok()?,
                 enumeration,
