@@ -86,6 +86,7 @@ impl Sketch {
                 parked_stores: Vec::new(),
                 forwarded_slots: Vec::new(),
                 parked_in: Vec::new(),
+                lowest_stack_pointer: None,
                 prologue_copy_returned: false,
                 return_claim: None,
             },

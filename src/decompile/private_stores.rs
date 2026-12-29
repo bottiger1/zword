@@ -235,6 +235,13 @@ fn routine(
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect();
+    // The clause of the saves says as much.
+    if !registers.is_empty() {
+        for part in &mut parts {
+            *part = without(part, super::indexed_frame::WITHIN_OBJECT);
+        }
+        parts.retain(|part| !part.is_empty());
+    }
     parts.append(&mut clauses);
     let line = format!("{ASSUMES}{}", parts.join("; "));
     match header {
@@ -403,6 +410,12 @@ fn still_read(
             .skip(declaration + 1)
             .any(|(line, shown)| shown.is_some() && names(&line.text, register))
     })
+}
+
+/// `clauses` but `clause`.
+fn without(clauses: &str, clause: &str) -> String {
+    let kept: Vec<&str> = clauses.split("; ").filter(|part| *part != clause).collect();
+    kept.join("; ")
 }
 
 /// `clauses` whose list of the registers the text reads has only those that
