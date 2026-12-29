@@ -487,3 +487,67 @@ fn an_argument_pushed_under_the_index_of_a_table_is_never_left_out() {
         }
     }
 }
+
+/// `s->four(a, b, c, d)` stores its last argument in the first stack argument
+/// slot, and nothing else says that the call takes it. The text says at the
+/// call that it may.
+#[test]
+fn a_call_through_a_pointer_says_that_a_stored_value_may_be_its_argument() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, note) in [
+            ("hand_all", "(v1 /* 2nd to 5th argument? */)"),
+            ("hand_const", "(v1 /* 2nd to 5th argument? */)"),
+            ("hand_more", "(? /* 1st to 6th argument? */)"),
+            ("jump_on", "2nd to 5th argument? */"),
+        ] {
+            let text = fixture.text(function, &["--readable"]);
+            assert!(text.contains(note), "{file} {function}: {text}");
+        }
+    }
+}
+
+/// A local variable may lie where a fifth argument would: `s->at(p.second)`
+/// with `p.first` in the slot. The list is what it is without one, the store
+/// stays, and the function is not partial for it. Where the variable is read
+/// back, or the slot is written after the call, nothing is said.
+#[test]
+fn a_local_variable_in_the_place_of_a_fifth_argument_stays_a_store() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, note) in [
+            ("local_inner", true),
+            ("local_kept", true),
+            ("local_volatile", false),
+            ("local_read", false),
+            ("local_after", false),
+            ("three_only", false),
+        ] {
+            let text = fixture.text(function, &["--readable"]);
+            assert_eq!(
+                text.contains("5th argument? */"),
+                note,
+                "{file} {function}: {text}"
+            );
+            assert!(!text.contains("// partial: "), "{file} {function}: {text}");
+            if note {
+                assert!(text.contains(" = rdx;"), "{file} {function}: {text}");
+            }
+        }
+    }
+}
+
+/// The note gives the function no parameters: `own_header(Sink *s)` has one,
+/// and writes the other registers itself for its last call.
+#[test]
+fn a_possible_fifth_argument_adds_no_parameter_to_the_header() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        let text = fixture.text("own_header", &["--readable"]);
+        assert!(text.contains("5th argument? */"), "{file}: {text}");
+        assert!(
+            text.contains(" own_header(uint64_t *rcx) {"),
+            "{file}: {text}"
+        );
+    }
+}
