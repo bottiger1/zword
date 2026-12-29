@@ -222,7 +222,9 @@ pub fn indexed_frame(
             || shadow.is_some_and(|low| (low..low + SHADOW).contains(&base))
     };
     for (id, sum) in sums.iter().enumerate() {
-        // The distance of two frame addresses is no address.
+        // A sum that does not count the stack pointer once is the distance of
+        // two frame addresses, or an address made from a pointer that is not
+        // followed (from memory or a call).
         let Some(sum) = sum.as_ref().filter(|sum| sum.bases == 1) else {
             continue;
         };
