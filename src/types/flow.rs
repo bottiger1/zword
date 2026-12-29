@@ -3469,8 +3469,9 @@ pub(crate) trait World {
     fn readable(&self) -> bool {
         false
     }
-    /// Keeps the types of the stack objects of the function at `entry` for
-    /// the readable view of it (`crate::decompile::stack_types`).
+    /// Keeps what the types say of the stack of the function at `entry` for
+    /// the readable view of it (`crate::decompile::stack_types`,
+    /// `crate::decompile::stack_arguments`).
     fn keep_stack_types(&self, _entry: u64, _types: crate::onecall::StackTypes) {}
     /// The parameters the code of the function at `entry` reads under the
     /// ABI named `abi`, whether or not [`World::text`] gives its text. Of a

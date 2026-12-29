@@ -151,6 +151,7 @@ mod signed_halves;
 pub mod simplify;
 pub mod ssa_build;
 mod stack;
+pub(crate) mod stack_arguments;
 mod stack_arrays;
 pub mod stack_floor;
 #[cfg(test)]

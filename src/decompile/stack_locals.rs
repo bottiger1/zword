@@ -22,7 +22,8 @@
 //!   addresses. So does a slot whose value at entry may be read, and
 //!   the slots from which a variable argument list may start.
 //! - `stack_<hex>`: a stack argument the declaration lists, or a slot of one
-//!   the function writes before it reads it. One whose address is used keeps
+//!   the function writes before it reads it; where the declaration names the
+//!   parameter, its loads have that name. One whose address is used keeps
 //!   it, as the address may be the end of the argument below, which the
 //!   caller filled; so does that argument. One the function stores in before
 //!   a tail call keeps its address too: the store is an argument of that
@@ -30,7 +31,9 @@
 //!
 //! A variable has the type of the slot's accesses when they agree. Bytes
 //! used at several types are one variable of the widest access's type, and
-//! the other accesses are casts of it; no live ranges are told apart.
+//! the other accesses are casts of it. Live ranges are told apart only for a
+//! stack argument whose slot the function uses again (`stack_arguments`):
+//! what is read before any store is the parameter.
 //!
 //! An instruction that is not lifted and touches memory may use any slot, so
 //! a text with one keeps the addresses.
@@ -43,7 +46,8 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::guesses::{code_ranges, in_code};
+use super::guesses::{code_ranges, ident_byte, in_code};
+use super::stack_arguments::{Phase, Received, Use, declares, mentions, parameters, phases};
 use super::stack_floor::StackFacts;
 use super::stack_objects::{Kind, Occurrence, call_argument, hex, names};
 use crate::classes::fields::{canonical, spelling_bytes};
@@ -355,9 +359,30 @@ pub(super) fn stored(before: &str, after: &str) -> bool {
 /// (`types::present::references`): of a cast the callee would change a copy.
 pub(super) fn needs_place(line: &str, span: &std::ops::Range<usize>) -> bool {
     stored(&line[..span.start], &line[span.end..])
-        || line[span.clone()].starts_with("*(")
-            && line[span.clone()].contains(" *)")
-            && call_argument(line, span.start, span.end)
+        || pointer_in_declaration(&line[span.clone()]) && call_argument(line, span.start, span.end)
+}
+
+/// Whether `access`, `*(T)(...)`, has its type spelled as a declaration
+/// does, with no star right after a name: `int64_t *`, `int ***`,
+/// `const char *const *`, `int (**)(int)`, `int (Node::**)(int)`. The text's
+/// own access of a number is `int64_t*`.
+fn pointer_in_declaration(access: &str) -> bool {
+    let Some(cast) = access.strip_prefix("*(") else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut before = b'(';
+    for byte in cast.bytes() {
+        match byte {
+            b')' if depth == 0 => return false,
+            b')' => depth -= 1,
+            b'(' => depth += 1,
+            b'*' if !ident_byte(before) && before != b'*' => return true,
+            _ => {}
+        }
+        before = byte;
+    }
+    false
 }
 
 /// `&` right before an access: the unary operator, as the printer puts a
@@ -454,6 +479,8 @@ pub(super) struct Edits {
     pub definitions: Vec<String>,
     /// The locals: type and declarator.
     pub locals: Vec<(String, String)>,
+    /// Declarations with the value the variable starts with.
+    pub initial: Vec<String>,
     pub replacements: Vec<(usize, Range<usize>, String)>,
     /// Whether they are the frame structure.
     pub structure: bool,
@@ -640,15 +667,219 @@ fn unshown_spills(lines: &[String]) -> BTreeSet<i64> {
         .collect()
 }
 
+/// The parameter the header names for the slot at `at`: as the prototype has
+/// it, or, on Windows, by its place in the list.
+fn received(header: &str, at: i64, facts: &StackFacts) -> Option<Received> {
+    if let Some(known) = facts.received.get(&at) {
+        return declares(header, &known.name).then(|| known.clone());
+    }
+    if !facts.microsoft {
+        return None;
+    }
+    let list = parameters(header)?;
+    let shown = list.get(usize::try_from(at / 8 - 1).ok()?)?;
+    let from = shown.rfind([' ', '*', '&'])? + 1;
+    let (spelling, name) = shown.split_at(from);
+    Received::shown(spelling.trim_end(), name).filter(|_| declares(header, name))
+}
+
+/// The accesses of a stack argument whose slot the text no longer names.
+struct Argument {
+    /// The variable for what the function stores there.
+    local: Option<(String, String)>,
+    /// Its declaration, where it starts as the argument.
+    initial: Option<String>,
+    replacements: Vec<(usize, Range<usize>, String)>,
+}
+
+/// `uses` for [`phases`]: None where one is no plain load or store.
+fn plain_uses(lines: &[String], uses: &[&Occurrence]) -> Option<Vec<Use>> {
+    let accesses = typed(uses)?;
+    uses.iter()
+        .zip(accesses)
+        .map(|(occurrence, (offset, _, bytes))| {
+            let line = &lines[occurrence.line];
+            let stored = is_stored(lines, occurrence);
+            let assigned = line[occurrence.span.end..].starts_with(" = ")
+                && !address_taken(&line[..occurrence.span.start]);
+            if stored != assigned || !stored && needs_place(line, &occurrence.span) {
+                return None;
+            }
+            Some(Use {
+                line: occurrence.line,
+                span: occurrence.span.clone(),
+                offset,
+                bytes,
+                stored,
+            })
+        })
+        .collect()
+}
+
+/// A name for the slot at `at` that the text does not have.
+fn slot_variable(lines: &[String], at: i64, parameter: &str) -> Option<String> {
+    let own = format!("stack_{at:x}");
+    [own.clone(), format!("{own}_2")]
+        .into_iter()
+        .find(|name| name != parameter && !names(lines, name))
+}
+
+impl Argument {
+    /// The slot at `at`, which `uses` name, as the parameter `received` and,
+    /// where the function stores there, a variable.
+    fn of(
+        lines: &[String],
+        declaration: usize,
+        at: i64,
+        received: &Received,
+        uses: &[&Occurrence],
+        facts: &StackFacts,
+    ) -> Option<Self> {
+        // A body that names the parameter may have given it another value.
+        if mentions(&lines[declaration + 1..], &received.name) {
+            return None;
+        }
+        let plain = plain_uses(lines, uses)?;
+        // The code of a handler reads the slot as it is at the throw.
+        if plain.iter().any(|one| one.stored) && facts.guarded {
+            return None;
+        }
+        let routine = super::stack_objects::routine(lines, declaration);
+        let found = phases(lines, routine, &plain);
+        let starts = found.is_none();
+        let found = found.unwrap_or_else(|| vec![Phase::Own; uses.len()]);
+        let own: Vec<&Occurrence> = uses
+            .iter()
+            .zip(&found)
+            .filter(|(_, phase)| **phase == Phase::Own)
+            .map(|(&occurrence, _)| occurrence)
+            .collect();
+        let mut argument = Self {
+            local: None,
+            initial: None,
+            replacements: Vec::new(),
+        };
+        let mut variable = None;
+        if !own.is_empty() {
+            let mut one = storages(&typed(&own)?);
+            if one.len() != 1 || one[0].elements.is_some() {
+                return None;
+            }
+            let storage = one.remove(0);
+            let name = slot_variable(lines, at, &received.name)?;
+            let (base, declarator) = storage.local(&name);
+            if starts {
+                if storage.offset != at {
+                    return None;
+                }
+                let value = received.read(&storage.spelling, storage.bytes)?;
+                argument.initial = Some(format!("    {base} {declarator} = {value};"));
+            } else {
+                argument.local = Some((base, declarator));
+            }
+            variable = Some((storage, name));
+        }
+        for ((occurrence, plain), phase) in uses.iter().zip(&plain).zip(&found) {
+            let Kind::Access { spelling, .. } = &occurrence.kind else {
+                return None;
+            };
+            let text = match (phase, &variable) {
+                (Phase::Entry, _) if plain.offset == at => {
+                    let value = received.read(spelling, plain.bytes)?;
+                    // `(T *)p` for `(T *)(uint64_t)p`.
+                    let line = &lines[occurrence.line];
+                    match value.strip_prefix("(uint64_t)") {
+                        Some(bare) if line[..occurrence.span.start].ends_with("*)") => {
+                            bare.to_owned()
+                        }
+                        _ => value,
+                    }
+                }
+                (Phase::Own, Some((storage, name))) => storage.access(
+                    name,
+                    plain.offset,
+                    stored_as(storage, spelling, &lines[occurrence.line], &occurrence.span),
+                    plain.stored,
+                ),
+                _ => return None,
+            };
+            argument
+                .replacements
+                .push((occurrence.line, occurrence.span.clone(), text));
+        }
+        Some(argument)
+    }
+}
+
+/// The slot at `at` of an argument the declaration does not list, where the
+/// function stores something of another type once it has read it: the variable
+/// for that, and the uses that read the argument.
+fn parted<'o>(
+    lines: &[String],
+    declaration: usize,
+    at: i64,
+    uses: &[&'o Occurrence],
+    facts: &StackFacts,
+) -> Option<(Argument, Vec<&'o Occurrence>)> {
+    let plain = plain_uses(lines, uses)?;
+    if facts.guarded || !plain.iter().any(|one| one.stored) {
+        return None;
+    }
+    let routine = super::stack_objects::routine(lines, declaration);
+    let found = phases(lines, routine, &plain)?;
+    let of = |wanted: Phase| -> Vec<&'o Occurrence> {
+        uses.iter()
+            .zip(&found)
+            .filter(|(_, phase)| **phase == wanted)
+            .map(|(&occurrence, _)| occurrence)
+            .collect()
+    };
+    let (first, own) = (of(Phase::Entry), of(Phase::Own));
+    let (mut before, mut after) = (storages(&typed(&first)?), storages(&typed(&own)?));
+    if before.len() != 1 || after.len() != 1 {
+        return None;
+    }
+    let (before, after) = (before.remove(0), after.remove(0));
+    if same(&before.spelling, &after.spelling) || after.elements.is_some() {
+        return None;
+    }
+    let name = format!("stack_{at:x}_2");
+    if names(lines, &name) {
+        return None;
+    }
+    let replacements = own
+        .iter()
+        .map(|occurrence| {
+            let Kind::Access { spelling, .. } = &occurrence.kind else {
+                return None;
+            };
+            let stored = is_stored(lines, occurrence);
+            let line = &lines[occurrence.line];
+            let spelling = stored_as(&after, spelling, line, &occurrence.span);
+            let text = after.access(&name, occurrence.offset, spelling, stored);
+            Some((occurrence.line, occurrence.span.clone(), text))
+        })
+        .collect::<Option<_>>()?;
+    let argument = Argument {
+        local: Some(after.local(&name)),
+        initial: None,
+        replacements,
+    };
+    Some((argument, first))
+}
+
 /// The bytes above the return address: home slots as locals and stack
 /// arguments as the parameters the declaration lists. `above` is every use
 /// of one in the text, `below_reach` the highest address computed from one
-/// below. What cannot be shown keeps its address.
+/// below, and `summed` whether something may be added to an address of the
+/// frame: it may then be the address of any argument, and only what the names
+/// of the header hold without a store is shown. What cannot be shown keeps its
+/// address.
 pub(super) fn caller(
     lines: &[String],
     declaration: usize,
     above: &[&Occurrence],
-    below_reach: i64,
+    (below_reach, summed): (i64, bool),
     facts: &StackFacts,
 ) -> Edits {
     let mut edits = Edits::default();
@@ -834,6 +1065,8 @@ pub(super) fn caller(
                 .map(|(variable, _, path, uses)| (variable, path, uses)),
         );
     }
+    // Arguments whose slot the function has something of its own in later.
+    let mut split: Vec<Argument> = Vec::new();
     for run in &runs {
         let [at] = run[..] else {
             continue;
@@ -860,7 +1093,17 @@ pub(super) fn caller(
                     spelling,
                     elements: None,
                 };
-                if accesses
+                let whole = accesses.iter().all(|(offset, own, bytes)| {
+                    variable.holds(*offset, *bytes) && !(own == "float" && variable.bytes == 8)
+                });
+                if !whole
+                    && !summed
+                    && let Some(received) = Received::shown(&variable.spelling, &name)
+                    && let Some(argument) =
+                        Argument::of(lines, declaration, at, &received, &uses, facts)
+                {
+                    split.push(argument);
+                } else if accesses
                     .iter()
                     .all(|&(offset, _, bytes)| variable.holds(offset, bytes))
                 {
@@ -870,8 +1113,32 @@ pub(super) fn caller(
             continue;
         }
         if facts.read_at_entry(at) {
-            if at >= home_end && facts.microsoft {
-                passed.push((at, accesses, uses));
+            if at < home_end {
+                continue;
+            }
+            if let Some(received) = received(header, at, facts).filter(|_| !summed) {
+                split.extend(Argument::of(
+                    lines,
+                    declaration,
+                    at,
+                    &received,
+                    &uses,
+                    facts,
+                ));
+            } else if facts.microsoft {
+                let parted = (!summed)
+                    .then(|| parted(lines, declaration, at, &uses, facts))
+                    .flatten();
+                match parted {
+                    Some((argument, first)) => {
+                        let Some(accesses) = typed(&first) else {
+                            continue;
+                        };
+                        split.push(argument);
+                        passed.push((at, accesses, first));
+                    }
+                    None => passed.push((at, accesses, uses)),
+                }
             }
             continue;
         }
@@ -923,6 +1190,11 @@ pub(super) fn caller(
                 !passed.iter().any(|(at, ..)| *at == slot(variable.offset))
             });
         }
+    }
+    for argument in split {
+        edits.locals.extend(argument.local);
+        edits.initial.extend(argument.initial);
+        edits.replacements.extend(argument.replacements);
     }
     for (variable, path, uses) in &paths {
         // A name the text has already is another variable.
