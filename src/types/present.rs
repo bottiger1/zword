@@ -7427,8 +7427,11 @@ impl Context<'_> {
     /// [`Self::sets_xmm0`] says of XMM0. Over one of a `void` function that
     /// overwrites RAX nothing is kept ([`Self::loses`]), and the text is
     /// right: the value is what the callee left there, as `this` from a
-    /// constructor of MSVC, whose PDB says `void`. A float's call never is:
-    /// C converts the number. `own`: the prototype of the function shown.
+    /// constructor of MSVC, whose PDB says `void`. In a function that
+    /// returns nothing the text is right too where it takes a number, from
+    /// XMM0, of a callee without a prototype that overwrites XMM0. A call of
+    /// a function whose prototype returns a float never is: C converts the
+    /// number. `own`: the prototype of the function shown.
     /// `whole`: every line of the function, and which one `line` is.
     fn void_result(
         &self,
@@ -7451,6 +7454,16 @@ impl Context<'_> {
                 continue;
             };
             let before = code[..start].trim_end();
+            // `float v1 = f(p);` takes XMM0.
+            let taken = before
+                .strip_suffix('=')
+                .and_then(|target| target.split_whitespace().next_back())
+                .and_then(|name| self.spellings.get(name))
+                .is_some_and(|spelling| matches!(value::spelled(spelling), Kind::Float(_)));
+            let number = taken
+                && signature.is_none()
+                && returns == Some(false)
+                && self.loses(address, argument_losses::FLOAT_RESULT);
             let used = if float {
                 before.ends_with("_t)")
                     || before.ends_with("_t*)")
@@ -7485,6 +7498,7 @@ impl Context<'_> {
                 && !whole.is_some_and(|(lines, index)| {
                     never_read(lines, index, start, returns == Some(false))
                 })
+                && !number
                 && (float || !self.loses(address, argument_losses::RESULT))
             {
                 self.unproven.set(Some(match signature {
@@ -17624,6 +17638,22 @@ mod tests {
         let half = Some("double half(int n)");
         let taken = &["    uint64_t v1 = sub_2700(3);", "    return v1;"][..];
         let returned = &["    return /*?*/ sub_2700(3) /* arguments inferred */;"][..];
+        // `float x = scaled(p, p->c);` in a copy GCC makes of `scaled` takes
+        // XMM0, which `scaled` writes.
+        let xmm0 = argument_losses::FLOAT_RESULT;
+        let number = &["    float v1 = sub_2700(3);", "    *(float*)rdi = v1;"][..];
+        for (lost, expected) in [
+            (xmm0, None),
+            (all, None),
+            (rax, None),
+            (0, Some(UNKNOWN_RESULT)),
+        ] {
+            let own = Some("void own(struct rec *s)");
+            let found = unproven_where(own, None, lost, "void sub_1000(uint64_t rdi) {", number);
+            assert_eq!(found, expected, "{lost:#x}");
+        }
+        let found = unproven_where(int, None, xmm0, header, number);
+        assert_eq!(found, Some(UNKNOWN_RESULT));
         for (callee, lost, expected) in [
             (void, 0, Some(VOID_RESULT)),
             (void, all & !rax, Some(VOID_RESULT)),

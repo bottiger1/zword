@@ -227,3 +227,26 @@ fn a_leaf_without_unwind_data_loses_what_its_first_block_writes() {
     assert_eq!(lost(0x1_8000_1000), RESULT);
     assert_eq!(lost(0x1_8000_1020), 0);
 }
+
+/// `addss xmm0, [rdi]` writes XMM0, `ucomiss xmm0, [rdi]` does not.
+#[test]
+fn arithmetic_loses_the_float_result_and_a_comparison_does_not() {
+    for (op, lost) in [
+        (X86FloatOp::Add, FLOAT_RESULT),
+        (X86FloatOp::CompareUnordered, 0),
+    ] {
+        let effect = Effect::X86Float {
+            op,
+            bits: 32,
+            integer_bits: None,
+            register: crate::ir::RegisterSlice {
+                root: "xmm0".into(),
+                low_bit: 0,
+                bits: 128,
+            },
+            source: load(based("rdi", 0)),
+            first: None,
+        };
+        assert_eq!(losses(vec![effect, ret()], &[]).lost, lost, "{op:?}");
+    }
+}

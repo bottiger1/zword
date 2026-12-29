@@ -527,3 +527,63 @@ fn a_stated_void_wins_over_what_calls_leave() {
     assert!(text.contains("\nint count_twice(struct Tank *t"), "{text}");
     assert!(text.contains("return v1;"), "{text}");
 }
+
+const ONE: &str = "float_results/one_call.dll";
+
+/// `count` stays in EAX over one call of a function that returns a float,
+/// and over what follows it: the text returns what `counted` gave.
+#[test]
+fn a_count_held_over_one_call_is_returned() {
+    let store = fixtures::Scratch::new("float_results_one");
+    for name in ["count_once", "count_noted", "count_either"] {
+        for flags in [&[][..], &["--readable"]] {
+            let text = exports::body(&exports::decompile(&store.0, ONE, name, flags));
+            assert!(text.contains(&format!("uint64_t {name}(")), "{text}");
+            assert!(
+                text.contains("uint64_t v2 = sub_180001000(rcx, v1)"),
+                "{text}"
+            );
+            assert!(text.contains("return /*?*/ v2;"), "{text}");
+            assert!(!text.contains("// partial"), "{text}");
+        }
+    }
+}
+
+/// What a function that returns a float computed it from in RAX is not taken
+/// for the result of one that returns nothing.
+#[test]
+fn what_a_number_was_made_from_is_no_result() {
+    let store = fixtures::Scratch::new("float_results_one_void");
+    let text = exports::body(&exports::decompile(&store.0, ONE, "drain", &[]));
+    assert!(text.contains("/*?*/ void drain("), "{text}");
+    assert!(!text.contains("return /*"), "{text}");
+}
+
+/// The callee is a copy GCC makes (`scaled.isra.0`), to which the debug
+/// information gives no type. The text takes its float, which it leaves in
+/// XMM0, and nothing from RAX: nothing is missing.
+#[test]
+fn a_float_of_a_copied_function_leaves_the_text_complete() {
+    let store = fixtures::Scratch::new("float_results_copied");
+    let image = "float_results/copied_callee.so";
+    let path = exports::fixture(image);
+    let loaded = std::process::Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg("types-load")
+        .args([&path, &path])
+        .arg("--store")
+        .arg(&store.0)
+        .output()
+        .expect("running zword");
+    assert!(loaded.status.success());
+    for name in ["fill", "take", "both"] {
+        for flags in [&[][..], &["--readable"]] {
+            let text = exports::body(&exports::decompile(&store.0, image, name, flags));
+            assert!(
+                text.contains(&format!("\nvoid {name}(struct Tank *t")),
+                "{text}"
+            );
+            assert!(text.contains(" = scaled("), "{text}");
+            assert!(!text.contains("// partial"), "{text}");
+        }
+    }
+}
