@@ -39,3 +39,6 @@ strip --strip-debug hidden_resolver.so
 g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none -DEDIT=0 -DRESOLVER -DEXPORTED \
     -Wl,--build-id=none -o hidden_exported.so hidden.cpp
 strip --strip-debug hidden_exported.so
+g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -o given.so given.cpp
+strip --strip-debug given.so

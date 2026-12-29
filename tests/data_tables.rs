@@ -296,6 +296,22 @@ fn a_table_start_up_code_writes_has_values_of_the_file_only() {
     assert!(by.len() == 1 && by[0].ends_with(" at start-up"), "{by:?}");
 }
 
+/// Of three tables one is only read (`given.cpp`): the function that hands its
+/// address on stores elsewhere, which is not said to write the table.
+#[test]
+fn a_function_that_only_hands_on_a_table_does_not_write_it() {
+    let scratch = Scratch::new("data-tables-given");
+    let store = scratch.0.join("store");
+    let given = shown(&store, "given.so", "use_given");
+    assert_eq!(rows(&given).len(), 3, "{given}");
+    assert_eq!(list(&given, "written_by"), [""; 0], "{given}");
+    for (function, writer) in [("use_stepped", "use_stepped"), ("use_filled", "fill")] {
+        let table = shown(&store, "given.so", function);
+        let by = list(&table, "written_by");
+        assert!(by.len() == 1 && by[0].starts_with(writer), "{table}");
+    }
+}
+
 /// Code the search does not see stores these at start-up: through a pointer
 /// of each thread's own. The answer must not say otherwise.
 #[test]

@@ -71,6 +71,8 @@ pub(crate) struct Writer {
 }
 
 pub(crate) const STORES: &str = "stores in it";
+const MAY_STORE: &str = "stores where its address may lead";
+const LETS_STORE: &str = "hands its address to code that may store in it";
 const HANDS_ON: &str = "may hand its address to code that is not followed";
 const KEEPS: &str = "may store its address where it is not followed";
 const RETURNS: &str = "hands on its address, and not all its callers are known";
@@ -494,6 +496,10 @@ impl Reader {
             let watched = Watched {
                 data: range.clone(),
                 holders: holders.clone(),
+                slots: (self.data.pointers_to(range).iter())
+                    .map(|(_, slot)| *slot)
+                    .filter(|slot| self.data.in_got(*slot))
+                    .collect(),
                 near,
                 image_base: self.data.image.base_and_tls().0,
                 fixed: self.data.fixed(),
@@ -584,7 +590,13 @@ impl Reader {
             };
             let found = flow::walk(&code, address, watched, taint, windows, &returns);
             if found.writes.is_some() {
-                out.does = Some(STORES);
+                // The walk errs towards a store: only one whose address is
+                // in the data on every path is said to be one.
+                out.does = Some(match (address == root.address, found.sure) {
+                    (true, true) => STORES,
+                    (true, false) => MAY_STORE,
+                    (false, _) => LETS_STORE,
+                });
                 return out;
             }
             if found.cut {
