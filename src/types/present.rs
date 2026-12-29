@@ -4742,6 +4742,12 @@ impl Context<'_> {
                                 &signature,
                                 &mut prototyped,
                             );
+                            self.format_arguments(
+                                text,
+                                start + original.len(),
+                                &signature,
+                                &mut prototyped,
+                            );
                         }
                         if let Some(callee) = callee {
                             let routine = self.assembly_prototype(callee);
