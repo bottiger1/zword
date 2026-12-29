@@ -39,11 +39,29 @@ fn a_store_into_an_object_of_the_frame_leaves_the_function_complete() {
     }
 }
 
+/// The pointer is loaded through a parameter; the frame holds an array a call
+/// is handed, whose result is the index.
+#[test]
+fn a_store_through_another_pointer_leaves_the_function_complete() {
+    for (function, partial, text) in partial("pointer", &["found", "found_twice"]) {
+        assert!(!partial, "{function}: {text}");
+    }
+}
+
 /// The address of the return address, or of the saves, reaches the store in
 /// parts, as a distance, or with an index that takes it back.
 #[test]
 fn a_store_that_may_reach_the_return_address_leaves_the_function_partial() {
-    let functions = ["halves", "bytes", "low_half", "one_above", "by_value"];
+    let functions = [
+        "halves",
+        "bytes",
+        "low_half",
+        "one_above",
+        "by_value",
+        "only_halves",
+        "half_index",
+        "index_of_frame",
+    ];
     for (function, partial, text) in partial("return", &functions) {
         // System V passes the pair in a register and has it below the saves.
         if function == "stores.so by_value" {

@@ -3496,7 +3496,8 @@ pub enum PrivateKind {
 /// a save of `saves` or the return address, and whether no other frame address
 /// can be in what it is made from: those objects are found and lie below the
 /// saves, and so is each frame address the function computes with
-/// ([`computed_with`]). The frame addresses an access is made
+/// ([`computed_with`]). An address no frame address is found in has the second
+/// too where all of those are. The frame addresses an access is made
 /// from ([`object_origins`]) each are an address the function hands to a
 /// call (in a register or a slot it never reads), one in what it loads or stores at a constant offset or right after
 /// it (`*++p`), or one in the first element from such an address. Any other stack address (`fp - 2` of
@@ -3605,11 +3606,11 @@ fn local_origins(
             return (false, false);
         };
         let local = origins.iter().all(in_object);
-        let all = only_objects
-            && local
-            && !cut
-            && !origins.is_empty()
-            && origins.iter().all(|&(origin, _)| origin < lowest);
+        // Without an origin the address holds no frame address, or parts of
+        // some (an index cut from the result of a call that was handed one):
+        // with `only_objects` these are of an object's address.
+        let all =
+            only_objects && local && !cut && origins.iter().all(|&(origin, _)| origin < lowest);
         (local, all)
     };
     accesses.iter().map(local).collect()
