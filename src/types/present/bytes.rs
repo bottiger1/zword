@@ -34,6 +34,26 @@ pub(super) fn byte_vars<'l>(lines: impl Iterator<Item = &'l str>) -> HashSet<Str
     one
 }
 
+/// Whether `text` is all a value converted to one byte: `(uint8_t)f(a, b)`,
+/// not `(uint8_t)a + b`.
+pub(super) fn converted(text: &str) -> bool {
+    let Some(code) = operand::code(text) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
+        .iter()
+        .any(|cast| code.starts_with(cast))
+        && code.trim_end().bytes().all(|byte| {
+            match byte {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth != 0 || byte != b' '
+        })
+}
+
 /// Whether `text` is a comparison or a logical operation in parentheses,
 /// which is 0 or 1: `(v1 > 2)`, `(v1 == 0 && v2 != 3)`. Not `(v1 == 2 & v3)`,
 /// whose value is the `&`'s, nor one with a conditional, a comma or an

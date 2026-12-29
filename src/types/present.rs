@@ -4681,30 +4681,7 @@ impl Context<'_> {
                 _ => {}
             }
         }
-        // Each insertion stays outside every other edit.
-        arguments.retain(|insertion: &LineEdit| {
-            !edits
-                .iter()
-                .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
-        });
-        // The byte a parameter of a byte holds, passed as that byte
-        // (`f((uint8_t)rcx)`): nothing of the register above it is read.
-        for insertion in arguments.iter().filter(|edit| edit.text == "(uint8_t)") {
-            if let Some(edit) = edits
-                .iter_mut()
-                .find(|edit| edit.start == insertion.start && edit.kind == "register")
-                && edit.text == edit.was
-                && let Some(var) = self.vars.get(&edit.was)
-                && self.size_of(&var.ty) == Some(1)
-            {
-                edit.text = self.display(&edit.was);
-                edit.kind = "parameter";
-            }
-        }
-        if !arguments.is_empty() {
-            edits.extend(arguments);
-            edits.sort_by_key(|edit| (edit.start, edit.end));
-        }
+        self.insert_conversions(arguments, edits);
         // An argument no parameter takes goes with every edit inside it.
         // An edit inside a removed range goes with it; an insertion at
         // either end of the range belongs to the text kept beside it (the
@@ -4765,6 +4742,68 @@ impl Context<'_> {
         }
         self.settle_sums(text, edits);
         self.fitting_members(line, edits);
+    }
+
+    /// Adds the `insertions` that convert arguments ([`Self::bool_arguments`])
+    /// to `edits`, each outside every other edit.
+    fn insert_conversions(&self, mut insertions: Vec<LineEdit>, edits: &mut Vec<LineEdit>) {
+        insertions.retain(|insertion: &LineEdit| {
+            !edits
+                .iter()
+                .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
+        });
+        // The byte a parameter of a byte holds, passed as that byte
+        // (`f((uint8_t)rcx)`): nothing of the register above it is read.
+        for insertion in insertions
+            .iter()
+            .filter(|edit| edit.text.ends_with("(uint8_t)"))
+        {
+            if let Some(edit) = edits
+                .iter_mut()
+                .find(|edit| edit.start == insertion.start && edit.kind == "register")
+                && edit.text == edit.was
+                && let Some(var) = self.vars.get(&edit.was)
+                && self.size_of(&var.ty) == Some(1)
+            {
+                edit.text = self.display(&edit.was);
+                edit.kind = "parameter";
+            }
+        }
+        if !insertions.is_empty() {
+            edits.extend(insertions);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+    }
+
+    /// Whether C converts a number to `ty` with `!= 0`: a `bool`, or an enum
+    /// whose underlying type is one.
+    fn truth_type(&self, ty: &Ty) -> bool {
+        match self.strip(ty) {
+            Ty::Base { encoding, .. } => encoding == Encoding::Bool,
+            Ty::Named {
+                kind: DefKind::Enum,
+                name,
+            } => (self.resolvers.lookup(DefKind::Enum, &name))
+                .and_then(|def| def.target)
+                .is_some_and(|target| {
+                    matches!(
+                        self.strip(&target),
+                        Ty::Base {
+                            encoding: Encoding::Bool,
+                            ..
+                        }
+                    )
+                }),
+            _ => false,
+        }
+    }
+
+    /// The conversion of a number to `ty`, where that is an enum.
+    fn enum_cast(&self, ty: &Ty) -> String {
+        match self.strip(ty) {
+            Ty::Named { .. } => format!("({})", c::render(ty, "")),
+            _ => String::new(),
+        }
     }
 
     /// The insertions that pass a call's argument to a `bool` parameter of
@@ -4857,7 +4896,7 @@ impl Context<'_> {
             }
             let start = from + (text[from..to].len() - text[from..to].trim_start().len());
             let end = start + argument.len();
-            self.bool_argument(text, (start, end), out, cut);
+            self.bool_argument(text, (start, end), None, out, cut);
         }
     }
 }
@@ -6255,7 +6294,8 @@ impl Context<'_> {
         let floats =
             |(from, to): &(usize, usize)| calls::in_number_register(text[*from..*to].trim_start());
         let numbers = spans.iter().filter(|span| floats(span)).count();
-        let passed = self.possible_arguments(text, after, (&spans, close), numbers, signature);
+        let passed =
+            self.possible_arguments(text, after, (&spans, close), numbers, signature, false);
         let listed = spans.len();
         let count = listed + passed.len();
         // The integers among them take the conversions below.
