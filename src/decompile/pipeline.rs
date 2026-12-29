@@ -155,6 +155,10 @@ pub struct GraphSideInfo {
     /// memory has changed (`setjmp`). Not stored.
     #[serde(skip)]
     pub(crate) handled_frame: bool,
+    /// The function calls a routine known to return a second time (`setjmp`).
+    /// Not stored.
+    #[serde(skip)]
+    pub(crate) returns_twice: bool,
     /// Where the function's FH3 `FuncInfo` keeps the runtime's exception
     /// state, from the entry stack pointer. Not stored.
     #[serde(skip)]
@@ -275,6 +279,32 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 15] = [
     // routine: the text names it there.
     pe_catch::ROUTINE_EXIT_WARNING_PREFIX,
 ];
+
+impl GraphSideInfo {
+    /// Whether nothing the graph says speaks against a frame the function has
+    /// to itself. That says nothing where the image's tables were not read:
+    /// `CalleeSource::never_resumed` is what shows it. A `setjmp` that is not
+    /// recognised hides no code: what runs after its second return is in the
+    /// graph.
+    fn runs_alone(&self) -> bool {
+        !self.returns_twice
+            && !self.landing_pad
+            && !self.continuation
+            && self.pad_entry.is_none()
+            && self.fragment_exits.is_empty()
+            && self.routine_exits.is_empty()
+    }
+}
+
+/// Where the instructions of each block start and end.
+fn code_ranges(ir: &crate::ir::FunctionIr) -> Vec<(u64, u64)> {
+    (ir.blocks.iter())
+        .filter_map(|block| {
+            let last = block.instructions.last()?;
+            Some((block.start, last.address.checked_add(last.size.into())?))
+        })
+        .collect()
+}
 
 /// Whether code only an exception reaches may run in the function's frame, as
 /// far as the exception tables read say, or code after a `setjmp` again.
@@ -478,6 +508,8 @@ impl GraphSideInfo {
             pad_entry: None,
             handler_by_data: handler_by_data(&graph.warnings),
             handled_frame: handled_frame(graph),
+            returns_twice: (graph.warnings.iter())
+                .any(|warning| warning.starts_with(crate::analysis::RETURNS_TWICE_WARNING_PREFIX)),
             exception_state: exception_state(graph),
             lowest_stack_pointer: super::stack_floor::lowest_stack_pointer(graph),
         }
@@ -5741,16 +5773,30 @@ fn native_keeping(
                     && super::return_uses::hardening_zeroes(&ir).is_empty()
                     && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
                 super::x86_atomic::mark(&mut function, &ir);
-                match emit_text::emit_typed(
-                    &ir,
-                    &function,
-                    &table,
-                    &summary,
-                    profile,
-                    jump_tables,
-                    budget,
-                    types.as_ref(),
-                ) {
+                let emit = |function: &super::hir::Function, budget: Budget| {
+                    emit_text::emit_typed(
+                        &ir,
+                        function,
+                        &table,
+                        &summary,
+                        profile,
+                        jump_tables,
+                        budget,
+                        types.as_ref(),
+                    )
+                };
+                let mut text = emit(&function, budget.clone());
+                // Only then are the frame addresses this code leaves in the
+                // frame all that it may find there.
+                if (text.as_ref()).is_ok_and(|text| text.tree.lone_frame_stores > 0)
+                    && side.as_ref().is_some_and(GraphSideInfo::runs_alone)
+                    && callees.part_owner(function.entry).is_none()
+                    && callees.never_resumed(function.entry, &code_ranges(&ir))
+                {
+                    function.own_frame = true;
+                    text = emit(&function, budget);
+                }
+                match text {
                     Ok(result) => {
                         let mut decompilation = result.decompilation;
                         decompilation.return_type = function

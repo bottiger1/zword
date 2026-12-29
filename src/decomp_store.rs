@@ -3464,9 +3464,13 @@ mod callee_log {
         /// which are then written even when empty.
         declared_arguments: BTreeMap<u64, u32>,
         /// The addresses `CalleeSource::ignores_rax` answered yes for.
-        /// Encoded last, only when not empty; the declared arguments are
-        /// then written even when empty.
+        /// Encoded after the declared arguments, which are then written even
+        /// when empty.
         rax_ignored: BTreeSet<u64>,
+        /// The addresses `CalleeSource::never_resumed` answered yes for.
+        /// Encoded last, only when not empty; the ignored RAX values are
+        /// then written even when empty.
+        unresumed: BTreeSet<u64>,
     }
 
     /// [`DeclaredArguments`] as one number, from the low bit up: the least
@@ -3531,6 +3535,7 @@ mod callee_log {
                 && self.left_alone.is_empty()
                 && self.declared_arguments.is_empty()
                 && self.rax_ignored.is_empty()
+                && self.unresumed.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3553,7 +3558,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let declared = !self.declared_arguments.is_empty() || !self.rax_ignored.is_empty();
+            let ignored = !self.rax_ignored.is_empty() || !self.unresumed.is_empty();
+            let declared = !self.declared_arguments.is_empty() || ignored;
             let left = !self.left_alone.is_empty() || declared;
             let uses = !self.argument_uses.is_empty() || left;
             let registers = !self.register_hand_ons.is_empty() || uses;
@@ -3725,13 +3731,11 @@ mod callee_log {
             if declared {
                 push_masks(out, entry, &self.declared_arguments);
             }
-            if !self.rax_ignored.is_empty() {
-                push_varint(out, self.rax_ignored.len() as u64);
-                let mut previous = entry;
-                for &address in &self.rax_ignored {
-                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    previous = address;
-                }
+            if ignored {
+                push_addresses(out, entry, &self.rax_ignored);
+            }
+            if !self.unresumed.is_empty() {
+                push_addresses(out, entry, &self.unresumed);
             }
         }
 
@@ -4129,22 +4133,24 @@ mod callee_log {
             let rax_ignored = if input.0.is_empty() {
                 BTreeSet::new()
             } else {
-                let count = input.varint()?;
+                let ignored = read_addresses(input, entry, "ignored RAX value")?;
+                // Empty only when entries never resumed follow: one
+                // encoding.
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
-                    "callee answers have an invalid section of ignored RAX values"
+                    !ignored.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section of ignored RAX values"
                 );
-                let mut addresses = BTreeSet::new();
-                let mut previous = entry;
-                for _ in 0..count {
-                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
-                    ensure!(
-                        addresses.insert(address),
-                        "callee answers repeat an ignored RAX value"
-                    );
-                    previous = address;
-                }
-                addresses
+                ignored
+            };
+            let unresumed = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let unresumed = read_addresses(input, entry, "entry never resumed")?;
+                ensure!(
+                    !unresumed.is_empty(),
+                    "callee answers have an empty section of entries never resumed"
+                );
+                unresumed
             };
             let extension = Self {
                 defined_names,
@@ -4175,12 +4181,39 @@ mod callee_log {
                 left_alone,
                 declared_arguments,
                 rax_ignored,
+                unresumed,
             };
             ensure!(
                 !extension.is_empty(),
                 "callee answers have an empty section"
             );
             Ok(extension)
+        }
+    }
+
+    /// The addresses `push_addresses` wrote, each once.
+    fn read_addresses(input: &mut Reader<'_>, entry: u64, what: &str) -> Result<BTreeSet<u64>> {
+        let count = input.varint()?;
+        ensure!(
+            count <= input.0.len() as u64,
+            "callee answers have an invalid {what} section"
+        );
+        let mut addresses = BTreeSet::new();
+        let mut previous = entry;
+        for _ in 0..count {
+            let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+            ensure!(addresses.insert(address), "callee answers repeat a {what}");
+            previous = address;
+        }
+        Ok(addresses)
+    }
+
+    fn push_addresses(out: &mut Vec<u8>, entry: u64, addresses: &BTreeSet<u64>) {
+        push_varint(out, addresses.len() as u64);
+        let mut previous = entry;
+        for &address in addresses {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            previous = address;
         }
     }
 
@@ -4630,6 +4663,10 @@ mod callee_log {
             serde_json::from_str(json).ok().map(Arc::new)
         }
 
+        fn never_resumed(&self, entry: u64, _code: &[(u64, u64)]) -> bool {
+            self.extension.unresumed.contains(&entry)
+        }
+
         fn part_owner(&self, entry: u64) -> Option<PartOwner> {
             self.extension.part_owners.get(&entry).copied()
         }
@@ -5075,6 +5112,15 @@ mod callee_log {
             answer
         }
 
+        /// What this run's image shows of the function's frame.
+        fn never_resumed(&self, entry: u64, code: &[(u64, u64)]) -> bool {
+            let answer = self.inner.never_resumed(entry, code);
+            if answer {
+                self.log.borrow_mut().extension.unresumed.insert(entry);
+            }
+            answer
+        }
+
         /// The owner of a part, as this run's image tables gave it.
         fn part_owner(&self, entry: u64) -> Option<PartOwner> {
             let answer = self.inner.part_owner(entry);
@@ -5442,6 +5488,34 @@ mod callee_log_tests {
         let mut invalid = bytes;
         *invalid.last_mut().unwrap() = 6;
         assert!(CalleeLog::decode(&invalid, 0x1064).is_err());
+        Ok(())
+    }
+
+    /// Entries shown to be never resumed replay from the log, after the sections
+    /// before them written empty, one address after another.
+    #[test]
+    fn never_resumed_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Entries;
+        impl CalleeSource for Entries {
+            fn never_resumed(&self, entry: u64, _code: &[(u64, u64)]) -> bool {
+                entry != 0x1064
+            }
+        }
+        let recording = Recording::new(&Entries);
+        let entries = [0x1064, 0x1087, 0x1080];
+        let answers = entries.map(|entry| recording.never_resumed(entry, &[]));
+        assert_eq!(answers, [false, true, true]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1064)?;
+        let replay = CalleeLog::decode(&bytes, 0x1064)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            entries.map(|entry| replay.never_resumed(entry, &[])),
+            answers
+        );
+        let mut twice = bytes;
+        *twice.last_mut().unwrap() = 0;
+        assert!(CalleeLog::decode(&twice, 0x1064).is_err());
         Ok(())
     }
 

@@ -711,6 +711,16 @@ pub trait CalleeSource {
     fn part_owner(&self, _entry: u64) -> Option<PartOwner> {
         None
     }
+
+    /// Whether the image shows that the function at `entry` is entered by a
+    /// call, is no part, landing pad or funclet of another, and never goes on
+    /// after other code has run in its frame
+    /// ([`crate::entered_by_call::never_resumed`]). `code` are the ranges of its
+    /// instructions, which follow from the entry; the answer must be a function
+    /// of the image and the address alone.
+    fn never_resumed(&self, _entry: u64, _code: &[(u64, u64)]) -> bool {
+        false
+    }
 }
 
 /// The function a part of another function belongs to

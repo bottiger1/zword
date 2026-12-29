@@ -65,6 +65,7 @@ impl Sketch {
                 zero_return_assumed: false,
                 address_model: Default::default(),
                 entry_registers_declared: false,
+                own_frame: false,
                 direction_assumed: false,
                 entry_merges: Vec::new(),
                 split_reads: Vec::new(),

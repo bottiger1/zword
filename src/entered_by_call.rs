@@ -36,7 +36,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use crate::decompile::calls::is_split_fragment;
 use crate::discovery::MAX_DISCOVERY_CANDIDATES;
 use crate::elf_cold_parts::{reached_calls, read_range};
-use crate::image::Image;
+use crate::image::{Image, PeOwnerEvidence, PeScopeKind};
 
 /// The largest unwind row read.
 const MAX_ROW: u64 = 1 << 24;
@@ -76,6 +76,95 @@ pub(crate) fn shown(image: &Image, entry: u64, above: bool) -> bool {
     row.unwrap_or_else(|| {
         image.function_start_proof(entry).is_some() || image.x64_transfers().is_called(image, entry)
     })
+}
+
+/// Whether the unwind table shows that the function at `entry`, whose
+/// instructions are in the ranges `code` (start and end of each), is entered by
+/// a call and never goes on after other code has run in its frame. The unwinder
+/// finds a handler by the row of the code alone, so each range has to be in a row
+/// that was read and leads to no landing pad, no catch and no handler of a
+/// `__try`. Not shown where a row is missing or does not read, as in a static
+/// image without an index of its rows, and for a function MSVC gives none: it
+/// changes no stack pointer and so has no locals.
+///
+/// Two handlers may be there under Microsoft x64, as the function does not go on
+/// after either: the check of the stack cookie (`/GS`), and that of a C++
+/// function without a catch, whose cleanups run when the frame is left for good.
+pub(crate) fn never_resumed(image: &Image, entry: u64, code: &[(u64, u64)]) -> bool {
+    if code.is_empty() || !shown(image, entry, true) {
+        return false;
+    }
+    match image.info.format.as_str() {
+        "elf" => {
+            let facts = image.unwind_facts();
+            let row = |at: u64| {
+                (facts.ranges.range(..=at).next_back()).map(|(&start, &end)| (start, end))
+            };
+            facts.ranges.contains_key(&entry)
+                && in_rows(code, row, |row| facts.without_handlers.contains(&row))
+        }
+        "pe" => {
+            let row = |at: u64| image.pe_x64_row_range(at);
+            image.pe_x64_row_entered_by_call(entry) == Some(true)
+                && image.pe_x64_chained_owners_read()
+                && in_rows(code, row, |row| {
+                    row == entry || image.pe_x64_chained_owner(row) == Some(entry)
+                })
+                && image
+                    .pe_x64_exception_scopes_by_kind(entry, false, true)
+                    .is_ok_and(|evidence| leaves_for_good(&evidence))
+        }
+        _ => false,
+    }
+}
+
+/// Whether every byte of the ranges `code` is in an unwind row that `fits`,
+/// given its start. `row` gives the start and the end of the last row that starts
+/// at or before an address. Code may run on from one row into the next.
+fn in_rows(
+    code: &[(u64, u64)],
+    row: impl Fn(u64) -> Option<(u64, u64)>,
+    fits: impl Fn(u64) -> bool,
+) -> bool {
+    code.iter().all(|&(start, end)| {
+        let mut at = start;
+        while at < end {
+            match row(at) {
+                Some((first, last)) if at < last && fits(first) => at = last,
+                _ => return false,
+            }
+        }
+        start < end
+    })
+}
+
+/// Whether a function with this handler data does not go on after its handler
+/// has run: the handler was identified, and its data, all read, names no catch,
+/// filter or termination handler.
+fn leaves_for_good(evidence: &PeOwnerEvidence) -> bool {
+    let table = match evidence {
+        // No handler, or one that does nothing but let the search go on.
+        PeOwnerEvidence::Absent | PeOwnerEvidence::Note(_) => return true,
+        // What a handler only its owners' data identifies does is not known.
+        PeOwnerEvidence::Table { provenance, .. }
+            if provenance.contains(crate::analysis::HANDLER_BY_OWNER_DATA) =>
+        {
+            return false;
+        }
+        PeOwnerEvidence::Table { table, .. } => table,
+    };
+    table.targets.is_empty()
+        && table.terminations.is_empty()
+        && match (table.kind, &table.fh3, &table.fh4) {
+            (PeScopeKind::GsCheck, None, None) => true,
+            (PeScopeKind::Fh3, Some(info), None) => {
+                info.catch_functions.is_empty() && info.partial.is_empty()
+            }
+            (PeScopeKind::Fh4, None, Some(info)) => {
+                info.catch_functions.is_empty() && info.partial.is_empty()
+            }
+            _ => false,
+        }
 }
 
 /// What the unwind row that covers `entry` says; none when no row does.
@@ -380,6 +469,24 @@ fn any_jumps(start: u64, code: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block runs on into the next row of its function; a gap between rows,
+    /// the end of the last and a row of another function do not hold code.
+    #[test]
+    fn code_is_in_the_rows_of_its_function_or_not_shown() {
+        let rows = [
+            (0x10_u64, 0x20_u64),
+            (0x20, 0x30),
+            (0x38, 0x40),
+            (0x40, 0x50),
+        ];
+        let row = |at: u64| rows.iter().copied().rfind(|&(start, _)| start <= at);
+        let holds = |start, end| in_rows(&[(0x10, 0x18), (start, end)], row, |row| row != 0x40);
+        assert!(holds(0x18, 0x20) && holds(0x18, 0x30) && holds(0x38, 0x40));
+        assert!(!holds(0x18, 0x31) && !holds(0x2c, 0x3a) && !holds(0x30, 0x34));
+        assert!(!holds(0x3c, 0x44) && !holds(0x40, 0x44) && !holds(0x8, 0x12));
+        assert!(!holds(0x48, 0x54) && !holds(0x18, 0x18));
+    }
 
     /// `parts.c` and `labels.c` of `tests/fixtures/stack_locals` as GCC and
     /// MSVC compile them: what each address is, from the source and the

@@ -44,7 +44,7 @@ pub(crate) mod r5900_unwind;
 use input::ImageInput;
 pub(crate) use pe_eh::{
     HandlerCallback, OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
-    ScopeTable as PeScopeTable,
+    ScopeKind as PeScopeKind, ScopeTable as PeScopeTable,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
@@ -6566,6 +6566,13 @@ impl Image {
         let (begin, end, unwind) =
             crate::register_saves::pe_row(address.checked_sub(base)?, count, row)?;
         Some((base, begin, end, unwind))
+    }
+
+    /// The addresses from and up to which the exception-directory row that
+    /// covers `address` in an AMD64 PE image holds.
+    pub(crate) fn pe_x64_row_range(&self, address: u64) -> Option<(u64, u64)> {
+        let (base, begin, end, _) = self.pe_x64_row(address)?;
+        Some((base.checked_add(begin)?, base.checked_add(end)?))
     }
 
     /// What the exception-directory row that covers `address` in an AMD64 PE

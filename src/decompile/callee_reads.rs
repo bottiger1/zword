@@ -4246,6 +4246,12 @@ impl StoredReads {
         built
     }
 
+    /// See [`crate::entered_by_call::never_resumed`].
+    pub fn never_resumed(&self, entry: u64, code: &[(u64, u64)]) -> bool {
+        (self.image())
+            .is_some_and(|image| crate::entered_by_call::never_resumed(image, entry, code))
+    }
+
     /// The function the code at `entry` is a part of, when the image's
     /// unwind table chains its row to another function's
     /// (`Image::pe_x64_chained_owner`) or makes it a cold part of one

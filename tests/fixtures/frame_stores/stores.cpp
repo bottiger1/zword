@@ -87,3 +87,49 @@ EXPORT int by_value(Pair pair, int n) {
     take(&pair.a);
     return pair.b;
 }
+
+struct Item { int value, next[3]; };
+struct Table { Item *items; int count; };
+NOINLINE int find(const int *key) { return key[0] + key[1] + g_sink; }
+
+// The pointer comes from a parameter, and a call that is handed an array of the
+// frame gives the index.
+EXPORT int found(Table *table, int key) {
+    int box[4] = {key, key + 1, key + 2, key + 3};
+    unsigned short at = (unsigned short)find(box);
+    table->items[at].value = key;
+    return g_sink;
+}
+// The same index, kept in the frame over another call.
+EXPORT int found_twice(Table *table, int key) {
+    int box[4] = {key, key + 1, key + 2, key + 3};
+    volatile int at = find(box);
+    box[1] = find(box);
+    table->items[at].value = box[1];
+    return g_sink;
+}
+
+// The address of the return address or of the saves, put together from halves
+// and nothing else.
+EXPORT int only_halves(long long n, void *value) {
+    volatile unsigned half[2];
+    uint64 frame = (uint64)FRAME;
+    half[0] = (unsigned)frame;
+    half[1] = (unsigned)(frame >> 32);
+    void **to = (void **)((uint64)half[1] << 32 | half[0]);
+    to[n] = value;
+    return g_sink;
+}
+// Its lower half as an index.
+EXPORT int half_index(Table *table, int value) {
+    volatile unsigned low = (unsigned)(uint64)FRAME;
+    unsigned at = low;
+    ((char *)table->items)[at] = (char)value;
+    return g_sink;
+}
+// Handed to a call, which gives an index back.
+EXPORT int index_of_frame(Table *table, int value) {
+    unsigned at = (unsigned)find((const int *)FRAME);
+    table->items[at].value = value;
+    return g_sink;
+}

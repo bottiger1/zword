@@ -2541,6 +2541,10 @@ impl CalleeSource for CalleeNames {
         })
     }
 
+    fn never_resumed(&self, entry: u64, code: &[(u64, u64)]) -> bool {
+        (self.reads.as_ref()).is_some_and(|reads| reads.never_resumed(entry, code))
+    }
+
     fn part_owner(&self, entry: u64) -> Option<super::calls::PartOwner> {
         self.reads.as_ref()?.part_owner(entry)
     }
