@@ -735,7 +735,8 @@ enum Kind {
 /// values lie in. Of one the values are not known to lie in, `a[i]` is only
 /// taken where no other array has such a member: `b[i - 8]` is the same
 /// address. An array that ends before the constant is none of them, as only
-/// values below 0 would index it.
+/// values below 0 would index it. Nor is one of a union named where another
+/// member of the union has an array that would do as well.
 #[allow(clippy::too_many_arguments)]
 pub fn scaled_member_at(
     pointee: &Ty,
@@ -747,6 +748,36 @@ pub fn scaled_member_at(
     abi: &Abi,
     resolver: &dyn Resolver,
 ) -> Option<(Vec<ScaledStep>, Ty)> {
+    let lookup = (offset, scales, size, touched, bounds);
+    let (path, ty, sole) = first_scaled_at(pointee, lookup, abi, resolver)?;
+    sole.then_some((path, ty))
+}
+
+/// Whether [`scaled_member_at`] finds something there, be it one of several
+/// members of a union.
+pub fn has_scaled_member(
+    pointee: &Ty,
+    (offset, scale, size): (i64, i64, u64),
+    touched: &[Touched],
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> bool {
+    let lookup = (offset, &[scale][..], Some(size), touched, &[][..]);
+    first_scaled_at(pointee, lookup, abi, resolver).is_some()
+}
+
+/// What [`scaled_member_at`] looks for: its `offset`, `scales`, `size`,
+/// `touched` and `bounds`.
+type Lookup<'l> = (i64, &'l [i64], Option<u64>, &'l [Touched], &'l [Bounds]);
+
+/// [`scaled_member_at`], of a union the first member that does, with whether
+/// no other member of it would do as well.
+fn first_scaled_at(
+    pointee: &Ty,
+    (offset, scales, size, touched, bounds): Lookup<'_>,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Option<(Vec<ScaledStep>, Ty, bool)> {
     let (element, _) = size_align(pointee, abi, resolver)?;
     let element = i64::try_from(element).ok().filter(|size| *size > 0)?;
     if scales.iter().any(|scale| *scale <= 0) {
@@ -776,7 +807,7 @@ pub fn scaled_member_at(
     if left.is_empty() {
         let within = u64::try_from(within).ok()?;
         let ty = scaled.settled(pointee, within, &mut path)?;
-        return Some((path, ty));
+        return Some((path, ty, true));
     }
     let left_scales: Vec<i64> = left.iter().map(|term| scales[*term]).collect();
     scaled.arrays(pointee, within, 0, &left, 0, &mut path)?;
@@ -826,12 +857,15 @@ pub fn scaled_member_at(
                     )
             })
     };
-    // Members of one union lie in one place: any of them, one the values
-    // index as they are before the others.
+    // Members of one union lie in one place: one the values index as they are
+    // before the others.
     let one = |list: &[&Reached]| {
         let first = list.iter().find(|reach| reach.natural).or(list.first())?;
+        let sole = !list
+            .iter()
+            .any(|other| other.natural == first.natural && other.beside(first));
         (list.iter().all(|other| other.overlaps(first)) && meant(first))
-            .then(|| Some((first.path.clone(), first.ty.clone()?)))
+            .then(|| Some((first.path.clone(), first.ty.clone()?, sole)))
             .flatten()
     };
     let known: Vec<&Reached> = found
@@ -928,6 +962,13 @@ impl Reached {
     fn overlaps(&self, other: &Reached) -> bool {
         let end = |of: &Reached| of.length.map_or(i64::MAX, |length| of.start + length);
         self.start < end(other) && other.start < end(self)
+    }
+
+    /// Whether it is in another member of a union than `other`, which it
+    /// overlaps.
+    fn beside(&self, other: &Reached) -> bool {
+        let parts = self.path.iter().zip(&other.path).find(|(a, b)| a != b);
+        matches!(parts, Some((ScaledStep::Field(_), ScaledStep::Field(_))))
     }
 
     /// The indices with the `ends` the bounds have, those that have one.
@@ -1635,6 +1676,38 @@ mod tests {
         assert_eq!(
             scaled(text, 72 + 12, &[12, 4], read(4, false)).as_deref(),
             Some("[0].seen[1*i+1][1*j+0]")
+        );
+    }
+
+    /// `s->a[i]` and `s->b[i]` of `union { int a[8]; int b[8]; }` are one
+    /// address: which member the source names is not in the code.
+    #[test]
+    fn an_array_two_members_of_a_union_have_is_of_neither() {
+        let int = |members: &str| {
+            let text = format!("struct s {{ long at; union {{ {members} }}; int n; }};");
+            scaled(&text, 8, &[4], read(4, false))
+        };
+        assert_eq!(int("int a[8]; int b[8];"), None);
+        assert_eq!(int("struct { int a[8]; } x; struct { int a[4]; } y;"), None);
+        // The only one, with elements of that size, of its kind.
+        let named = |name: &str| Some(format!("[0].{name}[1*i+0]"));
+        assert_eq!(int("struct { int x, y, z; }; int v[3];"), named("v"));
+        assert_eq!(int("short a[16]; int b[8]; char c[32];"), named("b"));
+        // Rows of one array are no members of a union.
+        let text = "struct s { long at; int m[4][4]; };";
+        let row = scaled(text, 8, &[16], read(4, false));
+        assert_eq!(row.as_deref(), Some("[0].m[1*i+0][0]"));
+        let text = "struct s { union { float f[8]; int n[8]; }; };";
+        assert_eq!(scaled(text, 0, &[4], read(4, false)), None);
+        let float = scaled(text, 0, &[4], read(4, true));
+        assert_eq!(float.as_deref(), Some("[0].f[1*i+0]"));
+        // Structures of one size.
+        let text = "struct a { long p; int q; }; struct b { int r, s; long t; }; \
+            struct s { union { struct a a[4]; struct b b[4]; }; };";
+        assert_eq!(scaled(text, 0, &[16], None), None);
+        assert_eq!(
+            scaled(text, 0, &[16], read(4, false)).as_deref(),
+            Some("[0].b[1*i+0].r")
         );
     }
 

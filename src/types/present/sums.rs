@@ -537,17 +537,8 @@ impl Context<'_> {
             let (Ok(into), Ok(scale)) = (i64::try_from(into), i64::try_from(stride)) else {
                 return true;
             };
-            return layout::scaled_member_at(
-                &of,
-                into,
-                &[scale],
-                Some(size),
-                &any,
-                &[],
-                &self.abi,
-                &self.resolvers,
-            )
-            .is_some();
+            let place = (into, scale, size);
+            return layout::has_scaled_member(&of, place, &any, &self.abi, &self.resolvers);
         }
         self.has_array(&other.ty, (stride, size), &mut 0)
     }
