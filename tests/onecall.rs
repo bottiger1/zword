@@ -521,8 +521,8 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
         }
     }
 
-    // A declared start decompiles on a cold store without the function
-    // index; the full answer on the same store builds it, same text.
+    // A declared start on a cold store is decompiled with the function
+    // index, which gives its name; the full answer has the same text.
     let store = cold.store("brief-lazy");
     let brief = ok(
         &store,
@@ -537,15 +537,12 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
             .join(&cold.binary_id)
             .join("function-index-v6.zwi")
     };
-    assert!(
-        !index_file(&store).exists(),
-        "a brief decompile built the index"
-    );
+    assert!(index_file(&store).exists());
+    assert_eq!(brief["function"]["name"], "main");
     let full = ok(
         &store,
         &["decompile", &cold.path, "0x400100", "--detail", "full"],
     );
-    assert!(index_file(&store).exists());
     assert_eq!(full["function"]["name"], "main");
     assert_eq!(brief["pseudocode"], full["pseudocode"]);
     assert_eq!(
@@ -8683,6 +8680,9 @@ fn the_text_says_when_the_class_layer_is_left_out_for_the_budget() {
     assert_eq!(texts.len(), 2, "{texts:?}");
     for text in &texts {
         assert!(text.starts_with(notice), "{text}");
+        // Tables are read with the same index.
+        let (text, tables) = text.split_once("\n// static tables not read: ").unwrap();
+        assert_eq!(tables.lines().count(), 1, "{tables}");
         assert_eq!(text.split_once('\n').unwrap().1, finished, "{text}");
     }
 }

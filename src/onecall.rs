@@ -291,6 +291,11 @@ const MAX_BACKGROUND_INDEX_BUILDS: usize = 4;
 /// returns `preparing`, so a small binary answers in its first call even
 /// with a zero budget.
 const MIN_INDEX_WAIT: Duration = Duration::from_millis(250);
+/// What the indexes say changes the text of a function (its symbol, classes,
+/// constant tables). For pseudocode asked for under the default budget they are
+/// built up to this long past it, so that the first call for a binary shows
+/// the text the later ones do. A budget the caller gives stays the bound.
+const INDEX_LAYERS_WAIT: Duration = Duration::from_secs(20);
 /// How often a call waiting for a function index build checks whether its
 /// client cancelled.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -854,6 +859,8 @@ fn background_index_build(
 pub struct Budget {
     pub ms: Option<u64>,
     started: Instant,
+    /// Whether the caller gave the bound, rather than the default.
+    asked: bool,
 }
 
 impl Budget {
@@ -862,7 +869,14 @@ impl Budget {
         Self {
             ms: Some(ms.unwrap_or(DEFAULT_BUDGET_MS).min(MAX_BUDGET_MS)),
             started: Instant::now(),
+            asked: ms.is_some(),
         }
+    }
+
+    /// This budget with `waited` milliseconds of it spent before.
+    pub fn after(mut self, waited: u64) -> Self {
+        self.ms = self.ms.map(|ms| ms.saturating_sub(waited));
+        self
     }
 
     /// Run preparation to completion.
@@ -870,6 +884,7 @@ impl Budget {
         Self {
             ms: None,
             started: Instant::now(),
+            asked: true,
         }
     }
 
@@ -953,6 +968,9 @@ pub struct Session<'a> {
     /// A read-time layer needed the reference index and the budget ended
     /// before it was built.
     references_pending: Cell<bool>,
+    /// Whether the text of this answer is shown with what the indexes say
+    /// (the class layer, constant tables). False until the caller says so.
+    pub index_layers: Cell<bool>,
     /// The finished sweep the read-time layers read other functions from
     /// (`classes::fields::sweep_texts`), looked up once for this answer.
     pub(crate) sweep_texts: OnceCell<Option<Arc<crate::classes::fields::SweepTexts>>>,
@@ -1120,6 +1138,7 @@ impl<'a> Session<'a> {
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
+            index_layers: Cell::new(false),
             sweep_texts: OnceCell::new(),
             annotations_shown: Cell::new(false),
             types_shown: Cell::new(false),
@@ -1308,9 +1327,28 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Whether indexes are built past the budget for the text shown
+    /// ([`INDEX_LAYERS_WAIT`]).
+    fn waits_for_indexes(&self) -> bool {
+        self.index_layers.get() && !self.budget.asked
+    }
+
+    /// When index preparation ends in this call.
+    fn deadline(&self) -> Option<Instant> {
+        let deadline = self.budget.deadline()?;
+        Some(if self.waits_for_indexes() {
+            deadline + INDEX_LAYERS_WAIT
+        } else {
+            deadline
+        })
+    }
+
     /// True when a later stage must not start in this call.
-    fn out_of_budget(&self) -> bool {
-        self.worked.get() && self.budget.spent()
+    pub(crate) fn out_of_budget(&self) -> bool {
+        self.worked.get()
+            && self
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// The function index: cached, loaded, or built from the image.
@@ -1356,7 +1394,6 @@ impl<'a> Session<'a> {
                 let built = match build {
                     Some(build) => {
                         let wait = self
-                            .budget
                             .deadline()
                             .map(|deadline| deadline.max(Instant::now() + MIN_INDEX_WAIT));
                         match build.wait(wait) {
@@ -1396,8 +1433,20 @@ impl<'a> Session<'a> {
     /// `address`. The caller can then decompile from that start without
     /// building the index, which costs a pass of function discovery over the
     /// whole image. Otherwise `None`, with the image or the stored index
-    /// kept for the call's later stages.
-    fn table_entry(&self, address: u64) -> Result<Option<Box<Image>>> {
+    /// kept for the call's later stages. For an answer shown with what
+    /// the indexes say, the index is built first where the budget lets it.
+    fn table_entry(&self, address: u64) -> Result<Option<Arc<Image>>> {
+        if self.index_layers.get() {
+            if let Ok(index) = self.functions(0, 2)? {
+                let _ = self.loaded.set(index);
+                if self.waits_for_indexes() || !self.out_of_budget() {
+                    return Ok(None);
+                }
+            }
+            if let Some(Ok((_, image))) = self.opened.get() {
+                return Ok(declared_start(image, address).then(|| image.clone()));
+            }
+        }
         if self.opened.get().is_some() || self.loaded.get().is_some() {
             return Ok(None);
         }
@@ -1423,18 +1472,11 @@ impl<'a> Session<'a> {
                 return Ok(None);
             }
         };
-        let declared = if image.info.format == "macho" && image.info.architecture == "arm" {
-            let entry = lookup::canonical_native_entry(&image, address);
-            image
-                .armv7_macho_entry_window()
-                .is_some_and(|(start, _)| entry == start)
-        } else {
-            image.function_extents().contains_key(&address)
-        };
-        if declared {
+        let image: Arc<Image> = image.into();
+        if declared_start(&image, address) {
             return Ok(Some(image));
         }
-        let _ = self.opened.set(Ok((snapshot, image.into())));
+        let _ = self.opened.set(Ok((snapshot, image)));
         Ok(None)
     }
 
@@ -1482,7 +1524,7 @@ impl<'a> Session<'a> {
                     snapshot,
                     image,
                     index,
-                    self.budget.deadline(),
+                    self.deadline(),
                     &report,
                 )? {
                     BuildOutcome::Ready(refs) => {
@@ -1581,6 +1623,18 @@ impl<'a> Session<'a> {
             "reference_index": refs_summary(&refs),
             "string_index_id": string_index_id,
         }))
+    }
+}
+
+/// Whether a table of the image declares a function start at `address`.
+fn declared_start(image: &Image, address: u64) -> bool {
+    if image.info.format == "macho" && image.info.architecture == "arm" {
+        let entry = lookup::canonical_native_entry(image, address);
+        image
+            .armv7_macho_entry_window()
+            .is_some_and(|(start, _)| entry == start)
+    } else {
+        image.function_extents().contains_key(&address)
     }
 }
 
@@ -5430,6 +5484,8 @@ pub fn attach_decompilations(
         return Ok(());
     }
     let remaining = Cell::new(total_bytes);
+    // Under the default budget the functions come with this answer.
+    let layers = session.index_layers.replace(!session.budget.asked);
     let one = |subject: &Subject, assume_entry: bool| -> Value {
         // Text is cut at a line end, so a cut attachment leaves a few bytes
         // over: under a kibibyte of what is left is not worth a function.
@@ -5488,6 +5544,7 @@ pub fn attach_decompilations(
             .collect();
         answer["decompiled"] = json!(rows);
     }
+    session.index_layers.set(layers);
     answer["decompiled_note"] = json!(
         "Pseudocode is inferred. Each decompilation is cut at decompile_bytes, and all of them \
          together at the answer's byte budget; complete_text false with next_offset says text \
@@ -5841,7 +5898,7 @@ fn decompile_function(
             }
         }
     };
-    if session.out_of_budget() {
+    if session.out_of_budget() && declared.is_none() && !session.waits_for_indexes() {
         return Ok(session.preparing("decompile", 0.0, 1, 2, json!({ "function": function_row })));
     }
     // Reuse this request's verified image, with its original view and mappings.
@@ -5857,7 +5914,7 @@ fn decompile_function(
         decomp_store::MAX_DECOMPILATION_PAGE_LINES,
         || {
             if let Some(image) = declared.take() {
-                return Ok(Ok(Arc::from(image)));
+                return Ok(Ok(image));
             }
             Ok(match session.image()? {
                 Ok((_, image)) => Ok(Arc::clone(image)),

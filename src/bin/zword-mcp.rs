@@ -5197,15 +5197,9 @@ impl Zword {
                 let open = || state.open_native(&handle, &binary_id);
                 let mut session = onecall::Session::new(&state.store, &binary_id, &open);
                 session.cache = Some(&state.nav);
-                session.budget = onecall::Budget::new(if waited_ms > 0 {
-                    Some(
-                        budget_ms
-                            .unwrap_or(onecall::DEFAULT_BUDGET_MS)
-                            .saturating_sub(waited_ms),
-                    )
-                } else {
-                    budget_ms
-                });
+                session.budget = onecall::Budget::new(budget_ms).after(waited_ms);
+                let decompiles = matches!(shape, Some((onecall::Tool::Decompile, _)));
+                session.index_layers.set(decompiles);
                 session.retry = retry(&binary_id);
                 let pdb = match pdb {
                     Some(Some(load)) => state.auto_pdb(

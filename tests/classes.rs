@@ -635,6 +635,80 @@ fn stored_class_models_answer_as_built_ones() {
     assert_eq!(run(), built, "answers after the stored copies were deleted");
 }
 
+/// The first answer of a store, before any index is there, is the one the
+/// same call gets again.
+#[test]
+fn the_first_answer_of_a_store_is_the_second() {
+    let path = fixture("hier-gcc-O2");
+    let call = ["decompile", path.to_str().unwrap(), "0x3230"];
+    let views: [&[&str]; 5] = [
+        &[],
+        &["--readable"],
+        &["--no-classes"],
+        &["--detail", "full"],
+        &["--budget-ms", "60000"],
+    ];
+    for view in views {
+        let scratch = fixtures::Scratch::new(&format!("classes-first{}", view.concat()));
+        let store = scratch.0.join("store");
+        let run = || {
+            let mut answer = zword(&store, &[&call, view].concat());
+            // How this call came to the answer.
+            for key in ["input", "prepared"] {
+                answer.as_object_mut().unwrap().remove(key);
+            }
+            for key in ["graph", "decompilation"] {
+                if let Some(artifact) = answer[key].as_object_mut() {
+                    artifact.remove("cached");
+                }
+            }
+            answer
+        };
+        let first = run();
+        assert!(first["function"]["name"].is_string(), "{view:?}: {first}");
+        assert_eq!(first, run(), "{view:?}");
+    }
+}
+
+/// The default budget waits for the indexes the class layer needs, also when
+/// it is used up. A budget of the caller does not: the text comes without
+/// the layer, and says so.
+#[test]
+fn the_default_budget_waits_for_the_class_layer() {
+    use zword::onecall::{self, Budget, DecompileOptions, Session, Subject, Tool};
+
+    let scratch = fixtures::Scratch::new("classes-budget");
+    let answer = |name: &str, budget: Budget| {
+        let root = scratch.0.join(name);
+        let snapshot =
+            zword::store::snapshot_input(&fixture("hier-gcc-O2"), &root, 1 << 20).unwrap();
+        let open = || {
+            let image = zword::lookup::open_image(&snapshot.path, |path| {
+                zword::native_view::ImageSource::resolve_in_store(&root, path)
+            })?;
+            Ok((snapshot.path.clone(), image))
+        };
+        let mut session = Session::new(&root, &snapshot.binary_id, &open);
+        session.budget = budget;
+        session.index_layers.set(true);
+        let options = DecompileOptions {
+            tables_first: true,
+            ..DecompileOptions::default()
+        };
+        let answer = onecall::decompile(&session, &Subject::Address(0x3230), options).unwrap();
+        let whole = |answer| answer;
+        zword::classes::present::finish(&session, Tool::Decompile, true, false, answer, whole)
+    };
+    // In this order: the process keeps the model that the second builds.
+    let bounded = answer("bounded", Budget::new(Some(0)));
+    assert!(bounded["pseudocode"].is_string(), "{bounded}");
+    assert_eq!(bounded["classes"]["status"], "preparing", "{bounded}");
+    let used_up = Budget::new(None).after(onecall::DEFAULT_BUDGET_MS);
+    let spent = answer("spent", used_up);
+    assert!(spent["classes"]["status"].is_null(), "{spent}");
+    assert_eq!(spent["classes"]["applied"], true, "{spent}");
+}
+
 /// Corrupted copies of every fixture: the class tools and a decompile
 /// answer or fail cleanly, never panic.
 #[test]

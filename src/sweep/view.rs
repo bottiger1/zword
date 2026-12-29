@@ -76,6 +76,8 @@ impl<'a> Presenter<'a> {
     ) -> Self {
         let mut session = Session::new(root, binary_id, open);
         session.cache = Some(cache);
+        // Every row shows the class layer or none does.
+        session.budget = crate::onecall::Budget::unbounded();
         // What the rows and the class header beside them rest on: an
         // annotation counts only where the export shows annotations.
         session.annotations_shown.set(layers.annotations);

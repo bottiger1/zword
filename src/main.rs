@@ -574,6 +574,8 @@ impl OneCallTarget {
         };
         let mut session = onecall::Session::new(&self.store, &binary_id, &open);
         session.budget = onecall::Budget::new(self.budget_ms);
+        let decompiles = matches!(shape, Some((onecall::Tool::Decompile, _)));
+        session.index_layers.set(decompiles);
         // The same command line continues an unfinished preparation.
         session.retry = serde_json::json!({
             "command": std::env::args().collect::<Vec<_>>(),
@@ -4566,8 +4568,8 @@ fn run(command: Command) -> Result<()> {
                 with_evidence: evidence,
                 compact_evidence: false,
                 assume_entry,
-                // A brief answer shows no function row or index summary,
-                // so a declared start needs no function index.
+                // A brief answer can be given for a declared start before
+                // the function index is there.
                 tables_first: detail.detail()? == onecall::Detail::Brief,
                 cut_when_shown: true,
             };

@@ -647,18 +647,23 @@ pub fn attach(session: &Session<'_>, answer: &mut Json) {
     else {
         return;
     };
-    // A decompilation at a declared start builds no index: it is not made
-    // to wait for one here, and the answer says that nothing was read.
-    if !matches!(session.stored_function_index(), Ok(Some(_))) {
+    // Where the budget ended before an index was there, the answer is not
+    // made to wait for it here, and says that nothing was read.
+    let mut not_read = |reason: &str| {
         if let Ok(Ok(opened)) = session.image()
             && super::is_read(&opened.1)
         {
-            answer["tables_not_read"] =
-                json!("the function index is not built; callers, xrefs or diff builds it");
+            answer["tables_not_read"] = json!(reason);
         }
+    };
+    if !matches!(session.stored_function_index(), Ok(Some(_))) {
+        not_read("the function index is not built; callers, xrefs or diff builds it");
         return;
     }
     let Some(reader) = Reader::new(session) else {
+        if session.out_of_budget() {
+            not_read("the reference index was not built within the time budget; ask again");
+        }
         return;
     };
     let Some(function) = reader.index.at_entry(entry) else {

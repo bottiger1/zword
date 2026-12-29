@@ -69,6 +69,8 @@ pub(crate) fn begin(
     let mut session = crate::onecall::Session::new(root, binary_id, open);
     let cache = crate::onecall::IndexCache::default();
     session.cache = Some(&cache);
+    // Every row shows the class layer or none does.
+    session.budget = crate::onecall::Budget::unbounded();
     let Ok(Ok((index, model))) = super::tools::prepared(&session, false) else {
         return;
     };

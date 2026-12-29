@@ -418,9 +418,9 @@ fn what_is_added_to_an_import_is_part_of_the_value() {
     }
 }
 
-/// A decompilation at the address of a declared start builds no function
-/// index where nothing else needs one, so it reads no table, and says so
-/// instead of leaving the table out.
+/// The first decompilation of a cold store shows the table too. One whose
+/// budget ends before the indexes are there reads none, and says so instead
+/// of leaving the table out.
 #[test]
 fn a_decompilation_without_an_index_says_that_no_table_was_read() {
     let scratch = Scratch::new("data-tables-cold");
@@ -430,10 +430,16 @@ fn a_decompilation_without_an_index_says_that_no_table_was_read() {
     let address = warm["address"].as_str().unwrap();
     let store = scratch.0.join("cold");
     let args = ["decompile", &fixture("tables_base.so"), address];
-    let cold = json(&store, &args);
+    let first = json(&store, &args);
+    assert_eq!(first["tables"], warm["tables"], "{first}");
+    let bounded = |name: &str, more: &[&str]| {
+        let args = [&args[..], &["--budget-ms", "0"], more].concat();
+        run(&scratch.0.join(name), &args)
+    };
+    let cold: Value = serde_json::from_str(&bounded("bounded", &[])).unwrap();
     assert!(cold["tables_not_read"].is_string(), "{cold}");
     assert!(cold.get("tables").is_none(), "{cold}");
-    let text = run(&store, &[&args[..], &["--text"]].concat());
+    let text = bounded("bounded-text", &["--text"]);
     assert!(text.contains("static tables not read"), "{text}");
     let warm = decompiled(&store, "tables_base.so", address);
     assert_eq!(warm["tables"].as_array().map(Vec::len), Some(1), "{warm}");
