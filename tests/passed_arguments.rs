@@ -626,6 +626,88 @@ fn a_possible_fifth_argument_stays_behind_a_list_the_prototype_filled() {
             assert!(text.contains(call), "{file} {function}: {text}");
         }
         let text = fixture.typed_text("all_noted_slot");
-        assert!(text.contains("4th to 5th argument? */"), "{file}: {text}");
+        assert!(
+            text.contains("four(s, 1, v1 /* 4th to 5th argument? */)"),
+            "{file}: {text}"
+        );
     }
+}
+
+/// `if (i) registry->holds(i)` tests RDX before it passes it, and nothing in
+/// the machine code says that the call takes it: the prototype of the table's
+/// slot does, also in the table of a second base. A slot whose function has no
+/// such parameter is not given what the register holds.
+#[test]
+fn a_virtual_call_shows_the_registers_its_prototype_has_parameters_in() {
+    for file in ["slots_o1.dll", "slots_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("hold", "v2->__vftable->holds(v2, v1)"),
+            ("second_base", "v2->__vftable->put(v2, v1)"),
+            ("own_slot", "v2->__vftable->own(v2, v1)"),
+            ("hold_received", "v1->__vftable->holds(v1, i)"),
+            ("kind_of", "v1->__vftable->kind_of(v1, k)"),
+            ("step", "v2->__vftable->step(v2, v1, by)"),
+            ("count", "v1->__vftable->count(v1)"),
+            ("right", "v1->__vftable->right(v1)"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+            assert!(
+                !text.contains("the call shows"),
+                "{file} {function}: {text}"
+            );
+        }
+        // The number is in XMM1, which the note does not name: still marked.
+        let text = fixture.typed_text("weigh");
+        assert!(text.contains("the call shows 1 */"), "{file}: {text}");
+    }
+}
+
+/// The callee reads a `bool` from the low byte of its register, and C would
+/// give it `v1 != 0` for a register that holds more: 8 bytes with the `bool`
+/// in the first, an `int` read as one. A value that is one byte, and one a
+/// `char` or an `int` takes the low part of, stand as they are. A result in
+/// memory has the place before the `bool`.
+#[test]
+fn a_bool_is_passed_as_the_low_byte_of_what_the_register_holds() {
+    for file in ["bytes_o1.dll", "bytes_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("word_flag", "flag(v2, (uint8_t)v1)"),
+            ("word_two", "two(v3, v2, (uint8_t)v1)"),
+            ("word_mix", "mix(v3, (uint8_t)v1, v2)"),
+            ("word_turn", "turn(v2, (enum Switch)(uint8_t)v1)"),
+            ("half_flag", "flag(v2, (uint8_t)v1)"),
+            ("int_flag", "flag(v2, (uint8_t)v1)"),
+            ("int_two", "two(v3, v1, (uint8_t)v2)"),
+            ("word_direct", "direct((uint8_t)v1)"),
+            ("word_direct_turn", "direct_turn((enum Switch)(uint8_t)v1)"),
+            ("word_direct_made", ", (uint8_t)v1)"),
+            ("one_flag", "flag(v2, v1)"),
+            ("tested_flag", "flag(v1, (h->n > 3))"),
+            ("always_flag", "flag(v1, true)"),
+            ("word_few", "few(v2, v1)"),
+            ("word_many", "many(v2, v1)"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+        }
+        // The place of the result is no `bool`.
+        let text = fixture.typed_text("word_direct_made");
+        assert!(!text.contains("direct_made((uint8_t)"), "{file}: {text}");
+        // Not in the list, or not whole.
+        for (function, wrong) in [
+            ("option_flag", "flag(v2, v1)"),
+            ("word_act", "act(v2, v1)"),
+            ("received_flag", "flag(v1, n)"),
+            ("received_two", "two(v1, i, n)"),
+            ("word_made", "(uint8_t)local"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(!text.contains(wrong), "{file} {function}: {text}");
+        }
+    }
+    let text = Fixture::of("passed_arguments", "bytes_o2.dll").typed_text("option_flag");
+    assert!(text.contains("flag(v2, (uint8_t)v1)"), "{text}");
 }

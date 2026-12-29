@@ -7427,10 +7427,10 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
                 assert!(whole || product[..at].ends_with("(uint32_t)"), "{product}");
             }
         }
-        // What converts an argument stays with it.
+        // What converts an argument stays with it; a comparison is 0 or 1.
         let converted = text("converted");
         let blend = if elf {
-            "blend((uint8_t)((uint32_t)part != 0), by, "
+            "blend((uint32_t)part != 0, by, "
         } else {
             "blend(((uint32_t)part != 0), /*xmm1*/ by, (uint8_t)part)"
         };

@@ -2627,6 +2627,14 @@ pub(super) fn replace(
     true
 }
 
+/// Makes each of `changes` in `text` ([`replace`]).
+pub(super) fn replace_all(edits: &mut Vec<LineEdit>, text: &str, changes: Vec<LineEdit>) {
+    for change in changes {
+        let (from, to) = (change.start, change.end);
+        replace(edits, text, from, to, change.text, change.kind);
+    }
+}
+
 /// Whether `text` ends in a load through a conversion (`*(uint64_t*)`).
 fn cast_star(text: &str) -> bool {
     text.strip_suffix("*)")

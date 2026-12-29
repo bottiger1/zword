@@ -1184,15 +1184,7 @@ impl Context<'_> {
                 return None;
             }
             let own = self.vars.get(register)?;
-            let boolean = |ty: &Ty| {
-                matches!(
-                    self.strip(ty),
-                    Ty::Base {
-                        encoding: Encoding::Bool,
-                        ..
-                    }
-                )
-            };
+            let boolean = |ty: &Ty| self.truth_type(ty);
             let same = if register.starts_with("xmm") {
                 let size = self.scalar(ty);
                 size.is_some() && self.scalar(&own.ty) == size
