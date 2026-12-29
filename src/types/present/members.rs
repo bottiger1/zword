@@ -663,6 +663,7 @@ impl Context<'_> {
         edits: &mut Vec<LineEdit>,
     ) {
         for call in calls {
+            self.register_call(text, call.end, &call.signature);
             if let Some(shown) = &call.shown {
                 if !self.whole(call.start, call.end, edits)
                     || !own::replace(edits, text, call.start, call.end, shown.clone(), "field")
@@ -695,6 +696,21 @@ impl Context<'_> {
             }
         }
         self.member_values(text, edits);
+    }
+
+    /// Keeps the call whose list starts at `after` of the line `text` where
+    /// Microsoft x64 passes all `signature` has in registers
+    /// ([`Context::register_calls`]).
+    pub(super) fn register_call(&self, text: &str, after: usize, signature: &Signature) {
+        let hidden = match self.hidden_return(signature) {
+            Ok(hidden) => usize::from(hidden.is_some()),
+            Err(_) => return,
+        };
+        if self.abi.name == "win64" && !signature.variadic && signature.params.len() + hidden <= 4 {
+            self.register_calls
+                .borrow_mut()
+                .insert((text.as_ptr() as usize, super::noted::nth(text, after)));
+        }
     }
 
     /// Whether a parameter of `signature` is an object the caller copies to

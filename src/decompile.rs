@@ -110,6 +110,7 @@ mod loop_steps;
 mod loop_tests;
 mod low_lane;
 pub mod macho_cleanup;
+pub(crate) mod maybe_more;
 pub mod names;
 pub mod narrow_args;
 pub mod objc_messages;

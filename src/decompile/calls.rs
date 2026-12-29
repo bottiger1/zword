@@ -3063,6 +3063,12 @@ pub struct RecoveredCall {
     /// the text marks the call `?` after its arguments and says so.
     #[serde(skip)]
     pub(crate) stale_stack: bool,
+    /// The arguments a call through a pointer may have past its list, as a
+    /// note after it names them: up to the last of the values this function
+    /// stored in the stack argument slots from the first on. A local variable may lie there instead
+    /// ([`placed_past_registers`]).
+    #[serde(skip)]
+    pub(crate) maybe_more: Option<String>,
     /// How many of the last `args` are registers the callee is proven not
     /// to use ([`CalleeSource::argument_uses`]) and whose value this
     /// function read since it was written: left over from that read, or
@@ -5504,7 +5510,9 @@ fn passed_through<'a>(
     };
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
-    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at, false);
+    let (handed, _) = arguments(
+        function, earlier, None, None, callees, 0, calls_at, false, &mut 0,
+    );
     handed
         .iter()
         .any(|handed| handed.place == ArgPlace::Register(result))
@@ -5530,9 +5538,10 @@ fn arguments(
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
     tail: bool,
+    on_stack: &mut u32,
 ) -> (Vec<RecoveredArg>, Source) {
     let (mut args, source) = ordered_arguments(
-        function, site, frame, prototype, callees, further, calls_at, tail,
+        function, site, frame, prototype, callees, further, calls_at, tail, on_stack,
     );
     if !site.stack.is_empty() {
         tail_stack_args(function, site, prototype, source, callees, &mut args);
@@ -6029,6 +6038,7 @@ fn ordered_arguments(
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
     tail: bool,
+    on_stack: &mut u32,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -6222,6 +6232,18 @@ fn ordered_arguments(
             }
         }
         walked = slots;
+    }
+    // Nothing is known of a function reached through a pointer: a value in
+    // the first stack argument slot is no proof of a fifth argument, and none
+    // is listed. A register position left unknown before it disproves one.
+    if source == Source::Heuristic
+        && prototype.is_none()
+        && count < registers.len()
+        && (told.most).is_none_or(|most| usize::from(most) > registers.len())
+        && (0..registers.len())
+            .all(|index| state[index].is_some() || floats.get(index).copied().flatten().is_some())
+    {
+        *on_stack = placed_past_registers(function, site, frame, tail, callees);
     }
     // System V: past six register arguments, the stack slots a direct
     // callee loads are its parameters too. They raise no count: a
@@ -7218,6 +7240,51 @@ fn receives_all(function: &Function) -> bool {
         }
     }
     found
+}
+
+/// How many stack argument slots of a Microsoft x64 call through a pointer,
+/// from the first on, the function stored something in since the last call
+/// that it does not read back and whose address it uses nowhere. They are the
+/// fifth argument and those after it, or part of a local variable: one that is
+/// only written, or whose address is only used past what lies there. 0 where
+/// 32 bytes that nothing touches follow the stored slots.
+fn placed_past_registers(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    tail: bool,
+    callees: &dyn CalleeSource,
+) -> u32 {
+    let convention = CallConvention::MicrosoftX64;
+    if site.convention != Some(convention) || !matches!(site.target, Target::Indirect { .. }) {
+        return 0;
+    }
+    let wanted = MAX_STACK_ARGUMENTS;
+    let slots = stack_slots(function, site, frame, convention, wanted, tail, callees, 0);
+    let placed = placed_slots(function, slots.as_deref());
+    let Some((frame, first)) = frame.and_then(|frame| {
+        let first = first_slot_offset(function, site, frame, convention, tail)?;
+        Some((frame, first))
+    }) else {
+        return 0;
+    };
+    let bytes = i64::from(placed.count_ones()) * stack_argument_slot_bytes(convention);
+    if !tail && frame.unused_from(first + bytes) {
+        return 0;
+    }
+    placed.trailing_ones()
+}
+
+/// What the note of a call that lists `args` and may pass `on_stack` stack
+/// arguments calls those it does not list (`RecoveredCall::maybe_more`). It
+/// names no register: passes that read the text take a name in a comment for
+/// a use of it.
+fn maybe_more(args: &[RecoveredArg], on_stack: u32) -> Option<String> {
+    let registers = argument_registers(CallConvention::MicrosoftX64).len();
+    if on_stack == 0 {
+        return None;
+    }
+    super::maybe_more::wording(args.len() + 1, registers + on_stack as usize)
 }
 
 /// Whether the function stored something in the first stack argument slot of
@@ -8574,6 +8641,7 @@ fn describe(
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
+    let mut on_stack = 0;
     let (mut args, mut arity) = if let Some(places) = &declared_numbers {
         (
             declared_arguments(function, site, places, calls_at),
@@ -8597,7 +8665,15 @@ fn describe(
         (argument.into_iter().collect(), Source::Summary)
     } else {
         arguments(
-            function, site, frame, prototype, callees, further, calls_at, tail,
+            function,
+            site,
+            frame,
+            prototype,
+            callees,
+            further,
+            calls_at,
+            tail,
+            &mut on_stack,
         )
     };
     let mut kept = Kept::default();
@@ -8890,6 +8966,11 @@ fn describe(
     let integers = args.len() - numbers;
     args.splice(integers..integers, kept.integers);
     args.extend(kept.numbers);
+    let maybe_more = if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {
+        maybe_more(&args, on_stack)
+    } else {
+        None
+    };
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let positional = positional_reads(function, site, callees);
     // The decoration of an import says whether its first argument is `this`.
@@ -8948,6 +9029,7 @@ fn describe(
         table_or_number: false,
         narrow_stack,
         stale_stack,
+        maybe_more,
         unread,
         bases,
         low_stack,

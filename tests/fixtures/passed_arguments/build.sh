@@ -7,6 +7,7 @@
 # - behind_o1.dll (/O1) and behind_o2.dll (/O2) from behind.cpp, no runtime;
 # - handed_o1.dll (/O1) and handed_o2.dll (/O2) from handed.cpp, with their PDBs;
 # - behind_o1.so, behind_o2.so and behind_os.so from behind_gcc.cpp, with DWARF;
+# - fifth_o1.dll (/O1) and fifth_o2.dll (/O2) from fifth.cpp, with their PDBs;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -42,6 +43,13 @@ msvc)
             /link /Brepro /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF
     done
     rm -f behind.obj behind_o*.lib behind_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro fifth.cpp /Fe:fifth_o$level.dll \
+            /Fd:fifth_types.pdb /link /DEBUG /PDB:fifth_o$level.pdb \
+            /PDBALTPATH:fifth_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    done
+    rm -f fifth.obj fifth_types.pdb fifth_o*.lib fifth_o*.exp
     for level in 1 2; do
         cl /nologo /O$level /Zi /LD /GS- /GR- /Brepro handed.cpp /Fe:handed_o$level.dll \
             /Fd:handed_types.pdb /link /DEBUG /PDB:handed_o$level.pdb \

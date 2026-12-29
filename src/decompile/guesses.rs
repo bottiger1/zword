@@ -458,6 +458,29 @@ pub fn apply_framed_with(
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
 ) -> Guesses {
+    let plain = super::maybe_more::without(lines);
+    let guesses = rewrite(lines, whole, prior, stack, convention, private_slots);
+    // The note of the arguments a call may have on the stack is read as part
+    // of a line, and makes it longer. The text is what it is without one.
+    if let Some(mut plain) = plain {
+        let others = rewrite(&mut plain, whole, prior, stack, convention, private_slots);
+        if guesses != others || !super::maybe_more::same_text(lines, &plain) {
+            *lines = plain;
+            return others;
+        }
+    }
+    guesses
+}
+
+/// [`apply_framed_with`] of the lines as they are.
+fn rewrite(
+    lines: &mut Vec<String>,
+    whole: bool,
+    prior: &Guesses,
+    stack: Option<&super::stack_floor::StackFacts>,
+    convention: Option<crate::ir::CallConvention>,
+    private_slots: &[i64],
+) -> Guesses {
     let mut guesses = prior.clone();
     let written = match whole {
         true => write_references(lines, &prior.references),

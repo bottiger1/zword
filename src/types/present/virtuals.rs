@@ -217,6 +217,9 @@ impl Context<'_> {
                 }
             {
                 let signature = function.function.signature.clone();
+                if !function.function.name.starts_with('~') {
+                    self.register_call(text, end, &signature);
+                }
                 let says = self.bool_result(&signature);
                 let known = (self.virtual_bools)
                     .entry(crate::ident::display(&function.function.name).into_owned())

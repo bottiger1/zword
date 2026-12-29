@@ -4404,8 +4404,9 @@ impl Printer<'_> {
         noted: &[usize],
         listed: bool,
         kept: &[std::ops::Range<usize>; 2],
+        more: Option<&str>,
     ) {
-        if noted.is_empty() {
+        if noted.is_empty() && more.is_none() {
             return;
         }
         line.text.push_str(if listed { " /* " } else { "/* " });
@@ -4466,6 +4467,14 @@ impl Printer<'_> {
                 }
                 _ => {}
             }
+        }
+        // Nothing but a stored value speaks for these
+        // (`RecoveredCall::maybe_more`).
+        if let Some(more) = more {
+            if !noted.is_empty() {
+                line.text.push_str(", ");
+            }
+            line.text.push_str(more);
         }
         line.text.push_str("? */");
     }
@@ -4829,7 +4838,14 @@ impl Printer<'_> {
         }
         let kept = [(integer_args, call.kept[0]), (args.len(), call.kept[1])]
             .map(|(end, count)| end.saturating_sub(count.into())..end);
-        self.possible_arguments(line, args, &noted, listed, &kept);
+        self.possible_arguments(
+            line,
+            args,
+            &noted,
+            listed,
+            &kept,
+            call.maybe_more.as_deref(),
+        );
         if unshown.is_some() {
             let mut places: Vec<String> = (0..8)
                 .filter(|register| call.unshown_floats & (1 << register) != 0)
