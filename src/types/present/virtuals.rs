@@ -231,6 +231,7 @@ impl Context<'_> {
                 {
                     own::replace(edits, text, start, stop, list, "argument");
                 } else {
+                    self.noted_arguments(text, end, &signature, edits);
                     self.fewer_arguments(text, end, &signature, true, edits);
                     self.zero_arguments(text, end, &signature, edits);
                 }
@@ -282,6 +283,102 @@ impl Context<'_> {
         }
         let callee = (flow::Called::Entry(offset), function.name.as_str(), sites);
         self.pointed_arguments(text, after, callee, &function.signature)
+    }
+
+    /// Moves what the note of a virtual call names as only possible into its
+    /// list, where the prototype `signature` of the slot has a parameter in
+    /// that register ([`Self::possible_arguments`]).
+    fn noted_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        if signature.variadic || self.hidden_return(signature) != Ok(None) {
+            return;
+        }
+        let Some((mut spans, close)) = super::argument_list(text, after) else {
+            return;
+        };
+        if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
+            spans.clear();
+        }
+        // A number this function received is `float` in its header only where
+        // each use of the register is read as one, and this is none of those.
+        let received = |&(from, to): &(usize, usize)| {
+            let entry = &text[from..to];
+            (entry.split_once('=').map_or(entry, |(_, value)| value)).starts_with("xmm")
+        };
+        let number = |&(from, to): &(usize, usize)| {
+            super::calls::in_number_register(text[from..to].trim_start())
+        };
+        // A list that does not agree with the prototype speaks against the slot
+        // being that function's.
+        if self.abi.name == "win64"
+            && spans
+                .iter()
+                .zip(&signature.params)
+                .any(|(span, (_, ty))| number(span) != self.number(ty).is_some())
+            || super::calls::note_entries(text, after).iter().any(received)
+        {
+            return;
+        }
+        let numbers = spans.iter().filter(|span| number(span)).count();
+        let list = (&spans[..], close);
+        let passed = self.possible_arguments(text, after, list, numbers, signature, true);
+        let new: Vec<LineEdit> = passed.into_iter().flat_map(|entry| entry.edits).collect();
+        if !new.is_empty() && (new.iter()).all(|edit| self.whole(edit.start, edit.end, edits)) {
+            edits.extend(new);
+            self.virtual_bytes(text, &spans, signature, edits);
+        }
+    }
+
+    /// Shows the arguments at `spans` of a virtual call for a `bool` parameter
+    /// of the prototype `signature`, or one of an enum of `bool`, as the byte the
+    /// callee reads, as at a direct call ([`Self::bool_arguments`]).
+    fn virtual_bytes(
+        &self,
+        text: &str,
+        spans: &[(usize, usize)],
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        // Microsoft x64 lists by position, System V the integers first.
+        let types = (signature.params.iter())
+            .map_while(|(_, ty)| {
+                if self.abi.name == "win64"
+                    || super::integer_class(ty, &self.abi, &self.resolvers, 0)
+                {
+                    return Some(Some(ty));
+                }
+                self.number(ty).map(|_| None)
+            })
+            .flatten();
+        let (mut out, mut cut) = (Vec::new(), Vec::new());
+        for (&(from, to), ty) in spans.iter().zip(types) {
+            let argument = text[from..to].trim();
+            if !self.truth_type(ty)
+                || super::calls::in_number_register(argument)
+                || super::more(argument)
+                || argument.is_empty()
+                || super::bytes::converted(argument)
+            {
+                continue;
+            }
+            // `/*?*/ v1 /* or xmm1=v2 */`: the doubt is not the value's.
+            let rest = argument.strip_prefix("/*?*/ ").unwrap_or(argument);
+            let start = from + text[from..to].len() - text[from..to].trim_start().len();
+            let start = start + argument.len() - rest.len();
+            let value = rest.split(members::OTHER_REGISTER).next().unwrap_or(rest);
+            let place = (start, start + value.len());
+            self.bool_argument(text, place, Some(&self.enum_cast(ty)), &mut out, &mut cut);
+        }
+        self.insert_conversions(out, edits);
+        for change in cut {
+            let (from, to) = (change.start, change.end);
+            own::replace(edits, text, from, to, change.text, change.kind);
+        }
     }
 
     /// The variable `loaded` of `text` begins with, and the offsets of the
