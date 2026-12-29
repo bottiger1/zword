@@ -10,6 +10,10 @@
 //!   another argument of the function is, in the readable view: `p == "door" ||
 //!   same(p, "door")`.
 //!
+//! * [`Context::meant_strings`]: those that are the address of a literal of one
+//!   character or none and of nothing else are the literal, in the readable
+//!   view.
+//!
 //! The type of the place says that it takes characters of one byte: the bytes
 //! `A\0\0\0` are `"A"` or `L"A"`. It says neither that a literal starts there,
 //! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. Nor does
@@ -231,6 +235,20 @@ pub(super) struct Given {
     /// Where its `&g_` starts.
     pub start: usize,
     pub address: u64,
+}
+
+/// A constant given to a `char *`, or that stands for one, with the literal a
+/// symbol says is there and the linker put nothing against.
+#[derive(Debug, Clone)]
+pub(super) struct Noted {
+    line: usize,
+    /// Its `&g_5000`.
+    at: (usize, usize),
+    address: u64,
+    literal: String,
+    /// Whether it is all of an argument, so that no other value beside it
+    /// asks for a number.
+    argument: bool,
 }
 
 impl Context<'_> {
@@ -546,27 +564,88 @@ impl Context<'_> {
     }
 
     /// The literal of one character or none at `address`, where its symbol
-    /// says that one of that size and of `char` is there.
-    fn short_literal(&self, address: u64) -> Option<String> {
-        let size = globals::short_literal(self.set, address)?;
+    /// says that one of that size and of `char` is there, and whether nothing
+    /// ends there.
+    fn short_literal(&self, address: u64) -> Option<(String, bool)> {
+        let (size, apart) = globals::short_literal(self.set, address)?;
         let (bytes, _) = self.neighbours?.string_at(address, 2)?;
         let length = bytes.iter().position(|&byte| byte == 0)? as u64 + 1;
-        (length == size).then(|| self.text_there(address)).flatten()
+        let literal = (length == size).then(|| self.text_there(address));
+        Some((literal.flatten()?, apart))
     }
 
     /// The edit that says in a comment, in the readable view, which literal of
     /// one character or none starts at the `address` that ends at `end`. It
     /// does not say that it is meant: `f(a, a + 4)` is the end of the array
-    /// before it.
-    fn note_literal(&self, address: u64, text: &str, end: usize, out: &mut Vec<LineEdit>) {
+    /// before it. Where nothing ends there, [`Self::meant_strings`] decides.
+    /// `line` is the line of `text`, and `argument` whether the constant is all
+    /// of an argument.
+    fn note_literal(
+        &self,
+        address: u64,
+        (line, text): (Option<usize>, &str),
+        end: usize,
+        argument: bool,
+        out: &mut Vec<LineEdit>,
+    ) {
         if self.neighbours.is_some_and(|world| world.readable())
             && !text[end..].starts_with(" /* ")
-            && let Some(literal) = self.short_literal(address)
+            && let Some((literal, apart)) = self.short_literal(address)
         {
             let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
             let start = digits.len() - "&g_".len();
             let shown = format!("{} /* {literal} */", &text[start..end]);
-            own::replace(out, text, start, end, shown, "string");
+            let noted = own::replace(out, text, start, end, shown, "string");
+            if let Some(line) = line.filter(|_| noted && apart) {
+                self.noted_strings.borrow_mut().push(Noted {
+                    line,
+                    at: (start, end),
+                    address,
+                    literal,
+                    argument,
+                });
+            }
+        }
+    }
+
+    /// Shows the constants [`Self::note_literal`] kept as their literals. Each
+    /// is the address of the literal alone, a symbol says how many bytes that
+    /// has, and nothing ends there. All of a function's uses of an address are
+    /// shown so, or none: `h->n = "6"; id("6") == h->n` compares one object
+    /// with itself.
+    pub(super) fn meant_strings(
+        &self,
+        lines: &[SourceLine],
+        function: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        const CAST: &str = "(uint64_t)";
+        let mut noted = self.noted_strings.take();
+        noted.sort_by_key(|noted| (noted.address, noted.line, noted.at));
+        noted.dedup_by_key(|noted| (noted.address, noted.line, noted.at));
+        if function.len() != lines.len() {
+            return;
+        }
+        for uses in noted.chunk_by(|one, other| one.address == other.address) {
+            // However the text has the address, in a comment too.
+            let digits = format!("{:x}", uses[0].address);
+            let said = lines.iter().map(|line| line.text.matches(&digits).count());
+            if said.sum::<usize>() != uses.len() {
+                continue;
+            }
+            for noted in uses {
+                let (text, edits) = (&lines[noted.line].text, &mut edits[noted.line]);
+                let (start, end) = noted.at;
+                // The literal has the type the conversion gives the address.
+                let typed = (edits.iter())
+                    .find(|edit| edit.end == start && edit.text == "(const char *)")
+                    .map(|edit| edit.start);
+                let number = (noted.argument && text[..start].ends_with(CAST))
+                    .then(|| start - CAST.len())
+                    .filter(|_| !edits.iter().any(|edit| edit.end == start));
+                let from = typed.or(number).unwrap_or(start);
+                own::replace(edits, text, from, end, noted.literal.clone(), "string");
+            }
         }
     }
 
@@ -590,7 +669,7 @@ impl Context<'_> {
             let literal = match placeholder(value) {
                 Some(address) if ends => self.text_there(address),
                 Some(address) => {
-                    self.note_literal(address, text, end, out);
+                    self.note_literal(address, (self.line_index, text), end, whole, out);
                     continue;
                 }
                 None if whole => cast_literal(value).map(str::to_owned),
@@ -749,7 +828,10 @@ impl Context<'_> {
                 if !string {
                     continue;
                 }
-                self.note_literal(address, text, end, &mut edits[index]);
+                // What another function compares the result with is not known.
+                let alone = matches!(place, ValuePlace::Returned);
+                let at = ((!alone).then_some(index), text);
+                self.note_literal(address, at, end, false, &mut edits[index]);
             }
         }
     }

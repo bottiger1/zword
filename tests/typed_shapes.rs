@@ -6,6 +6,8 @@ use std::process::Command;
 
 #[path = "common/native_fixtures.rs"]
 mod fixtures;
+#[path = "typed_shapes/short_strings.rs"]
+mod short_strings;
 
 fn zword(store: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
@@ -88,21 +90,23 @@ fn the_cases_of_a_switch_are_the_enumerators() {
 }
 
 /// A PDB says that a literal of one character is at the address passed to a
-/// `char *` parameter, from a direct call and one through a member. The end
-/// of an array before it is the same address: the literal is a comment.
+/// `char *` parameter, from a direct call and one through a member. The
+/// readable view has the literal where nothing ends at its address, and a
+/// comment for the empty one, which stands right behind another literal.
 #[test]
-fn a_parameter_of_characters_keeps_the_address() {
+fn a_parameter_of_characters_is_given_the_literal() {
     let library = library("strings", true);
     for readable in [false, true] {
         let text = library.text("short_strings", readable);
         assert!(text.contains("put(\"%d\""), "{text}");
         for (call, literal) in [("put(", "0"), ("put(", ""), ("item->print(", "1")] {
-            assert!(!text.contains(&format!("{call}\"{literal}\"")), "{text}");
+            let given = text.contains(&format!("{call}\"{literal}\""));
+            assert_eq!(given, readable && !literal.is_empty(), "{text}");
             let said = text.lines().any(|line| {
                 line.contains(&format!("{call}&g_"))
                     && line.contains(&format!("/* \"{literal}\" */"))
             });
-            assert_eq!(said, readable, "{literal}:\n{text}");
+            assert_eq!(said, readable && literal.is_empty(), "{text}");
         }
         // Its bytes are a number's, `0x32`, and it has a name.
         let text = library.text("no_strings", readable);
@@ -169,7 +173,8 @@ fn a_string_that_goes_on_is_no_literal() {
                 assert!(!code.contains(&format!("\"{cut}\"")), "{cut}:\n{text}");
             }
             assert!(code.contains("\"size\""), "{text}");
-            assert!(!code.contains("\"F\""), "{text}");
+            // The PDB's symbol says that it has the two bytes counted.
+            assert_eq!(code.contains("\"F\""), typed && readable, "{text}");
         }
     }
 }
@@ -193,11 +198,10 @@ fn a_char_pointer_alone_is_no_literal() {
             assert!(ends.contains("between(\"hello\""), "{ends}");
             let passed = |name: &str| ends.matches(name).count();
             assert!(passed("between(") == 3 && passed("&g_") == 4, "{ends}");
-            // The PDB has the symbol of a literal of two bytes there, which
-            // does not say that it is meant.
-            assert!(!uncounted.contains("hash_of(\"G\","), "{uncounted}");
+            // The PDB has the symbol of a literal of two bytes there, and
+            // what is before it ends three bytes before.
             assert_eq!(
-                uncounted.contains("/* \"G\" */"),
+                uncounted.contains("hash_of(\"G\","),
                 typed && readable,
                 "{uncounted}"
             );

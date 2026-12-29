@@ -16,7 +16,7 @@ use super::{
     builtin::{self, Platform},
     c::{self, Resolver},
     layout,
-    model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, Signature, Ty, TypeDef},
+    model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, ShortLiteral, Signature, Ty, TypeDef},
 };
 use crate::annotations::AnnotationSet;
 use crate::ident::Letters;
@@ -906,21 +906,25 @@ pub fn pack(value: Value) -> Value {
 const MAX_SHORT_LITERALS: usize = 512;
 
 /// The record of the string literals of one character or none, as [address,
-/// bytes with the NUL].
-pub fn short_literals_value(literals: &[(u64, u8)]) -> Value {
+/// bytes with the NUL, whether nothing ends at the address].
+pub fn short_literals_value(literals: &[ShortLiteral]) -> Value {
     let kept = literals.iter().take(MAX_SHORT_LITERALS);
     json!(
-        kept.map(|(address, size)| json!([address, size]))
+        kept.map(|literal| json!([literal.address, literal.size, literal.apart]))
             .collect::<Vec<_>>()
     )
 }
 
-/// See [`short_literals_value`]: those of the set's debug files.
-pub fn short_literals(set: &AnnotationSet) -> HashMap<u64, u64> {
+/// See [`short_literals_value`]: those of the set's debug files, the bytes and
+/// whether nothing ends there. A record an older version made does not say so.
+pub fn short_literals(set: &AnnotationSet) -> HashMap<u64, (u64, bool)> {
     set.kind(DEBUG_FILE)
         .filter_map(|(_, entry)| entry.value["short_literals"].as_array())
         .flatten()
-        .filter_map(|literal| Some((literal[0].as_u64()?, literal[1].as_u64()?)))
+        .filter_map(|literal| {
+            let apart = literal[2].as_bool().unwrap_or(false);
+            Some((literal[0].as_u64()?, (literal[1].as_u64()?, apart)))
+        })
         .collect()
 }
 

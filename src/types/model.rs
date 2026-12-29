@@ -544,6 +544,17 @@ pub struct DebugIdentity {
     pub pdb_age: Option<u32>,
 }
 
+/// A string literal of one character or none, as its symbol says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortLiteral {
+    pub address: u64,
+    /// Its bytes, the NUL with them.
+    pub size: u8,
+    /// Whether the linker placed nothing that ends at `address`: a pointer
+    /// there is one to the literal, not the end of what is before it.
+    pub apart: bool,
+}
+
 /// What one debug-info reader found.
 #[derive(Debug, Clone, Default)]
 pub struct DebugInfo {
@@ -567,7 +578,7 @@ pub struct DebugInfo {
     pub symbols: Vec<u64>,
     /// The string literals of `char` whose symbol says that they have one
     /// character or none, and their bytes with the NUL (a PDB's).
-    pub short_literals: Vec<(u64, u8)>,
+    pub short_literals: Vec<ShortLiteral>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,
