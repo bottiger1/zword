@@ -52,8 +52,9 @@ use crate::ssa::Variable;
 
 use super::argument_losses;
 use super::calls::{
-    Held, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers,
-    incoming_stack_base, stack_argument_slot_bytes, stack_pointer,
+    Held, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS, PartKind, PartOwner, STACK_ARGUMENT_HANDED,
+    STACK_ARGUMENTS_BY_ADDRESS, argument_registers, incoming_stack_base, stack_argument_slot_bytes,
+    stack_pointer,
 };
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
@@ -101,6 +102,8 @@ pub struct BodyReads {
     pub moved: Vec<(u64, u32, u32)>,
     /// Stack parameter slots the body loads and never stores: bit `k` for
     /// the slot `k` words above the convention's incoming stack base.
+    /// `calls::STACK_ARGUMENTS_BY_ADDRESS` and `STACK_ARGUMENT_HANDED`: it
+    /// also takes slots by their address ([`slots_by_address`]).
     pub stack: u32,
     /// Stack parameter slots the body stores, by the same bits.
     pub stack_stored: u32,
@@ -400,6 +403,7 @@ impl BodyReads {
     ) -> u32 {
         let mut mask = self.direct;
         for &(destination, slot, register) in &self.stack_handed {
+            let slot = slot | STACK_ARGUMENTS_BY_ADDRESS | STACK_ARGUMENT_HANDED;
             if register & !mask != 0 && stack(destination).is_none_or(|read| read & slot != 0) {
                 mask |= register;
             }
@@ -2535,6 +2539,218 @@ fn unlifted_stack_reads(
     }
 }
 
+/// How the function takes stack parameters other than by a load at a fixed
+/// offset (System V, where a structure passed by value lies in the slots
+/// themselves), as a bit of [`BodyReads::stack`], or 0. It adds an index to an
+/// address in the slots or steps one through a loop and loads or stores there,
+/// or it hands or keeps such an address: `STACK_ARGUMENTS_BY_ADDRESS`. Where it
+/// only hands or keeps addresses of slots it also loads (`loaded`, a mask):
+/// `STACK_ARGUMENT_HANDED`. [`stack_reads`] has the loads at a fixed offset,
+/// and an index known not to be negative.
+///
+/// Not a variadic function, whose `va_list` holds the address of the slots. An
+/// address that is only kept is none either in a function that aligns its own
+/// stack pointer (`lea r10, [rsp + 8]`, pushed to find the caller's frame
+/// again), and one that is kept or handed on none in a function that hands on
+/// its return address: an unwinder starts from both (`__builtin_dwarf_cfa`).
+///
+/// `indexed` are the operands of instructions the build has no load for, by
+/// instruction address ([`super::register_flow::indexed_reads`]).
+fn slots_by_address(
+    build: &ssa_build::Build,
+    convention: CallConvention,
+    vector_reads: &[super::register_flow::VectorRead],
+    indexed: &[super::register_flow::IndexedRead],
+    loaded: u32,
+) -> u32 {
+    let function = &build.function;
+    if convention != CallConvention::SysvAmd64 {
+        return 0;
+    }
+    let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
+    else {
+        return 0;
+    };
+    let register = |name: &str| {
+        (function.vars.iter())
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == name))
+    };
+    let Some(sp) = register(root) else {
+        return 0;
+    };
+    let offsets = entry_offsets(function, sp);
+    let word = stack_argument_slot_bytes(convention);
+    let known = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get() as u64 as i64),
+        _ => None,
+    };
+    // Whether each value is an address in the slots with something added that
+    // the function does not fix.
+    let mut derived = vec![false; function.values.len()];
+    let at = |id: ValueId, derived: &[bool]| match known(id) {
+        Some(offset) => offset >= base,
+        None => derived.get(id as usize).copied().unwrap_or(false),
+    };
+    // Each pass marks more values, so the passes end.
+    loop {
+        let mut changed = false;
+        for (id, value) in function.values.iter().enumerate() {
+            if derived[id] || known(id as ValueId).is_some() {
+                continue;
+            }
+            derived[id] = match &value.op {
+                Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| at(input, &derived)),
+                Op::Select { t, f, .. } => at(*t, &derived) || at(*f, &derived),
+                Op::Bin(BinaryOp::Subtract, a, _) => at(*a, &derived),
+                Op::Bin(BinaryOp::Add, a, b) => {
+                    // `[rsp + rax*4 + 8]` adds the constant last.
+                    let last = |sum: ValueId, step: ValueId| {
+                        let Op::Bin(BinaryOp::Add, c, d) = function.value(sum).op else {
+                            return false;
+                        };
+                        constant(step).is_some_and(|step| {
+                            [c, d].into_iter().any(|part| {
+                                known(part)
+                                    .and_then(|part| part.checked_add(step))
+                                    .is_some_and(|offset| offset >= base)
+                            })
+                        })
+                    };
+                    at(*a, &derived) || at(*b, &derived) || last(*a, *b) || last(*b, *a)
+                }
+                _ => false,
+            };
+            changed |= derived[id];
+        }
+        if !changed {
+            break;
+        }
+    }
+    // `va_start` where the compiler dropped the saves of the XMM registers: the
+    // address of the slots, and behind it that of the registers it saved.
+    let addresses: Vec<(i64, i64)> = (function.values.iter())
+        .filter_map(|value| match value.op {
+            Op::Store { addr, v, .. } => Some((known(addr)?, known(v)?)),
+            _ => None,
+        })
+        .collect();
+    if addresses.iter().any(|&(at, held)| {
+        held >= base && (addresses.iter()).any(|&(next, held)| next == at + word && held < 0)
+    }) {
+        return 0;
+    }
+    let sites = || {
+        let calls = function.values.iter().filter_map(|value| match &value.op {
+            Op::Call(site) => Some(&**site),
+            _ => None,
+        });
+        calls.chain(
+            function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.term {
+                    Terminator::TailCall { site, .. } => Some(&**site),
+                    _ => None,
+                }),
+        )
+    };
+    let aligns = function.values.iter().any(|value| {
+        matches!(value.op, Op::Bin(BinaryOp::And, a, b)
+            if known(a).is_some() && constant(b).is_some())
+    });
+    let unwinds = sites().flat_map(|site| &site.args).any(|arg| {
+        matches!(function.value(arg.value).op, Op::Load { addr, .. } if known(addr) == Some(0))
+    });
+    let through = function.values.iter().any(|value| match &value.op {
+        Op::Load { addr, .. } | Op::Store { addr, .. } => {
+            known(*addr).is_none() && at(*addr, &derived)
+        }
+        Op::Intrinsic { args, .. } => args.iter().any(|&arg| at(arg, &derived)),
+        _ => false,
+    });
+    if through || steps_unlifted(build, vector_reads, indexed, base, &known, &derived) {
+        return STACK_ARGUMENTS_BY_ADDRESS;
+    }
+    if unwinds {
+        return 0;
+    }
+    // A call also reads R10, a nested function's frame, which holds the address
+    // of the slots in a function that aligns its own stack pointer.
+    let registers: Vec<usize> = (argument_registers(convention).iter())
+        .filter_map(|root| register(root))
+        .collect();
+    let handed = sites().flat_map(|site| &site.args).filter_map(|arg| {
+        let ArgLoc::Register(var) = arg.loc;
+        registers.contains(&usize::from(var)).then_some(arg.value)
+    });
+    let kept = (function.values.iter()).filter_map(|value| match value.op {
+        Op::Store { v, .. } if !aligns => Some(v),
+        _ => None,
+    });
+    handed
+        .chain(kept)
+        .filter(|&value| at(value, &derived))
+        .fold(0, |found, value| {
+            let slot = known(value).and_then(|offset| u32::try_from((offset - base) / word).ok());
+            found
+                | match slot {
+                    Some(slot) if slot < 32 && loaded & (1 << slot) != 0 => STACK_ARGUMENT_HANDED,
+                    _ => STACK_ARGUMENTS_BY_ADDRESS,
+                }
+        })
+}
+
+/// Whether an instruction `build` has no load for reads the stack parameters of
+/// a function through an address with an index in it, or one a loop steps
+/// ([`slots_by_address`], whose `known` and `derived` these are).
+fn steps_unlifted(
+    build: &ssa_build::Build,
+    vector_reads: &[super::register_flow::VectorRead],
+    indexed: &[super::register_flow::IndexedRead],
+    base: i64,
+    known: &dyn Fn(ValueId) -> Option<i64>,
+    derived: &[bool],
+) -> bool {
+    let function = &build.function;
+    let register = |name: &str| {
+        (function.vars.iter())
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == name))
+    };
+    let at = |id: ValueId| match known(id) {
+        Some(offset) => offset >= base,
+        None => derived.get(id as usize).copied().unwrap_or(false),
+    };
+    let Some(bindings) = &build.bindings else {
+        return false;
+    };
+    bindings.reads.iter().any(|&(instruction, var, reach)| {
+        let ssa_build::Reach::Value(value) = reach else {
+            return false;
+        };
+        let Some(address) = (function.insns.get(instruction as usize)).map(|insn| insn.address)
+        else {
+            return false;
+        };
+        let names = |base: &str| register(base) == Some(usize::from(var));
+        let first = vector_reads.partition_point(|read| read.address < address);
+        let stepped = known(value).is_none()
+            && at(value)
+            && (vector_reads[first..].iter())
+                .take_while(|read| read.address == address)
+                .any(|read| names(read.base));
+        let first = indexed.partition_point(|read| read.address < address);
+        stepped
+            || (indexed[first..].iter())
+                .take_while(|read| read.address == address)
+                .filter(|read| read.registers.into_iter().any(names))
+                .any(|read| match known(value) {
+                    Some(offset) => (offset.checked_add(read.offset)).is_some_and(|at| at >= base),
+                    None => at(value),
+                })
+    })
+}
+
 /// The stack parameters of [`BodyReads::stack_single`].
 fn single_stack_reads(
     reads: &BodyReads,
@@ -3520,12 +3736,16 @@ fn analyze_within(
         });
     drop(graph);
     let vector_reads = super::register_flow::vector_reads(&ir);
+    let indexed_reads = match convention {
+        CallConvention::SysvAmd64 => super::register_flow::indexed_reads(&ir),
+        _ => Vec::new(),
+    };
     let options = BuildOptions {
         work_budget,
         call_results: true,
         list_unknown_arguments: handed,
-        // For `unlifted_stack_reads` alone.
-        record_bindings: !vector_reads.is_empty(),
+        // For `unlifted_stack_reads` and `slots_by_address` alone.
+        record_bindings: !vector_reads.is_empty() || !indexed_reads.is_empty(),
         ..BuildOptions::default()
     };
     let abi = match convention {
@@ -3608,6 +3828,15 @@ fn analyze_within(
         reads.late = Arc::new(late);
     }
     unlifted_stack_reads(&mut reads, &build, convention, &vector_reads);
+    if !part && reads.variadic_saves == 0 && !variadic_prologue(&build.function) {
+        reads.stack |= slots_by_address(
+            &build,
+            convention,
+            &vector_reads,
+            &indexed_reads,
+            reads.stack,
+        );
+    }
     if convention == CallConvention::MicrosoftX64 && !vector_reads.is_empty() {
         reads.stack_single = single_stack_reads(&reads, &ir, &build, convention, &vector_reads);
     }

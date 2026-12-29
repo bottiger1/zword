@@ -300,6 +300,50 @@ pub fn vector_reads(ir: &FunctionIr) -> Vec<VectorRead> {
     found
 }
 
+/// A memory operand an instruction on vector registers reads whose address
+/// adds two registers, one of them scaled or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedRead {
+    pub address: u64,
+    pub registers: [&'static str; 2],
+    pub offset: i64,
+}
+
+/// The [`IndexedRead`]s of `ir`, by instruction address.
+pub fn indexed_reads(ir: &FunctionIr) -> Vec<IndexedRead> {
+    let mut factory = InstructionInfoFactory::new();
+    let mut found = Vec::new();
+    for source in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let Some(decoded) = decode(source) else {
+            continue;
+        };
+        if !(0..decoded.op_count()).any(|at| {
+            decoded.op_kind(at) == OpKind::Register && decoded.op_register(at).is_vector_register()
+        }) && !converts_to_integer(decoded.mnemonic())
+        {
+            continue;
+        }
+        for memory in factory.info(&decoded).used_memory() {
+            if memory.index().is_gpr64()
+                && memory.base().is_gpr64()
+                && !matches!(memory.segment(), Register::FS | Register::GS)
+                && matches!(memory.access(), OpAccess::Read | OpAccess::ReadWrite)
+            {
+                found.push(IndexedRead {
+                    address: source.address,
+                    registers: [
+                        GENERAL[memory.base().number()],
+                        GENERAL[memory.index().number()],
+                    ],
+                    offset: memory.displacement() as i64,
+                });
+            }
+        }
+    }
+    found.sort_unstable_by_key(|read| read.address);
+    found
+}
+
 /// Bytes of memory an instruction reads or whose address it takes, `[base +
 /// offset]` with nothing else in the address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8645,6 +8645,15 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
+        // A jump to a function that also takes a stack parameter by its
+        // address (`RecoveredCall::stack_handed_on`).
+        if self.explicit_call_arguments && self.calls.calls.iter().any(|call| call.stack_handed_on)
+        {
+            parts.push(
+                "a function jumped to that hands on the address of a stack parameter takes no stack argument behind those shown"
+                    .to_owned(),
+            );
+        }
         // A call whose callee may hand its stack argument slots on to code
         // not known, past slots an earlier call's stores left in place
         // (`RecoveredCall::stale_stack`).

@@ -429,6 +429,11 @@ pub struct Applied {
     /// says of their width is settled
     /// (`decompile::listing::STACK_ARGUMENT_WIDTH`).
     pub settled: BTreeMap<u64, usize>,
+    /// The same of the functions each printed call of which shows one
+    /// argument for each parameter of the prototype, all numbers, enums and
+    /// pointers: a call takes no stack argument it does not show
+    /// (`decompile::listing::STACK_ARGUMENT_COUNT`).
+    pub counted: BTreeMap<u64, usize>,
     /// The header shown declares every parameter the text names, or the
     /// stored header would not either.
     declares: bool,
@@ -707,6 +712,8 @@ struct Context<'a> {
     register_calls: std::cell::RefCell<BTreeSet<(usize, usize)>>,
     /// The calls judged for [`Applied::settled`].
     widths_declared: std::cell::RefCell<declared_widths::Judged>,
+    /// See [`Applied::counted`].
+    counts_declared: std::cell::RefCell<declared_widths::Judged>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -1713,6 +1720,7 @@ fn apply_under(
         unproven: std::cell::Cell::new(None),
         register_calls: Default::default(),
         widths_declared: Default::default(),
+        counts_declared: Default::default(),
         float_result: None,
         stored_float: stored_float(if function.is_empty() { lines } else { function }),
         bits_in_both: bits_in_both(if function.is_empty() { lines } else { function }),
@@ -1984,6 +1992,7 @@ fn apply_under(
             summary: Value::Null,
             unproven: None,
             settled: BTreeMap::new(),
+            counted: BTreeMap::new(),
             declares: false,
             prototype: (false, false),
             naming: globals::Naming::default(),
@@ -2587,6 +2596,7 @@ fn apply_under(
         summary,
         unproven,
         settled: context.widths_declared.take().settled(lines),
+        counted: context.counts_declared.take().settled(lines),
         declares,
         prototype,
         naming,
@@ -6114,10 +6124,13 @@ impl Context<'_> {
         out: &mut Vec<LineEdit>,
         removed: &mut Vec<(usize, usize)>,
     ) {
-        let settle = |declared: bool| {
-            self.widths_declared
-                .borrow_mut()
-                .note(text, after, callee, declared);
+        let settle = |widths: bool, count: bool| {
+            for (judged, declared) in [
+                (&self.widths_declared, widths),
+                (&self.counts_declared, count),
+            ] {
+                (judged.borrow_mut()).note(text, after, callee, declared);
+            }
         };
         let (kept, kept_removed) = (out.len(), removed.len());
         let kept_enums = self.enum_arguments.borrow().len();
@@ -6167,7 +6180,7 @@ impl Context<'_> {
                 && removed.len() == kept_removed
                 && self.enum_arguments.borrow().len() == kept_enums
         {
-            settle(false);
+            settle(false, false);
             return;
         }
         let passed =
@@ -6204,7 +6217,15 @@ impl Context<'_> {
             && !removed[kept_removed..]
                 .iter()
                 .any(|&(from, to)| text[from..to].split(',').any(calls::numeric));
-        settle(applies && removed.len() > kept_removed && widths);
+        let goes = applies && removed.len() > kept_removed;
+        // An argument for each parameter, and a `?` behind them that goes.
+        let counted = || {
+            call_arguments(text, after).is_some_and(|spans| {
+                spans.len() == parameters + 1
+                    && (spans.last()).is_some_and(|&(from, to)| more(&text[from..to]))
+            })
+        };
+        settle(goes && widths, goes && counted());
         if !applies
             && removed.len() > kept_removed
             && reads.is_some_and(|reads| fits(&reads))

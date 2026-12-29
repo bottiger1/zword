@@ -165,6 +165,10 @@ pub enum IssueKind {
     /// argument, and code that is not known, which the callee hands the
     /// slot on to, may read more (`RecoveredCall::low_in_doubt`).
     CallStackArgumentWidth,
+    /// The callee of a call at the address takes the address of its stack
+    /// parameters, and the text may lack an argument it reads that way
+    /// (`RecoveredCall::stack_count_in_doubt`).
+    CallStackArgumentCount,
     /// A call at the address of a function whose prototype is not known
     /// may take a floating-point argument the function received and hands
     /// on (`pipeline::unknown_float_passthroughs`).

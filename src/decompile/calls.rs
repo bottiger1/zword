@@ -42,6 +42,15 @@ pub const MAX_STACK_ARGUMENTS: usize = 16;
 /// In a mask of stack parameter slots a function reads: it reads one past
 /// the most a call shows.
 pub(super) const PAST_STACK_ARGUMENTS: u32 = 1 << MAX_STACK_ARGUMENTS;
+/// In the same mask: it takes the address of one of the slots (a structure
+/// passed by value that it indexes or hands on), so that which it reads is not
+/// known.
+pub(super) const STACK_ARGUMENTS_BY_ADDRESS: u32 = PAST_STACK_ARGUMENTS << 1;
+/// In the same mask: it hands on or keeps the address of a slot it also loads
+/// (`g + look(&g)`, or `s.a + look(&s)`), so that it may take those behind it.
+pub(super) const STACK_ARGUMENT_HANDED: u32 = PAST_STACK_ARGUMENTS << 2;
+/// The bits of that mask that name slots.
+pub(crate) const STACK_ARGUMENT_SLOTS: u32 = (PAST_STACK_ARGUMENTS << 1) - 1;
 /// Stores walked back from a call while looking for its stack arguments.
 const MAX_STORE_WALK: usize = 256;
 /// Longest callee name printed.
@@ -2994,6 +3003,17 @@ pub struct RecoveredCall {
     pub(crate) unshown_floats: u8,
     #[serde(skip)]
     pub(crate) unshown_stack: bool,
+    /// The callee takes the address of a stack parameter, and which slots it
+    /// reads through it is not known: the list may lack a stack argument.
+    /// Nothing else is missing that `unshown_stack` says
+    /// (`pipeline::dropped_stack_arguments`).
+    #[serde(skip)]
+    pub(crate) stack_count_in_doubt: bool,
+    /// A jump that shows the stack parameters its callee loads, of one of
+    /// which the callee also hands on the address
+    /// ([`STACK_ARGUMENT_HANDED`]).
+    #[serde(skip)]
+    pub(crate) stack_handed_on: bool,
     /// XMM argument registers (bit N for XMM N) that hold a value the
     /// function computed and may equally be a temporary, at a position
     /// whose integer register may be the argument instead
@@ -4044,6 +4064,9 @@ pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource)
         }
         let Some(reads) = callees
             .stack_argument_reads(address, convention)
+            // What it takes by address is not listed: the call says so
+            // (`pipeline::drops_stack_argument`).
+            .map(|reads| reads & STACK_ARGUMENT_SLOTS)
             .filter(|&reads| reads != 0)
         else {
             continue;
@@ -5329,7 +5352,8 @@ fn read_arguments(
 /// The stack arguments of a direct call whose register arguments are its
 /// callee's own reads, all of them (`read_arguments`): the slots its callee
 /// loads, in order, each what the caller stored there, up to the last slot
-/// it loads. A slot the caller's stores do not show ends them; the call
+/// it loads, or as far as the caller wrote them where the callee takes the
+/// address of one. A slot the caller's stores do not show ends them; the call
 /// then does not show a stack argument its callee loads, and the function
 /// says so (`pipeline::dropped_stack_arguments`). A tail call's stack
 /// arguments are read where the jump is (`tail_stack_arguments`).
@@ -6744,6 +6768,92 @@ fn further_argument_in_doubt(
         .is_none_or(|end| !unwritten_from(function, site.mem, end, frame.sp))
 }
 
+/// Leaves out the last stack argument of a System V call where it may be no
+/// argument, and returns whether it did: gcc -Os pushes some register that is
+/// free (`push rdx`) to align the stack, before it pushes the arguments. Asked
+/// only of a callee that takes the address of its stack parameters, past the
+/// last one it loads; what another callee takes past its loads is not decided
+/// here. A value pushed from memory, or one the function computes for nothing
+/// but this push, is an argument.
+fn leave_out_alignment(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    args: &mut Vec<RecoveredArg>,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention @ CallConvention::SysvAmd64) = site.convention else {
+        return false;
+    };
+    let Some(reads) = reads_address(function, site, convention)
+        .and_then(|address| callees.stack_argument_reads(address, convention))
+        .filter(|reads| reads & (STACK_ARGUMENTS_BY_ADDRESS | STACK_ARGUMENT_HANDED) != 0)
+    else {
+        return false;
+    };
+    let Some((last, value)) = args
+        .iter()
+        .enumerate()
+        .filter_map(|(index, arg)| match arg.place {
+            ArgPlace::Stack { offset } => Some((offset, index, arg.value)),
+            _ => None,
+        })
+        .max()
+        .map(|(_, index, value)| (index, value))
+    else {
+        return false;
+    };
+    let shown = (args.iter())
+        .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+        .count();
+    let loaded = (u32::BITS - (reads & STACK_ARGUMENT_SLOTS).leading_zeros()) as usize;
+    let told = usize::from(told_arguments(function, site, None, callees).least);
+    if shown <= loaded.max(told.saturating_sub(argument_registers(convention).len())) {
+        return false;
+    }
+    let computed = matches!(
+        function.value(value).op,
+        Op::Load { .. }
+            | Op::Bin(..)
+            | Op::Not(_)
+            | Op::Neg(_)
+            | Op::Ext { .. }
+            | Op::Extract { .. }
+            | Op::Insert { .. }
+            | Op::Select { .. }
+    );
+    if computed && function.value(value).uses == 1 {
+        return false;
+    }
+    let at = (frame.and_then(|frame| first_slot_offset(function, site, frame, convention, false)))
+        .and_then(|first| {
+            first.checked_add(stack_argument_slot_bytes(convention) * (shown as i64 - 1))
+        });
+    let sp = frame.map(|frame| frame.sp);
+    let mut stores = function.values.iter().filter_map(|stored| match stored.op {
+        Op::Store { addr, v, .. }
+            if v == value && at.is_some() && sp_entry_offset(function, addr, sp?) == at =>
+        {
+            Some(stored.origin)
+        }
+        _ => None,
+    });
+    // `push reg` has one byte, or two; `mov [rsp + 8], reg` more.
+    let pushed = |origin| {
+        let members = function.origins.members(origin);
+        members.is_empty()
+            || (members.iter())
+                .filter_map(|&at| function.insns.get(at as usize))
+                .any(|insn| insn.size <= 2)
+    };
+    let stored = stores.next();
+    if stored.is_some_and(|first| !pushed(first)) && stores.all(|other| !pushed(other)) {
+        return false;
+    }
+    args.remove(last);
+    true
+}
+
 /// Whether nothing between the call before `memory` and `memory` can have
 /// written a byte at or above `end`, an offset from the entry stack pointer:
 /// on every path there are only stores proven to lie below it or outside the
@@ -6964,7 +7074,8 @@ fn reads_past(
     // The stack slots it loads.
     let slots = callees
         .stack_argument_reads(address, convention)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        & STACK_ARGUMENT_SLOTS;
     let stacked = args
         .iter()
         .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
@@ -7455,7 +7566,8 @@ fn leftovers(
     // before them are as doubtful as without them.
     let loaded = reads_address(function, site, convention)
         .and_then(|address| callees.stack_argument_reads(address, convention))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        & STACK_ARGUMENT_SLOTS;
     let base = outgoing_stack_base(convention).unwrap_or(0);
     let placed = args
         .iter()
@@ -8786,7 +8898,14 @@ fn describe(
                 > argument_registers(convention).len() + MAX_STACK_ARGUMENTS
         })
     });
+    let count_in_doubt = arity == Source::Summary || arity == Source::Heuristic;
+    let count_in_doubt = count_in_doubt
+        && !tail
+        && prototype.is_none()
+        && explicit_call_arguments
+        && leave_out_alignment(function, site, frame, &mut args, callees);
     let further = !all_declared
+        && !count_in_doubt
         && (past || further_argument_in_doubt(function, site, frame, &args, tail, callees));
     // A value stored for the call, or in a local variable: the text says that
     // it is not shown.
@@ -9030,6 +9149,8 @@ fn describe(
         incomplete_arguments,
         unshown_floats: 0,
         unshown_stack: false,
+        stack_count_in_doubt: count_in_doubt,
+        stack_handed_on: false,
         hide_arguments,
         variadic: prototype.map(|prototype| prototype.variadic),
         prototyped: prototype.is_some() || declared_numbers.is_some(),

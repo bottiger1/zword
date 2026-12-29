@@ -1524,9 +1524,10 @@ pub(super) fn rewrite_decompilation(
     // The types make a value the text shows another one than the code's.
     // The whole function says so, on each of its pages.
     let (unproven, settled) = match &applied {
-        Some(applied) if function.len() == lines.len() => {
-            (applied.unproven, applied.settled.clone())
-        }
+        Some(applied) if function.len() == lines.len() => (
+            applied.unproven,
+            [applied.settled.clone(), applied.counted.clone()],
+        ),
         Some(_) => unproven_under_types(
             root,
             binary_id,
@@ -1614,6 +1615,9 @@ pub(super) fn rewrite_decompilation(
     Ok(())
 }
 
+/// `types::present::Applied::settled` and `counted`.
+type Settled = [BTreeMap<u64, usize>; 2];
+
 /// Why the whole text `artifact` of the function at `entry` is not proven
 /// under the types of `set`, and the calls whose stack arguments they settle
 /// (`types::present::Applied`): `function` holds its lines, or none, and
@@ -1625,7 +1629,7 @@ fn unproven_under_types(
     set: &AnnotationSet,
     (entry, artifact, line_count): (u64, &str, usize),
     function: &[SourceLine],
-) -> (Option<&'static str>, BTreeMap<u64, usize>) {
+) -> (Option<&'static str>, Settled) {
     let read = if function.is_empty() {
         onecall::answer_lines(root, binary_id, session, entry, artifact, 0, line_count).ok()
     } else {
@@ -1633,7 +1637,10 @@ fn unproven_under_types(
     };
     let all: &[SourceLine] = read.as_deref().unwrap_or(function);
     if line_count == 0 || all.len() != line_count {
-        return (Some(crate::types::present::NOT_READ_WHOLE), BTreeMap::new());
+        return (
+            Some(crate::types::present::NOT_READ_WHOLE),
+            Settled::default(),
+        );
     }
     // Longer texts are shown without what travels between functions.
     let session = session.filter(|_| line_count <= crate::types::flow::MAX_LINES);
@@ -1658,24 +1665,26 @@ fn unproven_under_types(
         held,
     )
     .map_or_else(Default::default, |applied| {
-        (applied.unproven, applied.settled)
+        (applied.unproven, [applied.settled, applied.counted])
     })
 }
 
 /// Whether the types settle everything the whole text `artifact` of the
 /// function at `entry` is partial for: each reason is a stack argument that
 /// may be read wider than it was written, at a direct call of a function
-/// whose prototype declares it no wider in each call the text prints
-/// (`settled`, `types::present::Applied::settled`). The code of the call,
+/// whose prototype declares it no wider in each call the text prints, or one
+/// that may be missing, where each shows as many as the prototype declares
+/// (`settled`, [`Settled`]). The code of the call,
 /// which the image has to show, says which function that is.
 fn settled_by_types(
     root: &Path,
     binary_id: &str,
     session: Option<&Session<'_>>,
     (entry, artifact): (u64, &str),
-    settled: &BTreeMap<u64, usize>,
+    settled: &Settled,
 ) -> bool {
-    if settled.is_empty() {
+    use crate::decompile::listing::{STACK_ARGUMENT_COUNT, STACK_ARGUMENT_WIDTH};
+    if settled.iter().all(BTreeMap::is_empty) {
         return false;
     }
     let Ok(page) = crate::decomp_store::read_diagnostic_page(
@@ -1691,21 +1700,28 @@ fn settled_by_types(
     if page.omitted_unknowns != 0
         || page.unknowns.is_empty()
         || page.unknowns.len() != page.unknown_count
-        || (page.unknowns.iter())
-            .any(|unknown| unknown.reason != crate::decompile::listing::STACK_ARGUMENT_WIDTH)
     {
         return false;
     }
     let Some(Ok(Ok((_, image)))) = session.map(Session::kept_image) else {
         return false;
     };
-    let sites: BTreeSet<Option<u64>> = page.unknowns.iter().map(|at| at.address).collect();
-    let mut calls: BTreeMap<u64, usize> = BTreeMap::new();
-    for site in sites {
-        // call rel32
+    let mut sites: BTreeSet<(usize, Option<u64>)> = BTreeSet::new();
+    for unknown in &page.unknowns {
+        let kind = [STACK_ARGUMENT_WIDTH, STACK_ARGUMENT_COUNT]
+            .iter()
+            .position(|reason| unknown.reason == *reason);
+        let Some(kind) = kind else {
+            return false;
+        };
+        sites.insert((kind, unknown.address));
+    }
+    let mut calls: BTreeMap<(usize, u64), usize> = BTreeMap::new();
+    for (kind, site) in sites {
+        // call rel32, or jmp rel32
         let target = site.and_then(|site| {
             let code = image.read_code(site, 5).ok()?;
-            let (&0xe8, relative) = code.split_first()? else {
+            let (&(0xe8 | 0xe9), relative) = code.split_first()? else {
                 return None;
             };
             let relative = i32::from_le_bytes(relative.try_into().ok()?);
@@ -1714,12 +1730,12 @@ fn settled_by_types(
         let Some(target) = target else {
             return false;
         };
-        *calls.entry(target).or_default() += 1;
+        *calls.entry((kind, target)).or_default() += 1;
     }
     // A call the text does not print was not judged.
-    calls
-        .iter()
-        .all(|(callee, sites)| settled.get(callee).is_some_and(|printed| sites <= printed))
+    calls.iter().all(|((kind, callee), sites)| {
+        (settled[*kind].get(callee)).is_some_and(|printed| sites <= printed)
+    })
 }
 
 /// Say in a decompile answer that the text it shows is complete, where the

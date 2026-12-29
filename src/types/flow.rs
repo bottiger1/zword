@@ -4964,7 +4964,7 @@ impl World for Stored<'_> {
             } else {
                 floats.count_ones() as usize
             };
-        let count = match highest(stack) {
+        let count = match highest(stack & crate::decompile::calls::STACK_ARGUMENT_SLOTS) {
             0 => count,
             slots => count.max(registers + slots),
         };
