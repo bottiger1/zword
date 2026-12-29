@@ -339,6 +339,9 @@ pub struct Tree {
     /// the frame their address starts in (`hide_saves`), which the text
     /// states.
     pub stores_within_objects: u32,
+    /// Frame addresses with an index, and the slots shown apart from the
+    /// frame (`indexed_frame`).
+    pub indexed: super::indexed_frame::IndexedFrame,
     /// Microsoft x64 parameter spills to their home slots, which are not
     /// printed, and the loads of those slots, printed as the parameter.
     pub homes: super::home_space::Homes,
@@ -2948,6 +2951,7 @@ struct Plan {
     /// Other printed stores that could reach the return address only by
     /// leaving the object of the frame their address starts in.
     stores_within_objects: u32,
+    indexed: super::indexed_frame::IndexedFrame,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
     /// Loads of read-only image data printed at each reader as the literal
@@ -3108,6 +3112,7 @@ fn hide_saves(
     let (mut return_slot_stores, mut bounded_stores) = (0_u32, 0_u32);
     let mut bounded_through_calls = false;
     let mut stores_within_objects = 0_u32;
+    let mut indexed = super::indexed_frame::IndexedFrame::default();
     // Whether every access whose reach is not known starts from an object
     // that is no save (`local_origins`).
     let mut within_locals = false;
@@ -3148,6 +3153,24 @@ fn hide_saves(
             function, calls, convention, &frame, &memory, &stored, &saved, &accesses,
         );
         within_locals = in_objects.iter().all(|&(local, _)| local);
+        let handed: Vec<ValueId> = (calls.calls.iter())
+            .flat_map(|call| call.args.iter().map(|arg| arg.value))
+            .collect();
+        let checks: Vec<ValueId> = (0..function.values.len() as ValueId)
+            .filter(|&id| left_out_call(function, calls, id))
+            .collect();
+        indexed = super::indexed_frame::indexed_frame(
+            function,
+            &super::indexed_frame::Facts {
+                sp,
+                microsoft: convention == CallConvention::MicrosoftX64,
+                saves: &saved,
+                printed: marked,
+                handed: &handed,
+                checks: &checks,
+            },
+            |addr, bytes| variable_stack_reach(function, calls, addr, sp, &memory, bytes).flatten(),
+        );
         for (&Access { store, addr, reach }, &(_, all)) in accesses.iter().zip(&in_objects) {
             if !store || !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
@@ -3434,6 +3457,7 @@ fn hide_saves(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        indexed,
     }
 }
 
@@ -3999,6 +4023,8 @@ struct Saves {
     /// Other printed stores that could reach the return address only by
     /// leaving the object of the frame their address starts in.
     stores_within_objects: u32,
+    /// Frame addresses with an index (`indexed_frame`).
+    indexed: super::indexed_frame::IndexedFrame,
 }
 
 /// The stack objects the frame address `addr` may point into, as the
@@ -4970,6 +4996,7 @@ fn plan(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        indexed,
     } = hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
     // spills to their home slots are left out and the slots read as the
@@ -5040,6 +5067,7 @@ fn plan(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        indexed,
         homes,
         variadic,
         constant_loads,
@@ -9735,6 +9763,7 @@ fn build_layout(
         bounded_stores: builder.plan.bounded_stores,
         bounded_through_calls: builder.plan.bounded_through_calls,
         stores_within_objects: builder.plan.stores_within_objects,
+        indexed: builder.plan.indexed.clone(),
         for_loops: Vec::new(),
         early_loads,
         shapes: std::rc::Rc::clone(&prepared.shapes),
