@@ -488,6 +488,53 @@ pub(super) fn read_scalars(function: &Function) -> BTreeSet<ValueId> {
     calls
 }
 
+/// Whether a return shows XMM0 (and XMM1) alone, taking what RAX holds for a leftover
+/// (`emit::returned_at`), in a function that reads what different calls left
+/// in XMM0 after they join. That the calls returned numbers says nothing about
+/// what the function returns, and a value it set in RAX may be the result.
+pub(super) fn rax_beside_joined_scalars(function: &Function) -> bool {
+    if function.float_result.is_some() || !joins_scalars(function) {
+        return false;
+    }
+    let pair = (function.result_pair)
+        .is_some_and(|proof| proof.pair == super::return_uses::ResultPair::Xmm0Xmm1);
+    function.blocks.iter().any(|block| {
+        let Terminator::Return { values, .. } = &block.term else {
+            return false;
+        };
+        let vector = pair
+            || matches!(
+                super::emit::returned_at(function, values),
+                Some((RetLoc::Vector(_), _))
+            );
+        vector
+            && values.iter().any(|&(loc, value)| {
+                matches!(loc, RetLoc::Integer(var) if function.var_name(var) == "rax")
+                    && !matches!(function.value(value).op, Op::LiveIn(_) | Op::Unknown { .. })
+            })
+    })
+}
+
+/// Whether something but a return reads the join of what different calls left
+/// in XMM0.
+fn joins_scalars(function: &Function) -> bool {
+    let left = |id: ValueId| match function.value(id).op {
+        Op::CallResult {
+            call,
+            loc: RetLoc::Live(var),
+        } if function.var_name(var) == "xmm0" => Some(call),
+        _ => None,
+    };
+    (function.values.iter().enumerate()).any(|(id, value)| {
+        let Op::Phi { inputs, .. } = &value.op else {
+            return false;
+        };
+        let calls: Option<BTreeSet<ValueId>> =
+            inputs.iter().map(|&(_, input)| left(input)).collect();
+        calls.is_some_and(|calls| calls.len() > 1) && !only_returned(function, id as ValueId)
+    })
+}
+
 /// Whether only returns read `id`, itself or through joins.
 fn only_returned(function: &Function, id: ValueId) -> bool {
     let mut joined = vec![id];

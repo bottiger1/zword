@@ -1146,3 +1146,22 @@ fn a_call_that_gives_nothing_keeps_its_declaration() {
         assert_eq!(line, shown);
     }
 }
+
+/// `return xmm0;` of a `uint128_t` in a function declared `double` would
+/// convert the bits as a number.
+#[test]
+fn a_whole_register_is_not_returned_as_a_double() {
+    for claim in [
+        "inferred double (XMM0 may hold a double result; 1 call site reads XMM0)",
+        "inferred void (XMM0 may hold a double result; no caller reads XMM0)",
+    ] {
+        let text = format!(
+            "// return type: {claim}\n\
+             /*?*/ /*xmm0*/ uint128_t f(uint64_t rdi, uint128_t xmm0) {{\n\
+             \x20   *(uint32_t*)(rdi + 4) = 0;\n\
+             \x20   return /*?*/ /*xmm0*/ xmm0;\n\
+             }}"
+        );
+        assert_eq!(readable(&text).0, text);
+    }
+}
