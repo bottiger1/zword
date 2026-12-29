@@ -1124,3 +1124,25 @@ fn declarations_of_several_types_are_a_line_each() {
         assert_eq!(super::guesses::several_types(line), None, "{line}");
     }
 }
+
+/// The value of a function returning nothing, whose line declares a variable
+/// other lines need; another line only loses the mark.
+#[test]
+fn a_call_that_gives_nothing_keeps_its_declaration() {
+    for (line, shown) in [
+        (
+            "    uint64_t v3 = act(9) /* gives nothing */;",
+            "    uint64_t v3; act(9);",
+        ),
+        (
+            "    struct A *v3 = act(9) /* gives nothing */;",
+            "    struct A *v3; act(9);",
+        ),
+        ("    act(9) /* gives nothing */;", "    act(9);"),
+        ("    uint64_t v3 = act(9);", "    uint64_t v3 = act(9);"),
+    ] {
+        let mut line = line.to_owned();
+        super::guesses::declare_without_value(&mut line);
+        assert_eq!(line, shown);
+    }
+}

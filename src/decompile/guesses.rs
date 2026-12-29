@@ -583,6 +583,7 @@ pub fn apply_framed_with(
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
+        declare_without_value(line);
     }
     for name in written {
         if let Some(at) = declaration(lines)
@@ -610,6 +611,24 @@ pub fn apply_framed_with(
         super::quiet::mark_empty_arms(lines);
     }
     guesses
+}
+
+/// `uint64_t v3 = f() /* gives nothing */;`, of a `void` f, as
+/// `uint64_t v3; f();`, and any other line without the mark
+/// ([`crate::types::present::GIVES_NOTHING`]).
+pub(super) fn declare_without_value(line: &mut String) {
+    let mark = format!(" {}", crate::types::present::GIVES_NOTHING);
+    let Some(at) = line.find(&mark) else {
+        return;
+    };
+    line.replace_range(at..at + mark.len(), "");
+    if let Some(equals) = line.find(" = ")
+        && let [_, .., name] = line[..equals].split_whitespace().collect::<Vec<_>>()[..]
+        && name.trim_start_matches('*').starts_with('v')
+        && !line.trim_start().starts_with("if ")
+    {
+        line.replace_range(equals..equals + 3, "; ");
+    }
 }
 
 /// The parameters the type layer's object `types` lists as references.

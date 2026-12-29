@@ -629,7 +629,25 @@ fn a_void_call_that_declares_a_variable_stands_alone() {
         ("0x7000", "void act(int n)"),
     ];
     let world = Some(&Lossy as &dyn flow::World);
-    let text = flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world).join("\n");
-    assert!(text.contains("    uint64_t v3; act(9)"), "{text}");
-    assert!(text.contains("    v3 = n & 3u;"), "{text}");
+    let mut lines = flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world);
+    let marked = (lines.iter())
+        .position(|line| line.contains("uint64_t v3 = act(9)") && line.contains(GIVES_NOTHING))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    // A loop keeps the readable view from giving the later value a variable
+    // of its own.
+    let value = (lines.iter().rposition(|line| line.contains("v3 = "))).unwrap();
+    assert!(value > marked, "{lines:#?}");
+    lines.splice(
+        value..value,
+        [
+            "    do {",
+            "        *c = *c + g(n);",
+            "    } while (*c < k);",
+        ]
+        .map(str::to_owned),
+    );
+    crate::decompile::guesses::apply(&mut lines, true, &Default::default());
+    let text = lines.join("\n");
+    assert!(!text.contains("gives nothing"), "{text}");
+    assert!(!text.contains("= act("), "{text}");
 }
