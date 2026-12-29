@@ -3178,7 +3178,7 @@ fn a_frame_object_has_the_type_its_callee_takes() {
         assert!(draw.contains("    struct Vec b;"), "{draw}");
         // `z` is stored by itself in both objects.
         assert_eq!(draw.matches(".z = ").count(), 2, "{draw}");
-        assert!(draw.contains("line(frame.a, frame.b)"), "{draw}");
+        assert!(draw.contains("line(a, b)"), "{draw}");
         let look = text("look");
         assert!(look.contains("    struct Hit hit;"), "{look}");
         assert!(look.contains("hit.gait"), "{look}");
@@ -6120,6 +6120,35 @@ fn frame_locals_have_their_types() {
     for name in ["both", "three"] {
         assert!(!text.contains(name), "{name}: {text}");
     }
+}
+
+/// `bindings.cpp`, `/Od`: the PDB has the parts of `auto [corners, links] =
+/// make_mesh(n);` as two variables, but the callee writes both through the
+/// address of the first. Variables stand by themselves only where they do not
+/// lie as the members of one object would.
+#[test]
+fn parts_of_one_object_stay_together() {
+    let scratch = fixtures::Scratch::new("types-typed-bindings");
+    let store = scratch.0.join("store");
+    let id = typed_frame(&scratch.0.join("in"), &store, "bindings_od");
+    for (name, together, given) in [
+        // The object a callee returns, a constructor's and a base's.
+        ("returned", true, "make_mesh(frame.corners, n)"),
+        ("constructed", true, "Ends::Ends(&frame.from, "),
+        ("wiped", true, "Wipe<Span>::wipe(&frame.from)"),
+        // A `void *` is to any number of bytes.
+        ("filled", true, "fill(&frame.from, n)"),
+        // The callee goes on from the first member to the whole.
+        ("sent", true, "send(&frame.head)"),
+        ("apart", false, "memset(&to, 0, 0xc)"),
+    ] {
+        let text = readable(&store, &id, name);
+        assert!(text.contains(given), "{name}: no `{given}` in\n{text}");
+        assert_eq!(text.contains("struct frame_"), together, "{name}: {text}");
+    }
+    let text = readable(&store, &id, "apart");
+    assert!(text.contains("    struct Point from;"), "{text}");
+    assert!(text.contains("    struct Point to;"), "{text}");
 }
 
 /// Bytes of the frame that hold one variable after another, `shared.cpp`: a

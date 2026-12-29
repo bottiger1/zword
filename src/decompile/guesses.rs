@@ -499,6 +499,9 @@ fn rewrite(
     };
     // No line of the function: a member read where its copy was used.
     lines.retain(|line| line.trim_start() != crate::types::present::READ_IN_PLACE);
+    // The members of the frame that are variables of their own, and the guesses
+    // the structure is.
+    let mut variables = (Vec::new(), 0);
     if whole {
         crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
@@ -524,7 +527,8 @@ fn rewrite(
             if let Some(at) = declaration(lines) {
                 let made = super::stack_arrays::apply(lines, at, &stack, private_slots);
                 frame = made.frame;
-                guesses.add(Candidate::StackFrame, typed + made.guessed);
+                guesses.add(Candidate::StackFrame, typed);
+                variables = (made.variables, made.guessed);
             }
         }
         let unordered = unordered_operands(lines);
@@ -630,6 +634,10 @@ fn rewrite(
         {
             lines[at].remove(place - 1);
         }
+    }
+    let (variables, guessed) = variables;
+    if variables.is_empty() || !super::stack_objects::name_variables(lines, &variables) {
+        guesses.add(Candidate::StackFrame, guessed);
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
