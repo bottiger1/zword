@@ -2380,22 +2380,11 @@ impl Context<'_> {
         }
     }
 
-    /// Whether [`Self::void_call`] edits line `index` of the function.
-    pub(super) fn stands_alone(&self, index: usize) -> bool {
-        self.void_calls.contains_key(&index) || self.void_values.contains(&index)
-    }
-
     /// The edit that leaves out the variable [`Self::plan_void_results`]
-    /// found unread on line `index` of the function, or its value.
+    /// found unread on line `index` of the function.
     pub(super) fn void_call(&self, line: &SourceLine, index: usize, edits: &mut Vec<LineEdit>) {
         if let Some(&(from, to)) = self.void_calls.get(&index) {
             own::replace(edits, &line.text, from, to, String::new(), "return");
-        }
-        // `uint64_t v3; f();` where other lines need the declaration.
-        if self.void_values.contains(&index)
-            && let Some(at) = line.text.find(" = ")
-        {
-            own::replace(edits, &line.text, at, at + 3, "; ".to_owned(), "return");
         }
     }
 

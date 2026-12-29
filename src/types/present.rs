@@ -102,7 +102,7 @@ mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use mirrors::READ_IN_PLACE;
-pub(crate) use own::{STATED_VOID, caller_reads, float_literal};
+pub(crate) use own::{GIVES_NOTHING, STATED_VOID, caller_reads, float_literal};
 mod declared_widths;
 mod elements;
 mod globals;
@@ -2021,7 +2021,7 @@ fn apply_under(
             if context.float_call(line, edits.len(), &mut line_edits) {
                 // The call gives its number, and nothing reads RAX after it,
                 // also of a routine in assembly, which the PDB calls `void`.
-            } else if context.stands_alone(edits.len()) {
+            } else if context.void_calls.contains_key(&edits.len()) {
                 context.void_call(line, edits.len(), &mut line_edits);
             } else {
                 context.void_result(
