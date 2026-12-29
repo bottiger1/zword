@@ -930,6 +930,9 @@ struct Printer<'a> {
     /// Folded calls waiting for the read of their result: the variable, the
     /// effect and its result.
     folded: Vec<(VarIx, ValueId, ValueId)>,
+    /// In a shuffle, the variables of `folded` that its operands read so far:
+    /// it may name one for each lane.
+    fold_read: Option<Vec<VarIx>>,
     /// Variables declared on one line after the function's header, because
     /// they are first named in a nested block or read before assigned.
     top_declared: Vec<bool>,
@@ -1301,6 +1304,9 @@ impl Printer<'_> {
             self.note_other_read(var);
             self.note_lane_other(var);
             let (_, effect, bind) = self.folded.remove(position);
+            if let Some(read) = &mut self.fold_read {
+                read.push(var);
+            }
             self.effect_expression(line, effect, bind);
             return;
         }
@@ -1315,6 +1321,9 @@ impl Printer<'_> {
         if self.rode.contains(&var) {
             self.ride_failed.push(var);
         }
+        // The call is printed where it was read first, and nothing writes
+        // the variable.
+        self.fold_failed |= (self.fold_read.as_ref()).is_some_and(|read| read.contains(&var));
         if let Some(returned) = self.substitute
             && returned.var() == var
         {
@@ -2447,6 +2456,8 @@ impl Printer<'_> {
             }
             (vector::Shown::Vector(domain), vector::Shown::Integer)
                 if self.vector_literal(line, id, domain) => {}
+            (vector::Shown::Vector(domain), vector::Shown::Integer)
+                if operation && self.vector_load(line, id, domain) => {}
             (vector::Shown::Vector(domain), vector::Shown::Integer) => {
                 self.cast(line, id, domain.type_name());
                 if !operation {
@@ -4124,6 +4135,7 @@ impl Printer<'_> {
             );
             let plain = cond.negate.then(|| {
                 let mut scratch = Line::new(0);
+                let read = std::mem::take(&mut self.fold_read);
                 self.condition_at(
                     &mut scratch,
                     Cond {
@@ -4132,6 +4144,7 @@ impl Printer<'_> {
                     },
                     min,
                 );
+                self.fold_read = read;
                 scratch.text
             });
             (self.folded, self.substitute, self.riding, self.rode) = after;
@@ -7475,6 +7488,15 @@ impl Printer<'_> {
             .iter()
             .map(|&operand| self.reads(operand, var, depth + 1))
             .sum();
+        // The text of a shuffle names a vector once for each lane it takes
+        // from it, however the code moved them.
+        if reads == 1
+            && let Some(named) = self.shuffle_reads(id)
+        {
+            return (named.iter())
+                .map(|&operand| self.reads(operand, var, depth + 1))
+                .sum();
+        }
         reads * self.mask_reads(id)
     }
 
@@ -10751,6 +10773,7 @@ fn emit_tree(
             orphan_joins: 0,
             condensed,
             folded: Vec::new(),
+            fold_read: None,
             fold_failed: false,
             riding: Vec::new(),
             rode: Vec::new(),
