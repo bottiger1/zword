@@ -238,7 +238,7 @@ fn a_number_kept_over_a_call_stays_where_the_callee_reads_it() {
 }
 
 /// `early(Pair{y, y + 151.5f}, n)` passes both numbers in XMM0: the call
-/// shows the whole register, its second number shifted into place. A callee
+/// shows the whole register, its numbers in the order of its lanes. A callee
 /// that takes one `float` is shown that.
 #[test]
 fn a_structure_of_two_floats_is_shown_whole() {
@@ -250,7 +250,7 @@ fn a_structure_of_two_floats_is_shown_whole() {
         assert!(!text.contains("// partial"), "{text}");
         assert!(line.contains("/*xmm0*/ "), "{line}");
         assert!(line.contains("151.5f"), "{line}");
-        assert!(line.contains("<< 0x20"), "{line}");
+        assert!(line.contains("_mm_unpacklo_ps("), "{line}");
     }
     let text = fixture.text("calls_single", &[]);
     assert!(
@@ -283,7 +283,7 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     let text = kept.text("stores_both", &[]);
     assert_eq!(text.matches("/*float*/").count(), 2, "{text}");
     let text = kept.text("indexed", &[]);
-    assert!(text.contains("(7, 1, 2, 3, 4, 5, v3, 0x4d)"), "{text}");
+    assert!(text.contains("(7, 1, 2, 3, 4, 5, v2, 0x4d)"), "{text}");
     let text = kept.text("joined", &[]);
     assert!(text.contains("(7, 1, 2, 3, 4, 5, rsi, "), "{text}");
     let text = kept.text("loaded", &[]);

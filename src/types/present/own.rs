@@ -2456,10 +2456,15 @@ impl Context<'_> {
         if value.is_empty() || value.contains(';') {
             return;
         }
-        // The bits of a number are computed without a call.
-        let plain = value
-            .replace("__float_bits(", "(")
-            .replace("__double_bits(", "(");
+        // The bits of a number are computed without a call, and so are the
+        // lanes of a vector.
+        let plain = vector_values(value, |name| {
+            (self.spellings.get(name)).is_some_and(|spelling| {
+                matches!(spelling.as_str(), "__m128" | "__m128d" | "__m128i")
+            })
+        })
+        .replace("__float_bits(", "(")
+        .replace("__double_bits(", "(");
         // The address of a global takes no load.
         let plain = if known {
             plain.replace("&g_", "&")
@@ -2570,6 +2575,76 @@ pub(crate) fn caller_reads(evidence: &str) -> bool {
     ]
     .iter()
     .any(|reads| evidence.contains(reads))
+}
+
+/// `value` for [`super::pure_argument`]: without the names of the intrinsics
+/// that compute a vector from their operands alone, and without the lane
+/// read from a name that `vector` says is one (`v1[2]`).
+fn vector_values(value: &str, vector: impl Fn(&str) -> bool) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut plain = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find(word) {
+        plain.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        rest = after;
+        let computes = name == "_MM_SHUFFLE"
+            || name.strip_prefix("_mm_").is_some_and(|operation| {
+                [
+                    "set1_",
+                    "setr_",
+                    "set_",
+                    "unpacklo_",
+                    "unpackhi_",
+                    "movelh_",
+                    "movehl_",
+                    "move_ss",
+                    "move_sd",
+                    "shuffle_",
+                    "cast",
+                    "cvtss_f32",
+                    "cvtsd_f64",
+                    "cvtsi",
+                    "and_",
+                    "or_",
+                    "xor_",
+                    "andnot_",
+                    "add_",
+                    "sub_",
+                    "mul_",
+                ]
+                .iter()
+                .any(|start| operation.starts_with(start))
+            });
+        if computes && rest.starts_with('(') {
+            continue;
+        }
+        // `0.5f`: a number, no member.
+        if name.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(fraction) = rest.strip_prefix('.')
+        {
+            plain.push('0');
+            rest = fraction.trim_start_matches(word);
+            continue;
+        }
+        if name.starts_with("_mm_setzero_") && rest.starts_with("()") {
+            plain.push('0');
+            rest = &rest[2..];
+            continue;
+        }
+        plain.push_str(name);
+        if vector(name)
+            && let Some((lane, after)) = rest.strip_prefix('[').and_then(|at| at.split_once(']'))
+            && lane.len() == 1
+            && lane.bytes().all(|b| b.is_ascii_digit())
+        {
+            rest = after;
+        }
+    }
+    plain.push_str(rest);
+    plain
 }
 
 /// Where `line` says what the code alone shows of the return type, says that
@@ -2825,6 +2900,33 @@ mod tests {
         assert!(!low("    return v1 / rsi << 0x20;"));
         assert!(!low("    return v1 | (rsi << 0x20 >> 3);"));
         assert!(!low("    return v1 | (rsi << v2);"));
+    }
+
+    /// Vectors made of variables and numbers, and their lanes, are values; a
+    /// load, an element of an array, a call and a conversion that rounds as
+    /// MXCSR says are not.
+    #[test]
+    fn a_vector_of_variables_is_a_value() {
+        let vector = |name: &str| name == "v1" || name == "xmm0";
+        for (text, value) in [
+            ("_mm_setr_ps(v1[0], v1[1], xmm0[1], 0.0f)", true),
+            (
+                "_mm_shuffle_ps(v1, _mm_setzero_ps(), _MM_SHUFFLE(1, 0, 1, 0))",
+                true,
+            ),
+            ("(uint128_t)_mm_set1_ps(-1.5f)", true),
+            ("_mm_unpacklo_ps(v1, *(__m128*)rdi)", false),
+            ("_mm_setr_ps(v2[0], v1[1], 0.0f, 0.0f)", false),
+            ("_mm_setr_ps(v1[v2], v1[1], 0.0f, 0.0f)", false),
+            ("_mm_setr_ps(rdi->field_4, 0.0f, 0.0f, 0.0f)", false),
+            ("_mm_setr_ps(f(v2), 0.0f, 0.0f, 0.0f)", false),
+            ("_mm_loadl_epi64(v2)", false),
+            ("_mm_cvtss_si32(v1)", false),
+            ("_mm_setzero_ps", true),
+        ] {
+            let plain = vector_values(text, vector);
+            assert_eq!(pure_argument(&plain), value, "{text}: {plain}");
+        }
     }
 
     /// The conditional is an argument of a call by a name or a pointer, or
