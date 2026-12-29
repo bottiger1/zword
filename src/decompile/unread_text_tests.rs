@@ -910,3 +910,34 @@ fn a_line_that_ends_with_a_return_ends_the_run() {
     let read = text("\n    if (v2 == 3) {\n        sub_1100(v1); return;\n    }");
     assert_eq!(left(&read), read);
 }
+
+#[test]
+fn a_lane_of_a_vector_reads_no_memory() {
+    let lines = |header: &str| {
+        let text = [
+            header,
+            "    __m128 v1, v2;",
+            "    float v3 = v1[1];",
+            "    float v4 = ((__m128)xmm0)[1];",
+            "    v2 = (__m128)x;",
+            "}",
+        ]
+        .map(str::to_owned);
+        unread_assignments(&text, &[])
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("void f(uint128_t x) {"), [2, 3, 4]);
+    // An index does, through a pointer or of an object of the program.
+    let unread = |body: &str| left(&format!("    {body}\n    g_6000 = 1;"));
+    for load in [
+        "uint32_t v1 = v2[1];",
+        "float v1 = ((__m128*)rcx)[1];",
+        "float v1 = rcx->v2[1];",
+    ] {
+        let text = unread(&format!("__m128 v2 = rdx;\n    {load}"));
+        assert_eq!(text.contains(load), !load.contains("= v2"), "{text}");
+    }
+    let load = "uint32_t *v2 = rcx + 1;\n    uint32_t v1 = v2[1];";
+    assert!(unread(load).contains(load));
+}
