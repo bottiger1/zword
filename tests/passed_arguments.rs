@@ -626,6 +626,40 @@ fn a_possible_fifth_argument_stays_behind_a_list_the_prototype_filled() {
             assert!(text.contains(call), "{file} {function}: {text}");
         }
         let text = fixture.typed_text("all_noted_slot");
-        assert!(text.contains("4th to 5th argument? */"), "{file}: {text}");
+        assert!(
+            text.contains("four(s, 1, v1 /* 4th to 5th argument? */)"),
+            "{file}: {text}"
+        );
+    }
+}
+
+/// `if (i) registry->holds(i)` tests RDX before it passes it, and nothing in
+/// the machine code says that the call takes it: the prototype of the table's
+/// slot does, also in the table of a second base. A slot whose function has no
+/// such parameter is not given what the register holds.
+#[test]
+fn a_virtual_call_shows_the_registers_its_prototype_has_parameters_in() {
+    for file in ["slots_o1.dll", "slots_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("hold", "v2->__vftable->holds(v2, v1)"),
+            ("second_base", "v2->__vftable->put(v2, v1)"),
+            ("own_slot", "v2->__vftable->own(v2, v1)"),
+            ("hold_received", "v1->__vftable->holds(v1, i)"),
+            ("kind_of", "v1->__vftable->kind_of(v1, k)"),
+            ("step", "v2->__vftable->step(v2, v1, by)"),
+            ("count", "v1->__vftable->count(v1)"),
+            ("right", "v1->__vftable->right(v1)"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+            assert!(
+                !text.contains("the call shows"),
+                "{file} {function}: {text}"
+            );
+        }
+        // The number is in XMM1, which the note does not name: still marked.
+        let text = fixture.typed_text("weigh");
+        assert!(text.contains("the call shows 1 */"), "{file}: {text}");
     }
 }

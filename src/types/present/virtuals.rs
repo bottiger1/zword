@@ -231,6 +231,7 @@ impl Context<'_> {
                 {
                     own::replace(edits, text, start, stop, list, "argument");
                 } else {
+                    self.noted_arguments(text, end, &signature, edits);
                     self.fewer_arguments(text, end, &signature, true, edits);
                     self.zero_arguments(text, end, &signature, edits);
                 }
@@ -282,6 +283,46 @@ impl Context<'_> {
         }
         let callee = (flow::Called::Entry(offset), function.name.as_str(), sites);
         self.pointed_arguments(text, after, callee, &function.signature)
+    }
+
+    /// Moves what the note of a virtual call names as only possible into its
+    /// list, where the prototype `signature` of the slot has a parameter in
+    /// that register ([`Self::possible_arguments`]).
+    fn noted_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        if signature.variadic || self.hidden_return(signature) != Ok(None) {
+            return;
+        }
+        let Some((mut spans, close)) = super::argument_list(text, after) else {
+            return;
+        };
+        if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
+            spans.clear();
+        }
+        let number = |&(from, to): &(usize, usize)| {
+            super::calls::in_number_register(text[from..to].trim_start())
+        };
+        let numbers = spans.iter().filter(|span| number(span)).count();
+        // A list that does not agree with the prototype speaks against the slot
+        // being that function's.
+        if self.abi.name == "win64"
+            && spans
+                .iter()
+                .zip(&signature.params)
+                .any(|(span, (_, ty))| number(span) != self.number(ty).is_some())
+        {
+            return;
+        }
+        let passed = self.possible_arguments(text, after, (&spans, close), numbers, signature);
+        let new: Vec<LineEdit> = passed.into_iter().flat_map(|entry| entry.edits).collect();
+        if (new.iter()).all(|edit| self.whole(edit.start, edit.end, edits)) {
+            edits.extend(new);
+        }
     }
 
     /// The variable `loaded` of `text` begins with, and the offsets of the
