@@ -1035,6 +1035,7 @@ impl Body {
         // Writes.
         let mut reads: BTreeMap<usize, Reads> = BTreeMap::new();
         let mut nested = std::collections::BTreeSet::new();
+        let mut last = std::collections::BTreeSet::new();
         for index in 0..line.tokens.len() {
             if !line.variable(index) {
                 continue;
@@ -1075,12 +1076,16 @@ impl Body {
                     .and_then(|step| i64::try_from(step).ok())
                     .map_or(Write::Modified, Write::Step)
             };
+            let range_end = range.end;
             let name = text[range].to_owned();
             if let Write::Result(call) = write {
                 self.calls[call].kept = Kept::Assigned(name.clone());
             }
             if !is_declared && !text[..line.span(index).start].trim().is_empty() {
                 nested.insert(index);
+            }
+            if text[expression_end(text, range_end)..].trim() == ";" {
+                last.insert(index);
             }
             let word = assigned.filter(|_| write == Write::Value);
             let var = self.var(&name);
@@ -1256,6 +1261,7 @@ impl Body {
                 line: self.line,
                 sure,
                 nested: nested.contains(&index),
+                last: last.contains(&index),
                 reads: match event {
                     Event::Use(_) | Event::Started => {
                         reads.remove(&index).unwrap_or_else(|| goes_on(range.start))
@@ -1925,7 +1931,14 @@ pub struct Solved {
     pub rests: BTreeMap<String, Rests>,
     /// The variables that get what is kept in the frame, by whatever way.
     pub kept: std::collections::BTreeSet<String>,
+    /// The lines on which a parameter holds another value than its caller
+    /// gave it, of another type than its own: that type, or none where no
+    /// one type is shown.
+    pub replaced: Replaced,
 }
+
+/// See [`Solved::replaced`].
+pub type Replaced = BTreeMap<String, BTreeMap<usize, Option<Fact>>>;
 
 impl Solved {
     /// Whether a type rests on what [`BELOW`] says.
@@ -1962,6 +1975,8 @@ struct Solver<'b, 'f> {
     pointer_bytes: u64,
     /// Stated types that travel.
     stated: HashMap<String, Fact>,
+    /// Where they are not those of the values.
+    replaced: &'b Replaced,
     /// Every variable the set types.
     typed: std::collections::BTreeSet<String>,
     own_return: Option<Fact>,
@@ -2024,12 +2039,85 @@ struct Known<'k> {
 
 impl Solver<'_, '_> {
     fn known(&self, var: &str, found: &Found, line: usize) -> Option<Fact> {
+        if let Some(fact) = self.replaced.get(var).and_then(|lines| lines.get(&line)) {
+            return fact.clone();
+        }
         self.stated
             .get(var)
             .or_else(|| found.lines.get(var).and_then(|lines| lines.get(&line)))
             .or_else(|| found.vars.get(var))
             .or_else(|| self.numbers.as_ref()?.get(var))
             .map(|fact| fact.clone().resting(self.below.contains(var)))
+    }
+
+    /// See [`Solved::replaced`]. A value of no known type, of a base of the
+    /// parameter's class or of one derived from it is taken as the source
+    /// names it, by the parameter's own type.
+    fn replaced(&mut self, found: &Found) -> Replaced {
+        let body = self.body;
+        let mut all = Replaced::new();
+        for (name, var) in &body.vars {
+            if var.param.is_none() && var.kind != Some(TokenKind::Param) {
+                continue;
+            }
+            let Some(own) = self.stated.get(name).cloned() else {
+                continue;
+            };
+            let writes: Vec<(&Place, Evaluated)> = var
+                .places
+                .iter()
+                .filter_map(|place| {
+                    let Event::Write(at) = place.event else {
+                        return None;
+                    };
+                    // A store through it is no write of it.
+                    let write = var.writes.get(at)?;
+                    Some((place, self.evaluate(write, found, place.line)))
+                })
+                .collect();
+            let another = |value: &Evaluated| {
+                matches!(value, Evaluated::Typed(fact)
+                    if !self.is_a(&fact.ty, &own.ty) && !self.is_a(&own.ty, &fact.ty))
+            };
+            if !writes.iter().any(|(_, value)| another(value)) {
+                continue;
+            }
+            let places: Vec<&Place> = writes.iter().map(|(place, _)| *place).collect();
+            let Some(comes) = (body.order.as_ref()).and_then(|order| order.comes_from(&places))
+            else {
+                let lines = var.places.iter().map(|place| (place.line, None));
+                all.insert(name.clone(), lines.collect());
+                continue;
+            };
+            let mut lines = BTreeMap::new();
+            for (line, from) in comes {
+                let from: Vec<&Evaluated> = from
+                    .iter()
+                    .filter_map(|&at| at.map(|at| &writes[at].1))
+                    .filter(|value| !matches!(value, Evaluated::Null))
+                    .chain(from.contains(&None).then_some(&Evaluated::Unknown))
+                    .collect();
+                if !from.iter().any(|value| another(value)) {
+                    continue;
+                }
+                let one = from.iter().find_map(|value| match value {
+                    Evaluated::Typed(fact)
+                        if from.iter().all(|other| {
+                            matches!(other, Evaluated::Typed(other)
+                                if self.is_a(&other.ty, &fact.ty))
+                        }) =>
+                    {
+                        Some(fact.then(format!("held by {name} from there on")))
+                    }
+                    _ => None,
+                });
+                lines.insert(line, one);
+            }
+            if !lines.is_empty() {
+                all.insert(name.clone(), lines);
+            }
+        }
+        all
     }
 
     /// Whether a type is looked for: a pointer to a structure, and once
@@ -3518,6 +3606,51 @@ impl Solver<'_, '_> {
 
 /// The types of the variables of `body` (see the module documentation).
 pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> Solved {
+    // What a parameter is given may be read through another one.
+    let mut replaced = Replaced::new();
+    let mut last = false;
+    for round in 0.. {
+        let (mut solved, mut next) = solve_with(body, facts, pointer_bytes, &replaced);
+        let same = next.len() == replaced.len()
+            && next.iter().zip(&replaced).all(|((a, x), (b, y))| {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter().zip(y).all(|((a, x), (b, y))| {
+                        a == b
+                            && match (x, y) {
+                                (Some(x), Some(y)) => facts.same(&x.ty, &y.ty),
+                                (x, y) => x.is_none() && y.is_none(),
+                            }
+                    })
+            });
+        if same || last {
+            solved.replaced = replaced;
+            return solved;
+        }
+        if round >= MAX_ROUNDS {
+            // No type that every round finds.
+            for (name, lines) in replaced {
+                let next = next.entry(name).or_default();
+                next.extend(lines.into_keys().map(|line| (line, None)));
+            }
+            for fact in next.values_mut().flat_map(BTreeMap::values_mut) {
+                *fact = None;
+            }
+            last = true;
+        }
+        replaced = next;
+    }
+    unreachable!("the rounds end")
+}
+
+/// [`solve`] where the parameters hold what `replaced` says, and what they
+/// are found to hold by those types.
+fn solve_with(
+    body: &Body,
+    facts: &mut dyn Facts,
+    pointer_bytes: u64,
+    replaced: &Replaced,
+) -> (Solved, Replaced) {
     let mut stated = HashMap::new();
     let mut typed = std::collections::BTreeSet::new();
     for name in body.vars.keys() {
@@ -3547,6 +3680,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         facts,
         pointer_bytes,
         stated,
+        replaced,
         typed,
         own_return,
         seeds: HashMap::new(),
@@ -3659,7 +3793,8 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
             (name.clone(), rests)
         }))
         .collect();
-    Solved {
+    let next = solver.replaced(&found);
+    let solved = Solved {
         rests,
         facts: found.vars,
         lines: found.lines,
@@ -3670,7 +3805,9 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         always,
         made,
         kept: body.kept(),
-    }
+        replaced: Replaced::new(),
+    };
+    (solved, next)
 }
 
 /// A function's stored text, for [`Propagator`].

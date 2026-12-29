@@ -13,7 +13,7 @@
 //! exist; a text it does not read gives none, and then only what is written
 //! says anything.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::decompile::text_flow::Flow;
 
@@ -43,6 +43,8 @@ pub(crate) struct Place {
     pub sure: bool,
     /// A write inside an expression, which other uses on the line may follow.
     pub nested: bool,
+    /// The write is the last thing the line does.
+    pub last: bool,
     pub reads: Reads,
     pub event: Event,
 }
@@ -109,6 +111,45 @@ impl Lines {
     pub(crate) fn straight_on(&self, line: usize) -> Option<usize> {
         let at = line.checked_sub(self.first)?;
         (self.next.get(at)?[..] == [at + 1]).then_some(line + 1)
+    }
+
+    /// For each line of the text, which of `writes` a variable may have its
+    /// value from when the line starts, or `None` for the value it had at the
+    /// entry. A line with a write another part of the line may follow has
+    /// that one as well. None where a write is on no line that is read.
+    pub(crate) fn comes_from(
+        &self,
+        writes: &[&Place],
+    ) -> Option<BTreeMap<usize, BTreeSet<Option<usize>>>> {
+        let mut at = Vec::new();
+        for write in writes {
+            let line = write.line.checked_sub(self.first)?;
+            at.push((line < self.next.len()).then_some(line)?);
+        }
+        let ends: HashSet<usize> = (at.iter().zip(writes))
+            .filter(|(_, write)| write.sure)
+            .map(|(&line, _)| line)
+            .collect();
+        let mut found: BTreeMap<usize, BTreeSet<Option<usize>>> = BTreeMap::new();
+        let mut from = |value: Option<usize>, start: Vec<usize>| {
+            let mut work = start;
+            while let Some(line) = work.pop() {
+                let values = found.entry(line + self.first).or_default();
+                if values.insert(value) && !ends.contains(&line) {
+                    work.extend(&self.next[line]);
+                }
+            }
+        };
+        if !self.next.is_empty() {
+            from(None, vec![0]);
+        }
+        for (value, (&line, write)) in at.iter().zip(writes).enumerate() {
+            from(Some(value), self.next[line].clone());
+            if write.nested && !write.last {
+                from(Some(value), vec![line]);
+            }
+        }
+        Some(found)
     }
 
     /// Whether a run may end at each line of the body.

@@ -499,6 +499,9 @@ struct Context<'a> {
     /// The variables that get what is kept in the frame
     /// ([`flow::Solved::kept`]).
     kept: BTreeSet<String>,
+    /// The parameters a value of another type is put into, with their own
+    /// type ([`flow::Solved::replaced`]).
+    replaced: BTreeMap<String, Ty>,
     /// The parameters the function's text declares, by register.
     header_params: Vec<String>,
     /// The header is that of the prototype, with every parameter it has.
@@ -1631,6 +1634,7 @@ fn apply_under(
         global_names: HashMap::new(),
         decls: HashMap::new(),
         kept: BTreeSet::new(),
+        replaced: BTreeMap::new(),
         header_params: Vec::new(),
         whole_header: false,
         structs: fields::LocalStructs::new(),
@@ -1882,6 +1886,11 @@ fn apply_under(
         });
     }
     context.kept = travelled.solved.kept.clone();
+    if context.header != Header::Stored {
+        context.replaced = (travelled.solved.replaced.keys())
+            .filter_map(|name| Some((name.clone(), context.vars.get(name)?.ty.clone())))
+            .collect();
+    }
     context.type_parked();
     if let Some(neighbours) = neighbours {
         for line in lines {
@@ -3956,6 +3965,29 @@ impl Context<'_> {
             return Vec::new();
         };
         let mut before = Vec::new();
+        for (name, lines) in &solved.replaced {
+            let Some(fact) = lines.get(&at) else {
+                continue;
+            };
+            let Some(own) = self.vars.remove(name) else {
+                continue;
+            };
+            // The number it is where no one type is shown.
+            let bytes = self.abi.pointer_size;
+            let number = || Ty::Base {
+                name: format!("uint{}_t", bytes * 8),
+                size: bytes,
+                encoding: Encoding::Unsigned,
+            };
+            let var = Var {
+                name: own.name.clone(),
+                ty: fact.as_ref().map_or_else(number, |fact| fact.ty.clone()),
+                source: PROPAGATED.to_owned(),
+            };
+            self.vars.insert(name.clone(), var);
+            self.placed.insert(name.clone());
+            before.push((name.clone(), Some(own)));
+        }
         for (name, lines) in &solved.lines {
             let Some(fact) = lines.get(&at) else {
                 continue;
@@ -4001,6 +4033,11 @@ impl Context<'_> {
                 reference: false,
             };
             return format!("(({}){})", c::render(&pointer, ""), self.display(ident));
+        }
+        if self.placed.contains(ident)
+            && let Some(number @ Ty::Base { .. }) = ty
+        {
+            return format!("(({}){})", c::render(number, ""), self.display(ident));
         }
         if self.retyped.contains_key(ident) {
             return self.display(ident);
@@ -7911,6 +7948,16 @@ impl Context<'_> {
             return None;
         }
         let end = start + ident.len();
+        if loaded.is_none() && self.placed.contains(ident) {
+            let after = text[end..].trim_start();
+            return (!after.starts_with('=') || after.starts_with("==")).then(|| LineEdit {
+                start,
+                end,
+                text: format!("(({}){shown})", c::render(&ty, "")),
+                kind: "parameter",
+                was: ident.to_owned(),
+            });
+        }
         let before = crate::decompile::guesses::before_mark(&text[..start]).trim_end();
         let argument = (before.ends_with(',')
             || before.strip_suffix('(').is_some_and(|call| {
@@ -17160,6 +17207,110 @@ mod tests {
             )];
             let text = rec_texts(&prototypes, &texts).0.join("\n");
             assert!(text.contains(shown), "{at} {shown}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_given_a_value_of_another_type_is_shown_by_that_type() {
+        // `one` holds its `a` where `shown` holds its table.
+        for (body, shown, not) in [
+            // Before the write it is the caller's.
+            (
+                &[
+                    "    sub_9000(*(uint64_t*)(rdi + 8));",
+                    "    rdi = *(uint64_t*)(rdi + 8);",
+                    "    sub_9000(rsi);",
+                    "    return *(uint64_t*)rdi;",
+                ][..],
+                &["sub_9000(s->first)", "return ((struct one *)s)->a;"][..],
+                "s->__vftable",
+            ),
+            // A copy, and what is kept in the frame, have the type as well.
+            (
+                &[
+                    "    rdi = *(uint64_t*)(rdi + 8);",
+                    "    *(uint64_t*)(rsp - 0x20) = rdi;",
+                    "    sub_9000(rsi);",
+                    "    uint64_t v1 = *(uint64_t*)(rsp - 0x20);",
+                    "    return *(uint64_t*)v1;",
+                ],
+                &["return v1->a;"],
+                "__vftable",
+            ),
+            // Either of two types: none.
+            (
+                &[
+                    "    if (rsi > 3) rdi = *(uint64_t*)(rdi + 8);",
+                    "    sub_9000(rsi);",
+                    "    return *(uint64_t*)rdi;",
+                ],
+                &[
+                    "if (k > 3) s = (struct shown *)s->first;",
+                    "return *(uint64_t*)((uint64_t)s);",
+                ],
+                "return s->__vftable",
+            ),
+            // The second turn of a loop reads what the first one wrote.
+            (
+                &[
+                    "    do {",
+                    "        sub_9000(*(uint64_t*)rdi);",
+                    "        rdi = *(uint64_t*)(rdi + 8);",
+                    "    } while (rdi != 0);",
+                    "    return 0;",
+                ],
+                &["sub_9000(*(uint64_t*)((uint64_t)s));", "while ("],
+                "s->__vftable",
+            ),
+            // What a call returns.
+            (
+                &[
+                    "    rdi = sub_3100();",
+                    "    sub_9000(rsi);",
+                    "    return *(uint64_t*)rdi;",
+                ],
+                &[
+                    "s = (struct shown *)first();",
+                    "return ((struct one *)s)->a;",
+                ],
+                "s->__vftable",
+            ),
+            // A store through it does not change it.
+            (
+                &[
+                    "    *(uint128_t*)rdi = 0;",
+                    "    return *(uint64_t*)(rdi + 8);",
+                ],
+                &["return s->first;"],
+                "(struct shown *)s",
+            ),
+            // One of the same type.
+            (
+                &[
+                    "    rdi = sub_3000();",
+                    "    sub_9000(rsi);",
+                    "    return *(uint64_t*)(rdi + 8);",
+                ],
+                &["return s->first;"],
+                "(struct shown *)s",
+            ),
+        ] {
+            let mut texts = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {"];
+            texts.extend(body);
+            texts.push("}");
+            let prototypes = [
+                (
+                    "0x1000",
+                    "unsigned long run(struct shown *s, unsigned long k)",
+                ),
+                ("0x3000", "struct shown *next()"),
+                ("0x3100", "struct one *first()"),
+            ];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            for shown in shown {
+                assert!(text.contains(shown), "{shown}: {text}");
+            }
+            assert!(!text.contains(not), "{not}: {text}");
         }
     }
 

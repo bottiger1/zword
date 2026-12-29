@@ -853,7 +853,12 @@ impl Context<'_> {
                             )
                             .is_some_and(|name| self.retyped.contains_key(name))
                 }));
-        if places.is_empty() && !named && !code.contains('[') {
+        let replaced = || {
+            !self.replaced.is_empty()
+                && (moves(&code).iter())
+                    .any(|step| (self.replaced).contains_key(&code[step.place.0..step.place.1]))
+        };
+        if places.is_empty() && !named && !code.contains('[') && !replaced() {
             return;
         }
         let steps = moves(&code);
@@ -1371,12 +1376,16 @@ impl Context<'_> {
         let text = line.text.as_str();
         for step in steps {
             let name = &code[step.place.0..step.place.1];
-            let Some(Retyped {
-                own: Own::Pointer,
-                ty,
-            }) = self.retyped.get(name)
-            else {
-                continue;
+            let ty = match self.retyped.get(name) {
+                Some(Retyped {
+                    own: Own::Pointer,
+                    ty,
+                }) => ty,
+                Some(_) => continue,
+                None => match self.replaced.get(name) {
+                    Some(ty) => ty,
+                    None => continue,
+                },
             };
             let (mut from, to) = step.value;
             let value = code[from..to].trim();
