@@ -29,6 +29,35 @@ impl Fixture {
         }
     }
 
+    /// The readable text of `function` with the types of the image's PDB.
+    fn typed_text(&self, function: &str) -> String {
+        let run = |arguments: &[&std::ffi::OsStr]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                .env("ZWORD_SYMBOL_PATH", "")
+                .args(arguments)
+                .arg("--store")
+                .arg(&self.store)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{function}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let (image, pdb) = (self.image.as_os_str(), self.image.with_extension("pdb"));
+        run(&["types-load".as_ref(), image, pdb.as_os_str()]);
+        let (text, readable) = ("--text".as_ref(), "--readable".as_ref());
+        run(&[
+            "decompile".as_ref(),
+            image,
+            function.as_ref(),
+            text,
+            readable,
+        ])
+    }
+
     fn text(&self, function: &str, flags: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
             .env("ZWORD_SYMBOL_PATH", "")
@@ -485,5 +514,93 @@ fn an_argument_pushed_under_the_index_of_a_table_is_never_left_out() {
                 }
             }
         }
+    }
+}
+
+/// `s->four(a, b, c, d)` stores its last argument in the first stack argument
+/// slot, and nothing else says that the call takes it. The text says at the
+/// call that it may.
+#[test]
+fn a_call_through_a_pointer_says_that_a_stored_value_may_be_its_argument() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, note) in [
+            ("hand_all", "(v1 /* 2nd to 5th argument? */)"),
+            ("hand_const", "(v1 /* 2nd to 5th argument? */)"),
+            ("hand_more", "(? /* 1st to 6th argument? */)"),
+            ("jump_on", "2nd to 5th argument? */"),
+        ] {
+            let text = fixture.text(function, &["--readable"]);
+            assert!(text.contains(note), "{file} {function}: {text}");
+        }
+    }
+}
+
+/// A local variable may lie where a fifth argument would: `s->at(p.second)`
+/// with `p.first` in the slot. The list is what it is without one, the store
+/// stays, and the function is not partial for it. Where the variable is read
+/// back, or the slot is written after the call, nothing is said.
+#[test]
+fn a_local_variable_in_the_place_of_a_fifth_argument_stays_a_store() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, note) in [
+            ("local_inner", true),
+            ("local_kept", true),
+            ("local_volatile", false),
+            ("local_read", false),
+            ("local_after", false),
+            ("three_only", false),
+        ] {
+            let text = fixture.text(function, &["--readable"]);
+            assert_eq!(
+                text.contains("5th argument? */"),
+                note,
+                "{file} {function}: {text}"
+            );
+            assert!(!text.contains("// partial: "), "{file} {function}: {text}");
+            if note {
+                assert!(text.contains(" = rdx;"), "{file} {function}: {text}");
+            }
+        }
+    }
+}
+
+/// The note gives the function no parameters: `own_header(Sink *s)` has one,
+/// and writes the other registers itself for its last call.
+#[test]
+fn a_possible_fifth_argument_adds_no_parameter_to_the_header() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        let text = fixture.text("own_header", &["--readable"]);
+        assert!(text.contains("5th argument? */"), "{file}: {text}");
+        assert!(
+            text.contains(" own_header(uint64_t *rcx) {"),
+            "{file}: {text}"
+        );
+    }
+}
+
+/// With the PDB the prototypes give the lists, and the note changes none:
+/// `s->none()` and `s->at(p.second)` take no fifth argument and get no note,
+/// `sink->four(a, b, c, 77)` has one behind the arguments it lacks.
+#[test]
+fn a_possible_fifth_argument_leaves_the_lists_of_the_prototypes() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("local_kept", "s->__vftable->none(s);"),
+            ("local_inner", "s->__vftable->at(s, &p.second[0]);"),
+            ("local_after", "s->__vftable->one(s, a);"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+            assert!(
+                !text.contains("th argument? */"),
+                "{file} {function}: {text}"
+            );
+        }
+        let text = fixture.typed_text("hand_const");
+        assert!(text.contains(" to 5th argument? */"), "{file}: {text}");
     }
 }

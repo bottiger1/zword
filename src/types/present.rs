@@ -109,6 +109,7 @@ mod globals;
 mod groups;
 mod members;
 mod mirrors;
+pub(crate) mod noted;
 mod once;
 mod own;
 mod parked;
@@ -438,6 +439,8 @@ pub struct Applied {
     rests: BTreeMap<String, flow::Rests>,
     /// See [`Context::void_values`].
     void_values: BTreeSet<usize>,
+    /// See [`Context::register_calls`], by the index of the line.
+    register_calls: BTreeSet<(usize, usize)>,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -684,6 +687,10 @@ struct Context<'a> {
     spellings: HashMap<String, String>,
     /// The first reason the text shown is not proven ([`Applied::unproven`]).
     unproven: std::cell::Cell<Option<&'static str>>,
+    /// The calls through pointers whose prototype has all its parameters in
+    /// registers: where the text of the line lies, and which call of it it is
+    /// ([`noted::nth`]).
+    register_calls: std::cell::RefCell<BTreeSet<(usize, usize)>>,
     /// The calls judged for [`Applied::settled`].
     widths_declared: std::cell::RefCell<declared_widths::Judged>,
 }
@@ -1333,6 +1340,33 @@ pub(crate) fn apply_read(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
+    // The note of the arguments a call may have on the stack is none of the
+    // text the types read.
+    if let Some(plain) = noted::cut(lines) {
+        let whole = noted::cut(function);
+        let mut applied = apply_read(
+            read,
+            set,
+            binary_id,
+            entry,
+            artifact,
+            &plain,
+            definitions,
+            whole.as_deref().unwrap_or(function),
+            neighbours,
+            held,
+        )?;
+        for (index, (line, edits)) in lines.iter().zip(&mut applied.edits).enumerate() {
+            let known = (applied.register_calls.iter())
+                .filter(|(line, _)| *line == index)
+                .map(|&(_, call)| call)
+                .collect();
+            noted::restore(line, edits, &known);
+        }
+        return Some(applied);
+    }
+    let without = noted::cut(function);
+    let function = without.as_deref().unwrap_or(function);
     let passes = std::cell::RefCell::new(Passes::default());
     let shown = |lines: &[SourceLine], function: &[SourceLine]| {
         apply_whole(
@@ -1648,6 +1682,7 @@ fn apply_under(
                 .map(|line| line.text.as_str()),
         ),
         unproven: std::cell::Cell::new(None),
+        register_calls: Default::default(),
         widths_declared: Default::default(),
         float_result: None,
         stored_float: stored_float(if function.is_empty() { lines } else { function }),
@@ -1920,6 +1955,7 @@ fn apply_under(
             offered: travelled.solved.offered.clone(),
             rests: travelled.solved.rests.clone(),
             void_values: BTreeSet::new(),
+            register_calls: BTreeSet::new(),
         });
     }
     let void = kept == Header::Prototype
@@ -2519,6 +2555,17 @@ fn apply_under(
         offered: travelled.solved.offered.clone(),
         rests: travelled.solved.rests.clone(),
         void_values: context.void_values,
+        register_calls: (lines.iter().enumerate())
+            .flat_map(|(index, line)| {
+                let place = line.text.as_ptr() as usize;
+                (context
+                    .register_calls
+                    .borrow()
+                    .range((place, 0)..(place + 1, 0)))
+                .map(|&(_, call)| (index, call))
+                .collect::<Vec<_>>()
+            })
+            .collect(),
     })
 }
 

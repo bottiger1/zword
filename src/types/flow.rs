@@ -4326,9 +4326,11 @@ impl<'s> Stored<'s> {
         let body = fields::pinned_lines(self.session, entry, artifact, graph)
             .filter(|(_, lines)| lines.len() <= MAX_LINES)
             .map(|(status, lines)| {
+                let plain = super::present::noted::cut(&lines);
+                let lines = plain.as_deref().unwrap_or(&lines);
                 Arc::new(Body {
                     complete: status == crate::decompile::DecompilationStatus::Complete,
-                    ..Body::read(&lines, entry, self.pointer_bytes)
+                    ..Body::read(lines, entry, self.pointer_bytes)
                 })
             });
         let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());
