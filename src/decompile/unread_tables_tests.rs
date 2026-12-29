@@ -56,6 +56,15 @@ fn read_goes(before: &str, after: &str) -> bool {
     false
 }
 
+/// The table of an object kept in the frame has a cast.
+#[test]
+fn a_table_read_with_a_cast_goes_as_well() {
+    let text = "    struct T *v1 = (struct T *)find(rcx);\n\
+                \x20   uint64_t *v3 = (uint64_t *)v1->__vftable;\n\
+                \x20   v1->__vftable->Open(v1);";
+    assert!(!left(text).contains("v3"), "{}", left(text));
+}
+
 #[test]
 fn a_table_read_again_before_anything_is_seen_goes() {
     let call = "    v1->__vftable->Open(v1);";

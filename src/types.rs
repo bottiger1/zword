@@ -28,6 +28,7 @@ mod decorated;
 pub mod dwarf;
 pub mod flow;
 mod frame_slots;
+mod kept_words;
 pub mod layout;
 mod linear;
 pub mod model;

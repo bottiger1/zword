@@ -108,8 +108,8 @@ pub(super) fn address_only(value: &str, own: &[String]) -> bool {
 
 /// The variable `v1` of the value `v1->__vftable`.
 fn table_of<'t>(value: &'t str, own: &[String]) -> Option<&'t str> {
-    let (word, rest) = object(value.trim(), own)?;
-    (rest.strip_prefix("->")? == TABLE).then_some(word)
+    let (word, rest) = object(unpointed(value), own)?;
+    (rest.trim_end().strip_prefix("->")? == TABLE).then_some(word)
 }
 
 /// Whether `line` makes a call other than the one whose bracket opens at `own`

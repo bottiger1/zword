@@ -1142,6 +1142,40 @@ fn an_argument_does_not_make_a_declared_base_a_derived_class() {
     assert_eq!(found("    v2 = *(uint64_t*)(v1 + 0x40);", &[]), Vec::new());
 }
 
+/// `d = d->next;` kept in the frame over a call and read back: it is what was
+/// kept, a `Dog` where all that was is one.
+#[test]
+fn a_pointer_kept_in_the_frame_has_its_type_when_read_back() {
+    let found = |kept: &str| {
+        let kept = format!("        *(uint64_t*)(rsp - 0x20) = {kept};");
+        solved_lines(
+            Graph::default(),
+            &mut Types::default().sign(0x1000, None, &[named("Dog"), named("Cat")]),
+            &[
+                "void sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    uint64_t v1 = *(uint64_t*)(rdi + 8);",
+                "    *(uint64_t*)(rsp - 0x20) = v1;",
+                "    if (rsi != 0) {",
+                &kept,
+                "    }",
+                "    sub_900(rsi);",
+                "    v1 = *(uint64_t*)(rsp - 0x20);",
+                "    uint64_t v2 = *(uint64_t*)(v1 + 8);",
+                "}",
+            ],
+        )
+    };
+    let dogs = [
+        ("v1".to_owned(), named("Dog")),
+        ("v2".to_owned(), named("Dog")),
+    ];
+    assert_eq!(found("rdi"), dogs);
+    assert_eq!(found("*(uint64_t*)(v1 + 8)"), dogs);
+    assert_eq!(found("0"), dogs);
+    assert_eq!(found("rsi"), Vec::new());
+    assert_eq!(found("rsi + 1"), Vec::new());
+}
+
 /// The variable, the line and the type that holds there.
 type LineTypes = Vec<(String, usize, Ty)>;
 

@@ -74,7 +74,7 @@ use std::sync::Arc;
 
 use super::{
     decides::Flows,
-    linear,
+    kept_words, linear,
     model::Ty,
     operand,
     places::{self, Event, Place, Reads, Ways},
@@ -103,7 +103,11 @@ pub const MAX_CALLERS: usize = 32;
 pub const MAX_LINES: usize = 20_000;
 /// Rounds of the growing pass over one function.
 const MAX_ROUNDS: usize = 16;
-/// Steps kept in a fact's chain.
+/// The step of a type that a word of the frame carries which lies below an
+/// address the text takes: that what is given the address writes nothing
+/// there is assumed ([`kept_words`]).
+pub(crate) const BELOW: &str = "kept in the frame below an address that is taken";
+/// Steps kept in a fact's chain, [`BELOW`] apart.
 const MAX_CHAIN: usize = 8;
 /// Other functions' evidence kept for later answers in one process.
 const MAX_CACHED_BODIES: usize = 16_384;
@@ -153,6 +157,9 @@ pub(crate) enum Write {
     Times(i64),
     /// `v += 24;`: changed in place by so much.
     Step(i64),
+    /// `v = *(uint64_t*)(rsp - 0x80);`: what one of these of
+    /// [`Body::frame_writes`] wrote there.
+    Frame(Vec<usize>),
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -218,6 +225,8 @@ pub(crate) struct Evidence {
     pub reach: Option<(i64, i64)>,
     /// What each line does with it.
     pub places: Vec<Place>,
+    /// It is read from the frame below an address the text takes.
+    below: bool,
     kind: Option<TokenKind>,
     entity: Option<EntityRef>,
 }
@@ -347,6 +356,11 @@ pub(crate) struct Body {
     /// The globals the text declares `extern uint64_t g;`.
     pub words: std::collections::HashSet<String>,
     pub structs: LocalStructs,
+    /// What the text writes to words of the frame, by line.
+    pub frame_writes: Vec<(usize, Write)>,
+    /// The writes of variables that read a word of the frame, each with its
+    /// line and the word.
+    words_read: Vec<(String, usize, (usize, i64))>,
     pub vars: BTreeMap<String, Evidence>,
     pub calls: Vec<Call>,
     pub returns: Vec<Returned>,
@@ -723,9 +737,85 @@ impl Body {
             }
             body.line(line, pointer_bytes);
         }
+        if !lines.iter().any(|line| kept_words::shared(&line.text)) {
+            body.find_kept(&codes);
+        }
         body.ranges = Ranges::default();
         body.flows = Flows::default();
         body
+    }
+
+    /// Gives the variables that read a word of the frame back what was
+    /// written there ([`kept_words`]).
+    fn find_kept(&mut self, codes: &[Option<String>]) {
+        let reads: std::collections::HashSet<(usize, i64)> =
+            self.words_read.iter().map(|(_, _, read)| *read).collect();
+        let (Some(order), false) = (
+            &self.order,
+            reads.is_empty() || self.frame_writes.is_empty(),
+        ) else {
+            return;
+        };
+        let writers = kept_words::writers(codes, order, &reads);
+        let at: HashMap<usize, usize> = (self.frame_writes.iter().enumerate())
+            .map(|(at, &(line, _))| (line, at))
+            .collect();
+        for (name, write, read) in std::mem::take(&mut self.words_read) {
+            if let Some((lines, above)) = writers.get(&read)
+                && let Some(kept) = lines.iter().map(|line| at.get(line).copied()).collect()
+                && let Some(var) = self.vars.get_mut(&name)
+            {
+                var.writes[write] = Write::Frame(kept);
+                var.below |= above;
+            }
+        }
+    }
+
+    /// The variables that get what is read from the frame below an address
+    /// the text takes, by whatever way.
+    fn below(&self) -> std::collections::BTreeSet<String> {
+        self.made_from(|var| var.below)
+    }
+
+    /// The variables that get what is kept in the frame, by whatever way.
+    fn kept(&self) -> std::collections::BTreeSet<String> {
+        self.made_from(|var| (var.writes.iter()).any(|write| matches!(write, Write::Frame(_))))
+    }
+
+    /// The variables `first` says and those that get their value by way of
+    /// one.
+    fn made_from(&self, first: impl Fn(&Evidence) -> bool) -> std::collections::BTreeSet<String> {
+        fn from(write: &Write, below: &std::collections::BTreeSet<String>) -> bool {
+            match write {
+                Write::Copy(source) | Write::Chosen(source) => below.contains(source),
+                Write::Load { base, .. } | Write::Through { base, .. } => below.contains(base),
+                Write::Scaled { terms, .. } => (terms.iter())
+                    .any(|(_, term, _)| term.as_ref().is_some_and(|term| from(term, below))),
+                _ => false,
+            }
+        }
+        let mut below: std::collections::BTreeSet<String> = (self.vars.iter())
+            .filter(|(_, var)| first(var))
+            .map(|(name, _)| name.clone())
+            .collect();
+        loop {
+            let more: Vec<String> = (self.vars.iter())
+                .filter(|(name, var)| {
+                    !below.contains(*name)
+                        && var.writes.iter().any(|write| match write {
+                            Write::Frame(writes) => {
+                                (writes.iter()).any(|&at| from(&self.frame_writes[at].1, &below))
+                            }
+                            write => from(write, &below),
+                        })
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if below.is_empty() || more.is_empty() {
+                return below;
+            }
+            below.extend(more);
+        }
     }
 
     fn var(&mut self, name: &str) -> &mut Evidence {
@@ -964,15 +1054,19 @@ impl Body {
             }
             let after = &text[range.end..];
             let trimmed = after.trim_start();
+            // The word of the frame it is read from.
+            let mut assigned = None;
             let write = if trimmed.starts_with('=') && !trimmed.starts_with("==") {
                 let start = range.end + (after.len() - trimmed.len()) + 1;
                 let end = expression_end(text, start);
-                match self.value(&line, start..end, &calls, pointer_bytes) {
-                    Write::Value => self
-                        .scaled(&line, start..end, &calls, pointer_bytes)
-                        .unwrap_or(Write::Value),
-                    write => write,
+                if pointer_bytes == 8
+                    && let (value, false) = bare(text, start..end)
+                    && !value.is_empty()
+                    && let Some(code) = code.as_deref()
+                {
+                    assigned = kept_words::read(code, &line.uncast(value, pointer_bytes));
                 }
+                self.assigned(&line, start..end, &calls, pointer_bytes)
             } else {
                 let start = range.end + (after.len() - trimmed.len()) + 2;
                 (trimmed.starts_with("+= "))
@@ -988,9 +1082,22 @@ impl Body {
             if !is_declared && !text[..line.span(index).start].trim().is_empty() {
                 nested.insert(index);
             }
+            let word = assigned.filter(|_| write == Write::Value);
             let var = self.var(&name);
-            events.insert(index, Event::Write(var.writes.len()));
+            let at = var.writes.len();
+            events.insert(index, Event::Write(at));
             var.writes.push(write);
+            if let Some(word) = word {
+                self.words_read.push((name, at, (self.line, word)));
+            }
+        }
+        // `*(uint64_t*)(rsp - 0x80) = v;`
+        if pointer_bytes == 8
+            && let Some((_, start)) = code.as_deref().and_then(kept_words::written)
+        {
+            let end = expression_end(text, start);
+            let write = self.assigned(&line, start..end, &calls, pointer_bytes);
+            self.frame_writes.push((self.line, write));
         }
         // `g = v;` and `<access through w> = v;`.
         if let Some((token, event)) = self.store(&line, indent, pointer_bytes) {
@@ -1426,6 +1533,22 @@ impl Body {
         }
     }
 
+    /// What a statement writes that is `= ` the text of `range`.
+    fn assigned(
+        &self,
+        line: &Line<'_>,
+        range: Range<usize>,
+        calls: &[(usize, usize, usize)],
+        pointer_bytes: u64,
+    ) -> Write {
+        match self.value(line, range.clone(), calls, pointer_bytes) {
+            Write::Value => self
+                .scaled(line, range, calls, pointer_bytes)
+                .unwrap_or(Write::Value),
+            write => write,
+        }
+    }
+
     /// The same where `v` gets an element of an array or its address, by a
     /// computed index, or what a global points to.
     fn scaled(
@@ -1598,6 +1721,19 @@ impl Fact {
             ty: self.ty.clone(),
             chain,
         }
+    }
+
+    /// Whether it rests on what [`BELOW`] says.
+    pub(crate) fn below(&self) -> bool {
+        self.chain.iter().any(|step| step == BELOW)
+    }
+
+    /// The same, resting on that where `below`.
+    fn resting(mut self, below: bool) -> Fact {
+        if below && !self.below() {
+            self.chain.push(BELOW.to_owned());
+        }
+        self
     }
 }
 
@@ -1787,6 +1923,17 @@ pub struct Solved {
     pub offered: std::collections::BTreeSet<String>,
     /// What the types of `facts` rest on.
     pub rests: BTreeMap<String, Rests>,
+    /// The variables that get what is kept in the frame, by whatever way.
+    pub kept: std::collections::BTreeSet<String>,
+}
+
+impl Solved {
+    /// Whether a type rests on what [`BELOW`] says.
+    pub(crate) fn below(&self) -> bool {
+        (self.facts.values().chain(self.numbers.values()))
+            .chain(self.lines.values().flat_map(BTreeMap::values))
+            .any(Fact::below)
+    }
 }
 
 /// What says that a variable is of the type found for it, rather than of
@@ -1822,6 +1969,8 @@ struct Solver<'b, 'f> {
     callee_params: HashMap<(usize, usize), Option<Fact>>,
     callee_returns: HashMap<usize, Option<Fact>>,
     ways: HashMap<String, Option<std::rc::Rc<Ways>>>,
+    /// The variables whose type may rest on what [`BELOW`] says.
+    below: std::collections::BTreeSet<String>,
     /// The variables that hold pointers to numbers, while those are looked
     /// for ([`Solved::numbers`]).
     numbers: Option<BTreeMap<String, Fact>>,
@@ -1880,7 +2029,7 @@ impl Solver<'_, '_> {
             .or_else(|| found.lines.get(var).and_then(|lines| lines.get(&line)))
             .or_else(|| found.vars.get(var))
             .or_else(|| self.numbers.as_ref()?.get(var))
-            .cloned()
+            .map(|fact| fact.clone().resting(self.below.contains(var)))
     }
 
     /// Whether a type is looked for: a pointer to a structure, and once
@@ -2322,6 +2471,22 @@ impl Solver<'_, '_> {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
+            Write::Frame(writers) => {
+                let mut one: Option<Fact> = None;
+                for &writer in writers {
+                    let (line, write) = &self.body.frame_writes[writer];
+                    match (self.evaluate(write, found, *line), &one) {
+                        (Evaluated::Null, _) => {}
+                        (Evaluated::Typed(fact), None) => one = Some(fact),
+                        (Evaluated::Typed(fact), Some(one))
+                            if self.facts.same(&fact.ty, &one.ty) => {}
+                        _ => return Evaluated::Unknown,
+                    }
+                }
+                one.map_or(Evaluated::Null, |fact| {
+                    Evaluated::Typed(fact.then("kept in the frame".to_owned()))
+                })
+            }
             Write::Null => Evaluated::Null,
             Write::Value => Evaluated::Unknown,
             Write::Times(_) => Evaluated::Unknown,
@@ -2526,6 +2691,7 @@ impl Solver<'_, '_> {
                                 | Write::Load { .. }
                                 | Write::Through { .. }
                                 | Write::Scaled { .. }
+                                | Write::Frame(_)
                         )
                     )
             }
@@ -3387,6 +3553,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         callee_params: HashMap::new(),
         callee_returns: HashMap::new(),
         ways: HashMap::new(),
+        below: body.below(),
         numbers: None,
     };
     // Grow from nothing, trusting writes not yet typed; then drop every
@@ -3462,7 +3629,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
             Returned::Var(name) => match solver.known(name, &found, line) {
                 Some(fact) => match &returned {
                     Some(known) if !solver.facts.same(&known.ty, &fact.ty) => every = false,
-                    Some(_) => {}
+                    Some(known) => returned = Some(known.clone().resting(fact.below())),
                     None => returned = Some(fact.then(format!("returns {name}"))),
                 },
                 None => every = false,
@@ -3470,7 +3637,16 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
             Returned::Other => every = false,
         }
     }
-    let (numbers, others) = solver.pointers_to_numbers(&found, &conflicts);
+    let (mut numbers, others) = solver.pointers_to_numbers(&found, &conflicts);
+    let one = [&mut found.vars, &mut numbers, &mut always, &mut made];
+    let facts = one.into_iter().flat_map(|facts| facts.iter_mut());
+    let lines = (found.lines.iter_mut())
+        .flat_map(|(name, lines)| lines.values_mut().map(move |fact| (name, fact)));
+    for (name, fact) in facts.chain(lines) {
+        if solver.below.contains(name) {
+            *fact = fact.clone().resting(true);
+        }
+    }
     offered.extend(others);
     let rests = (found.vars.iter())
         .filter_map(|(name, fact)| Some((name.clone(), solver.rests(name, &fact.ty, &found)?)))
@@ -3493,6 +3669,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         returned: returned.filter(|_| every),
         always,
         made,
+        kept: body.kept(),
     }
 }
 
@@ -4005,7 +4182,7 @@ impl<'w> Propagator<'w> {
             }
             match &found {
                 Some(known) if !self.stated.same(&known.ty, &fact.ty) => return None,
-                Some(_) => {}
+                Some(known) => found = Some(known.clone().resting(fact.below())),
                 None => {
                     let at = site.map_or_else(String::new, |site| format!(" at 0x{site:x}"));
                     found = Some(match index {

@@ -1543,6 +1543,68 @@ mod tests {
     /// `p = c + v` where `v` is a number of elements in bytes, whatever
     /// element that is: `p` points to one, and what is read through it is a
     /// member. A number that may be another one names none.
+    /// `keep(c); c->state = 0;` where the call takes the register `c` is in:
+    /// what is read back from the frame is what was kept there. A callee that
+    /// is given `&x.link` may go back to `x.own`: that it does not is said.
+    #[test]
+    fn a_pointer_read_back_from_the_frame_has_the_type_of_what_was_kept() {
+        const CLAUSE: &str = "what is given an address in a frame writes no pointer kept there";
+        // What the call is given, a line before it, and after the header.
+        for (given, before, header, named, said) in [
+            ("rsi", "", "", true, false),
+            ("rsp - 0x10", "", "", true, true),
+            ("rsp - 0x20", "", "", false, false),
+            ("rsp - 0x28", "", "", false, false),
+            (
+                "rsi",
+                "if (rsi > 8) *(uint64_t*)(rsp - 0x20) = 0;",
+                "",
+                false,
+                false,
+            ),
+            ("rsi", "if (rsi > 8) return 0;", "", true, false),
+            ("rsi", "*(uint64_t*)(rsp - 0x20) = 0;", "", true, false),
+            ("rsi", "*(uint64_t*)(rsp - 0x20) = rsi;", "", false, false),
+            ("rsi", "*(uint32_t*)(rsp - 0x1c) = 0;", "", false, false),
+            (
+                "rsi",
+                "*(uint8_t*)(rsp - 0x40 + rsi) = 0;",
+                "",
+                false,
+                false,
+            ),
+            ("rsi", "", "// try region 1 begins: handler 1", false, false),
+        ] {
+            let before = format!("    {before}");
+            let header = format!("    {header}");
+            let call = format!("    sub_9000({given});");
+            let texts = [
+                "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
+                &header,
+                "    *(uint64_t*)(rsp - 0x20) = rdi;",
+                &before,
+                &call,
+                "    uint64_t v1 = *(uint64_t*)(rsp - 0x20);",
+                "    *(uint32_t*)(v1 + 4) = 0;",
+                "    return 0;",
+                "}",
+            ];
+            let shown = flagged_texts(
+                Abi::SYSV_X86_64,
+                &[("0x2000", "long run(struct conn *c, unsigned long k)")],
+                &[],
+                0x2000,
+                &[],
+                &texts,
+                None,
+            );
+            let line = shown[6].trim() == "v1->state = 0;";
+            assert_eq!(line, named, "{given} {before} {header}: {shown:#?}");
+            let clause = shown.iter().any(|line| line.contains(CLAUSE));
+            assert_eq!(clause, said, "{given} {before}: {shown:#?}");
+        }
+    }
+
     #[test]
     fn a_scaled_count_in_a_variable_gives_the_address_of_an_element() {
         let store = "        *(uint32_t*)(v2 + 4) = 0;";

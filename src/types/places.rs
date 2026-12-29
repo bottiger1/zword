@@ -94,6 +94,11 @@ impl Lines {
         Some(Lines { next, ends, first })
     }
 
+    /// The line of the text the body starts with.
+    pub(crate) fn first(&self) -> usize {
+        self.first
+    }
+
     /// For each line of the body, those that may run next.
     pub(crate) fn next(&self) -> &[Vec<usize>] {
         &self.next

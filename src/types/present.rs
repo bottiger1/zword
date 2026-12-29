@@ -165,6 +165,11 @@ pub const BOOL_COVERED: &str =
 /// the arguments after the parameters of the callee's prototype.
 pub const PROTOTYPE_ARGUMENTS: &str = "a callee's prototype lists every parameter it reads";
 
+/// The `// assumes:` clause of a function where a type rests on
+/// [`flow::BELOW`].
+pub const NOTHING_BELOW: &str =
+    "what is given an address in a frame writes no pointer kept there below it";
+
 const MAX_EXPR_DEPTH: usize = 16;
 /// Globals indexed per set.
 const MAX_GLOBALS: usize = 1_000_000;
@@ -491,6 +496,9 @@ struct Context<'a> {
     global_names: HashMap<String, u64>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
+    /// The variables that get what is kept in the frame
+    /// ([`flow::Solved::kept`]).
+    kept: BTreeSet<String>,
     /// The parameters the function's text declares, by register.
     header_params: Vec<String>,
     /// The header is that of the prototype, with every parameter it has.
@@ -1622,6 +1630,7 @@ fn apply_under(
         ),
         global_names: HashMap::new(),
         decls: HashMap::new(),
+        kept: BTreeSet::new(),
         header_params: Vec::new(),
         whole_header: false,
         structs: fields::LocalStructs::new(),
@@ -1872,6 +1881,7 @@ fn apply_under(
             source: PROPAGATED.to_owned(),
         });
     }
+    context.kept = travelled.solved.kept.clone();
     context.type_parked();
     if let Some(neighbours) = neighbours {
         for line in lines {
@@ -2298,6 +2308,9 @@ fn apply_under(
     }
     if let Some(kept) = context.bool_kept {
         clauses.push(kept.to_owned());
+    }
+    if travelled.solved.below() {
+        clauses.push(NOTHING_BELOW.to_owned());
     }
     let results: Vec<String> = context
         .result_enums
@@ -8358,6 +8371,13 @@ impl Context<'_> {
         {
             return Some(member);
         }
+        // `uint32_t *v = s->first;` is no C++ for a `struct item *first`.
+        if matches!(read, Read::Pointer { .. })
+            && standing == Standing::Read
+            && self.given_another(text, (start, end), &member, ty, spelled)
+        {
+            return Some(converted(false));
+        }
         Some(match (fit, standing) {
             (Fit::Same, _) => member,
             (Fit::Through, _) => through(),
@@ -8377,6 +8397,57 @@ impl Context<'_> {
             (Fit::Convert, Standing::Read) => converted(false),
             (Fit::ConvertComputed, Standing::Read) => member,
         })
+    }
+
+    /// Whether the pointer `member` of type `ty` at `place` of `text`, which
+    /// the stored text reads as `spelled`, is all that a variable gets that
+    /// the text goes on declaring as `spelled`, while it points to something
+    /// else. The address of a table shows as `uint64_t *v = p->__vftable;`, but
+    /// not through what was kept in the frame: there the stored line had the
+    /// right type.
+    fn given_another(
+        &self,
+        text: &str,
+        (start, end): (usize, usize),
+        member: &str,
+        ty: &Ty,
+        spelled: &str,
+    ) -> bool {
+        let (Some(element), Ty::Pointer { to, .. }) = (spelled.strip_suffix('*'), self.strip(ty))
+        else {
+            return false;
+        };
+        let element = element.trim_end();
+        let Some(name) =
+            (text[..start].strip_suffix(" = ")).and_then(|before| before.rsplit([' ', '*']).next())
+        else {
+            return false;
+        };
+        let whole = without_comments(&text[end..]).is_some_and(|rest| rest.trim() == ";");
+        let stored = (self.decls.get(name)).is_some_and(|decl| {
+            matches!(&decl.declared, Some(fields::Declared::Pointer { element: other, .. })
+                if other == element)
+        });
+        if !whole || !stored || self.retyped.contains_key(name) {
+            return false;
+        }
+        if member.ends_with(virtuals::TABLE) {
+            let kept: Vec<String> = self.kept.iter().map(|kept| self.display(kept)).collect();
+            return (member.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+                .any(|word| kept.iter().any(|kept| kept == word));
+        }
+        let same = match self.strip(&to) {
+            Ty::Base { encoding, .. } => {
+                self.size_of(&to) == fields::spelling_bytes(element)
+                    && match encoding {
+                        Encoding::Float => matches!(element, "float" | "double"),
+                        Encoding::Signed | Encoding::SignedChar => element.starts_with("int"),
+                        _ => element.starts_with("uint"),
+                    }
+            }
+            _ => false,
+        };
+        !same
     }
 
     /// Whether a pointer that steps by one byte may stand at `start..end` of
@@ -16968,7 +17039,8 @@ mod tests {
              union twin { _Bool b; unsigned char c; }; \
              struct has { int k; union twin u; _Bool plain; }; \
              struct part { _Bool on; unsigned char rest[3]; }; \
-             struct val { unsigned char *to; long n; }; typedef long long wide;",
+             struct val { unsigned char *to; long n; }; typedef long long wide; \
+             struct shown { struct one *__vftable; struct one *first; unsigned int *words; };",
             &abi,
             &c::NoTypes,
             ParseOptions::default(),
@@ -17036,6 +17108,59 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// C++ converts no pointer to another by itself: what a variable gets that
+    /// goes on being declared as the text reads it has a cast. The address of a
+    /// table has one where its object was kept in the frame alone.
+    #[test]
+    fn a_member_is_converted_to_the_pointer_a_variable_is_declared_as() {
+        for (at, given, shown) in [
+            (
+                "rdi",
+                "uint32_t *v2 = *(uint32_t **)(rdi + 8);",
+                "(uint32_t *)s->first;",
+            ),
+            (
+                "rdi",
+                "uint32_t *v2 = *(uint32_t **)(rdi + 0x10);",
+                " = s->words;",
+            ),
+            (
+                "v1",
+                "uint32_t *v2 = *(uint32_t **)(v1 + 8);",
+                "(uint32_t *)v1->first;",
+            ),
+            (
+                "rdi",
+                "uint64_t *v2 = *(uint64_t **)rdi;",
+                "uint64_t *v2 = s->__vftable;",
+            ),
+            (
+                "v1",
+                "uint64_t *v2 = *(uint64_t **)v1;",
+                "uint64_t *v2 = (uint64_t *)v1->__vftable;",
+            ),
+        ] {
+            let given = format!("    {given}");
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    *(uint64_t*)(rsp - 0x20) = rdi;",
+                "    sub_9000(rsi);",
+                "    uint64_t v1 = *(uint64_t*)(rsp - 0x20);",
+                "    if (*(uint64_t*)(v1 + 8) == 0) return 0;",
+                &given,
+                "    sub_9000(v2 + 1);",
+                "    return v2[3];",
+                "}",
+            ];
+            let prototypes = [(
+                "0x1000",
+                "unsigned long run(struct shown *s, unsigned long k)",
+            )];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            assert!(text.contains(shown), "{at} {shown}: {text}");
+        }
     }
 
     /// `return` of a function returning `ret`, over parameters `s` and `n`.

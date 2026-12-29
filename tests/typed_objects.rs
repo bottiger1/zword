@@ -487,7 +487,8 @@ fn a_value_read_beside_what_its_call_changes_stays_a_variable() {
             "found = compare(one, two);",
             "found <= total)",
         ),
-        ("beside_call", "v1 = table().first;", "v1[1]"),
+        // `first` is an `Entry *`.
+        ("beside_call", "v1 = (uint32_t *)table().first;", "v1[1]"),
         ("into_read", "found = compare(one, one);", " = found;"),
         ("one_way", "found = compare(one, two);", "found <= 2"),
     ] {
