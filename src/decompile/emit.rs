@@ -5626,6 +5626,22 @@ mod order_tests {
     }
 }
 
+/// Whether `id` only moves lanes of an XMM register: the shifts and ors of a
+/// shuffle, which prints as one intrinsic.
+fn moves_lanes(function: &Function, id: ValueId) -> bool {
+    let value = function.value(id);
+    if value.bits != 128 || value.class != Class::Int {
+        return false;
+    }
+    match value.op {
+        Op::Bin(BinaryOp::Or, ..) => true,
+        Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, _, count) => {
+            super::address_constants::number(function, count).is_some_and(|count| count % 32 == 0)
+        }
+        _ => false,
+    }
+}
+
 /// What reading one operand adds to the tree being formed.
 #[derive(Default)]
 struct Reads {
@@ -5917,7 +5933,7 @@ impl Builder<'_> {
             let mut operands = std::mem::take(&mut self.scratch);
             printed_operands(function, self.calls, id, &mut operands);
             let mut reads = Reads {
-                size: 1,
+                size: u32::from(!(self.readable && moves_lanes(function, id))),
                 loads: Vec::new(),
                 vars: Vec::new(),
             };

@@ -943,6 +943,14 @@ impl Printer<'_> {
                 self.low_lane(line, source, bits, min);
                 return;
             }
+            if value.bits == 128
+                && bits == 32
+                && let Some(piece) = super::vector::low_lane_piece(function, self.tree, id)
+            {
+                self.cite_gather(line, id, 0);
+                self.lane_operand(line, piece, bits, min);
+                return;
+            }
         }
         if self.floats && inline {
             // The low lane of a packed conversion: the scalar conversion of

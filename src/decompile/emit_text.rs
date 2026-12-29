@@ -2447,6 +2447,8 @@ impl Printer<'_> {
             }
             (vector::Shown::Vector(domain), vector::Shown::Integer)
                 if self.vector_literal(line, id, domain) => {}
+            (vector::Shown::Vector(domain), vector::Shown::Integer)
+                if operation && self.vector_load(line, id, domain) => {}
             (vector::Shown::Vector(domain), vector::Shown::Integer) => {
                 self.cast(line, id, domain.type_name());
                 if !operation {

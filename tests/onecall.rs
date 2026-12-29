@@ -3265,7 +3265,7 @@ fn return_types_the_code_leaves_open_are_not_proven() {
         ),
         (
             "r_fff",
-            "    return (zw_xmm0_xmm1){ /*xmm0*/ (uint128_t)(uint32_t)xmm0 | ",
+            "    return (zw_xmm0_xmm1){ /*xmm0*/ (uint128_t)_mm_setr_ps(_mm_cvtss_f32(xmm0), ",
         ),
     ] {
         let found = cold.cold("decompile", &[function, "--quiet"]);
@@ -7723,6 +7723,113 @@ fn sse_vectors_print_with_their_vector_types() {
         for (address, line) in expected {
             let text = complete_row(&rows, file, address);
             assert!(text.contains(line), "{file} {address}: {line}\n{text}");
+        }
+    }
+}
+
+/// `tests/fixtures/gathered_lanes` (see its README): a vector put together
+/// lane by lane prints as the intrinsic of the source, its numbers in the
+/// order of the source, whatever moves compile it. What moves no whole lanes
+/// stays an expression of 128 bits, and a scalar operation on the low lane
+/// no shuffle.
+#[test]
+fn gathered_lanes_print_as_the_vector_they_make() {
+    for (file, p) in [("lanes.dll", "rcx"), ("lanes.so", "rdi")] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/gathered_lanes")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-gathered-lanes-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = |name: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(row.1, "complete", "{file} {name}: {}", row.2);
+            row.2.clone()
+        };
+        let expect = |name: &str, holds: &[&str]| {
+            let text = text(name);
+            for line in holds {
+                assert!(text.contains(line), "{file} {name}: no `{line}` in\n{text}");
+            }
+            assert!(!text.contains("__insert"), "{file} {name}:\n{text}");
+            assert!(!text.contains("uint128_t"), "{file} {name}:\n{text}");
+        };
+        expect(
+            "four",
+            &[&format!(
+                "_mm_mul_ps(_mm_setr_ps({p}[3], {p}[0], {p}[2], {p}[5]), "
+            )],
+        );
+        expect(
+            "three",
+            &[&format!(
+                "_mm_mul_ps(_mm_setr_ps({p}[3], {p}[0], {p}[2], 0.0f), "
+            )],
+        );
+        expect(
+            "minus_zero",
+            // The address of the constant stands behind it.
+            &[
+                &format!("_mm_add_ps(_mm_setr_ps({p}[3], -0.0f"),
+                &format!(", {p}[2], {p}[4]), "),
+            ],
+        );
+        // Lanes 0 of `a` and `b`, then lanes 1.
+        expect(
+            "woven",
+            &["_mm_unpacklo_ps(_mm_castsi128_ps(_mm_cvtsi64_si128(v"],
+        );
+        // `_mm_shuffle_ps(_mm_unpacklo_ps(v, w), u, _MM_SHUFFLE(3, 1, 1, 0))`.
+        expect(
+            "three_sources",
+            &[
+                " = _mm_unpacklo_ps(",
+                ", _mm_set_ss(*",
+                ", _MM_SHUFFLE(3, 1, 1, 0))",
+            ],
+        );
+        expect("low_first", &["_mm_mul_ps(_mm_move_ss(", ", _mm_set_ss(*"]);
+        // Lanes 2, 2, 2, 3 of the product.
+        expect(
+            "scaled",
+            &["float v3 = v1[2];", "_mm_setr_ps(v3, v3, v3, v1[3])"],
+        );
+        for (name, shuffle) in [("one_step", "_mm_move"), ("off_lanes", "_mm_shuffle")] {
+            let text = text(name);
+            assert!(!text.contains(shuffle), "{file} {name}:\n{text}");
+        }
+        let off_lanes = text("off_lanes");
+        assert!(off_lanes.contains(" << 0x30) | "), "{file}: {off_lanes}");
+        // The high half first, as the intrinsic takes them.
+        let (halves, joined) = match file {
+            "lanes.dll" => (
+                "_mm_set_epi64x(rdx, rcx[1])",
+                "_mm_set_epi64x(rdx[1], rcx[1])",
+            ),
+            _ => (
+                "_mm_set_epi64x(rsi, *(uint64_t*)(rdi + 8))",
+                "_mm_set_epi64x(*(uint64_t*)(rsi + 8), *(uint64_t*)(rdi + 8))",
+            ),
+        };
+        expect("halves", &[halves]);
+        expect("joined", &[joined]);
+        if file == "lanes.dll" {
+            // g++ builds these two in memory and from two whole loads. The
+            // integers `p[3], p[0], p[2], p[5]`, in the two halves MSVC
+            // makes of them.
+            expect(
+                "ints",
+                &[
+                    "v1 = _mm_castsi128_ps(_mm_setr_epi32(0, 0, rcx->field_8, rcx->field_14));",
+                    "_mm_setr_ps(rcx->field_c, rcx->field_0, v1[2], v1[3])",
+                ],
+            );
+            expect("doubles", &["_mm_mul_pd(_mm_set_pd("]);
         }
     }
 }

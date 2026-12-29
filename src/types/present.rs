@@ -5616,7 +5616,8 @@ impl Context<'_> {
     /// is returned (`/*?*/ uint64_t`), a PDB does ([`Self::proven_return`]):
     /// its type is shown unless `whole`, the function's text, leaves the
     /// result out ([`Self::result_missing`]) or returns more than the byte
-    /// of a `bool` ([`Self::returns_low_byte`]). The parameters are another
+    /// of a `bool` ([`Self::returns_low_byte`]). `void` also stands for a
+    /// vector the stored header does not know to be returned. The parameters are another
     /// question: which registers the function reads.
     fn return_type(
         &mut self,
@@ -5686,8 +5687,11 @@ impl Context<'_> {
         let stored = line.text[start..name_at].trim_end();
         let stored = stored.strip_suffix(" /*~*/").unwrap_or(stored);
         if nothing {
-            let stored = stored.strip_prefix("/*?*/ ").unwrap_or(stored);
-            if !matches!(stored, "auto" | "void") && !stored.contains("int") {
+            // What XMM0 is left with may be a vector: `/*?*/ /*xmm0*/ __m128`.
+            let left = stored.strip_prefix("/*?*/ ");
+            let vector = left.is_some_and(|left| left.starts_with("/*xmm0*/ __m128"));
+            let stored = left.unwrap_or(stored);
+            if !matches!(stored, "auto" | "void") && !stored.contains("int") && !vector {
                 return None;
             }
         } else {

@@ -179,7 +179,10 @@ pub(super) struct Vectors {
     /// the text reads only their low lane, as that type.
     pub(super) scalar_params: HashMap<VarId, u16>,
     /// The values that move whole 32-bit lanes of others, with the lanes.
-    pub(super) shuffles: HashMap<ValueId, [Lane; 4]>,
+    pub(super) shuffles: HashMap<ValueId, Lanes>,
+    /// Those of the shuffles that operations on `float` or `double` lanes
+    /// read, with that type.
+    floats: HashMap<ValueId, Domain>,
     /// The variables that hold lanes, once a printing showed how the text
     /// reads them ([`super::lanes`]).
     pub(super) lanes: Option<super::lanes::LaneVars>,
@@ -531,7 +534,8 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
     }
     for id in 0..count as ValueId {
         let value = function.value(id);
-        if value.bits != 128 || value.class != Class::Int {
+        // What the text leaves out fixes no type.
+        if value.bits != 128 || value.class != Class::Int || !printed(id) {
             continue;
         }
         if !like[id as usize] {
@@ -541,8 +545,15 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         }
         match &value.op {
             _ if shuffles.contains_key(&id) => {
-                for lane in &shuffles[&id] {
-                    if let Lane::Of(source, _) = *lane {
+                // One printed lane by lane takes no vector.
+                let by_lane = shuffle_for(&shuffles[&id], Domain::Ps)
+                    .is_some_and(|shuffle| shuffle.takes != Takes::Vectors);
+                for lane in shuffles[&id].lanes {
+                    // A `uint128_t` is read through a cast.
+                    if let Lane::Of(source, _) = lane
+                        && !by_lane
+                        && like[source as usize]
+                    {
                         link(&mut parent, &mut raw, id, source);
                     }
                 }
@@ -605,9 +616,21 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
     // A group of shuffles that nothing else types takes the type of the
     // shuffle intrinsics, which move the bits of any vector type alike.
     let mut fallback: HashMap<u32, Domain> = HashMap::new();
-    for &id in shuffles.keys() {
+    for (&id, lanes) in &shuffles {
         let root = find(&mut parent, id);
-        fallback.insert(root, Domain::Ps);
+        // Two 64-bit integers side by side are integers.
+        let integers = shuffle_for(lanes, Domain::Ps).is_some_and(|shuffle| {
+            shuffle.takes == Takes::Halves
+                && !shuffle
+                    .operands
+                    .iter()
+                    .any(|&half| half != ZERO && super::float::lane_bits(function, half).is_some())
+        });
+        if integers {
+            fallback.entry(root).or_insert(Domain::Si);
+        } else {
+            fallback.insert(root, Domain::Ps);
+        }
     }
     let read_as = |root: u32| match uses.get(&root) {
         Some(known) => *known,
@@ -637,6 +660,15 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         }
         *slot = defs.get(&root).copied().unwrap_or_else(|| read_as(root));
     }
+    let floats = shuffles
+        .keys()
+        .copied()
+        .filter_map(|id| {
+            let root = find(&mut parent, id);
+            let known = defs.get(&root).or_else(|| uses.get(&root)).copied()?;
+            Some((id, known.filter(|&domain| domain != Domain::Si)?))
+        })
+        .collect();
     // A shuffle left without a vector type, or whose type has no intrinsic
     // for it, prints in lane form, and so do the shuffles inside it.
     let mut shuffles = shuffles;
@@ -656,6 +688,7 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         params: HashMap::new(),
         scalar_params: HashMap::new(),
         shuffles,
+        floats,
         lanes: None,
     }
 }
@@ -1083,10 +1116,12 @@ impl Printer<'_> {
                 if parens {
                     line.text.push('(');
                 }
-                self.cast(line, id, want.type_name());
-                self.vector_read(id, want);
-                self.operand(line, id, UNARY);
-                self.vector_read = None;
+                if self.tree.var(id).is_some() || !self.vector_load(line, id, want) {
+                    self.cast(line, id, want.type_name());
+                    self.vector_read(id, want);
+                    self.operand(line, id, UNARY);
+                    self.vector_read = None;
+                }
                 if parens {
                     line.text.push(')');
                 }
@@ -1108,11 +1143,30 @@ impl Printer<'_> {
                 line.text.push(')');
             }
             Shown::Vector(_) => self.operation(line, id, TOP),
+            Shown::Integer if self.vector_load(line, id, want) => {}
             _ => {
                 self.cast(line, id, want.type_name());
                 self.operation(line, id, UNARY);
             }
         }
+    }
+
+    /// The load `id`, wanted as a vector of type `want` where its own value
+    /// has no vector type, as an access of that type (`*(__m128_u*)rcx`).
+    /// `false` for any other value.
+    pub(super) fn vector_load(&mut self, line: &mut Line, id: ValueId, want: Domain) -> bool {
+        let Op::Load { addr, .. } = self.function.value(id).op else {
+            return false;
+        };
+        if self.tree.homes.loads.contains_key(&id)
+            || emit::big_endian_memory(self.summary.convention)
+        {
+            return false;
+        }
+        self.deref_vector = Some(want);
+        self.dereference(line, id, 128, addr);
+        self.deref_vector = None;
+        true
     }
 
     /// A constant read as a vector of type `want`: zero as
@@ -1785,13 +1839,55 @@ impl Printer<'_> {
     }
 }
 
-/// One 32-bit lane of a 128-bit value a shuffle gathers: lane `.1` of the
-/// 128-bit value `.0`, a 32-bit value itself, or zero.
+/// One 32-bit lane of a 128-bit value a shuffle gathers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lane {
     Zero,
+    /// Lane `.1` of the 128-bit value `.0`.
     Of(ValueId, u8),
-    Scalar(ValueId),
+    /// The 32-bit lane `.1` of the 32- or 64-bit value `.0`, which has `.2`
+    /// of them and zeros above when it is moved into a vector.
+    Low(ValueId, u8, u8),
+}
+
+/// How a text names the number in one lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Piece {
+    /// A 32-bit value.
+    Value(ValueId),
+    /// A lane of a 128-bit variable.
+    Lane(ValueId, u8),
+    /// The low (`false`) or high half of a 64-bit value.
+    Half(ValueId, bool),
+}
+
+/// The four lanes of a value, and how the expression names each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Lanes {
+    lanes: [Lane; 4],
+    pieces: [Option<Piece>; 4],
+}
+
+impl Lanes {
+    const ZERO: Self = Self {
+        lanes: [Lane::Zero; 4],
+        pieces: [None; 4],
+    };
+
+    fn new(lanes: [Lane; 4]) -> Self {
+        Self {
+            lanes,
+            pieces: [None; 4],
+        }
+    }
+
+    fn at(&self, index: usize) -> (Lane, Option<Piece>) {
+        (self.lanes[index], self.pieces[index])
+    }
+
+    fn put(&mut self, index: usize, piece: (Lane, Option<Piece>)) {
+        (self.lanes[index], self.pieces[index]) = piece;
+    }
 }
 
 /// The four 32-bit lanes of the 128-bit value `id` when its expression
@@ -1799,45 +1895,56 @@ pub(super) enum Lane {
 /// lifter writes for SHUFPS, UNPCKLPS, MOVHLPS, PSHUFD and the like); a
 /// value with a variable of its own, or computed otherwise, is a source
 /// whose lanes are its own.
-fn lanes_of(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> [Lane; 4] {
-    let whole = [
+fn lanes_of(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Lanes {
+    let whole = Lanes::new([
         Lane::Of(id, 0),
         Lane::Of(id, 1),
         Lane::Of(id, 2),
         Lane::Of(id, 3),
-    ];
+    ]);
     if depth > 12 {
         return whole;
     }
-    if depth > 0 && tree.var(id).is_some() {
-        // A variable holding a lane with zeros above it.
-        return match zero_extended(function, id).map(|v| function.value(v).bits) {
-            Some(32) => [Lane::Of(id, 0), Lane::Zero, Lane::Zero, Lane::Zero],
-            Some(64) => [Lane::Of(id, 0), Lane::Of(id, 1), Lane::Zero, Lane::Zero],
-            _ => whole,
-        };
+    let entry = matches!(function.value(id).op, Op::LiveIn(_));
+    if depth > 0 && (entry || tree.var(id).is_some()) {
+        // A variable, some lanes of which may be known zeros.
+        let mut out = whole;
+        for (lane, piece) in (0..).zip(&mut out.pieces) {
+            *piece = Some(Piece::Lane(id, lane));
+        }
+        if let Some(own) = gathered(function, tree, id, depth + 4) {
+            for index in 0..4 {
+                if own.lanes[index] == Lane::Zero {
+                    out.put(index, (Lane::Zero, None));
+                }
+            }
+        }
+        return out;
     }
     gathered(function, tree, id, depth).unwrap_or(whole)
 }
 
 /// [`lanes_of`] of an expression that moves lanes, `None` for a source.
-fn gathered(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<[Lane; 4]> {
+fn gathered(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<Lanes> {
     let value = function.value(id);
     if value.bits != 128 || value.class != Class::Int {
         return None;
     }
     let constant = |id: ValueId| crate::decompile::address_constants::number(function, id);
     match value.op {
-        Op::Const(constant) if constant == 0 => Some([Lane::Zero; 4]),
+        Op::Const(constant) if constant == 0 => Some(Lanes::ZERO),
         Op::Bin(BinaryOp::Or, a, b) => {
             let a = lanes_of(function, tree, a, depth + 1);
             let b = lanes_of(function, tree, b, depth + 1);
-            let mut out = [Lane::Zero; 4];
-            for (index, slot) in out.iter_mut().enumerate() {
-                *slot = match (a[index], b[index]) {
-                    (Lane::Zero, lane) | (lane, Lane::Zero) => lane,
-                    _ => return None,
-                };
+            let mut out = Lanes::ZERO;
+            for index in 0..4 {
+                out.put(
+                    index,
+                    match (a.at(index), b.at(index)) {
+                        ((Lane::Zero, _), piece) | (piece, (Lane::Zero, _)) => piece,
+                        _ => return None,
+                    },
+                );
             }
             Some(out)
         }
@@ -1848,27 +1955,52 @@ fn gathered(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<
             }
             let by = (count / 32) as usize;
             let a = lanes_of(function, tree, a, depth + 1);
-            let mut out = [Lane::Zero; 4];
-            for (index, slot) in out.iter_mut().enumerate() {
-                *slot = if op == BinaryOp::ShiftLeft {
-                    index.checked_sub(by).map_or(Lane::Zero, |from| a[from])
+            let mut out = Lanes::ZERO;
+            for index in 0..4_usize {
+                let from = if op == BinaryOp::ShiftLeft {
+                    index.checked_sub(by)
                 } else {
-                    a.get(index + by).copied().unwrap_or(Lane::Zero)
+                    Some(index + by).filter(|&from| from < 4)
                 };
+                if let Some(from) = from {
+                    out.put(index, a.at(from));
+                }
+            }
+            Some(out)
+        }
+        // A mask of whole lanes.
+        Op::Bin(BinaryOp::And, a, mask) => {
+            let mask = constant(mask)?;
+            let mut out = lanes_of(function, tree, a, depth + 1);
+            for index in 0..4 {
+                match (mask >> (32 * index)) as u32 {
+                    0 => out.put(index, (Lane::Zero, None)),
+                    u32::MAX => {}
+                    _ => return None,
+                }
             }
             Some(out)
         }
         Op::Ext { signed: false, v } => {
-            let narrow = narrow_lanes(function, tree, v, depth + 1)?;
-            let mut out = [Lane::Zero; 4];
-            out[..narrow.len()].copy_from_slice(&narrow);
+            let mut out = Lanes::ZERO;
+            for (index, piece) in narrow_lanes(function, tree, v, depth + 1)?
+                .into_iter()
+                .enumerate()
+            {
+                out.put(index, piece);
+            }
             Some(out)
         }
         Op::Insert { lo, into, v } if lo % 32 == 0 => {
             let narrow = narrow_lanes(function, tree, v, depth + 1)?;
             let at = usize::from(lo / 32);
+            if at + narrow.len() > 4 {
+                return None;
+            }
             let mut out = lanes_of(function, tree, into, depth + 1);
-            out.get_mut(at..at + narrow.len())?.copy_from_slice(&narrow);
+            for (index, piece) in narrow.into_iter().enumerate() {
+                out.put(at + index, piece);
+            }
             Some(out)
         }
         _ => None,
@@ -1876,57 +2008,110 @@ fn gathered(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<
 }
 
 /// The 32-bit lanes of a 32- or 64-bit value moved into a vector: lanes of
-/// a 128-bit value it extracts, or a 32-bit value itself.
-fn narrow_lanes(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<Vec<Lane>> {
+/// a wider value it extracts, or its own.
+fn narrow_lanes(
+    function: &Function,
+    tree: &Tree,
+    id: ValueId,
+    depth: u8,
+) -> Option<Vec<(Lane, Option<Piece>)>> {
     let value = function.value(id);
     let count = match value.bits {
         32 => 1,
         64 => 2,
         _ => return None,
     };
+    if value.class != Class::Int {
+        return None;
+    }
     if tree.var(id).is_none()
+        && depth <= 12
         && let Op::Extract { lo, v } = value.op
         && lo % 32 == 0
-        && function.value(v).bits == 128
     {
-        let lanes = lanes_of(function, tree, v, depth + 1);
         let at = usize::from(lo / 32);
-        return lanes.get(at..at + count).map(<[Lane]>::to_vec);
+        let mut lanes: Vec<(Lane, Option<Piece>)> = match function.value(v).bits {
+            128 => {
+                let lanes = lanes_of(function, tree, v, depth + 1);
+                (0..4).map(|index| lanes.at(index)).collect()
+            }
+            64 => narrow_lanes(function, tree, v, depth + 1)?,
+            _ => Vec::new(),
+        };
+        if at + count <= lanes.len() {
+            lanes = lanes[at..at + count].to_vec();
+            if let [(lane, piece)] = lanes.as_mut_slice()
+                && *lane != Lane::Zero
+            {
+                match piece {
+                    Some(Piece::Value(_)) => {}
+                    _ => *piece = Some(Piece::Value(id)),
+                }
+            }
+            return Some(lanes);
+        }
     }
-    (count == 1).then(|| vec![Lane::Scalar(id)])
+    if let Op::Ext { signed: false, v } = value.op
+        && tree.var(id).is_none()
+        && depth <= 12
+        && function.value(v).bits == 32
+    {
+        let mut lanes = narrow_lanes(function, tree, v, depth + 1)?;
+        lanes.push((Lane::Zero, None));
+        return Some(lanes);
+    }
+    let half = |high| Some(Piece::Half(id, high));
+    Some(match count {
+        1 => vec![(Lane::Low(id, 0, 1), Some(Piece::Value(id)))],
+        _ => vec![
+            (Lane::Low(id, 0, 2), half(false)),
+            (Lane::Low(id, 1, 2), half(true)),
+        ],
+    })
 }
 
 /// The values that print as shuffles: 128-bit expressions that move whole
 /// lanes and that some SSE2 intrinsic computes, read as vectors (a value
 /// only whose low lane is read keeps its lane expression), other than a
 /// lane with zeros above it (`_mm_set_ss`).
-fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
+fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, Lanes> {
     let count = function.values.len();
-    // Whether something other than a low-lane extract reads each value.
+    // Whether something other than a low-lane extract reads each value,
+    // something other than an extract, and an operation on vectors.
     let mut whole_read = vec![false; count];
+    let mut vector_read = vec![false; count];
+    let mut operand_read = vec![false; count];
+    let mut wanted = Vec::new();
     for id in 0..count as ValueId {
-        if tree
-            .kind
-            .get(id as usize)
-            .is_some_and(|kind| *kind == Kind::Skip)
-        {
+        if skipped(tree, id) {
             continue;
         }
         let op = &function.value(id).op;
         let low_lane = matches!(op, Op::Extract { lo: 0, .. });
+        let extract = matches!(op, Op::Extract { .. });
+        demanded(function, id, &mut wanted);
+        for (operand, _) in wanted.drain(..) {
+            operand_read[operand as usize] = true;
+        }
+        let combined = matches!(
+            op,
+            Op::Bin(..) | Op::Ext { .. } | Op::Insert { .. } | Op::Phi { .. }
+        ) && function.value(id).bits == 128;
         op.for_each_operand(|operand| {
-            if !low_lane {
-                whole_read[operand as usize] = true;
-            }
+            whole_read[operand as usize] |= !low_lane;
+            vector_read[operand as usize] |= !extract;
+            operand_read[operand as usize] |= combined;
         });
     }
     for block in &function.blocks {
-        block
-            .term
-            .for_each_operand(|operand| whole_read[operand as usize] = true);
+        let mut read = |id: ValueId| {
+            whole_read[id as usize] = true;
+            vector_read[id as usize] = true;
+        };
+        block.term.for_each_operand(&mut read);
         if let Terminator::Return { values, .. } = &block.term {
             for &(_, value) in values.iter() {
-                whole_read[value as usize] = true;
+                read(value);
             }
         }
     }
@@ -1943,10 +2128,7 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
                 ) | Op::Ext { .. }
                     | Op::Insert { .. }
             )
-            || tree
-                .kind
-                .get(id as usize)
-                .is_some_and(|kind| *kind == Kind::Skip)
+            || skipped(tree, id)
         {
             continue;
         }
@@ -1955,12 +2137,34 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
         };
         // A lane with zeros above it is `_mm_set_ss` and the like, the low
         // half of a value with zeros above it `_mm_set_sd`.
-        let low_half =
-            matches!(lanes, [Lane::Of(a, 0), Lane::Of(b, 1), Lane::Zero, Lane::Zero] if a == b);
-        if lanes[1..].iter().all(|lane| *lane == Lane::Zero) || low_half {
+        let low_half = matches!(lanes.lanes,
+            [Lane::Of(a, 0), Lane::Of(b, 1), Lane::Zero, Lane::Zero]
+            | [Lane::Low(a, 0, _), Lane::Low(b, 1, _), Lane::Zero, Lane::Zero] if a == b);
+        if lanes.lanes[1..].iter().all(|lane| *lane == Lane::Zero) || low_half {
             continue;
         }
-        if shuffle_for(&lanes, Domain::Ps).is_some() {
+        // A number put below the lanes of a register, as a scalar operation
+        // leaves it, is a change of that number. One read from memory there
+        // is `_mm_move_ss(v, _mm_set_ss(*p))`.
+        if let Op::Insert { lo: 0, into, v } = value.op
+            && matches!(lanes.lanes[3], Lane::Of(source, 3) if source == into)
+            && !matches!(lanes.lanes[0], Lane::Of(..))
+            && !(function.value(v).bits == 32
+                && matches!(function.value(v).op, Op::Load { .. })
+                && tree.var(v).is_none())
+        {
+            continue;
+        }
+        // Numbers side by side that are only read back as integers stay an
+        // integer, and so does a pair of them that no operation on vectors
+        // reads.
+        let read = match lanes.lanes {
+            [_, _, Lane::Zero, Lane::Zero] => operand_read[id as usize],
+            _ => vector_read[id as usize],
+        };
+        if shuffle_for(&lanes, Domain::Ps)
+            .is_some_and(|shuffle| shuffle.takes == Takes::Vectors || read)
+        {
             found.insert(id, lanes);
         }
     }
@@ -1968,10 +2172,15 @@ fn shuffles(function: &Function, tree: &Tree) -> HashMap<ValueId, [Lane; 4]> {
     found
 }
 
+/// Whether the text leaves the value out.
+fn skipped(tree: &Tree, id: ValueId) -> bool {
+    tree.kind.get(id as usize) == Some(&Kind::Skip)
+}
+
 /// Takes out of `found` every shuffle inside a lane expression that is
 /// no shuffle: it keeps the lane form, so that the expression stays one
 /// type.
-fn drop_nested(function: &Function, tree: &Tree, found: &mut HashMap<ValueId, [Lane; 4]>) {
+fn drop_nested(function: &Function, tree: &Tree, found: &mut HashMap<ValueId, Lanes>) {
     let count = function.values.len();
     let gather_op = |id: ValueId| {
         let value = function.value(id);
@@ -1989,7 +2198,7 @@ fn drop_nested(function: &Function, tree: &Tree, found: &mut HashMap<ValueId, [L
     loop {
         let mut inside = Vec::new();
         for id in 0..count as ValueId {
-            if !gather_op(id) || found.contains_key(&id) {
+            if !gather_op(id) || found.contains_key(&id) || skipped(tree, id) {
                 continue;
             }
             function.value(id).op.for_each_operand(|operand| {
@@ -2016,53 +2225,115 @@ pub(super) struct Shuffle {
     /// The vector type the intrinsic takes and gives.
     pub(super) family: Domain,
     pub(super) name: &'static str,
-    /// The vectors it reads ([`ZERO`] for `_mm_setzero_*()`), or the 32-bit
-    /// value it broadcasts.
+    /// The vectors or halves it takes ([`ZERO`] for `_mm_setzero_*()` or 0).
     pub(super) operands: Vec<ValueId>,
+    /// The numbers of the lanes, `None` for 0 ([`Takes::Lanes`]).
+    pub(super) numbers: Vec<Option<Piece>>,
     /// The immediate: `_MM_SHUFFLE(...)` of four lane numbers,
     /// `_MM_SHUFFLE2(...)` of two, or a byte count (`.1 == 0`).
     pub(super) immediate: Option<(u8, usize)>,
-    /// The operand is a 32-bit value broadcast to every lane.
-    pub(super) scalar: bool,
+    pub(super) takes: Takes,
+}
+
+/// What the operands of a [`Shuffle`] are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Takes {
+    /// Vectors; one of 32 or 64 bits is moved into one, zeros above it.
+    Vectors,
+    /// The numbers of the four lanes, or one for all.
+    Lanes,
+    /// The two 64-bit halves, the high one first.
+    Halves,
 }
 
 /// The intrinsic that moves lanes as `lanes` says: in the family of
 /// `domain` where it has one, in the `ps` family otherwise. `None` where no
 /// single SSE2 intrinsic does it (lanes of three vectors, a value beside
 /// lanes of a vector).
-pub(super) fn shuffle_for(lanes: &[Lane; 4], domain: Domain) -> Option<Shuffle> {
+pub(super) fn shuffle_for(gathered: &Lanes, domain: Domain) -> Option<Shuffle> {
+    let lanes = &gathered.lanes;
     let make = |family, name, operands: Vec<ValueId>, immediate| {
         Some(Shuffle {
             family,
             name,
             operands,
+            numbers: Vec::new(),
             immediate,
-            scalar: false,
+            takes: Takes::Vectors,
+        })
+    };
+    let set = |name, numbers| {
+        Some(Shuffle {
+            family: Domain::Si,
+            name,
+            operands: Vec::new(),
+            numbers,
+            immediate: None,
+            takes: Takes::Lanes,
         })
     };
     // A broadcast of one 32-bit value.
-    if let Lane::Scalar(x) = lanes[0]
-        && lanes.iter().all(|&lane| lane == Lane::Scalar(x))
+    if let (Lane::Low(..), Some(x)) = gathered.at(0)
+        && lanes.iter().all(|&lane| lane == lanes[0])
+    {
+        return set("_mm_set1_epi32", vec![Some(x)]);
+    }
+    let zeros = lanes.iter().filter(|lane| **lane == Lane::Zero).count();
+    let whole = |low: Lane, high: Lane| match (low, high) {
+        (Lane::Low(a, 0, 2), Lane::Low(b, 1, 2)) if a == b => Some(a),
+        (Lane::Zero, Lane::Zero) => Some(ZERO),
+        _ => None,
+    };
+    if zeros < 4
+        && let (Some(low), Some(high)) = (whole(lanes[0], lanes[1]), whole(lanes[2], lanes[3]))
     {
         return Some(Shuffle {
             family: Domain::Si,
-            name: "_mm_set1_epi32",
-            operands: vec![x],
+            name: "_mm_set_epi64x",
+            operands: vec![high, low],
+            numbers: Vec::new(),
             immediate: None,
-            scalar: true,
+            takes: Takes::Halves,
         });
+    }
+    // Lane by lane, where the expression names each lane.
+    let by_lane = || {
+        let mut numbers = Vec::with_capacity(4);
+        for index in 0..4 {
+            numbers.push(match gathered.at(index) {
+                (Lane::Zero, _) => None,
+                (_, piece) => Some(piece?),
+            });
+        }
+        (zeros < 4).then(|| set("_mm_setr_epi32", numbers))?
+    };
+    // Single numbers beside each other.
+    if lanes.iter().any(|lane| matches!(lane, Lane::Low(_, _, 1)))
+        && lanes.iter().all(|lane| !matches!(lane, Lane::Of(..)))
+    {
+        return by_lane();
     }
     // Each lane's source and lane number; any number for zero.
     let mut picks = [(ZERO, None); 4];
     for (index, lane) in lanes.iter().enumerate() {
         picks[index] = match *lane {
-            Lane::Of(source, at) => (source, Some(at)),
+            Lane::Of(source, at) | Lane::Low(source, at, _) => (source, Some(at)),
             Lane::Zero => (ZERO, None),
-            Lane::Scalar(_) => return None,
         };
     }
+    // The first lane of a source from which all are zero.
+    let above = |source: ValueId| {
+        lanes
+            .iter()
+            .find_map(|lane| match *lane {
+                Lane::Low(low, _, count) if low == source => Some(count),
+                _ => None,
+            })
+            .unwrap_or(4)
+    };
     let is = |pick: (ValueId, Option<u8>), source: ValueId, at: u8| {
         pick.0 == source && pick.1.is_none_or(|known| known == at)
+            || pick.0 == ZERO && at >= above(source)
     };
     let at = |pick: (ValueId, Option<u8>)| pick.1.unwrap_or(0);
     let [p0, p1, p2, p3] = picks;
@@ -2095,6 +2366,9 @@ pub(super) fn shuffle_for(lanes: &[Lane; 4], domain: Domain) -> Option<Shuffle> 
     }
     // Whole 64-bit halves: the half each result half takes, any for zero.
     let half = |first: (ValueId, Option<u8>), second: (ValueId, Option<u8>)| {
+        if first.1 == Some(0) && second.0 == ZERO && above(first.0) == 1 {
+            return Some((first.0, Some(0)));
+        }
         if first.0 != second.0 {
             return None;
         }
@@ -2153,8 +2427,9 @@ pub(super) fn shuffle_for(lanes: &[Lane; 4], domain: Domain) -> Option<Shuffle> 
                 family: Domain::Si,
                 name,
                 operands: vec![source],
+                numbers: Vec::new(),
                 immediate: Some((by * 4, 0)),
-                scalar: false,
+                takes: Takes::Vectors,
             });
         }
     }
@@ -2195,7 +2470,7 @@ pub(super) fn shuffle_for(lanes: &[Lane; 4], domain: Domain) -> Option<Shuffle> 
             Some((immediate, 4)),
         );
     }
-    None
+    by_lane()
 }
 
 impl Printer<'_> {
@@ -2210,11 +2485,50 @@ impl Printer<'_> {
         let Some(mut shuffle) = shuffle_for(&lanes, domain) else {
             return false;
         };
-        // A float broadcast to every lane: `_mm_set1_ps(f)`.
-        let float_scalar = shuffle.scalar && self.float_bits(shuffle.operands[0]) == Some(32);
-        if float_scalar {
-            shuffle.family = Domain::Ps;
-            shuffle.name = "_mm_set1_ps";
+        // What `float` operations read from memory is a `float`.
+        let floats = self.vectors.floats.get(&id).copied();
+        let read = |id: ValueId, domain: Domain| floats == Some(domain) && self.loaded_lane(id);
+        // What an XMM register arrives with is a `float` in a vector of them.
+        let arrives = |id: ValueId| {
+            domain == Domain::Ps
+                && self.bits(id) == 128
+                && matches!(self.function.value(id).op, Op::LiveIn(_))
+        };
+        // Numbers set side by side: `_mm_set1_ps(f)`, `_mm_setr_ps(a, b, c,
+        // d)`, `_mm_set_pd(high, low)`.
+        let numbers = match shuffle.takes {
+            Takes::Vectors => None,
+            Takes::Lanes => shuffle
+                .numbers
+                .iter()
+                .flatten()
+                .any(|&piece| match piece {
+                    Piece::Value(id) => {
+                        self.float_bits(id) == Some(32)
+                            || read(id, Domain::Ps)
+                            || matches!(self.function.value(id).op,
+                                Op::Extract { lo: 0, v } if arrives(v))
+                    }
+                    Piece::Lane(id, _) => {
+                        self.float_bits(id) == Some(32)
+                            || self.vector_domain(id) == Some(Domain::Ps)
+                            || arrives(id)
+                    }
+                    Piece::Half(..) => false,
+                })
+                .then_some(32),
+            Takes::Halves => shuffle
+                .operands
+                .iter()
+                .any(|&id| id != ZERO && (self.float_bits(id) == Some(64) || read(id, Domain::Pd)))
+                .then_some(64),
+        };
+        if numbers.is_some() {
+            (shuffle.family, shuffle.name) = match shuffle.name {
+                "_mm_set1_epi32" => (Domain::Ps, "_mm_set1_ps"),
+                "_mm_setr_epi32" => (Domain::Ps, "_mm_setr_ps"),
+                _ => (Domain::Pd, "_mm_set_pd"),
+            };
         }
         let function = self.function;
         let value = function.value(id);
@@ -2234,22 +2548,33 @@ impl Printer<'_> {
             value.basis,
         );
         line.text.push('(');
+        for (index, &piece) in shuffle.numbers.iter().enumerate() {
+            if index > 0 {
+                line.text.push_str(", ");
+            }
+            self.lane_number(line, piece, numbers.is_some(), domain);
+        }
         for (index, &operand) in shuffle.operands.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
             }
-            if float_scalar {
-                self.lane_operand(line, operand, 32, TERNARY + 1);
-            } else if shuffle.scalar && domain == Domain::Ps && self.bits(operand) == 32 {
-                // Lanes of a `__m128`: numbers, if a variable holds them.
-                let mark = self.lane_read_as(operand, lanes::LaneRead::Lane(32));
-                self.operand(line, operand, TERNARY + 1);
-                self.lane_read_done(mark);
-            } else if shuffle.scalar {
-                self.operand(line, operand, TERNARY + 1);
+            if shuffle.takes == Takes::Halves {
+                match (operand, numbers) {
+                    (ZERO, Some(_)) => line.text.push_str("0.0"),
+                    (ZERO, None) => line.text.push('0'),
+                    (_, Some(bits)) => self.lane_operand(line, operand, bits, TERNARY + 1),
+                    _ => self.integer_half(line, operand, TERNARY + 1),
+                }
             } else if operand == ZERO {
                 let text = format!("_mm_setzero_{}()", shuffle.family.suffix());
                 self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            } else if self.bits(operand) < 128 {
+                self.moved_in(
+                    line,
+                    operand,
+                    shuffle.family,
+                    floats == Some(shuffle.family),
+                );
             } else {
                 self.vector_operand(line, operand, shuffle.family, TERNARY + 1);
             }
@@ -2283,6 +2608,122 @@ impl Printer<'_> {
         true
     }
 
+    /// The number of one lane of a `_mm_setr_*` or `_mm_set1_*`: a `float`
+    /// where `number` says so, 32 bits otherwise. `domain` is the type the
+    /// vector is read as.
+    fn lane_number(&mut self, line: &mut Line, piece: Option<Piece>, number: bool, domain: Domain) {
+        let Some(piece) = piece else {
+            line.text.push_str(if number { "0.0f" } else { "0" });
+            return;
+        };
+        match piece {
+            Piece::Value(id) if number => self.lane_operand(line, id, 32, TERNARY + 1),
+            Piece::Value(id) if domain == Domain::Ps => {
+                // Lanes of a `__m128`: numbers, if a variable holds them.
+                let mark = self.lane_read_as(id, lanes::LaneRead::Lane(32));
+                self.operand(line, id, TERNARY + 1);
+                self.lane_read_done(mark);
+            }
+            Piece::Value(id) => self.operand(line, id, TERNARY + 1),
+            Piece::Lane(id, 0) if number => self.low_lane(line, id, 32, TERNARY + 1),
+            Piece::Lane(id, lane) => {
+                let value = self.function.value(id);
+                if number {
+                    self.vector_operand(line, id, Domain::Ps, PRIMARY);
+                    let _ = write!(line.text, "[{lane}]");
+                    return;
+                }
+                self.cast(line, id, "uint32_t");
+                if lane == 0 && self.vector_domain(id).is_some() {
+                    self.token(
+                        line,
+                        "_mm_cvtsi128_si32",
+                        TokenKind::Intrinsic,
+                        value.origin,
+                        value.basis,
+                    );
+                    line.text.push('(');
+                    self.vector_operand(line, id, Domain::Si, TOP);
+                    line.text.push(')');
+                } else if lane == 0 {
+                    self.integer_operand(line, id, UNARY);
+                } else {
+                    line.text.push('(');
+                    self.integer_operand(line, id, SHIFT);
+                    let _ = write!(line.text, " >> {})", 32 * u16::from(lane));
+                }
+            }
+            Piece::Half(id, high) => {
+                let value = self.function.value(id);
+                if number {
+                    self.token(
+                        line,
+                        "__float_from_bits",
+                        TokenKind::Intrinsic,
+                        value.origin,
+                        value.basis,
+                    );
+                    line.text.push('(');
+                }
+                self.cast(line, id, "uint32_t");
+                if high {
+                    line.text.push('(');
+                    self.integer_half(line, id, SHIFT);
+                    line.text.push_str(" >> 32)");
+                } else {
+                    self.integer_half(line, id, UNARY);
+                }
+                if number {
+                    line.text.push(')');
+                }
+            }
+        }
+    }
+
+    /// Whether `id` is a load printed in place.
+    fn loaded_lane(&self, id: ValueId) -> bool {
+        self.tree.var(id).is_none() && matches!(self.function.value(id).op, Op::Load { .. })
+    }
+
+    /// The value `id` where an integer is wanted: a string the text declares
+    /// `const char *` is converted to one.
+    fn integer_half(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        if self.declared_string(id) {
+            self.cast(line, id, "uint64_t");
+            self.operand(line, id, UNARY);
+        } else {
+            self.operand(line, id, min);
+        }
+    }
+
+    /// The 32- or 64-bit value `id` moved into a vector of `domain`, zeros
+    /// above it.
+    fn moved_in(&mut self, line: &mut Line, id: ValueId, domain: Domain, floats: bool) {
+        let value = self.function.value(id);
+        let bits = self.bits(id);
+        let number = Domain::of_float(bits) == Some(domain)
+            && (self.float_bits(id) == Some(bits) || floats && self.loaded_lane(id));
+        let (name, cast) = match (number, bits) {
+            (true, 32) => ("_mm_set_ss", false),
+            (true, _) => ("_mm_set_sd", false),
+            (false, 32) => ("_mm_cvtsi32_si128", domain != Domain::Si),
+            (false, _) => ("_mm_cvtsi64_si128", domain != Domain::Si),
+        };
+        if cast {
+            let text = format!("_mm_castsi128_{}", domain.suffix());
+            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+        }
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        if number {
+            self.lane_operand(line, id, bits, TOP);
+        } else {
+            self.integer_half(line, id, TOP);
+        }
+        line.text.push_str(if cast { "))" } else { ")" });
+    }
+
     /// Cite the operations of a lane-moving expression the shuffle stands
     /// for (not its sources).
     pub(super) fn cite_gather(&mut self, line: &mut Line, id: ValueId, depth: u8) {
@@ -2293,14 +2734,16 @@ impl Printer<'_> {
         let value = function.value(id);
         match value.op {
             Op::Const(_) => self.cite(line, id),
-            Op::Bin(BinaryOp::Or | BinaryOp::ShiftLeft | BinaryOp::ShiftRight, a, b)
-                if value.bits == 128 =>
-            {
+            Op::Bin(
+                BinaryOp::And | BinaryOp::Or | BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                a,
+                b,
+            ) if value.bits == 128 => {
                 self.cite(line, id);
                 self.cite_gather(line, a, depth + 1);
                 self.cite_gather(line, b, depth + 1);
             }
-            Op::Ext { v, .. } if value.bits == 128 => {
+            Op::Ext { v, .. } if matches!(value.bits, 64 | 128) => {
                 self.cite(line, id);
                 self.cite_gather(line, v, depth + 1);
             }
@@ -2327,11 +2770,19 @@ pub(super) fn low_lane_source(
     bits: u16,
 ) -> Option<ValueId> {
     let lanes = gathered(function, tree, id, 0)?;
-    match (bits, lanes) {
+    match (bits, lanes.lanes) {
         (32, [Lane::Of(source, 0), ..]) if source != id => Some(source),
         (64, [Lane::Of(source, 0), Lane::Of(other, 1), ..]) if source == other && source != id => {
             Some(source)
         }
+        _ => None,
+    }
+}
+
+/// The 32-bit value the lane-moving expression `id` has as its low lane.
+pub(super) fn low_lane_piece(function: &Function, tree: &Tree, id: ValueId) -> Option<ValueId> {
+    match gathered(function, tree, id, 0)?.at(0) {
+        (_, Some(Piece::Value(piece))) if piece != id => Some(piece),
         _ => None,
     }
 }
