@@ -1494,8 +1494,8 @@ mod tests {
     }
 
     /// `p = &c[i]` made of the scaled counter, which is not used again: a
-    /// store through `p` names the counter where that is what it was, and
-    /// stays one through `p` after the counter went on, in a loop or not.
+    /// store through `p` stays one through `p`, which points to an element
+    /// whatever the counter is by then, in a loop or not.
     #[test]
     fn a_pointer_made_of_a_scaled_counter_outlives_the_counter() {
         let held = "        uint64_t v2 = (uint64_t)v1 * 0x28;";
@@ -1503,20 +1503,17 @@ mod tests {
         let store = "        v4[1] = 0;";
         let next = "        v1 = v1 + 1;";
         for (ends, repeats) in [("    } while (v1 < 8);", true), ("    }", false)] {
-            for (body, named) in [
-                (&[held, made, store, next][..], true),
-                (&[held, made, next, store], false),
-                (&[held, made, "        f(v2);", next, store], false),
-                (
-                    &[
-                        held,
-                        "        uint64_t v5 = rdi + v2;",
-                        "        uint32_t *v4 = (uint32_t *)(v5 + 0x28);",
-                        next,
-                        store,
-                    ],
-                    false,
-                ),
+            for body in [
+                &[held, made, store, next][..],
+                &[held, made, next, store],
+                &[held, made, "        f(v2);", next, store],
+                &[
+                    held,
+                    "        uint64_t v5 = rdi + v2;",
+                    "        uint32_t *v4 = (uint32_t *)(v5 + 0x28);",
+                    next,
+                    store,
+                ],
             ] {
                 let mut texts = vec![
                     "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
@@ -1538,16 +1535,74 @@ mod tests {
                     &texts,
                     None,
                 );
-                let expected = if named {
-                    "c[v1].state = 0;"
-                } else {
+                // The element behind another one has no type yet.
+                let expected = if body.iter().any(|line| line.contains("v5")) {
                     "v4[1] = 0;"
+                } else {
+                    "v4->state = 0;"
                 };
                 assert!(
                     shown.iter().any(|line| line.trim() == expected),
                     "{expected} in {shown:#?}"
                 );
             }
+        }
+    }
+
+    /// `p = c + v` where `v` is a number of elements in bytes, whatever
+    /// element that is: `p` points to one, and what is read through it is a
+    /// member. A number that may be another one names none.
+    #[test]
+    fn a_scaled_count_in_a_variable_gives_the_address_of_an_element() {
+        let store = "        *(uint32_t*)(v2 + 4) = 0;";
+        for (count, change, named) in [
+            ("uint64_t v1 = 0", "v1 += 0x28;", true),
+            ("uint64_t v1 = 0", "v1 += 0x50;", true),
+            ("uint64_t v1 = 0", "v1 = v1 + 0x28;", true),
+            ("uint64_t v1 = 0", "v1 = rsi * 0x28;", true),
+            ("uint64_t v1 = (uint64_t)v3 * 0x28", "v3++;", true),
+            ("uint64_t v1 = (uint64_t)v3 * 0x28 + 0x28", "v3++;", true),
+            // Half an element, and a sum that is none.
+            ("uint64_t v1 = 0", "v1 += 0x14;", false),
+            ("uint64_t v1 = (uint64_t)v3 * 0x28 + 0x14", "v3++;", false),
+            // The product of 32 bits may be cut off.
+            ("uint64_t v1 = v3 * 0x28", "v3++;", false),
+            ("uint32_t v1 = 0", "v1 += 0x28;", false),
+            // Another value, one a callee may write, and a shift down.
+            ("uint64_t v1 = 0", "v1 = rsi;", false),
+            ("uint64_t v1 = rsi", "v1 += 0x28;", false),
+            ("uint64_t v1 = 0", "sub_9000(&v1);", false),
+            ("uint64_t v1 = 0", "v1 >>= 0x28;", false),
+        ] {
+            let count = format!("    {count};");
+            let change = format!("        {change}");
+            let texts = [
+                "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
+                "    uint32_t v3 = 0;",
+                &count,
+                "    do {",
+                "        uint64_t v2 = rdi + v1;",
+                store,
+                &change,
+                "    } while (v3 < 8);",
+                "    return v3;",
+                "}",
+            ];
+            let shown = flagged_texts(
+                Abi::SYSV_X86_64,
+                &[("0x2000", "long run(struct conn *c, unsigned long k)")],
+                &[],
+                0x2000,
+                &[],
+                &texts,
+                None,
+            );
+            let line = shown[5].trim();
+            assert_eq!(
+                line == "v2->state = 0;",
+                named,
+                "{count} {change}: {line} in {shown:#?}"
+            );
         }
     }
 }

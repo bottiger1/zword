@@ -108,6 +108,15 @@ const MAX_CHAIN: usize = 8;
 /// Other functions' evidence kept for later answers in one process.
 const MAX_CACHED_BODIES: usize = 16_384;
 
+/// The greatest number both are multiples of.
+fn divisor(a: i64, b: i64) -> i64 {
+    let (mut a, mut b) = (a.saturating_abs(), b.saturating_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// How the stored text declares a variable.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Decl {
@@ -140,6 +149,10 @@ pub(crate) enum Write {
         offset: i64,
         load: bool,
     },
+    /// `v = i * 24;`: so many times another value, which is no address.
+    Times(i64),
+    /// `v += 24;`: changed in place by so much.
+    Step(i64),
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -207,6 +220,39 @@ pub(crate) struct Evidence {
     pub places: Vec<Place>,
     kind: Option<TokenKind>,
     entity: Option<EntityRef>,
+}
+
+impl Evidence {
+    /// What every value of the variable `name` is a multiple of, where that
+    /// is more than 1: `v = 0; v += 24;`, `v = i * 24;`. Whatever the values
+    /// are, the variable added to an array of elements of that size gives
+    /// the address of an element, as `p[i]` does.
+    fn times(&self, name: &str) -> Option<i64> {
+        if self.param.is_some() || self.kind == Some(TokenKind::Param) {
+            return None;
+        }
+        let mut times = 0;
+        for write in &self.writes {
+            times = divisor(
+                times,
+                match write {
+                    Write::Null => 0,
+                    Write::Times(by) | Write::Step(by) => *by,
+                    Write::Scaled {
+                        terms,
+                        offset,
+                        load: false,
+                    } => match &terms[..] {
+                        [(1, Some(Write::Copy(of)), _)] if of == name => *offset,
+                        [(scale, None, _)] => divisor(*scale, *offset),
+                        _ => return None,
+                    },
+                    _ => return None,
+                },
+            );
+        }
+        (times > 1).then_some(times)
+    }
 }
 
 /// What a call's result is used for.
@@ -928,7 +974,12 @@ impl Body {
                     write => write,
                 }
             } else {
-                Write::Modified
+                let start = range.end + (after.len() - trimmed.len()) + 2;
+                (trimmed.starts_with("+= "))
+                    .then(|| operand::number(text[start..expression_end(text, start)].trim()))
+                    .flatten()
+                    .and_then(|step| i64::try_from(step).ok())
+                    .map_or(Write::Modified, Write::Step)
             };
             let name = text[range].to_owned();
             if let Write::Result(call) = write {
@@ -1391,11 +1442,16 @@ impl Body {
         if doubtful || range.is_empty() {
             return None;
         }
-        let range = line.uncast(range, pointer_bytes);
+        let code = operand::code(line.text)?;
+        // `(uint64_t)v1 * 24` converts `v1` alone.
+        let range = if operand::operators(&code, range.start, range.end).is_empty() {
+            line.uncast(range, pointer_bytes)
+        } else {
+            range
+        };
         if !line.text[range.clone()].contains([' ', '[', '*']) {
             return None;
         }
-        let code = operand::code(line.text)?;
         let element = |name: &str| match self.decls.get(name)?.declared.as_ref()? {
             Declared::Pointer { element, .. } => Some(element.clone()),
             _ => None,
@@ -1413,7 +1469,8 @@ impl Body {
             None => (linear::sum(&code, range.start, range.end, self)?, false),
         };
         if sum.terms.len() < 2 && !load && sum.offset <= 0 {
-            return None;
+            let times = divisor(sum.terms.first()?.scale, sum.offset);
+            return (times > 1).then_some(Write::Times(times));
         }
         let terms: Vec<_> = sum
             .terms
@@ -2101,6 +2158,12 @@ impl Solver<'_, '_> {
                         return None;
                     }
                     let var = self.body.vars.get(name).filter(|var| !var.mixed)?;
+                    if self.body.decls.get(name).and_then(|decl| decl.integer) == Some(8)
+                        && let Some(times) = var.times(name)
+                    {
+                        let multiple = (times, None, Bounds::default());
+                        return Some((index, vec![multiple], 0));
+                    }
                     match var.writes.as_slice() {
                         [
                             Write::Scaled {
@@ -2261,7 +2324,8 @@ impl Solver<'_, '_> {
             },
             Write::Null => Evaluated::Null,
             Write::Value => Evaluated::Unknown,
-            Write::Modified => Evaluated::Modified,
+            Write::Times(_) => Evaluated::Unknown,
+            Write::Step(_) | Write::Modified => Evaluated::Modified,
         }
     }
 
@@ -2704,7 +2768,9 @@ impl Solver<'_, '_> {
                     .filter(before)
                     .any(|place| match place.event {
                         // `f(&w)` may read it.
-                        Event::Write(at) => copy.writes.get(at) == Some(&Write::Modified),
+                        Event::Write(at) => {
+                            matches!(copy.writes.get(at), Some(Write::Modified | Write::Step(_)))
+                        }
                         Event::Null { .. } => false,
                         Event::Sink(at) => !matches!(
                             copy.sinks.get(at),
