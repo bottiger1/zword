@@ -1918,37 +1918,47 @@ impl Context<'_> {
 
     /// The lines of `function` that give a variable what a function
     /// returning nothing left in RAX, where nothing reads the variable
-    /// before it gets another value: the call stands alone.
+    /// before it gets another value: the call stands alone. So does any other
+    /// call of a function that is `void` itself: the text kept the value for a
+    /// return that gives none.
     pub(super) fn plan_void_results(&mut self, function: &[SourceLine], void: bool) {
         self.void_calls.clear();
         self.void_values.clear();
         let mut codes: Vec<Option<String>> = Vec::new();
         for (index, line) in function.iter().enumerate() {
-            let calls = line.tokens.iter().any(|token| {
-                let start = token.start as usize;
-                called(token).is_some_and(|address| {
-                    line.text[..start].contains(" = ")
-                        && self.callee_signature(address).is_some_and(|signature| {
-                            matches!(signature.ret, None | Some(Ty::Void))
-                                && !self.is_library_copy(address, &signature)
+            // Where the names of the callees that return nothing stand.
+            let nothing: Vec<usize> = (line.tokens.iter())
+                .filter_map(|token| {
+                    let start = token.start as usize;
+                    called(token)
+                        .filter(|_| line.text[..start].contains(" = "))
+                        .and_then(|address| {
+                            let signature = self.callee_signature(address)?;
+                            (matches!(signature.ret, None | Some(Ty::Void))
+                                && !self.is_library_copy(address, &signature))
+                            .then_some(start)
                         })
                 })
-            });
-            if !calls {
+                .collect();
+            if nothing.is_empty() && !(void && line.text.contains(" = ")) {
                 continue;
             }
             if codes.is_empty() {
                 codes = self.result_codes(function);
             }
-            match self.unread_value(function, &codes, index, void) {
+            let unread = self
+                .unread_value(function, &codes, index, void)
+                // Another such call on the line is read there.
+                .filter(|((_, value), _)| nothing.iter().all(|start| start == value));
+            match unread {
                 Some((range, true)) => {
                     self.void_calls.insert(index, range);
                 }
                 // Other lines need the declaration.
-                Some((_, false)) => {
+                Some((_, false)) if !nothing.is_empty() => {
                     self.void_values.insert(index);
                 }
-                None => {}
+                _ => {}
             }
         }
     }
@@ -2071,7 +2081,7 @@ impl Context<'_> {
                 reads.push(at);
             }
         }
-        if !reads.is_empty() {
+        if !reads.is_empty() && !unread_after(function, index, &reads, &writes) {
             let order = Order::new(codes);
             reads.retain(|&read| !order.only_before(codes, index, read));
             if order.jumps && !reads.is_empty() {
@@ -2434,6 +2444,44 @@ impl Context<'_> {
             }
         }
     }
+}
+
+/// Whether no run of the whole function `lines` comes from line `index` to one
+/// of `reads` before one of `writes`, as the order its lines run in says. False
+/// where that order is not known.
+fn unread_after(lines: &[SourceLine], index: usize, reads: &[usize], writes: &[usize]) -> bool {
+    let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+    let Some(header) = crate::decompile::guesses::declaration(&texts) else {
+        return false;
+    };
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let Some(order) = crate::types::places::Lines::read(&texts, header) else {
+        return false;
+    };
+    let first = header + 1;
+    let Some(from) = index.checked_sub(first) else {
+        return false;
+    };
+    let next = order.next();
+    let mut seen = vec![false; next.len()];
+    let mut work = match next.get(from) {
+        Some(after) => after.clone(),
+        None => return false,
+    };
+    while let Some(at) = work.pop() {
+        if std::mem::replace(&mut seen[at], true) {
+            continue;
+        }
+        if reads.contains(&(first + at)) {
+            return false;
+        }
+        // The call's own line gives the variable another value too, but may
+        // do so only under a condition.
+        if !writes.contains(&(first + at)) {
+            work.extend(&next[at]);
+        }
+    }
+    true
 }
 
 /// The size of the number and the length of

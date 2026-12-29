@@ -17899,6 +17899,152 @@ mod tests {
                 ],
                 Some(VOID_RESULT),
             ),
+            // The condition of the loop reads it, a `case` runs on into the
+            // reader, and one that ends before does not.
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    do {",
+                    "        sub_2800(v1);",
+                    "        if (rdi != 0) {",
+                    "            v1 = 1;",
+                    "        }",
+                    "        v1 = sub_2700(3);",
+                    "    } while (v1 == 1);",
+                    "    return 0;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    switch (rdi) {",
+                    "    case 0:",
+                    "        v1 = sub_2700(3);",
+                    "    case 1:",
+                    "        sub_2800(v1);",
+                    "        break;",
+                    "    }",
+                    "    return 0;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    switch (rdi) {",
+                    "    case 0:",
+                    "        v1 = sub_2700(3);",
+                    "        break;",
+                    "    case 1:",
+                    "        sub_2800(v1);",
+                    "        break;",
+                    "    }",
+                    "    return 0;",
+                ],
+                None,
+            ),
+            // The argument is what a call that returns nothing left.
+            (
+                "void",
+                &["    v1 = sub_2800(sub_2700(3));", "    return v1;"],
+                Some(VOID_RESULT),
+            ),
+            // Every way to the reader gives another value.
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    sub_2800(v1);",
+                    "    v1 = sub_2700(3);",
+                    "    if (rdi != 0) {",
+                    "        v1 = 1;",
+                    "    } else {",
+                    "        v1 = 2;",
+                    "    }",
+                    "    return v1;",
+                ],
+                None,
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    if (rdi != 0) {",
+                    "        v1 = sub_2700(3);",
+                    "        goto out;",
+                    "    }",
+                    "    sub_2800(v1);",
+                    "    return v1;",
+                    "    out:",
+                    "    v1 = 2;",
+                    "    return v1;",
+                ],
+                None,
+            ),
+            // One way does not.
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    sub_2800(v1);",
+                    "    v1 = sub_2700(3);",
+                    "    if (rdi != 0) {",
+                    "        v1 = 1;",
+                    "    }",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    sub_2800(v1);",
+                    "    v1 = sub_2700(3);",
+                    "    if (rdi != 0) {",
+                    "        if (rdi == 7) v1 = 1;",
+                    "    } else {",
+                    "        v1 = 2;",
+                    "    }",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    do {",
+                    "        if (rdi != 0) {",
+                    "            v1 = 1;",
+                    "        } else {",
+                    "            sub_2800(v1);",
+                    "        }",
+                    "        v1 = sub_2700(3);",
+                    "    } while (rdi == 1);",
+                    "    return 0;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    if (rdi != 0) {",
+                    "        v1 = sub_2700(3);",
+                    "        goto out;",
+                    "    }",
+                    "    sub_2800(v1);",
+                    "    return v1;",
+                    "    out:",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
             (
                 "int",
                 &["    v1 = sub_2700(3);", "    return /*?*/ v1;"],
@@ -17964,6 +18110,37 @@ mod tests {
             let (_, unproven) = returned_as(own, &texts);
             assert_eq!(unproven, expected, "{own} {body:#?}");
         }
+    }
+
+    /// The result of any call that only the function's own `return` would read,
+    /// where it returns nothing.
+    #[test]
+    fn a_void_function_keeps_no_result_that_nothing_reads() {
+        let calls = |own: &str, body: &[&str]| {
+            let mut texts = vec!["    uint64_t v1;"];
+            texts.extend(body);
+            let (shown, unproven) = returned_as(own, &texts);
+            assert_eq!(unproven, None, "{own} {body:#?}");
+            let calls = shown.into_iter().filter(|line| line.contains("(3)"));
+            calls.collect::<Vec<_>>().concat()
+        };
+        let last = ["    v1 = sub_2800(3);", "    return v1;"];
+        assert_eq!(calls("void", &last), "    cnt(3);");
+        assert_eq!(calls("int", &last), "    v1 = cnt(3);");
+        let read = [
+            "    v1 = sub_2800(3);",
+            "    sub_2800(v1);",
+            "    return v1;",
+        ];
+        assert_eq!(calls("void", &read), "    v1 = cnt(3);");
+        // The declaration stays with the value where another line needs it.
+        let declared = [
+            "    uint64_t v2 = sub_2800(3);",
+            "    v2 = sub_2800(4);",
+            "    sub_2800(v2);",
+            "    return;",
+        ];
+        assert_eq!(calls("void", &declared), "    uint64_t v2 = cnt(3);");
     }
 
     /// Also where the header stays as it is stored, since the prototype has
