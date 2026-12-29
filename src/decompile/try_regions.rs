@@ -11,7 +11,10 @@
 //! it prints. A run of lines whose calls all lie in the region, with no
 //! call outside it and no label between them, is extended to whole
 //! statements (balanced braces, inside one routine) and enclosed in a
-//! `// try region N begins: ...` and a `// try region N ends` line. A run
+//! `// try region N begins: ...` and a `// try region N ends` line; where the
+//! extension put lines before the first call, which may run before the region
+//! begins, the first one says `// try region N covers the calls up to its end:
+//! ...`. A run
 //! that cannot be extended without taking in a call outside the region or
 //! a label, or that would cross another region's run, has each of its
 //! lines marked on its own (`// try region N covers the calls of the next
@@ -568,6 +571,9 @@ struct Placement {
     single: bool,
     /// The lines are whole statements: a run `balanced` found.
     whole: bool,
+    /// Lines without a call were taken in before the first call: the region
+    /// may begin behind them.
+    early: bool,
 }
 
 /// The smallest run of whole statements containing lines `a..=b`, if one
@@ -653,6 +659,7 @@ fn place(shape: &Shape, region: &Region, index: usize) -> Vec<Placement> {
                 end,
                 single: start == end,
                 whole: true,
+                early: start < first,
             }),
             None => placements.extend(
                 (first..=last)
@@ -663,6 +670,7 @@ fn place(shape: &Shape, region: &Region, index: usize) -> Vec<Placement> {
                         end: line,
                         single: true,
                         whole: false,
+                        early: false,
                     }),
             ),
         }
@@ -920,6 +928,7 @@ pub(crate) fn mark(
                             end: line,
                             single: true,
                             whole: false,
+                            early: false,
                         })
                 }));
             } else {
@@ -1049,7 +1058,12 @@ pub(crate) fn mark(
                 usize::MAX - 1 - span,
                 number,
                 comment(format!(
-                    "{indent}// {keyword} region {number} begins: {}",
+                    "{indent}// {keyword} region {number} {}: {}",
+                    if placement.early {
+                        "covers the calls up to its end"
+                    } else {
+                        "begins"
+                    },
                     region.handler
                 )),
             ));
