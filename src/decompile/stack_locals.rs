@@ -17,7 +17,8 @@
 //!   declared 8 bytes wide, whatever part of it the function names. A
 //!   slot whose address is used and the one below it, whose end that may be,
 //!   are members of one structure, unless the one below only saves a register
-//!   ([`StackFacts::saved`]). Where the function uses the slot below in a way
+//!   ([`StackFacts::saved`]) or every callee takes the slot by
+//!   reference, which is to an object. Where the function uses the slot below in a way
 //!   the text does not show (a spill the header names), both keep their
 //!   addresses. So does a slot whose value at entry may be read, and
 //!   the slots from which a variable argument list may start.
@@ -49,7 +50,7 @@ use std::ops::Range;
 use super::guesses::{code_ranges, ident_byte, in_code};
 use super::stack_arguments::{Phase, Received, Use, declares, mentions, parameters, phases};
 use super::stack_floor::StackFacts;
-use super::stack_objects::{Kind, Occurrence, call_argument, hex, names};
+use super::stack_objects::{Kind, Occurrence, call_argument, hex, names, symbolic_argument};
 use crate::classes::fields::{canonical, spelling_bytes};
 
 /// The `// assumes:` clause of home slots whose address is used.
@@ -395,10 +396,31 @@ pub(super) fn address_taken(before: &str) -> bool {
 /// call argument, an assigned or returned value or a choice of `?:`, through
 /// casts and parentheses. Any other use may step it.
 pub(super) fn whole_value(line: &str, start: usize, end: usize) -> bool {
+    whole_use(line, start, end).is_some()
+}
+
+/// How [`whole_value`] knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whole {
+    Plain,
+    /// It is compared, or an argument of an operator or of an instance of a
+    /// template: beside an index a home slot has no name for these.
+    Alone,
+}
+
+/// Whether the address is an operand of a comparison: nothing is added to it.
+pub(super) fn compared(line: &str, start: usize, end: usize) -> bool {
+    whole_use(line, start, end) == Some(Whole::Alone)
+}
+
+fn whole_use(line: &str, start: usize, end: usize) -> Option<Whole> {
     let (mut start, mut end) = (start, end);
     loop {
         if call_argument(line, start, end) {
-            return true;
+            return Some(match symbolic_argument(line, start, end) {
+                true => Whole::Alone,
+                false => Whole::Plain,
+            });
         }
         let before = line[..start].trim_end();
         let after = line[end..].trim_start();
@@ -432,11 +454,11 @@ pub(super) fn whole_value(line: &str, start: usize, end: usize) -> bool {
                     if outer.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                         || super::stack_objects::dereference_before(&line[..=open]).is_some()
                     {
-                        return true;
+                        return Some(Whole::Plain);
                     }
                     continue;
                 }
-                None => return true,
+                None => return Some(Whole::Plain),
             }
         }
         let assigned = before.ends_with('=')
@@ -444,8 +466,102 @@ pub(super) fn whole_value(line: &str, start: usize, end: usize) -> bool {
                 .iter()
                 .any(|operator| before.ends_with(operator));
         let returned = before.ends_with("return") || before.ends_with("return /*?*/");
-        return (assigned || returned) && after.starts_with(';');
+        return if (assigned || returned) && after.starts_with(';') {
+            Some(Whole::Plain)
+        } else {
+            only_compared(before, after).then_some(Whole::Alone)
+        };
     }
+}
+
+/// Whether the address between `before` and `after` is an operand of a
+/// comparison, or the byte distance from a variable to it, which is made a
+/// number of elements: `(int64_t)(rsp + 8 - v5) >> 3`. MSVC compares the
+/// address of a parameter with the bounds of the vector it is appended to.
+fn only_compared(before: &str, after: &str) -> bool {
+    const COMPARISONS: [&str; 6] = [" ==", " !=", " <=", " >=", " <", " >"];
+    let opens = |text: &str| {
+        text.is_empty()
+            || text.ends_with(['(', ',', '?', ':'])
+            || [" =", "&&", "||", "return"]
+                .iter()
+                .any(|end| text.ends_with(end))
+    };
+    let closes = |text: &str| {
+        text.is_empty()
+            || text.starts_with([')', ',', ';', '?', ':'])
+            || text.starts_with("&&")
+            || text.starts_with("||")
+    };
+    // The other operand is no address of the stack itself: how two variables
+    // lie to each other is not what the text says.
+    let on_stack = |text: &str| names(&[text.to_owned()], "rsp");
+    let left = COMPARISONS
+        .iter()
+        .find_map(|operator| before.strip_suffix(operator));
+    if let Some(left) = left {
+        return closes(after) && !on_stack(last_operand(left));
+    }
+    let right = COMPARISONS
+        .iter()
+        .find_map(|operator| after.strip_prefix(&format!("{} ", operator.trim_start())));
+    if let Some(right) = right {
+        return opens(before) && !on_stack(first_operand(right));
+    }
+    let distance = after.strip_prefix("- ").and_then(|rest| {
+        let end = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        (end > 0 && !rest.starts_with("rsp") && !rest.as_bytes()[0].is_ascii_digit())
+            .then(|| &rest[end..])
+    });
+    distance.is_some_and(|rest| rest.starts_with(") >> ")) && before.ends_with("(int64_t)(")
+}
+
+/// The operand `text` starts with, up to `&&`, `||`, `,`, `?`, `:`, `;` or
+/// the end of the parentheses around it.
+fn first_operand(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => return &text[..at],
+            b')' | b']' => depth -= 1,
+            b',' | b';' | b'?' if depth == 0 => return &text[..at],
+            b' ' if depth == 0
+                && [" && ", " || ", " : "]
+                    .iter()
+                    .any(|end| text[at..].starts_with(end)) =>
+            {
+                return &text[..at];
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// The operand `text` ends with, as [`first_operand`].
+fn last_operand(text: &str) -> &str {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().rev() {
+        match byte {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' if depth == 0 => return &text[at + 1..],
+            b'(' | b'[' => depth -= 1,
+            b',' | b';' | b'?' if depth == 0 => return &text[at + 1..],
+            b' ' if depth == 0
+                && [" && ", " || ", " : "]
+                    .iter()
+                    .any(|end| text[..=at].ends_with(end)) =>
+            {
+                return &text[at + 1..];
+            }
+            _ => {}
+        }
+    }
+    text
 }
 
 /// The parentheses around `[start, end)`: the offset of the opening one and
@@ -908,7 +1024,9 @@ pub(super) fn caller(
                     let referred = (8..home_end).contains(&offset)
                         && offset % 8 == 0
                         && facts.addresses.contains(&offset)
-                        && needs_place(line, &occurrence.span);
+                        && needs_place(line, &occurrence.span)
+                        && !(summed
+                            && symbolic_argument(line, occurrence.span.start, occurrence.span.end));
                     if !referred {
                         return edits;
                     }
@@ -922,10 +1040,13 @@ pub(super) fn caller(
                 }
             }
             Kind::Address { reach, .. } => {
-                if offset < 8
-                    || *reach != offset
-                    || !whole_value(line, occurrence.span.start, occurrence.span.end)
-                {
+                let used = whole_use(line, occurrence.span.start, occurrence.span.end);
+                let whole = match used {
+                    Some(Whole::Plain) => true,
+                    Some(Whole::Alone) => !summed,
+                    None => false,
+                };
+                if offset < 8 || *reach != offset || !whole {
                     return edits;
                 }
                 escaped.insert(slot(offset));
@@ -961,7 +1082,22 @@ pub(super) fn caller(
     // it, from which a callee walks down. Which slots exist is what the
     // instructions say, not the text: a spill may be left out of it, and the
     // caller filled every stack argument.
-    let joined = |left: i64| left >= 8 && escaped.contains(&(left + 8)) && !facts.only_saves(left);
+    // A callee that takes the slot by reference is handed the object in it.
+    let referred = |at: i64| {
+        let mut taken = above
+            .iter()
+            .filter(|occurrence| slot(occurrence.offset) == at)
+            .filter_map(|occurrence| match occurrence.kind {
+                Kind::Access { bytes: None, .. } => Some(true),
+                Kind::Address { .. } => Some(false),
+                _ => None,
+            })
+            .peekable();
+        !summed && taken.peek().is_some() && taken.all(|by_reference| by_reference)
+    };
+    let joined = |left: i64| {
+        left >= 8 && escaped.contains(&(left + 8)) && !facts.only_saves(left) && !referred(left + 8)
+    };
     let slots: BTreeSet<i64> = above
         .iter()
         .map(|occurrence| slot(occurrence.offset))
