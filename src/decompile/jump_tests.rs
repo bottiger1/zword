@@ -102,7 +102,7 @@ pub(super) fn condition(head: &str) -> Option<&str> {
 }
 
 /// The label of the one jump that is all of `list`.
-fn lone_jump(list: &[Item]) -> Option<&str> {
+pub(super) fn lone_jump(list: &[Item]) -> Option<&str> {
     let [Item::Line(text)] = list else {
         return None;
     };
@@ -471,9 +471,34 @@ pub(super) fn both(
         .then(|| format!("if ({})", test.text(0)))
 }
 
+/// `if (..)` that holds where one of `tests` comes out as told, each made only
+/// where none before it did. None where one may be of a class.
+pub(super) fn any_of(
+    tests: &[(&str, bool)],
+    kinds: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let certain = |name: &str| kinds(name).map(|kind| is_type(&kind));
+    let mut parts = Vec::new();
+    for &(text, holds) in tests {
+        let test = Test::read(text, 0)?;
+        if !test.whole_numbers(&certain) {
+            return None;
+        }
+        match if holds { test } else { test.turned(kinds)? } {
+            Test::Many {
+                any: true,
+                parts: inner,
+            } => parts.extend(inner),
+            test => parts.push(test),
+        }
+    }
+    let test = Test::Many { any: true, parts };
+    (test.len() <= MAX_TESTS).then(|| format!("if ({})", test.text(0)))
+}
+
 /// The type and the names of `T a, b;` or `T a = e;`, where the names have it
 /// as it is written.
-fn listed(text: &str) -> Option<(&str, Vec<String>)> {
+pub(super) fn listed(text: &str) -> Option<(&str, Vec<String>)> {
     let names = declared(text);
     let first = names.first()?;
     let ranges = code_ranges(text);
@@ -628,7 +653,7 @@ fn beside(test: &str, name: &str, value: &str) -> Option<String> {
 
 /// Whether `text`, a value, has no call, no assignment and no cast to a
 /// volatile type. (That a variable or a member is one, it does not say.)
-fn reads_only(text: &str) -> bool {
+pub(super) fn reads_only(text: &str) -> bool {
     let code: String = (code_ranges(text).into_iter())
         .map(|range| &text[range])
         .collect();

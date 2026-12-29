@@ -404,16 +404,19 @@ fn a_way_out_with_a_variable_of_its_own_stays() {
 
 #[test]
 fn a_copy_with_a_label_is_left_alone() {
+    // (A test without the call, or one line, is for `tests_again`.)
     stays(
         "
     if (a == 0) {
         g(1);
         h(b);
+        h(a);
     } else {
-        if (b == 1) {
+        if (r(b) == 1) {
             g(1);
         L_1:
             h(b);
+            h(a);
         } else {
             k(a);
             if (a == 5) goto L_1;

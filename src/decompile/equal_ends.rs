@@ -38,7 +38,9 @@ use super::tail_copies::{
     Item, Kind, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
     one_statement, printed, remark, seen, tree_of,
 };
+use super::tests_again;
 use super::truth::Bools;
+use super::unread_text::parameters;
 
 /// Copies taken out of one function.
 const MAX_ROUNDS: usize = 256;
@@ -75,6 +77,7 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
     let Some(mut tree) = tree_of(&held[0], &held[1..]) else {
         return none;
     };
+    let own = parameters(&held[0]);
     let mut changed = false;
     for _ in 0..MAX_ROUNDS {
         let mut ifs = Vec::new();
@@ -86,10 +89,29 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
                 .or_else(|| exit_behind(&tree, path, *index, bools))
                 .or_else(|| nested(&tree, path, *index, bools))
         });
-        let Some(next) = next else {
+        if let Some(next) = next {
+            tree = next;
+            changed = true;
+            continue;
+        }
+        // Where no copy is left to join: all at once, as each leaves the
+        // places of the ones in front of it, but for what it declares above.
+        let (mut split, mut above) = (false, 0);
+        for (path, index) in ifs.iter().rev() {
+            let (mut path, mut index) = (path.clone(), *index);
+            match path.first_mut() {
+                Some((first, _)) => *first += above,
+                None => index += above,
+            }
+            if let Some((next, more)) = tests_again::split(&tree, &path, index, &own, bools) {
+                tree = next;
+                above += more;
+                split = true;
+            }
+        }
+        if !split {
             break;
-        };
-        tree = next;
+        }
         changed = true;
     }
     changed |= early_tests(&mut tree, &mut Vec::new(), bools);
@@ -137,7 +159,7 @@ fn release(line: &mut String) {
 }
 
 /// The condition of a head and its remark.
-fn tested(head: &str) -> Option<(&str, &str)> {
+pub(super) fn tested(head: &str) -> Option<(&str, &str)> {
     let (head, note) = match head.split_once(HELD) {
         Some((head, note)) => (head, note.strip_suffix("*/")?),
         None => (head, ""),
@@ -146,7 +168,7 @@ fn tested(head: &str) -> Option<(&str, &str)> {
 }
 
 /// What stands behind a head for the remarks `notes` of what it tests.
-fn notes(notes: &[&str]) -> String {
+pub(super) fn notes(notes: &[&str]) -> String {
     let mut text = String::new();
     for (at, note) in notes.iter().enumerate() {
         if !note.is_empty() && !notes[..at].contains(note) {
@@ -543,7 +565,7 @@ fn ends(list: &[Item], leaving: bool, path: &mut Path, found: &mut Vec<Path>) {
 
 /// Make `item`, an `if` whose arms lost their ends, one the text has: with no
 /// empty arm, and one statement on the line of the `if`.
-fn settle(item: &mut Item, kinds: &dyn Fn(&str) -> Option<String>) -> Option<()> {
+pub(super) fn settle(item: &mut Item, kinds: &dyn Fn(&str) -> Option<String>) -> Option<()> {
     let Item::If {
         head,
         then_,
