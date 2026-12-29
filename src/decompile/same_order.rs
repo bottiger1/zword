@@ -3,18 +3,21 @@
 //! layout.
 //!
 //! Both texts are read by [`Flow`]. Labels, jumps, `break;`, `continue;`,
-//! braces and declarations without a value run nothing. For each other line
-//! the lines that run next, past those, have to be the same ones in the same
-//! order, and so has the first line that runs.
+//! `return;`, which is the end of the body, braces and declarations without a
+//! value run nothing. For each other line the lines that run next, past
+//! those, have to be the same ones in the same order, and so has the first
+//! line that runs.
 
 use std::collections::HashMap;
 
 use super::text_flow::{Flow, code};
 
-/// Whether the line runs nothing and goes on to one place.
+/// Whether the line runs nothing and goes on to one place or the end.
 fn passes(text: &str) -> bool {
-    matches!(text, "" | ";" | "{" | "} else {" | "break;" | "continue;")
-        || text.starts_with("goto ")
+    matches!(
+        text,
+        "" | ";" | "{" | "} else {" | "break;" | "continue;" | "return;"
+    ) || text.starts_with("goto ")
         || text.ends_with(':')
         || text.ends_with(';')
             && !text.contains(['=', '('])
@@ -30,7 +33,10 @@ struct Order {
 
 impl Order {
     fn of(body: &[String]) -> Option<Order> {
-        let next = Flow::of(body)?.into_next();
+        // The end of the body is a line that runs nothing.
+        let mut body = body.to_vec();
+        body.push("return;".to_owned());
+        let next = Flow::of(&body)?.into_next();
         let texts = body.iter().map(|line| code(line)).collect();
         Some(Order { texts, next })
     }
@@ -76,6 +82,7 @@ fn same_order(old: &[String], new: &[String], from: &[Option<usize>]) -> Option<
     if from.len() != new.len() {
         return None;
     }
+    let from: Vec<Option<usize>> = from.iter().copied().chain([None]).collect();
     let mut place = HashMap::new();
     for (at, text) in now.texts.iter().enumerate() {
         if passes(text) || text == "}" {

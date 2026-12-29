@@ -15,11 +15,13 @@
 //! goto L_1000;
 //! ```
 //!
-//! [`apply`] moves it to where its closing `goto` goes. The lines before that
+//! [`apply`] moves it to where its closing `goto` goes, or, where it leaves the
+//! function or ends with it, to the one label before it that it jumps to. The
+//! block may be a loop whose body starts with the label. The lines before that
 //! place get a `continue;` where the loop's body ends there, a `goto` over the
 //! block where another line follows, and nothing where they do not fall
 //! through. The block moves where the line before it does not fall through,
-//! all jumps to it, and to a label in it from outside the block, stand in that
+//! all jumps to it, and to a label in it, from outside the block stand in that
 //! loop and in the arm of it the block comes to, and the text has fewer
 //! `goto`s then, or as many and the block has [`LONG`] lines or more. The new
 //! text has to pass [`same_order::same`].
@@ -69,6 +71,12 @@ fn leaves(text: &str) -> bool {
     target(text).is_some()
         || matches!(text, "return;" | "break;" | "continue;")
         || text.starts_with("return ")
+        || returns_behind(text)
+}
+
+/// Whether the line is statements and a `return;`, `f(); return;`.
+fn returns_behind(text: &str) -> bool {
+    text.ends_with("; return;")
 }
 
 /// What a `continue;` belongs to, and a `break;`, too.
@@ -102,13 +110,22 @@ fn innermost(loops: &[(usize, usize)], at: usize) -> Option<(usize, usize)> {
         .max()
 }
 
-/// The lines of the block at the label of line `at`, which end with its
-/// closing jump: `at..=end`.
-fn block(body: &[String], texts: &[String], at: usize) -> Option<usize> {
-    let level = indent(body.get(at + 1)?);
-    if indent(&body[at]) + 4 != level {
-        return None;
+/// The label a jump to the block of line `at` names, and the indentation of
+/// the block: a label, or the head of a loop without a test whose body starts
+/// with one, which a jump enters as the head does.
+fn entry<'l>(body: &[String], texts: &'l [String], at: usize) -> Option<(&'l str, usize)> {
+    let next = body.get(at + 1)?;
+    if let Some(name) = label(&texts[at]) {
+        let level = indent(next);
+        return (indent(&body[at]) + 4 == level).then_some((name, level));
     }
+    let heads = matches!(texts[at].as_str(), "while (true) {" | "do {");
+    Some((label(&texts[at + 1]).filter(|_| heads)?, indent(&body[at])))
+}
+
+/// The lines of the block at line `at`, of indentation `level`, which end
+/// with the first line nothing runs on past, or with the function: `at..=end`.
+fn block(body: &[String], texts: &[String], at: usize, level: usize) -> Option<usize> {
     for end in at + 1..body.len() {
         let here = indent(&body[end]);
         let marks = label(&texts[end]).is_some();
@@ -119,7 +136,9 @@ fn block(body: &[String], texts: &[String], at: usize) -> Option<usize> {
             return Some(end);
         }
     }
-    None
+    (level == 4)
+        .then_some(body.len() - 1)
+        .filter(|&end| end > at)
 }
 
 /// Each jump, of a `switch` to its labels, too, past the value a variable of
@@ -341,23 +360,38 @@ impl<'b> Lines<'b> {
         self.jumps.values().map(Vec::len).sum()
     }
 
-    /// Where the block at the label of line `from` goes.
+    /// The line of the label the block goes on at: that of its closing
+    /// `goto`, or where it ends with the function the one label it jumps to
+    /// before it.
+    fn back(&self, (from, end): (usize, usize)) -> Option<usize> {
+        if let Some(name) = target(&self.texts[end]) {
+            return self.labels.get(name).copied();
+        }
+        let mut places: Vec<usize> = (self.texts[from..=end].iter())
+            .filter_map(|text| self.labels.get(jumps_to(text)?).copied())
+            .filter(|&place| place < from)
+            .collect();
+        places.dedup();
+        match places[..] {
+            [place] => Some(place),
+            _ => None,
+        }
+    }
+
+    /// Where the block at line `from` goes.
     fn goes(&self, from: usize, own: &[String]) -> Option<Move> {
         let (body, texts) = (self.body, self.texts);
-        let name = label(&texts[from])?;
+        let (name, level) = entry(body, texts, from)?;
         // One label, which nothing runs on into.
-        if from == 0
-            || !leaves(&texts[from - 1])
-            || indent(&body[from - 1]) != indent(&body[from]) + 4
-        {
+        if from == 0 || !leaves(&texts[from - 1]) || indent(&body[from - 1]) != level {
             return None;
         }
-        let end = block(body, texts, from)?;
+        let end = block(body, texts, from, level)?;
         // A jump to a jump is no block.
         if end == from + 1 {
             return None;
         }
-        let back = *self.labels.get(target(&texts[end])?)?;
+        let back = self.back((from, end))?;
         let inside = innermost(&self.loops, back).filter(|_| back < from)?;
         if inside.0 <= from && from <= inside.1 {
             return None;
@@ -366,18 +400,22 @@ impl<'b> Lines<'b> {
         let around = innermost(&self.blocks, back).unwrap_or(inside);
         let enters = |at: &usize| around.0 < *at && *at < around.1;
         let entries = self.jumps.get(name)?;
+        let own_jump = |at: &usize| (from..=end).contains(at);
         // A label in the block may have jumps of its own, the block's too.
         let mut inner = (from + 1..=end)
             .filter_map(|at| self.jumps.get(label(&texts[at])?))
             .flatten();
-        if !entries.iter().all(enters) || !inner.all(|at| enters(at) || (from..=end).contains(at)) {
+        if !entries.iter().all(|at| enters(at) || own_jump(at))
+            || !entries.iter().any(enters)
+            || !inner.all(|at| enters(at) || own_jump(at))
+        {
             return None;
         }
         // One of a loop outside the block would be of another loop there.
         let stays = |word: &str, of: &[(usize, usize)]| {
             (from..=end)
                 .filter(|&at| texts[at].ends_with(word))
-                .all(|at| innermost(of, at).is_some_and(|(head, _)| from < head))
+                .all(|at| innermost(of, at).is_some_and(|(head, _)| from <= head))
         };
         if !stays("break;", &self.left) || !stays("continue;", &self.loops) {
             return None;
@@ -387,11 +425,6 @@ impl<'b> Lines<'b> {
         while to > 0 && label(&texts[to - 1]).is_some() {
             to -= 1;
         }
-        if !names_stay(body, (from, end), inside, own)
-            || !names_seen(body, &self.blocks, (from, end), to)
-        {
-            return None;
-        }
         let last = to.checked_sub(1)?;
         let after =
             (back + 1..body.len()).find(|&at| label(&texts[at]).is_none() && texts[at] != ";");
@@ -400,14 +433,39 @@ impl<'b> Lines<'b> {
         } else if after == Some(inside.1) {
             Some("continue;".to_owned())
         } else {
-            Some(texts[end].clone())
+            Some(format!("goto {};", label(&texts[back])?))
         };
+        let closing = if target(&texts[end]).is_some() {
+            Closing::Goes
+        } else if leaves(&texts[end]) {
+            Closing::Stays
+        } else if texts
+            .iter()
+            .any(|text| text == "return;" || returns_behind(text))
+        {
+            Closing::Returns
+        } else {
+            return None;
+        };
+        // The closing `goto` goes, and `over` may be a new one.
+        let jumps = over.as_deref().and_then(target).is_some();
+        // At the head of the loop it would hide what the loop does first.
+        if jumps && (end - from <= LONG || last == inside.0) {
+            return None;
+        }
+        if !names_stay(body, (from, end), inside, own)
+            || !names_seen(body, &self.blocks, (from, end), to)
+        {
+            return None;
+        }
         Some(Move {
             from,
             end,
             to,
             back,
+            level,
             over,
+            closing,
         })
     }
 }
@@ -419,8 +477,22 @@ struct Move {
     to: usize,
     /// The label it goes on at.
     back: usize,
+    /// The indentation of its lines.
+    level: usize,
     /// What the lines before the place run on with.
     over: Option<String>,
+    closing: Closing,
+}
+
+/// The last line of a block at the new place.
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    /// A `goto` to the line behind it, not needed any more.
+    Goes,
+    /// It leaves the function.
+    Stays,
+    /// The end of the function, which a `return;` stands for in the loop.
+    Returns,
 }
 
 fn step(body: &[String], own: &[String]) -> Option<Vec<String>> {
@@ -518,10 +590,9 @@ fn names_seen(
 /// The lines with the block at its new place, and the line each was.
 fn moved(body: &[String], step: &Move) -> (Vec<String>, Vec<Option<usize>>) {
     let place = indent(&body[step.back]);
-    let level = indent(&body[step.from]);
     let shifted = |at: usize| {
         let line = &body[at];
-        let deeper = place + indent(line) - level.min(indent(line));
+        let deeper = (place + 4 + indent(line)).saturating_sub(step.level);
         (
             format!("{}{}", " ".repeat(deeper), line.trim_start()),
             Some(at),
@@ -532,7 +603,11 @@ fn moved(body: &[String], step: &Move) -> (Vec<String>, Vec<Option<usize>>) {
     if let Some(over) = &step.over {
         out.push((format!("{}{over}", " ".repeat(place + 4)), None));
     }
-    out.extend((step.from..step.end).map(shifted));
+    let last = step.end + usize::from(step.closing != Closing::Goes);
+    out.extend((step.from..last).map(shifted));
+    if step.closing == Closing::Returns {
+        out.push((format!("{}return;", " ".repeat(place + 4)), None));
+    }
     out.extend((step.to..step.from).map(kept));
     out.extend((step.end + 1..body.len()).map(kept));
     // The label is one only as long as something goes to it.

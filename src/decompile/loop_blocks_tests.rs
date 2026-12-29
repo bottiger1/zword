@@ -364,3 +364,126 @@ fn no_label_runs_on_into_the_block() {
     // A label that only goes on to another place stays.
     stays(&(LOOP.replace("goto L_1000;", "goto L_900;") + "\nL_900:\n    goto L_1000;"));
 }
+
+/// Loops whose inner loop stands behind them, entered at its first line.
+const INNER_LOOP: &str = "    uint32_t v1, v2;
+    v1 = sub_1000(rcx);
+    do {
+        v2 = sub_1010(v1);
+        if (v2 == 0) {
+            sub_1020(v1);
+            goto L_2000;
+        }
+        if (v2 == 1) goto L_2000;
+        v1 = v2;
+    L_1000:
+    } while (v1 != 9);
+    sub_1100(rcx);
+    return;
+    while (true) {
+    L_2000:
+        if (sub_1200(v1) != v2) goto L_1000;
+        v2 = v1;
+        if (v2 == 9) break;
+        v1 = sub_1210(v2);
+    }
+    sub_1100(rcx);";
+
+#[test]
+fn a_loop_entered_at_its_first_line_goes_back() {
+    let now = "    uint32_t v1, v2;
+    v1 = sub_1000(rcx);
+    do {
+        v2 = sub_1010(v1);
+        if (v2 == 0) {
+            sub_1020(v1);
+            goto L_2000;
+        }
+        if (v2 == 1) goto L_2000;
+        v1 = v2;
+        continue;
+        while (true) {
+        L_2000:
+            if (sub_1200(v1) != v2) goto L_1000;
+            v2 = v1;
+            if (v2 == 9) break;
+            v1 = sub_1210(v2);
+        }
+        sub_1100(rcx);
+        return;
+    L_1000:
+    } while (v1 != 9);
+    sub_1100(rcx);
+    return;";
+    assert_eq!(left(INNER_LOOP), now);
+    // A `return;` that is there already moves with the block.
+    assert_eq!(left(&format!("{INNER_LOOP}\n    return;")), now);
+    // One with a value: no `return;` may be made.
+    stays(&INNER_LOOP.replace("return;", "return 1;"));
+}
+
+#[test]
+fn a_loop_goes_back_to_the_rest_of_the_body() {
+    let was = INNER_LOOP
+        .replace(
+            "    } while (v1 != 9);",
+            "        sub_1300(v1);\n    } while (v1 != 9);",
+        )
+        .replace(
+            "    }\n    sub_1100(rcx);",
+            "    }\n    sub_1220(v1);\n    goto L_1000;",
+        );
+    let now = left(&was);
+    assert!(
+        now.contains(
+            "        v1 = v2;
+        goto L_1000;
+        while (true) {
+        L_2000:"
+        ) && now.contains(
+            "        }
+        sub_1220(v1);
+    L_1000:
+        sub_1300(v1);
+    } while (v1 != 9);"
+        ),
+        "{now}"
+    );
+}
+
+#[test]
+fn a_block_that_leaves_for_two_places_of_the_loop_stays() {
+    let two = INNER_LOOP
+        .replace(
+            "        v1 = v2;\n    L_1000:",
+            "        v1 = v2;\n    L_1100:\n        sub_1300(v1);\n    L_1000:",
+        )
+        .replace(
+            "        v2 = v1;\n",
+            "        v2 = v1;\n        if (sub_1230(v2) != 0) goto L_1100;\n",
+        );
+    stays(&two);
+}
+
+#[test]
+fn a_block_that_goes_back_to_its_own_label_moves() {
+    let was = LOOP.replace(
+        "    if (v1 != 0) {",
+        "    if (v1 == 7) goto L_2000;\n    if (v1 != 0) {",
+    );
+    assert_ne!(was, LOOP);
+    let now = left(&was);
+    let of_loop = now.find("L_2000:\n").expect("moved");
+    assert!(of_loop < now.find("    return;").unwrap(), "{now}");
+    assert!(now.contains("        if (v1 == 7) goto L_2000;"), "{now}");
+}
+
+#[test]
+fn no_block_stands_in_front_of_what_the_loop_does_first() {
+    let first = "        if (rcx == i) goto L_2000;\n";
+    let was = long()
+        .replace("    L_1000:\n", "")
+        .replace(first, &format!("    L_1000:\n{first}"));
+    assert_ne!(was, long());
+    stays(&was);
+}
