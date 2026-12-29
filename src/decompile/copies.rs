@@ -370,9 +370,14 @@ impl Text<'_> {
             {
                 return None;
             }
-            // `*v1 = 2;` reads it.
-            let stored = before.ends_with('*') && declared != Some(at);
-            let assigned = !stored && after.starts_with('=') && !after.starts_with("==");
+            // `*v1 = 2;` and `*(uint64_t*)v1 = 2;` read it: only behind a type,
+            // a bracket that opens, a blank or nothing it is given the value.
+            let stored = before.ends_with(['*', ')']) && declared != Some(at);
+            let sign = after.starts_with('=') && !after.starts_with("==");
+            if sign && !stored && !(before.is_empty() || before.ends_with([' ', '(', '*'])) {
+                return None;
+            }
+            let assigned = !stored && sign;
             if !assigned {
                 let compound = after.starts_with("<<=")
                     || after.starts_with(">>=")

@@ -441,3 +441,57 @@ fn the_named_one_of_two_variables_is_kept() {
     assert_eq!(joined_named(&body, &[], &[("v1", "force", 1)]), left("v1"));
     assert_eq!(joined_named(&body, &[], &[("v2", "force", 1)]), left("v2"));
 }
+
+/// `while (c->next && c->next->val < x->val) c = c->next; x->next = c->next;
+/// c->next = x;`: the store goes through the node before the one read last.
+#[test]
+fn a_store_through_a_converted_variable_reads_it() {
+    let body = |store: &str| {
+        [
+            "uint64_t v3;",
+            "uint64_t v2 = r8;",
+            "while (true) {",
+            "    v3 = *(uint64_t*)v2;",
+            "    if (v3 == 0 || r9 <= *(uint32_t*)(v3 + 8)) break;",
+            "    v2 = v3;",
+            "}",
+            store,
+        ]
+        .map(str::to_owned)
+    };
+    for store in [
+        "*(uint64_t*)v2 = r8;",
+        "if (r9 != 0) *(uint64_t*)v2 = r8;",
+        "*(uint32_t*)v2 += 1;",
+        "**(uint64_t**)v2 = r8;",
+        "use(v2);",
+    ] {
+        let body = body(store);
+        stays(&body.each_ref().map(String::as_str));
+    }
+    // The node before is written over, and nothing reads it: one variable.
+    let body = body("*(uint64_t*)v3 = r8;");
+    let joined = joined(&body.each_ref().map(String::as_str));
+    assert!(!joined.iter().any(|line| line.contains("v2 = v3")));
+}
+
+/// `if (c->val == k) *link = c->next; link = c; c = next;`: two values that
+/// move on together.
+#[test]
+fn a_link_that_trails_a_node_is_no_copy_of_it() {
+    stays(&[
+        "uint64_t v3;",
+        "uint64_t v1 = (uint64_t)rcx;",
+        "uint64_t v2 = r8;",
+        "while (true) {",
+        "    v3 = *(uint64_t*)v2;",
+        "    if (*(uint32_t*)(v2 + 8) == r9) {",
+        "        *(uint64_t*)v1 = v3;",
+        "        return;",
+        "    }",
+        "    if (v3 == 0) break;",
+        "    v1 = v2;",
+        "    v2 = v3;",
+        "}",
+    ]);
+}
