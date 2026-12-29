@@ -304,3 +304,226 @@ fn a_switch_reads_the_int_itself() {
     assert!(text.contains("    switch (v1) {"), "{text}");
     assert!(text.contains("int32_t v1 = rdx->field_8;"), "{text}");
 }
+
+const JOINED: &str = "float_results/joined_results.dll";
+
+/// `test [rcx], ax` moved its mask into RAX: that is no result, so each path
+/// returns the number it computed.
+#[test]
+fn a_mask_a_test_read_is_no_result() {
+    let store = fixtures::Scratch::new("float_results_mask");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "weight_of", &[]));
+    assert!(text.contains("float weight_of("), "{text}");
+    assert!(!text.contains("is not rendered"), "{text}");
+    assert!(!text.contains("return /*?*/ 0x100;"), "{text}");
+    for value in ["return /*?*/ 0.0f;", "xmm1 + 1.0f", "v1 * xmm1;"] {
+        assert!(text.contains(value), "{value}\n{text}");
+    }
+    // The function that returns the mask, beside a volatile read.
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "mask_of", &[]));
+    assert!(text.contains("return /*?*/ 0x100;"), "{text}");
+    assert!(!text.contains("float mask_of("), "{text}");
+    // The counter, which the loop reads, is what this one returns.
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "place_of", &[]));
+    assert!(text.contains("uint64_t place_of("), "{text}");
+    assert!(!text.contains("return /*?*/ *r8;"), "{text}");
+}
+
+/// The number is what the one call returned, or the other.
+#[test]
+fn the_results_of_two_calls_are_joined() {
+    let store = fixtures::Scratch::new("float_results_two_calls");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "add_corrected", &[]));
+    assert!(!text.contains("unknown_xmm0"), "{text}");
+    assert!(text.contains("float v2 = sub_180001000(v1)"), "{text}");
+    assert!(
+        text.contains(" == 5) v2 = sub_180001020(rcx, v1)"),
+        "{text}"
+    );
+    assert!(text.contains(" == 7) v2 = v2 - rcx->field_8;"), "{text}");
+}
+
+/// The two calls wrote XMM0 too, which only a `xorps` that clears it reads:
+/// the integers they return stay the result.
+#[test]
+fn a_cleared_register_does_not_read_the_results_of_calls() {
+    let store = fixtures::Scratch::new("float_results_cleared");
+    let text = exports::body(&exports::decompile(&store.0, JOINED, "settled", &[]));
+    assert!(text.contains("uint64_t v1 = sub_"), "{text}");
+    assert!(text.contains("& 1) != 0) v1 = sub_"), "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+}
+
+/// The calls write XMM0, which only the return leaves in place, beside a
+/// number loaded for a comparison: the integers they return are the result.
+#[test]
+fn what_calls_leave_in_xmm0_for_a_return_takes_no_integer_result() {
+    let store = fixtures::Scratch::new("float_results_int");
+    let image = "float_results/int_results.dll";
+    let text = exports::body(&exports::decompile(&store.0, image, "tallied", &[]));
+    assert!(text.contains("uint64_t tallied("), "{text}");
+    // `return settle_keys(n, m);`, `return taken(k);` and `r`.
+    assert_eq!(text.matches("return sub_").count(), 2, "{text}");
+    assert!(text.contains(" = 0;"), "{text}");
+    assert!(!text.contains("return;"), "{text}");
+}
+
+const KEPT: &str = "float_results/kept_results.dll";
+
+/// `count` stays in EAX over whichever of two calls runs, both of functions
+/// that write XMM0 alone. The comparison with 4 read it, so the code does not
+/// say that it is the result; the text shows it and names both registers.
+#[test]
+fn a_number_kept_in_rax_over_either_of_two_calls_is_returned() {
+    let store = fixtures::Scratch::new("float_results_kept_two");
+    let text = exports::body(&exports::decompile(&store.0, KEPT, "open_valves", &[]));
+    assert!(text.contains("uint32_t v1 = rcx->field_c;"), "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+    assert!(text.contains("unknown (RAX, or XMM0 from"), "{text}");
+}
+
+/// `refill` returns nothing and leaves EAX alone: the result of `chosen` is
+/// still there after it.
+#[test]
+fn a_call_that_leaves_rax_alone_gives_no_value() {
+    let store = fixtures::Scratch::new("float_results_kept_void");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        KEPT,
+        "choose_and_refill",
+        &[],
+    ));
+    assert!(text.contains("uint64_t v1 = sub_"), "{text}");
+    assert!(text.contains(") sub_"), "{text}");
+    assert_eq!(text.matches("v1 = ").count(), 1, "{text}");
+    assert!(text.contains("return /*?*/ v1;"), "{text}");
+}
+
+/// A function whose header starts with the note of its register names its home
+/// space as any other does.
+#[test]
+fn a_function_returning_xmm0_names_its_home_space() {
+    let store = fixtures::Scratch::new("float_results_kept_home");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        KEPT,
+        "marked",
+        &["--readable"],
+    ));
+    assert!(text.contains("/*xmm0*/ uint128_t marked("), "{text}");
+    assert!(text.contains("float home_8[2];"), "{text}");
+    assert!(!text.contains("*)(rsp"), "{text}");
+}
+
+/// C converts no `__m128i` to a number: the low lane is taken first.
+#[test]
+fn the_conversion_two_paths_share_takes_the_low_lane() {
+    let store = fixtures::Scratch::new("float_results_kept_lane");
+    let text = exports::body(&exports::decompile(&store.0, KEPT, "measured", &[]));
+    assert!(text.contains("__m128i v2;"), "{text}");
+    assert!(text.contains("(double)_mm_cvtsi128_si32(v2)"), "{text}");
+}
+
+/// The function reads what both calls left in XMM0, so they return there and
+/// what they left in RAX is not the result: the text shows RAX and says so.
+#[test]
+fn what_calls_of_scalars_leave_in_rax_is_no_sure_result() {
+    let store = fixtures::Scratch::new("float_results_kept_pair");
+    let image = "float_results/kept_results.so";
+    let text = exports::body(&exports::decompile(&store.0, image, "pour_either", &[]));
+    assert!(text.contains("return type: unknown (RAX "), "{text}");
+    assert!(text.contains(", or XMM0 from sub_"), "{text}");
+    assert!(!text.contains("or void"), "{text}");
+}
+
+/// XMM0 holds at the return what a volatile read left there, or the call whose
+/// integer is the result: the text shows one register and names both.
+#[test]
+fn a_number_beside_the_result_of_a_call_hides_no_rax() {
+    for image in [KEPT, "float_results/kept_results.so"] {
+        let store = fixtures::Scratch::new("float_results_kept_beside");
+        let text = exports::body(&exports::decompile(&store.0, image, "read_beside", &[]));
+        assert!(
+            text.contains("unknown (XMM0 may hold a double result, or RAX that of a call)"),
+            "{text}"
+        );
+    }
+}
+
+/// What the calls left in XMM0 is read, which says nothing about the function:
+/// the text shows XMM0 and is partial for the integer it leaves out.
+#[test]
+fn a_joined_number_is_no_sure_result_beside_an_integer() {
+    let store = fixtures::Scratch::new("float_results_kept_settled");
+    let image = "float_results/kept_results.so";
+    let text = exports::body(&exports::decompile(&store.0, image, "settled", &[]));
+    assert!(text.contains("/*xmm0*/ uint128_t settled("), "{text}");
+    assert!(
+        text.contains("// partial: RAX may hold the result"),
+        "{text}"
+    );
+}
+
+const HELD: &str = "float_results/held_results.dll";
+
+/// `count` stays in EAX over the joined calls and the last one, an argument
+/// of one of them: the text returns it, not what a call left in RAX.
+#[test]
+fn a_count_held_over_joined_calls_is_returned() {
+    let store = fixtures::Scratch::new("float_results_held");
+    for flags in [&[][..], &["--readable"]] {
+        let text = exports::body(&exports::decompile(&store.0, HELD, "count_valves", flags));
+        assert!(text.contains("uint64_t v1 = rcx->field_c;"), "{text}");
+        assert!(text.contains("return /*?*/ v1;"), "{text}");
+        assert!(!text.contains("void /*~*/"), "{text}");
+        assert!(!text.contains("left over from other work"), "{text}");
+        assert!(!text.contains("// partial"), "{text}");
+    }
+    let text = exports::body(&exports::decompile(&store.0, HELD, "count_unless", &[]));
+    assert!(text.contains("return v1;"), "{text}");
+}
+
+/// The function ends in a jump to one that returns nothing and leaves RAX
+/// alone, with `count` in it. The text shows no result and says that one may
+/// be missing.
+#[test]
+fn a_jump_with_the_result_in_rax_leaves_the_text_partial() {
+    let store = fixtures::Scratch::new("float_results_held_jump");
+    let text = exports::body(&exports::decompile(&store.0, HELD, "count_twice", &[]));
+    assert!(text.contains("/*?*/ void count_twice("), "{text}");
+    assert!(
+        text.contains("// partial: RAX or XMM0 may hold a result, and the text shows none"),
+        "{text}"
+    );
+}
+
+/// The debug information says that the function returns nothing. What
+/// `marked` leaves in RAX, or the calls in XMM0, is no result.
+#[test]
+fn a_stated_void_wins_over_what_calls_leave() {
+    let store = fixtures::Scratch::new("float_results_held_void");
+    let image = "float_results/held_results.so";
+    let path = exports::fixture(image);
+    let loaded = std::process::Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg("types-load")
+        .args([&path, &path])
+        .arg("--store")
+        .arg(&store.0)
+        .output()
+        .expect("running zword");
+    assert!(loaded.status.success());
+    for name in ["settle", "settle_marks"] {
+        for flags in [&[][..], &["--readable"]] {
+            let text = exports::body(&exports::decompile(&store.0, image, name, flags));
+            assert!(
+                text.contains(&format!("\nvoid {name}(struct Tank *t")),
+                "{text}"
+            );
+            assert!(!text.contains("return v"), "{text}");
+            assert!(!text.contains("return /*?*/"), "{text}");
+        }
+    }
+    let text = exports::body(&exports::decompile(&store.0, image, "count_twice", &[]));
+    assert!(text.contains("\nint count_twice(struct Tank *t"), "{text}");
+    assert!(text.contains("return v1;"), "{text}");
+}

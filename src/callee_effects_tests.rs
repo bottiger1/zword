@@ -192,7 +192,11 @@ fn keeps_result_over(set: &str, callee: LeavesResult) -> bool {
         ret(),
     ]);
     ir.blocks[0].instructions[0].bytes = set.into();
-    keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+    keep_result(
+        &mut ir,
+        &BTreeMap::from([(0x9000, callee)]),
+        &BTreeSet::new(),
+    );
     kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
 }
 
@@ -235,7 +239,11 @@ fn a_constant_result_is_kept_over_a_call_that_may_return_a_number() {
             ir.blocks.push(other);
         }
         let callee = LeavesResult::Unknown { floats };
-        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        keep_result(
+            &mut ir,
+            &BTreeMap::from([(0x9000, callee)]),
+            &BTreeSet::new(),
+        );
         kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
     };
     assert!(keeps(12, 1, false));
@@ -626,7 +634,7 @@ fn result_kept_at(blocks: Vec<crate::ir::IrBlock>, kept: &[u64]) -> Vec<u64> {
         .iter()
         .map(|&address| (address, LeavesResult::Unknown { floats: 1 }))
         .collect();
-    keep_result(&mut ir, &kept);
+    keep_result(&mut ir, &kept, &BTreeSet::new());
     ir.blocks
         .iter()
         .flat_map(|block| &block.instructions)
@@ -652,7 +660,7 @@ fn a_result_is_kept_over_every_call_that_leaves_it() {
     let two = |second: Effect| vec![block(0, &[], vec![rax(), note(), second, ret()])];
     assert_eq!(result_kept_at(two(note()), &[0x9000]), [1, 2]);
     assert_eq!(result_kept_at(two(other()), &[0x9000, 0x9001]), [1, 2]);
-    // Over a branch, and not where one way has a call with its own result.
+    // Over a branch, also where one way has a call with its own result.
     let joined = |arm: Effect| {
         vec![
             block(0, &[0x20, 0x10], vec![rax(), branch(0x20, Some("e"))]),
@@ -661,7 +669,52 @@ fn a_result_is_kept_over_every_call_that_leaves_it() {
         ]
     };
     assert_eq!(result_kept_at(joined(note()), &[0x9000]), [0x10, 0x20]);
-    assert!(result_kept_at(joined(other()), &[0x9000]).is_empty());
+    // `if (k) r = other(s);`: the load was made for the return, which hands
+    // back an integer then, whichever way it took.
+    assert_eq!(result_kept_at(joined(other()), &[0x9000]), [0x20]);
+}
+
+/// `int r = s->n; if (r) note(s); note(s); return r;`: an instruction reads
+/// what RAX holds, so the return says nothing of it. Named, the calls keep it,
+/// and so does each one RAX is carried over on the way to one named.
+#[test]
+fn a_call_named_keeps_rax_whatever_reads_it() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let blocks = |set: Effect| {
+        vec![
+            block(
+                0,
+                &[0x20, 0x10],
+                vec![set, write("rcx", read("rax")), branch(0x20, Some("e"))],
+            ),
+            block(
+                0x10,
+                &[0x20],
+                vec![call(CallConvention::MicrosoftX64, None)],
+            ),
+            block(
+                0x20,
+                &[],
+                vec![call(CallConvention::MicrosoftX64, None), ret()],
+            ),
+        ]
+    };
+    let kept_at = |blocks: Vec<crate::ir::IrBlock>, named: &[u64]| -> Vec<u64> {
+        let mut ir = crate::decompile::ssa_build::tests::function(blocks);
+        ir.blocks[0].instructions[0].bytes = "488b0424".into(); // mov rax, [rsp]
+        let kept = BTreeMap::from([(0x9000, LeavesResult::Unknown { floats: 1 })]);
+        keep_result(&mut ir, &kept, &named.iter().copied().collect());
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| kept_registers(&instruction.effects) == ["rax"])
+            .map(|instruction| instruction.address)
+            .collect()
+    };
+    let load = || write("rax", load(based("rsp", 0)));
+    assert!(kept_at(blocks(load()), &[]).is_empty());
+    assert_eq!(kept_at(blocks(load()), &[0x20]), [0x10, 0x20]);
+    assert_eq!(kept_at(blocks(load()), &[0x10]), [0x10]);
 }
 
 /// `int n = s->n += k; float v = half(x); if (k) return (int)v; return n;`:
@@ -691,6 +744,43 @@ fn a_function_that_returns_an_integer_keeps_it_over_the_call() {
     let made = vec![write("rax", read("rdx")), ret()];
     assert_eq!(result_kept_at(blocks(made), &[0x9000]), [2]);
     assert!(result_kept_at(blocks(vec![ret()]), &[0x9000]).is_empty());
+}
+
+/// `if (!k) return 5; int r = count(s); if (c) note(s); return r;`: GCC joins
+/// both ways before one `ret`. The 5 made on one of them says that the
+/// function returns an integer, so what `count` left is kept over `note`.
+#[test]
+fn one_result_made_for_a_joined_return_says_that_it_is_an_integer() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let blocks = |other: Vec<Effect>| {
+        let count = Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9001 },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        };
+        vec![
+            block(
+                0,
+                &[0x10, 0x20],
+                vec![write("rcx", read("rdi")), branch(0x20, Some("e"))],
+            ),
+            block(
+                0x10,
+                &[0x30],
+                vec![count, call(CallConvention::SysvAmd64, None)],
+            ),
+            block(0x20, &[0x30], other),
+            block(0x30, &[], vec![ret()]),
+        ]
+    };
+    let five = || write("rax", constant(5));
+    assert_eq!(result_kept_at(blocks(vec![five()]), &[0x9000]), [0x11]);
+    // Read by an instruction, or never made: `note` may return a number.
+    let stored = vec![five(), write("rcx", read("rax"))];
+    assert!(result_kept_at(blocks(stored), &[0x9000]).is_empty());
+    let nothing = vec![write("rcx", read("rdx"))];
+    assert!(result_kept_at(blocks(nothing), &[0x9000]).is_empty());
 }
 
 /// `if (k) return half(x);` beside `return 5;` in a function without a
@@ -723,9 +813,37 @@ fn what_rax_held_at_the_entry_is_no_result() {
         let mut ir = program(Vec::new());
         ir.blocks = blocks;
         let callee = LeavesResult::Unknown { floats: 1 };
-        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        keep_result(
+            &mut ir,
+            &BTreeMap::from([(0x9000, callee)]),
+            &BTreeSet::new(),
+        );
         kept_registers(&ir.blocks[2].instructions[0].effects) == ["rax"]
     };
     assert!(kept(true));
     assert!(!kept(false));
+}
+
+/// `mov rax, rsp; ...; jle out; mov [rax+0x10], rbx`: MSVC saves the registers
+/// behind an early way out, which returns with the copy still in RAX. Without
+/// a save based on it the copy may be the address the function returns.
+#[test]
+fn a_prologue_copy_is_no_result_where_the_saves_follow_a_way_out() {
+    use crate::decompile::ssa_build::tests::{block, branch, function, store};
+    let blocks = |saved: Effect| {
+        function(vec![
+            block(
+                0,
+                &[0x20, 0x10],
+                vec![write("rax", read("rsp")), branch(0x20, Some("le"))],
+            ),
+            block(0x10, &[0x20], vec![saved, write("rax", read("rcx"))]),
+            block(0x20, &[], vec![ret()]),
+        ])
+    };
+    let save = store(based("rax", 0x10), read("rbx"));
+    assert!(prologue_copy_returned(&blocks(save)));
+    // `slot[2] = n`, a store of an argument.
+    let other = store(based("rax", 0x10), read("rdx"));
+    assert!(!prologue_copy_returned(&blocks(other)));
 }

@@ -1,6 +1,10 @@
 #!/bin/sh
 # Build msvc_o2.dll from float_results.cpp and copied_numbers.dll from
-# copied_numbers.cpp, and table_calls.dll from table_calls.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no PDB),
+# copied_numbers.cpp, table_calls.dll from table_calls.cpp,
+# joined_results.dll from joined_results.cpp, int_results.dll from
+# int_results.cpp, kept_results.dll from kept_results.cpp and kept_results.so
+# from the same source with GCC 13, held_results.dll and held_results.so from
+# held_results.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no PDB),
 # its bin/x64 on PATH and WINEPREFIX set.
 set -eu
 cd "$(dirname "$0")"
@@ -8,4 +12,15 @@ cl /nologo /O2 /MD /LD /GS- /GR- /Brepro float_results.cpp /Fe:msvc_o2.dll /link
 cl /nologo /O2 /MD /LD /GS- /GR- /Brepro copied_numbers.cpp /Fe:copied_numbers.dll /link /Brepro
 cl /nologo /O2 /LD /GS- /GR- /Brepro table_calls.cpp /Fe:table_calls.dll \
     /link /Brepro /NOENTRY /NODEFAULTLIB
-rm -f table_calls.obj table_calls.lib table_calls.exp copied_numbers.obj copied_numbers.lib copied_numbers.exp float_results.obj msvc_o2.lib msvc_o2.exp
+cl /nologo /O2 /LD /GS- /GR- /Brepro joined_results.cpp /Fe:joined_results.dll \
+    /link /Brepro /NOENTRY /NODEFAULTLIB
+cl /nologo /O1 /LD /GS- /GR- /Brepro int_results.cpp /Fe:int_results.dll \
+    /link /Brepro /NOENTRY /NODEFAULTLIB
+cl /nologo /O1 /LD /GS- /GR- /Brepro kept_results.cpp /Fe:kept_results.dll \
+    /link /Brepro /NOENTRY /NODEFAULTLIB
+cl /nologo /O2 /LD /GS- /GR- /Brepro held_results.cpp /Fe:held_results.dll \
+    /link /Brepro /NOENTRY /NODEFAULTLIB
+g++-13 -O1 -g -fdebug-prefix-map="$PWD"=. -fPIC -shared -fvisibility=hidden \
+    -o held_results.so held_results.cpp
+g++-13 -O1 -fPIC -shared -s -o kept_results.so kept_results.cpp
+rm -f held_results.obj held_results.lib held_results.exp kept_results.obj kept_results.lib kept_results.exp int_results.obj int_results.lib int_results.exp joined_results.obj joined_results.lib joined_results.exp table_calls.obj table_calls.lib table_calls.exp copied_numbers.obj copied_numbers.lib copied_numbers.exp float_results.obj msvc_o2.lib msvc_o2.exp

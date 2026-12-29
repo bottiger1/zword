@@ -583,6 +583,7 @@ pub fn apply_framed_with(
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
+        declare_without_value(line);
     }
     for name in written {
         if let Some(at) = declaration(lines)
@@ -607,11 +608,30 @@ pub fn apply_framed_with(
         }
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
+        super::quiet::mark_empty_arms(lines);
         if let Some(part) = stack.and_then(|stack| stack.part.as_deref()) {
             declare_part(lines, part);
         }
     }
     guesses
+}
+
+/// `uint64_t v3 = f() /* gives nothing */;`, of a `void` f, as
+/// `uint64_t v3; f();`, and any other line without the mark
+/// ([`crate::types::present::GIVES_NOTHING`]).
+pub(super) fn declare_without_value(line: &mut String) {
+    let mark = format!(" {}", crate::types::present::GIVES_NOTHING);
+    let Some(at) = line.find(&mark) else {
+        return;
+    };
+    line.replace_range(at..at + mark.len(), "");
+    if let Some(equals) = line.find(" = ")
+        && let [_, .., name] = line[..equals].split_whitespace().collect::<Vec<_>>()[..]
+        && name.trim_start_matches('*').starts_with('v')
+        && !line.trim_start().starts_with("if ")
+    {
+        line.replace_range(equals..equals + 3, "; ");
+    }
 }
 
 /// Writes before the declaration what `part` of another function this one is
@@ -2289,6 +2309,10 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     let Some(rest) = lines[at].strip_prefix(UNCLAIMED).map(str::to_owned) else {
         return 0;
     };
+    // The returns show the whole register, which is no double.
+    if rest.starts_with("/*xmm0*/ ") {
+        return 0;
+    }
     let Some(ty) = return_type_line(&lines[..at])
         .and_then(|line| line.strip_prefix("inferred "))
         .and_then(|inferred| inferred.split(' ').next())

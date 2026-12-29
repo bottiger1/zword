@@ -1349,6 +1349,19 @@ pub struct Function {
     /// prints as `float v = f(..)`.
     #[serde(skip)]
     pub scalar_results: Vec<(u64, u16)>,
+    /// The addresses of the calls whose result in RAX was left out, as they
+    /// return a scalar in XMM0 (`call_results::forget_integer_results`).
+    #[serde(skip)]
+    pub forgotten_results: Vec<u64>,
+    /// An instruction reads what different calls left in XMM0 where paths
+    /// join: each input of the join is one call's result.
+    #[serde(skip)]
+    pub joined_scalars: bool,
+    /// RAX is kept over calls that never write it
+    /// (`crate::callee_effects::keep_result`), as the text without that took
+    /// what they leave there for their result.
+    #[serde(skip)]
+    pub rax_kept: bool,
     /// The stores of x86 atomic read-modify-writes the text prints as
     /// atomic operations (`x86_atomic::mark`). Filled before the text is
     /// made; not stored.

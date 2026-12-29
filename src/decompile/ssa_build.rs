@@ -17,7 +17,7 @@
 //! the renamer that emits values. The liveness the phi placement relies on
 //! therefore describes exactly the reads the renamer performs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::analysis::AnalysisStatus;
 use crate::ir::{
@@ -4040,6 +4040,9 @@ struct Builder<'a> {
     function: Function,
     block_phis: Vec<Vec<(VarId, ValueId)>>,
     phi_inputs: HashMap<ValueId, Vec<(BlockId, Reach)>>,
+    /// The phis of what different calls left in XMM0 that an instruction
+    /// reads ([`Self::joined_float_results`]).
+    joined_results: HashSet<ValueId>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
     symbols: HashMap<String, Symbol>,
@@ -4129,6 +4132,9 @@ impl<'a> Builder<'a> {
                 read_only: Default::default(),
                 image_masks: false,
                 scalar_results: Vec::new(),
+                forgotten_results: Vec::new(),
+                joined_scalars: false,
+                rax_kept: false,
                 atomics: Vec::new(),
                 vector_result_read: false,
                 integer_result_bits: None,
@@ -4146,6 +4152,7 @@ impl<'a> Builder<'a> {
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: HashMap::new(),
+            joined_results: HashSet::new(),
             stacks: Vec::new(),
             live_in_values: Vec::new(),
             symbols: HashMap::new(),
@@ -5424,6 +5431,107 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The phis of `phis` that merge only unknowns (`merged`), each of them
+    /// what a System V or Microsoft x64 call left in XMM0, and that an
+    /// instruction uses, directly or through other phis: `c ? f() :
+    /// g()` read after the two calls. Each input is one call's result
+    /// (`call_results`), which one unknown for all of them would hide.
+    fn joined_float_results(
+        &mut self,
+        phis: &[ValueId],
+        merged: &HashMap<ValueId, bool>,
+    ) -> Result<HashSet<ValueId>, LimitHit> {
+        let mut calls = HashSet::new();
+        let mut read = HashSet::new();
+        self.budget.spend(self.function.values.len() as u64)?;
+        for value in &self.function.values {
+            match &value.op {
+                Op::Phi { .. } => {}
+                Op::Call(site) => {
+                    if matches!(
+                        site.convention,
+                        Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                    ) && let [instruction] = self.function.origins.members(value.origin)
+                    {
+                        calls.insert(*instruction);
+                    }
+                }
+                // A register cleared, or written in its low lane, whatever it
+                // held.
+                Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if a == b => {}
+                Op::Insert { v, .. } => {
+                    if merged.contains_key(v) {
+                        read.insert(*v);
+                    }
+                }
+                op => op.for_each_operand(|operand| {
+                    if merged.contains_key(&operand) {
+                        read.insert(operand);
+                    }
+                }),
+            }
+        }
+        let mut pending: Vec<ValueId> = read.iter().copied().collect();
+        // The phis that hold something else, and those that read them.
+        let mut other = HashSet::new();
+        let mut readers: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for &phi in phis.iter().filter(|phi| merged[phi]) {
+            let inputs = self.phi_inputs.get(&phi).map_or(&[][..], Vec::as_slice);
+            self.budget.spend(inputs.len() as u64 + 1)?;
+            for &(_, reach) in inputs {
+                let (var, causes) = match reach {
+                    Reach::Dropped(_) => (None, &[][..]),
+                    Reach::Lazy { cause, var } => {
+                        if !calls.contains(&cause) {
+                            other.insert(phi);
+                        }
+                        (Some(var), &[][..])
+                    }
+                    Reach::Value(id) => match &self.function.values[id as usize].op {
+                        Op::Unknown { var, .. } => {
+                            let origin = self.function.values[id as usize].origin;
+                            (Some(*var), self.function.origins.members(origin))
+                        }
+                        _ => {
+                            readers.entry(id).or_default().push(phi);
+                            continue;
+                        }
+                    },
+                };
+                if !causes.iter().all(|cause| calls.contains(cause))
+                    || !var.is_some_and(|var| {
+                        matches!(&self.vars.list[usize::from(var)].variable,
+                            Variable::Register { root } if root == "xmm0")
+                    })
+                {
+                    other.insert(phi);
+                }
+            }
+        }
+        while let Some(phi) = pending.pop() {
+            let inputs = self.phi_inputs.get(&phi).map_or(&[][..], Vec::as_slice);
+            self.budget.spend(inputs.len() as u64 + 1)?;
+            for &(_, reach) in inputs {
+                if let Reach::Value(id) = reach
+                    && merged.contains_key(&id)
+                    && read.insert(id)
+                {
+                    pending.push(id);
+                }
+            }
+        }
+        pending.extend(other.iter().copied());
+        while let Some(phi) = pending.pop() {
+            for &reader in readers.get(&phi).map_or(&[][..], Vec::as_slice) {
+                if other.insert(reader) {
+                    pending.push(reader);
+                }
+            }
+        }
+        read.retain(|phi| merged[phi] && !other.contains(phi));
+        Ok(read)
+    }
+
     /// Give every phi its inputs. A phi that merges only unknown values,
     /// directly or through other such phis, says nothing a single unknown
     /// does not: it becomes one, with every merged cause in its origin.
@@ -5460,6 +5568,11 @@ impl<'a> Builder<'a> {
                 break;
             }
         }
+        let joined = if merge {
+            self.joined_float_results(&phis, &merged)?
+        } else {
+            HashSet::new()
+        };
         // The causes behind each merged phi, through other merged phis.
         let mut stamp = vec![ValueId::MAX; self.function.values.len()];
         for &phi in &phis {
@@ -5500,6 +5613,12 @@ impl<'a> Builder<'a> {
             let Op::Phi { var, .. } = self.function.values[phi as usize].op else {
                 continue;
             };
+            if causes.len() > 1 && joined.contains(&phi) {
+                merged.insert(phi, false);
+                self.joined_results.insert(phi);
+                self.function.joined_scalars = true;
+                continue;
+            }
             let mut origin = EMPTY_ORIGIN;
             for &cause in &causes {
                 let single = self.function.origins.single(cause);
@@ -5583,17 +5702,28 @@ impl<'a> Builder<'a> {
             .function
             .values
             .iter()
-            .map(|value| matches!(value.op, Op::Unknown { .. }))
+            .enumerate()
+            .map(|(id, value)| {
+                matches!(value.op, Op::Unknown { .. })
+                    || self.joined_results.contains(&(id as ValueId))
+            })
             .collect();
         // The register each unknown is of: one moved into another register
         // (a call's XMM0 kept in XMM6, then moved to XMM1 for a later
         // call) was put there by the function.
+        let xmm0 = (self.vars.list.iter())
+            .position(
+                |info| matches!(&info.variable, Variable::Register { root } if root == "xmm0"),
+            )
+            .map(|at| at as VarId);
         let unknown_of: Vec<Option<VarId>> = self
             .function
             .values
             .iter()
-            .map(|value| match value.op {
+            .enumerate()
+            .map(|(id, value)| match value.op {
                 Op::Unknown { var, .. } => Some(var),
+                _ if self.joined_results.contains(&(id as ValueId)) => xmm0,
                 _ => None,
             })
             .collect();

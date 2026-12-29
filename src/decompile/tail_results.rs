@@ -13,7 +13,7 @@
 //! nothing; it writes `call note; ret` for the function above. A jump of
 //! its code to a function that returns nothing means `void`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, Target, Terminator};
@@ -72,9 +72,40 @@ pub(crate) fn made_for_the_return(
     convention: CallConvention,
     keeps: &dyn Fn(u64) -> Option<u8>,
 ) -> bool {
+    let (made, every) = makers(ir, block, before, keeps);
+    every && !made.is_empty() && only_returned(ir, &made, convention, keeps)
+}
+
+/// Whether some value RAX may hold before the instruction at `before` of the
+/// block at `block` was made for the function's return, as
+/// [`made_for_the_return`] says of all: `mov eax, 5` that joins what a call
+/// left before one `ret`. The function returns an integer then.
+pub(crate) fn one_made_for_the_return(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    convention: CallConvention,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let (made, _) = makers(ir, block, before, keeps);
+    made.iter()
+        .any(|&made| only_returned(ir, &[made], convention, keeps))
+}
+
+/// The instructions (block and index) that made a value for RAX and nothing
+/// else ([`makes_a_result`]) which it may hold before the instruction at
+/// `before` of the block at `block`, and whether it holds one of theirs on
+/// every path.
+fn makers(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> (Vec<(usize, usize)>, bool) {
     let position = positions(ir);
     let from = predecessors(ir, &position);
     // Back to each instruction that wrote RAX.
+    let mut every = true;
     let mut made = Vec::new();
     let mut whole = vec![false; ir.blocks.len()];
     let mut work = vec![(block, before)];
@@ -92,9 +123,9 @@ pub(crate) fn made_for_the_return(
             {
                 made.push((block, last));
             }
-            Some(_) => return false,
+            Some(_) => every = false,
             // The value RAX had at the entry, or on no path at all.
-            None if from[block].is_empty() || ir.blocks[block].start == ir.entry => return false,
+            None if from[block].is_empty() || ir.blocks[block].start == ir.entry => every = false,
             None => {
                 for &earlier in &from[block] {
                     if !std::mem::replace(&mut whole[earlier], true) {
@@ -104,6 +135,86 @@ pub(crate) fn made_for_the_return(
             }
         }
     }
+    (made, every)
+}
+
+/// Whether RAX may hold nothing but the number of XMM arguments a System V
+/// call without a prototype passes in AL before the instruction at `before`
+/// of the block at `block`.
+pub(crate) fn may_count_arguments(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    convention: CallConvention,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let (made, every) = makers(ir, block, before, keeps);
+    convention == CallConvention::SysvAmd64
+        && every
+        && made.iter().all(|&(block, at)| {
+            constant_result(ir, &ir.blocks[block].instructions[at])
+                .is_some_and(|count| count <= VECTOR_ARGUMENTS)
+        })
+}
+
+/// The calls (block and index) at the addresses `at` that `keeps` says leave
+/// RAX alone, and each such call RAX may have been carried over on the way
+/// to one.
+pub(crate) fn passed_over(
+    ir: &FunctionIr,
+    at: &BTreeSet<u64>,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> BTreeSet<(usize, usize)> {
+    let mut named = BTreeSet::new();
+    if at.is_empty() {
+        return named;
+    }
+    let from = predecessors(ir, &positions(ir));
+    let leaves = |instruction: &InstructionIr| {
+        let callee = instruction.effects.iter().find_map(direct_call).flatten();
+        callee.is_some_and(|callee| keeps(callee).is_some())
+            && matches!(use_of_rax(ir, instruction, keeps), Rax::Untouched)
+    };
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    for (position, block) in ir.blocks.iter().enumerate() {
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            if at.contains(&instruction.address) && leaves(instruction) {
+                work.push((position, index + 1));
+            }
+        }
+    }
+    let mut whole = vec![false; ir.blocks.len()];
+    while let Some((block, before)) = work.pop() {
+        let mut open = true;
+        for index in (0..before).rev() {
+            let instruction = &ir.blocks[block].instructions[index];
+            if leaves(instruction) {
+                named.insert((block, index));
+            } else if matches!(use_of_rax(ir, instruction, keeps), Rax::Written { .. }) {
+                open = false;
+                break;
+            }
+        }
+        if open && ir.blocks[block].start != ir.entry {
+            for &earlier in &from[block] {
+                if !std::mem::replace(&mut whole[earlier], true) {
+                    work.push((earlier, ir.blocks[earlier].instructions.len()));
+                }
+            }
+        }
+    }
+    named
+}
+
+/// Whether nothing but a return may read what the instructions `made` left
+/// in RAX.
+fn only_returned(
+    ir: &FunctionIr,
+    made: &[(usize, usize)],
+    convention: CallConvention,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let position = positions(ir);
     // The numbers a call without a prototype may take in AL. It passes as
     // many floats as the callee reads or more; a variadic one spills all.
     let counts: Vec<u64> = made
@@ -145,7 +256,7 @@ pub(crate) fn made_for_the_return(
             }
         }
     }
-    !made.is_empty()
+    true
 }
 
 fn positions(ir: &FunctionIr) -> BTreeMap<u64, usize> {

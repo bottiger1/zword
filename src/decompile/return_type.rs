@@ -210,6 +210,26 @@ pub(crate) fn kept_over_tail_calls(
         .collect()
 }
 
+/// The first tail call of `function` to a callee that never writes RAX
+/// (`CalleeSource::left_alone`): `return q;` with `q` in RAX may end in one,
+/// and its callee gives no such result.
+pub(crate) fn tail_call_over_rax(function: &Function, callees: &dyn CalleeSource) -> Option<u64> {
+    function.blocks.iter().find_map(|block| {
+        let Terminator::TailCall { site, .. } = &block.term else {
+            return None;
+        };
+        let (super::hir::Target::Direct { address }, Some(convention)) =
+            (site.target, site.convention)
+        else {
+            return None;
+        };
+        let last = (block.first_insn + block.insn_count).checked_sub(1)?;
+        super::tail_results::left_alone(callees, address, convention)
+            .0
+            .then(|| function.insns[last as usize].address)
+    })
+}
+
 /// Whether every exit of `function` is a return with a number in XMM0 the
 /// function computed or loaded that may be the first half of a structure
 /// whose second half is in RAX: a `double`, or a `float` beside 64 bits (a
@@ -1058,6 +1078,10 @@ pub(crate) fn classify(
         },
         Double::Argument => "RAX, or its first double argument unchanged".to_owned(),
         Double::CallLeft(evidence) => evidence.clone(),
+        // The text shows XMM0 alone.
+        Double::Value if shows_float && ty.is_none() && rax_of_a_call(function) => {
+            "XMM0 may hold a double result, or RAX that of a call".to_owned()
+        }
         Double::Value => "XMM0 may hold a double result".to_owned(),
     };
     let allows = match pair {
@@ -1071,12 +1095,15 @@ pub(crate) fn classify(
         (true, _) => callers,
     };
     // Nothing decides, but RAX looks like no result: the readable view may
-    // guess `void`.
+    // guess `void`. No such guess where the text holds RAX over calls that
+    // return in XMM0: a compiler does that with a result too.
     let evidence = if microsoft
         && status == ReturnTypeStatus::Unknown
         && shown
         && !shows_float
         && !unrendered
+        && !function.joined_scalars
+        && !function.rax_kept
         && super::left_over::rax_left_over(function, ir, table, callees)
     {
         format!("{evidence}; {}", super::left_over::EVIDENCE)
@@ -1313,4 +1340,34 @@ fn reads_register(function: &Function, name: &str) -> bool {
         function.value(id).op == Op::LiveIn(var)
             && super::calls::read_by_an_instruction(function, id)
     })
+}
+
+/// Whether RAX holds at some return what a call returned there, itself or
+/// through joins.
+fn rax_of_a_call(function: &Function) -> bool {
+    let mut work: Vec<ValueId> = (function.blocks.iter())
+        .filter_map(|block| match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => values
+                .iter()
+                .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))
+                .map(|&(_, value)| value),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::CallResult { .. } => return true,
+            _ => {}
+        }
+    }
+    false
 }

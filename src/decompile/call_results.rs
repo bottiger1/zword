@@ -37,7 +37,8 @@ use super::calls::{CalleeSource, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
-use crate::ir::CallConvention;
+use crate::callee_effects::LeavesResult;
+use crate::ir::{BinaryOp, CallConvention};
 
 /// The integer registers after the first in which `convention` returns
 /// results, in order.
@@ -150,7 +151,10 @@ pub(super) fn name_extra_results_with_objc_arc(
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function, callees);
+    let read = really_read(function, callees, true);
+    // Without what a return hands on: a register nothing else reads there may
+    // be left over.
+    let used = really_read(function, callees, false);
     let mut asked = HashMap::new();
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
@@ -197,11 +201,13 @@ pub(super) fn name_extra_results_with_objc_arc(
         }
     }
     // Microsoft x64 returns one value: what a function that returns a scalar
-    // in XMM0 leaves in RAX is none.
+    // in XMM0 leaves in RAX is none. That it does, an instruction says that
+    // uses the scalar.
     let scalar_calls: BTreeSet<ValueId> = named
         .iter()
-        .filter(|&&(_, call, _, var)| {
-            matches!(&function.value(call).op, Op::Call(site)
+        .filter(|&&(id, call, _, var)| {
+            used[id as usize]
+                && matches!(&function.value(call).op, Op::Call(site)
                 if site.convention == Some(CallConvention::MicrosoftX64)
                     && matches!(site.target, Target::Direct { address }
                         if function.scalar_results.iter().any(|&(of, _)| of == address)))
@@ -213,10 +219,70 @@ pub(super) fn name_extra_results_with_objc_arc(
         count += u32::from(make_result(function, block, call, id, var));
     }
     forget_integer_results(function, &scalar_calls);
+    join_unknowns(function);
     if count > 0 {
         function.recount();
     }
     count
+}
+
+/// Make each join of nothing but what calls left in XMM0, none of it named a
+/// result (`Builder::joined_float_results`), the one unknown it is.
+fn join_unknowns(function: &mut Function) {
+    let phis: Vec<ValueId> = (function.blocks.iter())
+        .flat_map(|block| block.phis.iter().copied())
+        .collect();
+    let xmm0 = |function: &Function, id: ValueId| match &function.value(id).op {
+        Op::Unknown { var, .. } => function.var_name(*var) == "xmm0",
+        _ => false,
+    };
+    let mut only: BTreeSet<ValueId> = phis.iter().copied().collect();
+    loop {
+        let before = only.len();
+        let kept = only.iter().copied().filter(|&phi| {
+            matches!(&function.value(phi).op, Op::Phi { inputs, .. }
+                if inputs.iter().all(|&(_, input)| only.contains(&input) || xmm0(function, input)))
+        });
+        only = kept.collect();
+        if only.len() == before {
+            break;
+        }
+    }
+    let mut made = Vec::new();
+    for &phi in &only {
+        let mut seen = BTreeSet::from([phi]);
+        let mut work = vec![phi];
+        let (mut of, mut causes) = (None, BTreeSet::new());
+        while let Some(id) = work.pop() {
+            match &function.value(id).op {
+                Op::Phi { inputs, .. } => work.extend(
+                    (inputs.iter().map(|&(_, input)| input)).filter(|&input| seen.insert(input)),
+                ),
+                Op::Unknown { var, .. } => {
+                    of = Some(*var);
+                    causes.extend(function.origins.members(function.value(id).origin).iter());
+                }
+                _ => {}
+            }
+        }
+        if let (Some(var), Some(&cause)) = (of, causes.first()) {
+            made.push((phi, var, cause, causes));
+        }
+    }
+    for (phi, var, cause, causes) in made {
+        let mut origin = function.origins.single(cause);
+        for &other in &causes {
+            let single = function.origins.single(other);
+            origin = function.origins.union(origin, single);
+        }
+        let value = &mut function.values[phi as usize];
+        value.op = Op::Unknown { var, cause };
+        value.origin = origin;
+        value.basis = Basis::Unknown;
+        for block in &mut function.blocks {
+            block.phis.retain(|&id| id != phi);
+        }
+    }
 }
 
 /// Leave one value of `named` for each register of each call, read wherever
@@ -269,10 +335,172 @@ fn forget_integer_results(function: &mut Function, calls: &BTreeSet<ValueId>) {
         else {
             continue;
         };
+        if function.var_name(var) == "rax"
+            && let Some(insn) = function.insns.get(cause as usize)
+        {
+            function.forgotten_results.push(insn.address);
+        }
         let value = &mut function.values[id as usize];
         value.op = Op::Unknown { var, cause };
         value.basis = Basis::Unknown;
     }
+}
+
+/// The calls of functions that never write RAX after which a text misreads
+/// it, and what the text holds of the value before them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RaxMisread {
+    /// The addresses of the calls.
+    pub calls: BTreeSet<u64>,
+    /// The text returns nothing: the results of the calls were left out as
+    /// none.
+    pub nothing: bool,
+    /// An instruction reads the join of what different calls left in XMM0
+    /// ([`Function::joined_scalars`]).
+    pub joined: bool,
+    /// The text returns what RAX holds.
+    pub returned: bool,
+    /// What RAX holds at every return, an instruction of the function made.
+    pub made: bool,
+    /// RAX holds at some return what the function was entered with, or the
+    /// stack pointer, which a prologue copies there: no result.
+    pub unset: bool,
+    /// What RAX holds at some return is not known.
+    pub unknown: bool,
+}
+
+/// The calls of functions that never write RAX (`kept`) from which the text
+/// would take RAX all the same, beside what other paths leave there, or whose
+/// result in RAX was left out as none ([`forget_integer_results`]) and left
+/// the function without one. Such a function may return what RAX held before
+/// them. Where RAX comes from such calls alone, the callers may read the
+/// scalar they return, and the text says that; in a function that reads joined
+/// scalars they are named all the same.
+pub(super) fn rax_misread(
+    function: &Function,
+    returns_nothing: bool,
+    kept: &BTreeMap<u64, LeavesResult>,
+) -> RaxMisread {
+    let mut found = RaxMisread {
+        nothing: returns_nothing,
+        returned: !returns_nothing,
+        joined: function.joined_scalars,
+        ..RaxMisread::default()
+    };
+    let callee = |call: ValueId| match &function.value(call).op {
+        Op::Call(site) => match site.target {
+            Target::Direct { address } => {
+                matches!(kept.get(&address), Some(result)
+                    if function.joined_scalars || *result != LeavesResult::Nothing)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    let address = |call: ValueId| {
+        let [instruction] = function.origins.members(function.value(call).origin) else {
+            return None;
+        };
+        (function.insns.get(*instruction as usize)).map(|insn| insn.address)
+    };
+    let forgotten = |found: &mut RaxMisread| {
+        for (id, value) in function.values.iter().enumerate() {
+            if matches!(value.op, Op::Call(_))
+                && callee(id as ValueId)
+                && let Some(address) = address(id as ValueId)
+                && function.forgotten_results.contains(&address)
+            {
+                found.calls.insert(address);
+            }
+        }
+    };
+    if returns_nothing {
+        forgotten(&mut found);
+        return found;
+    }
+    // What RAX holds at the returns, all of one type.
+    let mut work: Vec<ValueId> = Vec::new();
+    for block in &function.blocks {
+        if let Terminator::Return { values, .. } = &block.term {
+            work.extend(values.iter().filter_map(|&(loc, value)| {
+                matches!(loc, RetLoc::Integer(var) if function.var_name(var) == "rax")
+                    .then_some(value)
+            }));
+        }
+    }
+    let (mut calls, mut others, mut results) = (Vec::new(), false, false);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
+            Op::CallResult { call, .. } if callee(*call) => calls.push(*call),
+            Op::CallResult { .. } => results = true,
+            // Not set on some path: no result. Another register the function
+            // was entered with may be: `return p;`.
+            Op::LiveIn(var) if matches!(function.var_name(*var).as_str(), "rax" | "rsp") => {
+                found.unset = true;
+            }
+            Op::Unknown { .. } => found.unknown = true,
+            _ => others = true,
+        }
+    }
+    found.made = calls.is_empty() && !results;
+    let known = !found.unset && !found.unknown;
+    if found.joined && found.unknown {
+        forgotten(&mut found);
+    }
+    if found.joined || known && (others || results) {
+        found.calls.extend(calls.into_iter().filter_map(address));
+    }
+    found
+}
+
+/// The calls whose result in XMM0 something but a return reads.
+pub(super) fn read_scalars(function: &Function) -> BTreeSet<ValueId> {
+    let mut calls = BTreeSet::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::CallResult {
+            call,
+            loc: RetLoc::Live(var),
+        } = value.op
+            && function.var_name(var) == "xmm0"
+            && !only_returned(function, id as ValueId)
+        {
+            calls.insert(call);
+        }
+    }
+    calls
+}
+
+/// Whether a return shows XMM0 (and XMM1) alone, taking what RAX holds for a leftover
+/// (`emit::returned_at`), in a function that reads what different calls left
+/// in XMM0 after they join. That the calls returned numbers says nothing about
+/// what the function returns, and a value it set in RAX may be the result.
+pub(super) fn rax_beside_joined_scalars(function: &Function) -> bool {
+    if function.float_result.is_some() || !function.joined_scalars {
+        return false;
+    }
+    let pair = (function.result_pair)
+        .is_some_and(|proof| proof.pair == super::return_uses::ResultPair::Xmm0Xmm1);
+    function.blocks.iter().any(|block| {
+        let Terminator::Return { values, .. } = &block.term else {
+            return false;
+        };
+        let vector = pair
+            || matches!(
+                super::emit::returned_at(function, values),
+                Some((RetLoc::Vector(_), _))
+            );
+        vector
+            && values.iter().any(|&(loc, value)| {
+                matches!(loc, RetLoc::Integer(var) if function.var_name(var) == "rax")
+                    && !matches!(function.value(value).op, Op::LiveIn(_) | Op::Unknown { .. })
+            })
+    })
 }
 
 /// Whether only returns read `id`, itself or through joins.
@@ -379,8 +607,14 @@ fn moved_unknown(function: &Function, value: ValueId, var: VarId) -> bool {
 /// reads, directly or through phis. A candidate argument in an XMM
 /// register that the callee takes (`calls::callee_takes_float`, asked of
 /// `callees`), or that the function moved there from another register, is
-/// read.
-fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<bool> {
+/// read. Without `returns`, what only a return hands on is not, and neither
+/// is what an instruction names and does not use: a register it clears
+/// (`xorps xmm0, xmm0`), or one it writes the low lane of.
+fn really_read(
+    function: &Function,
+    callees: Option<&dyn CalleeSource>,
+    returns: bool,
+) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -426,6 +660,8 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                 mark(site.mem, &mut read);
                 mark_float_arguments(site, &mut read);
             }
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if !returns && a == b => {}
+            Op::Insert { v, .. } if !returns => mark(*v, &mut read),
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }
@@ -436,10 +672,11 @@ fn really_read(function: &Function, callees: Option<&dyn CalleeSource>) -> Vec<b
                     mark(value, &mut read);
                 }
                 mark_float_arguments(site, &mut read);
-                for &(_, value) in values {
+                for &(_, value) in values.iter().filter(|_| returns) {
                     mark(value, &mut read);
                 }
             }
+            Terminator::Return { .. } if !returns => {}
             term => term.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }

@@ -973,6 +973,29 @@ fn assumed_vtables_are_listed_by_the_assumes_line() {
     );
 }
 
+/// An arm whose code only computes the result the text leaves out says so;
+/// without such a `// partial:` line an empty arm stays as it is.
+#[test]
+fn an_arm_left_empty_with_the_result_is_marked() {
+    const BODY: &str = "/*?*/ void f(uint32_t *rcx) {\n\
+                        \x20   if (*rcx > 2) {\n\
+                        \x20   }\n\
+                        \x20   g(rcx);\n}";
+    let partial = "// partial: floating-point return value is not rendered (at 0x1000); \
+                   any code that only computes it is left out\n";
+    let marked = BODY.replace(
+        "{\n    }",
+        "{\n        /* may compute the result left out, see `partial` */\n    }",
+    );
+    assert_eq!(
+        readable(&format!("{partial}{BODY}")).0,
+        format!("{partial}{marked}")
+    );
+    let other = "// partial: 1 unknown values are read\n";
+    let text = format!("{other}{BODY}");
+    assert_eq!(readable(&text).0, text);
+}
+
 /// What a call through a pointer leaves in XMM0 is likely the scalar the
 /// next line reads of it; not where another line reads more of it, where
 /// the default text could have joined the two, or where the line before is
@@ -1174,6 +1197,47 @@ fn declarations_of_several_types_are_a_line_each() {
         "    uint64_t v2; uint64_t v1 = v2 < f(3);",
     ] {
         assert_eq!(super::guesses::several_types(line), None, "{line}");
+    }
+}
+
+/// The value of a function returning nothing, whose line declares a variable
+/// other lines need; another line only loses the mark.
+#[test]
+fn a_call_that_gives_nothing_keeps_its_declaration() {
+    for (line, shown) in [
+        (
+            "    uint64_t v3 = act(9) /* gives nothing */;",
+            "    uint64_t v3; act(9);",
+        ),
+        (
+            "    struct A *v3 = act(9) /* gives nothing */;",
+            "    struct A *v3; act(9);",
+        ),
+        ("    act(9) /* gives nothing */;", "    act(9);"),
+        ("    uint64_t v3 = act(9);", "    uint64_t v3 = act(9);"),
+    ] {
+        let mut line = line.to_owned();
+        super::guesses::declare_without_value(&mut line);
+        assert_eq!(line, shown);
+    }
+}
+
+/// `return xmm0;` of a `uint128_t` in a function declared `double` would
+/// convert the bits as a number.
+#[test]
+fn a_whole_register_is_not_returned_as_a_double() {
+    for claim in [
+        "inferred double (XMM0 may hold a double result; 1 call site reads XMM0)",
+        "inferred void (XMM0 may hold a double result; no caller reads XMM0)",
+    ] {
+        let text = format!(
+            "// return type: {claim}\n\
+             /*?*/ /*xmm0*/ uint128_t f(uint64_t rdi, uint128_t xmm0) {{\n\
+             \x20   *(uint32_t*)(rdi + 4) = 0;\n\
+             \x20   return /*?*/ /*xmm0*/ xmm0;\n\
+             }}"
+        );
+        assert_eq!(readable(&text).0, text);
     }
 }
 

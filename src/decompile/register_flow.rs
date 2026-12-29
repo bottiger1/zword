@@ -1465,3 +1465,51 @@ pub fn after_calls(
     }
     found
 }
+
+#[cfg(test)]
+mod left_alone_tests {
+    use super::*;
+
+    /// A body that writes XMM0 alone and leaves by returns, but for `more`.
+    fn body(more: impl Fn(&mut Writes)) -> Option<Arc<Writes>> {
+        let mut writes = Writes {
+            own: 1 << VECTOR_SHIFT,
+            whole: true,
+            ..Writes::default()
+        };
+        more(&mut writes);
+        Some(Arc::new(writes))
+    }
+
+    fn left(entry: u64, convention: CallConvention) -> Registers {
+        left_alone(
+            entry,
+            convention,
+            &mut |address| match address {
+                1 => body(|_| {}),
+                2 => body(|writes| writes.callees = vec![1]),
+                // `jmp [slot]`: a PLT entry, an import's stub.
+                3 => body(|writes| writes.slots = vec![0x9000]),
+                4 => body(|writes| writes.callees = vec![1, 3]),
+                5 => body(|writes| writes.unseen = true),
+                6 => body(|writes| writes.callees = vec![0x9000]),
+                7 => body(|writes| writes.callees = vec![8]),
+                _ => None,
+            },
+            &|address| address == 0x9000,
+            16,
+        )
+    }
+
+    /// Nothing is known of what the code of another module writes.
+    #[test]
+    fn a_function_that_reaches_an_import_keeps_no_register() {
+        for convention in [CallConvention::SysvAmd64, CallConvention::MicrosoftX64] {
+            assert_eq!(left(1, convention) & 1, 1);
+            assert_eq!(left(2, convention) & 1, 1);
+            for entry in [3, 4, 5, 6, 7, 0x9000] {
+                assert_eq!(left(entry, convention), 0, "{entry:#x}");
+            }
+        }
+    }
+}

@@ -64,7 +64,7 @@ pub(super) fn apply(
     let whole = shown(lines)?;
     let types = |lines: &[SourceLine]| types(lines, &whole);
     let Some((changes, expected)) = planned(set, entry, lines, held, &whole, &types) else {
-        return Some(whole);
+        return Some(standing_alone(whole, lines));
     };
     let split = changed(lines, &changes);
     // Each has the type it was split for, and the text rests on no more.
@@ -75,12 +75,36 @@ pub(super) fn apply(
             && applied.declares == whole.declares
     });
     let Some(applied) = applied else {
-        return shown(lines);
+        return shown(lines).map(|whole| standing_alone(whole, lines));
     };
+    let applied = standing_alone(applied, &split);
     let edits = (applied.edits.iter().zip(&changes).zip(&split))
         .map(|((edits, changes), line)| joined(changes, edits, &line.text))
         .collect();
     Some(Applied { edits, ..applied })
+}
+
+/// `uint64_t v3 = f();` with a `void` f, where nothing reads what the call left
+/// and other lines need the declaration, says so in a remark. The readable view
+/// goes on to split variables and may drop the value; what is left of these it
+/// writes `uint64_t v3; f();` (`decompile::guesses`).
+fn standing_alone(mut applied: Applied, lines: &[SourceLine]) -> Applied {
+    for &index in &applied.void_values {
+        let (Some(edits), Some(line)) = (applied.edits.get_mut(index), lines.get(index)) else {
+            continue;
+        };
+        let end = line.text.len();
+        if line.text.ends_with(';') && edits.iter().all(|edit| edit.end < end) {
+            edits.push(LineEdit {
+                start: end - 1,
+                end: end - 1,
+                text: format!(" {GIVES_NOTHING}"),
+                kind: "return",
+                was: String::new(),
+            });
+        }
+    }
+    applied
 }
 
 /// The changes of `lines` that split variables, and the type each of the names

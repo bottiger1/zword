@@ -1300,13 +1300,18 @@ pub struct SettledFloat {
 /// function returns one type, so every other path returns what XMM0 holds
 /// as well: the function's first parameter unchanged, what a call returned,
 /// a value also used otherwise. Nothing is settled where a return holds a
-/// value in RAX made for it alone: the two contend.
+/// value in RAX that may be the result: the two contend. Where every such
+/// value was made for something else (`rax_spent`,
+/// [`super::xmm_results::rax_spent`]), a computed number wins; a loaded one
+/// may be a volatile read.
 pub(crate) fn float_result(
     function: &Function,
     calls: &CallTable,
     written: Option<bool>,
+    rax_spent: bool,
 ) -> Option<SettledFloat> {
     let computed = written?;
+    let rax_spent = rax_spent && computed;
     if function.sysv_float_returns || function.rax_result.is_some() {
         return None;
     }
@@ -1319,7 +1324,8 @@ pub(crate) fn float_result(
             && values.iter().any(|&(loc, value)| {
                 matches!(loc, RetLoc::Integer(var)
                     if returned_value(function, var, value)
-                        && !super::calls::leftover(function, value, true))
+                        && !super::calls::leftover(function, value, true)
+                        && !rax_spent)
             })
         {
             return None;

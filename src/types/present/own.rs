@@ -2555,6 +2555,9 @@ const RETURN_TYPE: &str = "// return type: ";
 
 /// What it says of a function whose prototype states that it returns nothing.
 pub(crate) const STATED_VOID: &str = "// return type: void (the prototype states it)";
+/// Marks the call of a function returning nothing whose line declares a variable
+/// other lines need. No text shown has it.
+pub(crate) const GIVES_NOTHING: &str = "/* gives nothing */";
 
 /// Whether the `evidence` of a function's return type
 /// (`crate::decompile::return_type`) has a caller, or the C runtime, read

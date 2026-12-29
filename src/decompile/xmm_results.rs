@@ -2844,6 +2844,81 @@ pub(crate) fn written_for_return(ir: &FunctionIr) -> Option<bool> {
     None
 }
 
+/// Whether no path leaves in RAX, at a return, a value made for it: every
+/// instruction whose write of RAX reaches a return has a reader on some
+/// path, of RAX or of the flags the instruction set (`mov eax, 0x100; test
+/// [rcx], ax`, a loop's counter, `and eax, 1; jne`), or is a call. Such a
+/// value was made for that reader, so it says nothing of the result. An
+/// instruction not lifted whole leaves the question open: no.
+pub(crate) fn rax_spent(ir: &FunctionIr) -> bool {
+    let rax = Variable::Register { root: "rax".into() };
+    let index: BTreeMap<u64, usize> = (ir.blocks.iter().enumerate())
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    // The writes of RAX it holds, and those whose flags still stand.
+    let mut reaching: Vec<[BTreeSet<u64>; 2]> = vec![Default::default(); ir.blocks.len()];
+    let (mut read, mut returned) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let [mut held, mut flags] = reaching[position].clone();
+            for instruction in &block.instructions {
+                let call = (instruction.effects.iter())
+                    .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+                let (mut reads, mut writes) = (BTreeSet::new(), Vec::new());
+                for effect in &instruction.effects {
+                    match effect_variables(effect, ir.schema_version) {
+                        Some((one, other)) => {
+                            reads.extend(one);
+                            writes.extend(other);
+                        }
+                        None if call => {}
+                        None => return false,
+                    }
+                }
+                if reads.contains(&rax) {
+                    read.extend(held.iter().copied());
+                }
+                if reads.contains(&Variable::Flags) {
+                    read.extend(flags.iter().copied());
+                }
+                if call {
+                    held.clear();
+                    flags.clear();
+                    continue;
+                }
+                if instruction.status != LiftStatus::Exact {
+                    return false;
+                }
+                let made = BTreeSet::from([instruction.address]);
+                let own = writes.contains(&rax);
+                if writes.contains(&Variable::Flags) {
+                    flags = if own { made.clone() } else { BTreeSet::new() };
+                }
+                if own {
+                    held = made;
+                }
+            }
+            if (block.instructions.last()).is_some_and(|last| {
+                (last.effects.iter()).any(|effect| matches!(effect, Effect::Return { .. }))
+            }) {
+                returned.extend(held.iter().copied());
+            }
+            for next in (block.successors.iter()).filter_map(|start| index.get(start).copied()) {
+                for (into, from) in reaching[next].iter_mut().zip([&held, &flags]) {
+                    let before = into.len();
+                    into.extend(from.iter().copied());
+                    changed |= into.len() != before;
+                }
+            }
+        }
+        if !changed {
+            return returned.is_subset(&read);
+        }
+    }
+    false
+}
+
 /// Whether `instruction` computes what it writes from registers.
 fn computes(instruction: &InstructionIr, schema_version: u32) -> bool {
     let mut read = false;
@@ -3362,10 +3437,12 @@ mod tests {
         let compare: &[u8] = &[0x0f, 0x2f, 0xc1]; // comiss xmm0, xmm1
         let store: &[u8] = &[0xf3, 0x0f, 0x11, 0x01]; // movss [rcx], xmm0
         let copy: &[u8] = &[0x0f, 0x28, 0xc2]; // movaps xmm0, xmm2
+        let clear: &[u8] = &[0x0f, 0x57, 0xc0]; // xorps xmm0, xmm0
         let ret: &[u8] = &[0xc3];
         for (instructions, expected) in [
             (vec![mul, ret], Some(true)),
             (vec![load, ret], Some(false)),
+            (vec![clear, ret], Some(true)),
             (vec![mul, compare, ret], None),
             (vec![mul, store, ret], None),
             (vec![mul, store, copy, ret], Some(true)),
@@ -3373,6 +3450,31 @@ mod tests {
         ] {
             assert_eq!(
                 written_for_return(&lifted(&instructions)),
+                expected,
+                "{instructions:02x?}"
+            );
+        }
+    }
+
+    /// What an instruction reads, or whose flags one reads, was not made
+    /// for the return.
+    #[test]
+    fn a_value_in_rax_an_instruction_reads_is_spent() {
+        let mask: &[u8] = &[0xb8, 0, 1, 0, 0]; // mov eax, 0x100
+        let test: &[u8] = &[0x66, 0x85, 0x01]; // test [rcx], ax
+        let less: &[u8] = &[0x83, 0xe8, 0x01]; // sub eax, 1
+        let differs: &[u8] = &[0x0f, 0x95, 0xc1]; // setne cl
+        let ret: &[u8] = &[0xc3];
+        for (instructions, expected) in [
+            (vec![mask, test, ret], true),
+            (vec![mask, ret], false),
+            (vec![mask, test, less, ret], false),
+            (vec![less, differs, ret], true),
+            (vec![test, less, ret], false),
+            (vec![ret], true),
+        ] {
+            assert_eq!(
+                rax_spent(&lifted(&instructions)),
                 expected,
                 "{instructions:02x?}"
             );

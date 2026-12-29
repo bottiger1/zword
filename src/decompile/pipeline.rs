@@ -3757,6 +3757,9 @@ fn ambiguous_returns(
         },
         _ => false,
     };
+    // The calls whose XMM0 something but a return reads: they returned a
+    // floating-point value there, so RAX after them is no result.
+    let scalars = super::call_results::read_scalars(function);
     // Whether call `later` runs after call `earlier`: later in the same
     // block, or in a block `earlier`'s block dominates.
     let after = |later: hir::ValueId, earlier: hir::ValueId| {
@@ -3946,9 +3949,10 @@ fn ambiguous_returns(
                 // RAX after a call declared to return a floating-point
                 // value is nothing the callee returns.
                 Op::CallResult { call, .. }
-                    if table
-                        .of_value(call)
-                        .is_some_and(|recovered| recovered.float_result) =>
+                    if scalars.contains(&call)
+                        || table
+                            .of_value(call)
+                            .is_some_and(|recovered| recovered.float_result) =>
                 {
                     false
                 }
@@ -4774,12 +4778,122 @@ fn call_shapes(
 /// The native pipeline with explicit build options. Tests use it to reach
 /// the resource fallback.
 pub(crate) fn native(
+    ir: FunctionIr,
+    side: Option<GraphSideInfo>,
+    profile: &'static SemanticProfile,
+    options: &BuildOptions,
+    callees: &dyn CalleeSource,
+) -> Output {
+    let again = calls_over_rax(&ir, profile, callees).then(|| (ir.clone(), side.clone()));
+    let none = BTreeSet::new();
+    let (output, misread) = native_keeping(ir, side, profile, options, callees, &none, false);
+    let Some((ir, side)) = again.filter(|_| !misread.calls.is_empty()) else {
+        return output;
+    };
+    // The readable view declares such a text `void /*~*/`. It stays as it is.
+    let left_over = (output.decompilation.return_type.as_ref())
+        .is_some_and(|shown| shown.evidence.contains(super::left_over::EVIDENCE));
+    let partial = output.decompilation.status == DecompilationStatus::Partial;
+    if left_over && !partial && !misread.joined {
+        return output;
+    }
+    let spent = |output: &Output| {
+        output.stats.as_ref().map_or(0, |stats| stats.work)
+            + output.simplify.as_ref().map_or(0, |stats| stats.work)
+    };
+    // Built once more, with RAX kept over the calls the text misreads it
+    // after. The work of a build left out counts against the function's
+    // budget.
+    let mut options = options.clone();
+    options.work_budget = options.work_budget.saturating_sub(spent(&output));
+    let (retried, left) = native_keeping(
+        ir.clone(),
+        side.clone(),
+        profile,
+        &options,
+        callees,
+        &misread.calls,
+        false,
+    );
+    if retried.fallback.is_none() && left.calls.is_empty() {
+        // The first text returns nothing. So does the function where nothing
+        // set RAX to a result on some path.
+        if misread.nothing && (left.nothing || left.unset) {
+            return output;
+        }
+        // The text returns RAX, and what it holds at every return is known.
+        // What a call left in RAX of a function that returned nothing is no
+        // result, unless the text could not tell without it.
+        if left.returned
+            && !left.unset
+            && !left.unknown
+            && (!misread.nothing || misread.joined || left.made)
+        {
+            return retried;
+        }
+    }
+    // The first text is what it was without the join, which left it partial.
+    if !misread.joined {
+        return output;
+    }
+    options.work_budget = options.work_budget.saturating_sub(spent(&retried));
+    native_keeping(ir, side, profile, &options, callees, &none, true).0
+}
+
+/// Whether `ir` calls a function that never writes RAX and may return in
+/// XMM0.
+fn calls_over_rax(
+    ir: &FunctionIr,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> bool {
+    if !profile.passes.contains(PassSet::CALLS) {
+        return false;
+    }
+    let mut asked = BTreeSet::new();
+    let mut effects = (ir.blocks.iter())
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects);
+    effects.any(|effect| match effect {
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address },
+            convention: convention @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64),
+            ..
+        } => {
+            asked.insert(*address)
+                && super::tail_results::left_alone(callees, *address, *convention) == (true, false)
+        }
+        _ => false,
+    })
+}
+
+/// Why a text that takes RAX from a call that leaves it as it was, or
+/// leaves out what it held, is partial.
+const RAX_MISREAD: &str = "RAX is after this call what it was before, which may be the result, and \
+     the text does not show that";
+
+/// Why a text that returns XMM0 beside a value set in RAX is partial
+/// (`call_results::rax_beside_joined_scalars`).
+const RAX_BESIDE: &str = "RAX may hold the result, and the text shows no integer register";
+
+/// Why a text declared `void` that reads what different calls left in XMM0
+/// after they join is partial where the return type is unknown.
+const RESULT_UNSHOWN: &str = "RAX or XMM0 may hold a result, and the text shows none";
+
+/// [`native`] with RAX kept over the calls at `rax_kept`, whatever reads it,
+/// and the calls the text still misreads RAX after
+/// (`call_results::rax_misread`), which make it partial where it is to
+/// `tell`.
+fn native_keeping(
     mut ir: FunctionIr,
     mut side: Option<GraphSideInfo>,
     profile: &'static SemanticProfile,
     options: &BuildOptions,
     callees: &dyn CalleeSource,
-) -> Output {
+    rax_kept: &BTreeSet<u64>,
+    tell: bool,
+) -> (Output, super::call_results::RaxMisread) {
+    let mut misread = super::call_results::RaxMisread::default();
     let calls_pass = profile.passes.contains(PassSet::CALLS);
     let objc_arc_calls = if profile::has_objc_arc_register_profile(profile.id) {
         calls::objc_arc_calls(&ir, callees)
@@ -4812,7 +4926,7 @@ pub(crate) fn native(
             keep_floats_across_calls(&ir, callees, &mut side.kept_across_calls);
             result_kept = keep_untouched_registers(&ir, callees, &mut side.kept_across_calls);
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
-            crate::callee_effects::keep_result(&mut ir, &result_kept);
+            crate::callee_effects::keep_result(&mut ir, &result_kept, rax_kept);
             xmm0_kept = side
                 .kept_across_calls
                 .iter()
@@ -5007,7 +5121,7 @@ pub(crate) fn native(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
-                crate::callee_effects::keep_result(&mut again, &result_kept);
+                crate::callee_effects::keep_result(&mut again, &result_kept, rax_kept);
                 let retry_options = BuildOptions {
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
@@ -5381,6 +5495,7 @@ pub(crate) fn native(
                         &function,
                         &table,
                         super::xmm_results::written_for_return(&ir),
+                        super::xmm_results::rax_spent(&ir),
                     );
                 }
                 // Under Microsoft x64, whatever the profile renders of XMM
@@ -5488,6 +5603,16 @@ pub(crate) fn native(
                         || sysv_float
                         || convention == Some(crate::ir::CallConvention::MicrosoftX64),
                 );
+                function.rax_kept = !rax_kept.is_empty();
+                if !result_kept.is_empty() {
+                    let rax = summary.return_register.as_deref() == Some("rax")
+                        && function.float_result.is_none();
+                    let nothing = matches!(summary.returns, summary::Returns::Nothing);
+                    if rax || nothing && !registered_void {
+                        misread =
+                            super::call_results::rax_misread(&function, nothing, &result_kept);
+                    }
+                }
                 if side.as_ref().is_some_and(|side| side.landing_pad) {
                     // No caller passes a landing pad's routine anything in a
                     // register: the unwinder defines only the preserved
@@ -5639,6 +5764,30 @@ pub(crate) fn native(
                         {
                             decompilation.unknown(None, reason.to_owned());
                         }
+                        if super::call_results::rax_beside_joined_scalars(&function) {
+                            decompilation.unknown(None, RAX_BESIDE.to_owned());
+                        }
+                        if function.joined_scalars
+                            && !declared_void
+                            && function.float_result.is_none()
+                            && let Some(call) =
+                                super::return_type::tail_call_over_rax(&function, callees)
+                        {
+                            decompilation.unknown(Some(call), RAX_MISREAD);
+                        }
+                        // Declared void with a result the evidence leaves
+                        // open: the text shows neither register.
+                        if function.joined_scalars
+                            && declared_void
+                            && decompilation.return_type.as_ref().is_some_and(|shown| {
+                                shown.status == super::return_type::ReturnTypeStatus::Unknown
+                            })
+                        {
+                            decompilation.unknown(None, RESULT_UNSHOWN.to_owned());
+                        }
+                        for &call in misread.calls.iter().filter(|_| tell) {
+                            decompilation.unknown(Some(call), RAX_MISREAD);
+                        }
                         // An atomic operation the text does not print as one.
                         if !decompilation.coverage.output_limited {
                             for index in &result.unshown_atomics {
@@ -5773,7 +5922,7 @@ pub(crate) fn native(
                 boundary_confidence: ir.boundary_confidence,
                 function,
             };
-            Output {
+            let output = Output {
                 profile,
                 ir,
                 ssa: SsaDocument::Pruned(Box::new(ssa)),
@@ -5787,7 +5936,8 @@ pub(crate) fn native(
                 provenance,
                 go_recovery: None,
                 macho_cleanup: None,
-            }
+            };
+            (output, misread)
         }
         Err(error) => {
             // Previous completed stage: the legacy SSA and renderer, which
@@ -5812,7 +5962,7 @@ pub(crate) fn native(
                     Fallback::Emitter { .. } => String::new(),
                 },
             );
-            Output {
+            let output = Output {
                 profile,
                 ir,
                 ssa: SsaDocument::Legacy(ssa),
@@ -5826,7 +5976,8 @@ pub(crate) fn native(
                 provenance: None,
                 go_recovery: None,
                 macho_cleanup: None,
-            }
+            };
+            (output, misread)
         }
     }
 }

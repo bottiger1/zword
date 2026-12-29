@@ -610,3 +610,44 @@ fn a_test_before_a_void_call_reads_nothing_it_leaves() {
     let text = body(["    v1 = sub_7000(v1);", "    if (rdx > 2) return;"]);
     assert!(text.contains(" != 0) act(n);"), "{text}");
 }
+
+/// `uint64_t v3 = act(9);` where a later value of the variable needs it
+/// declared: the call gives it nothing.
+#[test]
+fn a_void_call_that_declares_a_variable_stands_alone() {
+    let texts = [
+        "/*?*/ uint64_t sub_2000(float *rcx, uint64_t rdx, uint64_t r8) {",
+        "    uint64_t v3 = sub_7000(9) /* arguments inferred */;",
+        "    if ((r8 >> 8) & 1) return /*?*/ v3;",
+        "    v3 = (uint32_t)rdx & 3;",
+        "    *(uint32_t*)((uint64_t)(rcx + v3) + 0x28) = 0;",
+        "    return /*?*/ v3;",
+        "}",
+    ];
+    let prototypes = [
+        ("0x2000", "void f(int *c, int n, int k)"),
+        ("0x7000", "void act(int n)"),
+    ];
+    let world = Some(&Lossy as &dyn flow::World);
+    let mut lines = flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world);
+    let marked = (lines.iter())
+        .position(|line| line.contains("uint64_t v3 = act(9)") && line.contains(GIVES_NOTHING))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    // A loop keeps the readable view from giving the later value a variable
+    // of its own.
+    let value = (lines.iter().rposition(|line| line.contains("v3 = "))).unwrap();
+    assert!(value > marked, "{lines:#?}");
+    lines.splice(
+        value..value,
+        [
+            "    do {",
+            "        *c = *c + g(n);",
+            "    } while (*c < k);",
+        ]
+        .map(str::to_owned),
+    );
+    crate::decompile::guesses::apply(&mut lines, true, &Default::default());
+    let text = lines.join("\n");
+    assert!(!text.contains("gives nothing"), "{text}");
+    assert!(!text.contains("= act("), "{text}");
+}
