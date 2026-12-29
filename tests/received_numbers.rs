@@ -166,8 +166,9 @@ fn a_number_written_for_a_callee_that_ignores_it_is_shown() {
 fn a_number_missing_beside_one_that_is_shown_is_noted() {
     for readable in [false, true] {
         for (function, shown) in [
-            ("ignored_after", 2),
-            ("ignored_loaded", 2),
+            // The readable view adds `to`, in the register it was received in.
+            ("ignored_after", 2 + usize::from(readable)),
+            ("ignored_loaded", 2 + usize::from(readable)),
             ("ignored_swapped", 3),
             ("ignored_moved", 3),
             ("ignored_last", 3),
@@ -192,7 +193,8 @@ fn a_number_missing_beside_one_that_is_shown_is_noted() {
             assert!(!text.contains("no parameter carries"), "{text}");
         }
         let text = text("ignored_after", true, readable);
-        assert!(text.contains("; the call shows 2 */"), "{text}");
+        assert_eq!(!readable, text.contains("; the call shows 2 */"), "{text}");
+        assert_eq!(readable, text.contains(" 3.0f, /*?*/ to)"), "{text}");
         // Of `six(x, y, 7, w, 1, 2.0f)`, a list with a `?` for a register
         // that is not known does not count it.
         let text = self::text("first_two_received", true, readable);

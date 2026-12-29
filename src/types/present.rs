@@ -6102,6 +6102,21 @@ impl Context<'_> {
         let kept_enums = self.enum_arguments.borrow().len();
         let folds = self.unseen_folds.borrow().clone();
         self.prototyped_call(text, after, Some(callee), signature, out, removed);
+        if let Some((start, stop, list)) =
+            self.handed_arguments(text, after, (callee, line), signature)
+            && self.whole(start, stop, out)
+        {
+            // The list is as long as the prototype: whether each of it is
+            // known, the last count says.
+            for edit in out.iter_mut() {
+                if members::says_fewer(edit, stop.max(start))
+                    && edit.text.contains("; the call shows ")
+                {
+                    edit.kind = members::FILLED;
+                }
+            }
+            own::replace(out, text, start, stop, list, "argument");
+        }
         // A note after as many arguments as the prototype has parameters
         // goes, where the callee's own code, all of it, reads none of the
         // registers it names, or, in the readable view, as the guess that
@@ -15671,7 +15686,17 @@ mod tests {
             Self(
                 functions
                     .iter()
-                    .map(|&(entry, count, whole)| (entry, flow::ParametersRead { count, whole }))
+                    .map(|&(entry, count, whole)| {
+                        let registers = (1 << count.min(31)) - 1;
+                        (
+                            entry,
+                            flow::ParametersRead {
+                                count,
+                                registers,
+                                whole,
+                            },
+                        )
+                    })
                     .collect(),
             )
         }
@@ -16957,6 +16982,7 @@ mod tests {
             let text = self.text(entry)?;
             text.body.declared.then_some(flow::ParametersRead {
                 count: text.body.params.len(),
+                registers: (1 << text.body.params.len().min(31)) - 1,
                 whole: true,
             })
         }

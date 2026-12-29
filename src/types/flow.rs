@@ -3938,6 +3938,10 @@ pub(crate) trait World {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParametersRead {
     pub count: usize,
+    /// Which of the integer argument registers its code is seen to read, a
+    /// bit per position; under Microsoft x64 also a position whose XMM
+    /// register it reads.
+    pub registers: u32,
     /// Its code, and that of the functions it hands its registers on to,
     /// was read whole, and none of the extra arguments asked about can reach
     /// code that was not (`callee_reads::unread_may_take`): it takes no
@@ -4951,17 +4955,24 @@ impl World for Stored<'_> {
         let highest = |mask: u32| (32 - mask.leading_zeros()) as usize;
         let integers = (1u32 << registers) - 1;
         let floats = reads >> callee_reads::FLOAT_READS_SHIFT & 0xff;
-        let count = if abi == "win64" {
-            // By position: a float takes its position's register.
-            highest((reads | floats) & integers)
-        } else {
-            highest(reads & integers) + floats.count_ones() as usize
-        };
+        let win64 = abi == "win64";
+        // Microsoft x64 goes by position: a float takes its position's register.
+        let read = (reads | if win64 { floats } else { 0 }) & integers;
+        let count = highest(read)
+            + if win64 {
+                0
+            } else {
+                floats.count_ones() as usize
+            };
         let count = match highest(stack) {
             0 => count,
             slots => count.max(registers + slots),
         };
-        Some(ParametersRead { count, whole })
+        Some(ParametersRead {
+            count,
+            registers: read,
+            whole,
+        })
     }
 
     fn lost_over_call(&self, entry: u64, abi: &str) -> u32 {

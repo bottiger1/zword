@@ -28,7 +28,11 @@ impl flow::World for Code {
         self.0
             .iter()
             .find(|(at, ..)| *at == entry)
-            .map(|&(_, count, whole)| flow::ParametersRead { count, whole })
+            .map(|&(_, count, whole)| flow::ParametersRead {
+                count,
+                registers: (1 << count.min(31)) - 1,
+                whole,
+            })
     }
 }
 
@@ -617,6 +621,7 @@ impl flow::World for Left {
         Some(flow::ParametersRead {
             // The first, unless that is left over too.
             count: usize::from(self.0 & 1 == 0),
+            registers: u32::from(self.0 & 1 == 0),
             whole: false,
         })
     }
