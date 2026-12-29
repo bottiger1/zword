@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use super::scan::Scan;
 use super::stack_arrays::{Body, is_type, matching, word, words};
 use super::text_flow::Flow;
+use crate::types::register_locals::{Named, joined_name};
 
 /// Copies looked at in one function.
 const MOST: usize = 512;
@@ -52,7 +53,8 @@ struct Text<'l> {
 }
 
 /// Makes one variable of two where a copy joins them.
-pub(super) fn apply(lines: &mut Vec<String>) {
+/// Not where a variable of `named` would lose the name it is going to get.
+pub(super) fn apply(lines: &mut Vec<String>, named: &[Named]) {
     let Some(header) = super::guesses::declaration(lines) else {
         return;
     };
@@ -88,7 +90,7 @@ pub(super) fn apply(lines: &mut Vec<String>) {
     let mut changed = false;
     for at in copies {
         if range.contains(&at) {
-            changed |= text.join(at);
+            changed |= text.join(at, named);
         }
     }
     if changed {
@@ -147,7 +149,7 @@ fn spelled(ty: &str) -> String {
 
 impl Text<'_> {
     /// Joins the variables of the copy at `at`.
-    fn join(&mut self, at: usize) -> bool {
+    fn join(&mut self, at: usize, names: &[Named]) -> bool {
         let Some((to, from)) = copy(&self.lines[at]) else {
             return false;
         };
@@ -227,7 +229,16 @@ impl Text<'_> {
         if self.interfere(&first, &second, parameter, same) {
             return false;
         }
-        self.rename(&gone, &name, &dropped)
+        let copies = (self.header + 1..end).filter(|&line| same(line)).count();
+        let Some(shown) = joined_name(&self.lines, names, (&gone, &name), copies) else {
+            return false;
+        };
+        let (gone, name) = match shown == name {
+            true => (&gone, &name),
+            false if numbered(&name) => (&name, &gone),
+            false => return false,
+        };
+        self.rename(gone, name, &dropped)
     }
 
     /// Whether a line that is not of the body, which ends at `end`, names

@@ -168,11 +168,12 @@ fn skipped_values(body: &[String]) -> Vec<(String, String)> {
 /// The type a declaration `T v3 = x;` gives the variable, where `T v3;` and
 /// `v3 = x;` do the same. Other types than these: none.
 fn plain_type<'l>(line: &'l str, name: &str) -> Option<&'l str> {
-    const TYPES: [&str; 14] = [
+    const TYPES: [&str; 15] = [
         "uint8_t",
         "uint16_t",
         "uint32_t",
         "uint64_t",
+        "uint128_t",
         "int8_t",
         "int16_t",
         "int32_t",
@@ -187,24 +188,52 @@ fn plain_type<'l>(line: &'l str, name: &str) -> Option<&'l str> {
     let (left, _) = line.trim_start().split_once(" = ")?;
     let ty = left.strip_suffix(name)?;
     let simple = |byte: u8| ident_byte(byte) || matches!(byte, b' ' | b':');
+    // `struct List<struct Item *, bool (*)(int)> *`.
+    let named = |byte: u8| simple(byte) || b"<>,()*".contains(&byte);
     let plain = match ty.trim_end_matches('*') {
-        of if of.len() < ty.len() => of.ends_with(' ') && of.bytes().all(simple),
+        of if of.len() < ty.len() => of.ends_with(' ') && of.bytes().all(named),
+        of if of.starts_with("enum ") => of.bytes().all(simple),
         of => TYPES.contains(&of.trim_end()),
     };
     plain.then_some(ty)
 }
 
-/// `body` with the variable line `at` declares declared above all statements.
-fn above(body: &[String], at: usize, own: &[String]) -> Option<Vec<String>> {
+/// A variable whose declaration goes above the statements.
+pub(super) struct Rises {
+    at: usize,
+    ty: String,
+    name: String,
+}
+
+/// How often `body` declares each name.
+pub(super) fn times_made(body: &[String]) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    for name in body.iter().flat_map(|line| made_by(line)) {
+        *out.entry(name).or_default() += 1;
+    }
+    out
+}
+
+/// The variable line `at` declares, where `T v3;` above all statements and
+/// `v3 = x;` here say the same.
+pub(super) fn rises(
+    body: &[String],
+    at: usize,
+    own: &[String],
+    times: &HashMap<String, usize>,
+) -> Option<Rises> {
     let [name] = <[String; 1]>::try_from(made_by(&body[at])).ok()?;
-    let once = (body.iter().flat_map(|line| made_by(line))).filter(|other| *other == name);
-    if !numbered(&name) || own.contains(&name) || once.count() != 1 {
+    // Such a line gives the variable no value in the end.
+    let nothing = body[at].contains(crate::types::present::GIVES_NOTHING);
+    if nothing || !numbered(&name) || own.contains(&name) || times.get(&name) != Some(&1) {
         return None;
     }
     let ty = plain_type(&body[at], &name)?.to_owned();
-    let mut out = body.to_vec();
-    let indent = indent(&body[at]);
-    out[at] = format!("{}{}", " ".repeat(indent), &body[at][indent + ty.len()..]);
+    Some(Rises { at, ty, name })
+}
+
+/// `body` with the variables of `rising` declared above all statements.
+pub(super) fn above(body: &[String], rising: &[Rises]) -> Option<Vec<String>> {
     let bare = |line: &String| {
         let text = code(line);
         text.starts_with("extern ")
@@ -213,24 +242,29 @@ fn above(body: &[String], at: usize, own: &[String]) -> Option<Vec<String>> {
                 && (text.starts_with("struct ") || !made_by(line).is_empty())
     };
     let first = body.iter().position(|line| !bare(line))?;
-    if first > at {
-        return None;
-    }
-    let same = |line: &String| {
-        (line
-            .strip_prefix("    ")
-            .and_then(|line| line.strip_prefix(&ty)))
-        .and_then(|names| names.strip_suffix(';'))
-        .is_some_and(|names| names.split(", ").all(numbered))
-    };
-    match out[..first].iter().position(same) {
-        Some(line) if !ty.ends_with('*') => {
-            out[line].pop();
-            out[line].push_str(&format!(", {name};"));
+    let mut top = body[..first].to_vec();
+    let mut rest = body[first..].to_vec();
+    for Rises { at, ty, name } in rising {
+        let line = &mut rest[at.checked_sub(first)?];
+        let indent = indent(line);
+        line.replace_range(indent..indent + ty.len(), "");
+        let same = |line: &String| {
+            (line
+                .strip_prefix("    ")
+                .and_then(|line| line.strip_prefix(ty.as_str())))
+            .and_then(|names| names.strip_suffix(';'))
+            .is_some_and(|names| names.split(", ").all(numbered))
+        };
+        match top.iter().position(same) {
+            Some(line) if !ty.ends_with('*') => {
+                top[line].pop();
+                top[line].push_str(&format!(", {name};"));
+            }
+            _ => top.push(format!("    {ty}{name};")),
         }
-        _ => out.insert(first, format!("    {ty}{name};")),
     }
-    Some(out)
+    top.append(&mut rest);
+    Some(top)
 }
 
 /// `new` with every variable declared above that a jump passes there and none
@@ -240,19 +274,28 @@ fn declared_above(
     old: &[(String, String)],
     own: &[String],
 ) -> Option<Vec<String>> {
-    fn count(of: &[(String, String)], pair: &(String, String)) -> usize {
-        of.iter().filter(|other| *other == pair).count()
-    }
     for _ in 0..=new.len() {
+        // Both lists are in order.
         let skipped = skipped_values(&new);
-        let Some((_, value)) = (skipped.iter())
-            .find(|&pair| count(&skipped, pair) > count(old, pair))
-            .cloned()
-        else {
+        let mut before = old.iter().peekable();
+        let mut values: HashSet<&String> = HashSet::new();
+        for pair in &skipped {
+            while before.next_if(|other| *other < pair).is_some() {}
+            if before.next_if_eq(&pair).is_none() {
+                values.insert(&pair.1);
+            }
+        }
+        if values.is_empty() {
             return Some(new);
-        };
-        let at = new.iter().position(|line| code(line) == value)?;
-        new = above(&new, at, own)?;
+        }
+        let times = times_made(&new);
+        let mut rising = Vec::new();
+        for (at, line) in new.iter().enumerate() {
+            if values.remove(&code(line)) {
+                rising.push(rises(&new, at, own, &times)?);
+            }
+        }
+        new = above(&new, &rising).filter(|_| values.is_empty())?;
     }
     None
 }

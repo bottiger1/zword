@@ -2,6 +2,7 @@
 //! are the source's, with the variables the source has.
 
 use super::copies::apply;
+use crate::types::register_locals::Named;
 
 const HEAD: &str = "void f(uint32_t *rcx, float *rdx, uint64_t r8, uint32_t r9) {";
 
@@ -11,12 +12,24 @@ fn joined(body: &[&str]) -> Vec<String> {
 
 /// With what an exception runs behind the body.
 fn joined_before(body: &[&str], behind: &[&str]) -> Vec<String> {
+    joined_named(body, behind, &[])
+}
+
+/// With variables (number, name, definitions) the loaded types name.
+fn joined_named(body: &[&str], behind: &[&str], named: &[(&str, &str, usize)]) -> Vec<String> {
+    let named: Vec<Named> = (named.iter())
+        .map(|&(was, name, writes)| Named {
+            was: was.to_owned(),
+            name: name.to_owned(),
+            writes,
+        })
+        .collect();
     let mut lines = vec![HEAD.to_owned()];
     lines.extend(body.iter().map(|line| format!("    {line}")));
     lines.push("}".to_owned());
     let routine: Vec<String> = behind.iter().map(|&line| line.to_owned()).collect();
     lines.extend(routine.iter().cloned());
-    apply(&mut lines);
+    apply(&mut lines, &named);
     assert_eq!(lines[0], HEAD);
     assert_eq!(lines.split_off(lines.len() - routine.len()), routine);
     lines[1..lines.len() - 1]
@@ -375,4 +388,56 @@ fn a_condition_that_writes_goes_on() {
         "} while (r8 != 0 && (v2 = sub_1000(v1)) != v1);",
         "sub_1000(v2);",
     ]);
+}
+
+#[test]
+fn a_copy_stays_where_a_name_would_go_with_it() {
+    let body = [
+        "bool v1, v2;",
+        "if (r8 != 0) {",
+        "    v1 = 1;",
+        "    v2 = v1;",
+        "    use(r9, v2);",
+        "} else {",
+        "    v2 = 0;",
+        "}",
+        "if (v2) other(r9);",
+    ];
+    let joined = joined(&body);
+    assert!(!joined.iter().any(|line| line.contains("v2 = v1")));
+    // `force` has one value of the two `v2` has, and `v2` no name.
+    assert_eq!(joined_named(&body, &[], &[("v1", "force", 1)]), body);
+    // Two variables of the source.
+    let two = [("v1", "force", 1), ("v2", "again", 2)];
+    assert_eq!(joined_named(&body, &[], &two), body);
+    // One variable of it, and a name that no longer fits `v1`.
+    for named in [
+        &[("v1", "force", 1), ("v2", "force", 2)][..],
+        &[("v2", "force", 2)],
+        &[("v1", "force", 3)],
+    ] {
+        assert_eq!(joined_named(&body, &[], named), joined);
+    }
+}
+
+#[test]
+fn the_named_one_of_two_variables_is_kept() {
+    let body = [
+        "bool v1;",
+        "bool v2;",
+        "v1 = first(r8);",
+        "v2 = v1;",
+        "use(r9, v2);",
+        "if (v2) other(r9);",
+    ];
+    let left = |name: &str| {
+        [
+            format!("bool {name};"),
+            format!("{name} = first(r8);"),
+            format!("use(r9, {name});"),
+            format!("if ({name}) other(r9);"),
+        ]
+    };
+    assert_eq!(joined_named(&body, &[], &[("v1", "force", 1)]), left("v1"));
+    assert_eq!(joined_named(&body, &[], &[("v2", "force", 1)]), left("v2"));
 }

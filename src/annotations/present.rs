@@ -386,6 +386,7 @@ pub fn finish_view(
             stack.as_ref(),
             convention,
             &private_slots,
+            &session.local_names.borrow(),
         );
         let locals = session.local_names.borrow();
         if !locals.named.is_empty()

@@ -36,6 +36,7 @@ pub mod callee_reads;
 pub mod callees;
 pub mod calls;
 pub mod cancel;
+mod case_values;
 #[cfg(test)]
 mod cast_types_tests;
 mod comment_only;

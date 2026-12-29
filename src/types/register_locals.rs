@@ -2595,6 +2595,41 @@ fn declares(before: &str) -> bool {
         && !before.contains(['(', ')', '=', '[', ';', '"'])
 }
 
+/// Whether the variable `local` is of is written in `lines` as often as its
+/// definitions were, `joined` of which went into others, and may have the name.
+fn fits<T: AsRef<str>>(lines: &[T], local: &Named, joined: usize) -> bool {
+    writes(lines, &local.was) + joined == local.writes && !moved_on(lines, &local.was)
+}
+
+/// What to call the one variable that `gone` and `kept` of `lines` become
+/// where `copies` assignments of one to the other go, so that no name of
+/// `named` is lost. None where one would be. `kept` where neither has a name
+/// that [`rename`] gives it.
+pub(crate) fn joined_name<'n>(
+    lines: &[String],
+    named: &[Named],
+    (gone, kept): (&'n str, &'n str),
+    copies: usize,
+) -> Option<&'n str> {
+    let known = |was: &str| {
+        (named.iter().find(|local| local.was == was)).filter(|local| fits(lines, local, 0))
+    };
+    let (first, second) = (known(kept), known(gone));
+    let name = match (first, second) {
+        (None, None) => return Some(kept),
+        (Some(one), Some(other)) if one.name != other.name => return None,
+        (None, Some(other)) if other.name == kept => return Some(kept),
+        _ => first.or(second)?,
+    };
+    let all = writes(lines, gone) + writes(lines, kept) - copies;
+    [first, second]
+        .into_iter()
+        .flatten()
+        .find(|local| local.writes == all)
+        .filter(|local| local.name == name.name)
+        .map(|local| if local.was == gone { gone } else { kept })
+}
+
 /// Show `names` in the finished text `lines` of a whole function: the last
 /// step, after every other one has read the numbered variables. Returns the
 /// rows of what is shown.
@@ -2642,9 +2677,7 @@ pub(crate) fn rename(
             || !acceptable(&local.name)
             || MACROS.contains(&local.name.as_str())
             || printer_name(&local.name)
-            || writes(&body, &local.was) + joined.get(&local.was).copied().unwrap_or(0)
-                != local.writes
-            || moved_on(&body, &local.was)
+            || !fits(&body, local, joined.get(&local.was).copied().unwrap_or(0))
         {
             continue;
         }

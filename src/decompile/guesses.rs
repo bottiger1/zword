@@ -107,6 +107,8 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+use crate::types::register_locals::{Named, Names};
+
 /// The comment every guess carries.
 pub const MARKER: &str = "/*~*/";
 
@@ -320,6 +322,8 @@ pub struct Guesses {
     /// What the text calls the `bool`s of the loaded types
     /// ([`Self::with_references`]).
     bools: super::truth::Bools,
+    /// The variables the loaded types name ([`Self::with_locals`]).
+    locals: Vec<Named>,
     /// The loaded types have a signature of the function, or its decorated
     /// name, which says what it returns ([`Self::with_references`]).
     signed: bool,
@@ -342,6 +346,13 @@ impl Guesses {
         if count > 0 {
             *self.counts.entry(candidate).or_default() += count;
         }
+    }
+
+    /// With the names [`rename`](crate::types::register_locals::rename) is
+    /// going to give variables of the text.
+    pub(crate) fn with_locals(mut self, names: &Names) -> Self {
+        self.locals.clone_from(&names.named);
+        self
     }
 
     /// How many assignments of each variable went into another, equal one.
@@ -568,7 +579,7 @@ fn rewrite(
             Candidate::CalledParameter,
             super::called_parameters::apply(lines),
         );
-        super::copies::apply(lines);
+        super::copies::apply(lines, &prior.locals);
         for line in lines.iter_mut() {
             super::plain_numbers::drop_addresses(line);
         }
@@ -608,6 +619,9 @@ fn rewrite(
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
         declare_without_value(line);
+    }
+    if whole {
+        super::case_values::apply(lines);
     }
     for name in written {
         if let Some(at) = declaration(lines)
@@ -792,7 +806,7 @@ fn assume(lines: &mut Vec<String>, clause: &str, names: &[String]) {
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
-    apply_answer_framed(answer, None, None, &[]);
+    apply_answer_framed(answer, None, None, &[], &Names::default());
 }
 
 /// Whether a decompile answer holds the whole text of its function.
@@ -803,19 +817,21 @@ pub fn is_whole(answer: &Value) -> bool {
 }
 
 /// [`apply_answer`] given what the graph says about the stack and what else
-/// [`apply_framed_with`] takes. Gives [`Guesses::joined_writes`].
-pub fn apply_answer_framed(
+/// [`apply_framed_with`] takes, and the names of its variables. Gives [`Guesses::joined_writes`].
+pub(crate) fn apply_answer_framed(
     answer: &mut Value,
     stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
+    names: &Names,
 ) -> BTreeMap<String, usize> {
     let Some(text) = answer["pseudocode"].as_str() else {
         return BTreeMap::new();
     };
     let whole = is_whole(answer);
-    let prior =
-        Guesses::from_json(&answer["classes"]["readable"]).with_references(&answer["types"]);
+    let prior = Guesses::from_json(&answer["classes"]["readable"])
+        .with_references(&answer["types"])
+        .with_locals(names);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
     let guesses = apply_framed_with(&mut lines, whole, &prior, stack, convention, private_slots);
     if !lines

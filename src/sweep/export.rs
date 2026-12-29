@@ -1532,6 +1532,7 @@ fn read_row_text<'a>(
             .iter()
             .find(|line| line.text.starts_with("// assumes: "))
             .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
+        let prior = prior.with_locals(&presenter.session.local_names.borrow());
         let guesses = crate::decompile::guesses::apply_framed_with(
             &mut texts,
             true,

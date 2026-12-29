@@ -465,7 +465,13 @@ struct s_1000_1 {
                     .map(|name| serde_json::json!({"name": name, "source": "declared"}))
                     .collect::<Vec<_>>()},
             });
-            crate::decompile::guesses::apply_answer_framed(&mut answer, None, None, &[]);
+            crate::decompile::guesses::apply_answer_framed(
+                &mut answer,
+                None,
+                None,
+                &[],
+                &Default::default(),
+            );
             let text = answer["pseudocode"].as_str().unwrap().to_owned();
             ["s_1000_1", "s_1000_2", "s_1000_4"].map(|name| {
                 let used = text.matches(&format!("struct {name} *")).count();
@@ -491,7 +497,13 @@ struct s_1000_1 {
                 {"type": "struct s_1000_5 *"},
             ]}},
         });
-        crate::decompile::guesses::apply_answer_framed(&mut answer, None, None, &[]);
+        crate::decompile::guesses::apply_answer_framed(
+            &mut answer,
+            None,
+            None,
+            &[],
+            &Default::default(),
+        );
         let text = answer["pseudocode"].as_str().unwrap();
         assert_eq!(text.matches("struct s_1000_1 {").count(), 1, "{text}");
         assert!(!text.contains("struct s_1000_2"), "{text}");
