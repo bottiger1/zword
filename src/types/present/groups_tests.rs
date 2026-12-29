@@ -498,6 +498,43 @@ fn what_is_left_above_a_byte_keeps_the_variable() {
     assert!(plain.contains("struct conn *v2 = "), "{plain}");
 }
 
+/// `mov al, 1; ret` of a `bool` function: no caller reads what RAX held above
+/// the byte, and the text leaves it out.
+#[test]
+fn what_a_byte_result_leaves_out_does_not_keep_the_variable() {
+    let body = |result: &str| {
+        let texts = [
+            "uint64_t sub_2000(uint64_t rcx, uint32_t rdx) {",
+            "    uint64_t v1;",
+            "    v1 = *(uint64_t*)(rcx + 8);",
+            "    if (*(uint32_t*)(v1 + 4) != 0) return (v1 & 0xffffffffffffff00) | 0;",
+            "    if (*(uint32_t*)v1 == 7) return (v1 & 0xffffffffffffff00) | 1;",
+            "    v1 = sub_9000(rdx);",
+            "    if (v1 == rdx) return (v1 & 0xffffffffffffff00) | 0;",
+            "    return (v1 & 0xffffffffffffff00) | 1;",
+            "}",
+        ];
+        let prototype = format!("{result} f(struct conn *c, int n)");
+        let prototypes = [("0x2000", prototype.as_str())];
+        let world = Some(&Readable as &dyn flow::World);
+        flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world)[1..].join("\n")
+    };
+    let text = body("bool");
+    for expected in [
+        "    struct conn *v2 = ",
+        "if (v2->state != 0) return false;",
+        " = sub_9000(",
+        "    return true;",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("(struct conn *)"), "{text}");
+    // All 64 bits are the result: the text shows the pointer's.
+    let text = body("unsigned long long");
+    assert!(text.contains("(v1 & 0xffffffffffffff00) | 1"), "{text}");
+    assert!(!text.contains("struct conn *v"), "{text}");
+}
+
 #[test]
 fn a_number_made_of_the_pointer_stays_with_it() {
     for lines in [

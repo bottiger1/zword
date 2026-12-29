@@ -179,15 +179,19 @@ fn planned(
             *kind = kind.filter(|kind| read.contains(kind));
         }
         // One type beside values without: not where one of them is made of
-        // another, as `v1 & ~7` is, nor for what is left above a byte.
+        // another, as `v1 & ~7` is, nor for what is left above a byte, where
+        // the text shows that.
         let one = read.first().copied();
-        let above = format!("({} & 0xffffffffffffff00)", part.name);
+        let above = above_byte(&part.name);
         let above = || {
             (kinds.iter())
                 .filter(|(_, kind)| kind.is_some())
                 .filter_map(|(group, _)| part.reads.get(group))
                 .flatten()
-                .any(|&at| texts[at].contains(&above))
+                .any(|&at| {
+                    texts[at].contains(&above)
+                        && edited_line(&lines[at], &whole.edits[at]).contains(&above)
+                })
         };
         if one.is_none()
             || kinds.values().all(|kind| *kind == one)
@@ -252,6 +256,11 @@ fn planned(
     }
     let changes = self::changes(&texts, &found, &names, true)?;
     Some((changes, expected))
+}
+
+/// What is left of `name` above a byte written into it.
+fn above_byte(name: &str) -> String {
+    format!("({name} & 0xffffffffffffff00)")
 }
 
 /// What gives the groups of `found` their names and declares the new ones, for
