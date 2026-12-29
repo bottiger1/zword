@@ -604,3 +604,28 @@ fn a_possible_fifth_argument_leaves_the_lists_of_the_prototypes() {
         assert!(text.contains(" to 5th argument? */"), "{file}: {text}");
     }
 }
+
+/// Three of the five or six arguments are found, the last of them because the
+/// prototype has a parameter in its register. The rest is still missing, and
+/// the call says so.
+#[test]
+fn a_possible_fifth_argument_stays_behind_a_list_the_prototype_filled() {
+    for file in ["fifth_o1.dll", "fifth_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            (
+                "all_noted",
+                "table.five(1, 2, v1 /* 4th to 5th argument? */)",
+            ),
+            (
+                "all_noted_six",
+                "t->six(1, 2, v1 /* 4th to 6th argument? */)",
+            ),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+        }
+        let text = fixture.typed_text("all_noted_slot");
+        assert!(text.contains("4th to 5th argument? */"), "{file}: {text}");
+    }
+}

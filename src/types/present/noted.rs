@@ -3,8 +3,8 @@
 //! register, and says nothing of the types. Afterwards it stands behind the
 //! list again, with the places that list lacks. A call whose prototype has
 //! all its parameters in registers takes no fifth argument: there it goes.
-//! It goes as well where an edit replaces the whole comment it stands in,
-//! which happens where the list takes in every register the comment names.
+//! Where the list takes in every register of the comment the note stands in,
+//! it gets a comment of its own.
 
 use std::collections::BTreeSet;
 
@@ -61,7 +61,17 @@ pub(super) fn restore(line: &SourceLine, edits: &mut Vec<LineEdit>, known: &BTre
         let at = note.at.start - gone;
         gone += note.at.len();
         let was = &line.text[note.at.clone()];
-        let text = again(&plain, at, note, was, edits, known).unwrap_or_default();
+        let text = match again(&plain, at, note, was, edits, known) {
+            // The comment it stood in goes.
+            Some((text, Some(edit))) => {
+                let edit = &mut edits[edit].text;
+                let end = edit.strip_suffix("? */").map_or(edit.len(), str::len);
+                edit.insert_str(end, &text);
+                String::new()
+            }
+            Some((text, None)) => text,
+            None => String::new(),
+        };
         said.push((at, was, text));
     }
     // An insertion where a note was stands before it.
@@ -98,9 +108,10 @@ pub(super) fn restore(line: &SourceLine, edits: &mut Vec<LineEdit>, known: &BTre
 }
 
 /// The note `was`, which stood at `at` of `plain`, once `edits` are made:
-/// with the first place the list now lacks. None where the list has all the
-/// places registers pass, an edit takes the end of the list with it, or the
-/// callee is `known`.
+/// with the first place the list now lacks. An edit that replaces the end of
+/// the comment it stands in is named: the note then stands at the end of what
+/// that shows. None where the list has all the places registers pass, any
+/// other edit covers its place, or the callee is `known`.
 fn again(
     plain: &str,
     at: usize,
@@ -108,14 +119,17 @@ fn again(
     was: &str,
     edits: &[LineEdit],
     known: &BTreeSet<usize>,
-) -> Option<String> {
+) -> Option<(String, Option<usize>)> {
     let list = |after: usize| super::argument_list(plain, after).map(|(_, close)| close);
     let after = (plain[..at].match_indices('('))
         .map(|(open, _)| open)
         .rfind(|&open| list(open).is_some_and(|close| close >= at))?;
-    if known.contains(&nth(plain, after))
-        || (edits.iter()).any(|edit| edit.start < edit.end && edit.start <= at && at < edit.end)
-    {
+    if known.contains(&nth(plain, after)) {
+        return None;
+    }
+    let over =
+        (edits.iter()).position(|edit| edit.start < edit.end && edit.start <= at && at < edit.end);
+    if over.is_some_and(|over| plain.get(at..edits[over].end) != Some("? */")) {
         return None;
     }
     // The list up to the note, as it was and as it is shown: what stands
@@ -123,7 +137,9 @@ fn again(
     let end = if was.starts_with(", ") { "? */)" } else { ")" };
     let mut shown = String::new();
     let mut last = after;
-    for edit in (edits.iter()).filter(|edit| edit.end > after && edit.end <= at) {
+    let before_it = (edits.iter().enumerate())
+        .filter(|(index, edit)| edit.end > after && edit.end <= at || over == Some(*index));
+    for (_, edit) in before_it {
         if edit.start < after {
             return None;
         }
@@ -133,10 +149,18 @@ fn again(
     }
     let listed = |text: String| listed_arguments(&text, 0).map(|(places, _)| places);
     let before = listed(format!("{}{end}", plain.get(after..at)?))?;
-    let now = listed(format!("{shown}{}{end}", plain.get(last..at)?))?;
+    let now = listed(match over {
+        Some(_) => shown.clone() + ")",
+        None => format!("{shown}{}{end}", plain.get(last..at)?),
+    })?;
     let first = note.first + now - before.min(note.first - 1);
     let old = maybe_more::wording(note.first, note.last)?;
-    Some(was.replace(&old, &maybe_more::wording(first, note.last)?))
+    let new = maybe_more::wording(first, note.last)?;
+    Some(match over {
+        Some(over) if edits[over].text.ends_with("? */") => (format!(", {new}"), Some(over)),
+        Some(over) => (format!(" /* {new}? */"), Some(over)),
+        None => (was.replace(&old, &new), None),
+    })
 }
 
 #[cfg(test)]
@@ -191,6 +215,29 @@ mod tests {
         assert_eq!(
             shown(open, &[("?", "a, b")], &[]),
             "    (*v1)(a, b /* 3rd to 5th argument? */);"
+        );
+    }
+
+    #[test]
+    fn the_note_stays_where_the_comment_before_it_goes() {
+        let text = "    (*v1)(a /* rdx=2, r8=v2, 4th to 6th argument? */);";
+        let all = [(" /* rdx=", ", "), (", r8=", ", "), ("? */", "")];
+        assert_eq!(
+            shown(text, &all, &[]),
+            "    (*v1)(a, 2, v2 /* 4th to 6th argument? */);"
+        );
+        assert_eq!(shown(text, &all, &[1]), "    (*v1)(a, 2, v2);");
+        assert_eq!(
+            shown(text, &[(" /* rdx=2, r8=v2? */", ", 2")], &[]),
+            "    (*v1)(a, 2 /* 3rd to 6th argument? */);"
+        );
+        assert_eq!(
+            shown(text, &[(" /* rdx=2, r8=v2? */", ", 2 /* r8=v2? */")], &[]),
+            "    (*v1)(a, 2 /* r8=v2, 4th to 6th argument? */);"
+        );
+        assert_eq!(
+            shown(text, &[(" /* rdx=2, r8=v2? */", ", 2, v2, v3")], &[]),
+            "    (*v1)(a, 2, v2, v3);"
         );
     }
 

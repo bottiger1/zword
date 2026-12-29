@@ -96,3 +96,20 @@ EXPORT word own_header(Sink *s) {
     word w = (word)kept;
     return ((word(*)(Sink *, bool, bool, bool))w)(s, w != 0, w != 1, w != 2);
 }
+
+// Five arguments. R8 holds `e`, which the function reads before it passes it:
+// only the prototype says that the call takes that register.
+struct Table {
+    word (*five)(word, word, word, word, word);
+    word (*six)(word, word, word, word, word, word);
+};
+extern "C" __declspec(dllexport) Table table = {};
+EXPORT word all_noted(word a, word b, word c, word d, word e) {
+    return 1 + table.five(1, 2, e, d, e > 4 ? e : 7);
+}
+EXPORT word all_noted_six(Table *t, word b, word c, word d, word e) {
+    return 1 + t->six(1, 2, e, d, e > 4 ? e : 7, 8);
+}
+EXPORT bool all_noted_slot(Sink *s, word b, word c, word d, word e) {
+    return s->four(1, e, d, e > 4 ? e : 7) == false;
+}
