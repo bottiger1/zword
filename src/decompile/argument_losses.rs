@@ -42,7 +42,7 @@ use crate::callee_effects::pointer_slot;
 use crate::image::Image;
 use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, IrBlock, Location, Value,
-    lift_function_for_schema,
+    X86FloatOp, lift_function_for_schema,
 };
 
 use crate::libid::is_msvc_x64_cookie_check;
@@ -51,12 +51,15 @@ use super::calls::argument_registers;
 use super::hir::{Function, Op, Target, ValueId};
 use super::ssa_build::{self, BuildOptions};
 
-/// Every argument register, and [`RESULT`].
+/// Every argument register, [`RESULT`] and [`FLOAT_RESULT`].
 pub(crate) const ALL: u32 = u32::MAX;
 
 /// RAX, whether or not the function returns a value in it: a mask bit beside
 /// those of the [`argument_registers`].
 pub(crate) const RESULT: u32 = 1 << 16;
+
+/// XMM0, likewise.
+pub(crate) const FLOAT_RESULT: u32 = 1 << 17;
 
 const LIMITS: Limits = Limits {
     max_instructions: 512,
@@ -67,7 +70,7 @@ const WORK_BUDGET: u64 = 500_000;
 const MAX_FUNCTIONS: usize = 48;
 
 /// What one function's own code loses, as masks over
-/// [`argument_registers`] and [`RESULT`].
+/// [`argument_registers`], [`RESULT`] and [`FLOAT_RESULT`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OwnLosses {
     lost: u32,
@@ -77,7 +80,7 @@ pub(crate) struct OwnLosses {
     calls: Vec<u64>,
 }
 
-/// The argument registers of `convention`, and RAX, a compiler counts as lost
+/// The argument registers of `convention`, RAX and XMM0, a compiler counts as lost
 /// over a call of `address`, a function of `image` or a fixed slot: a lower
 /// bound. The answer depends on the image alone.
 pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention) -> u32 {
@@ -284,6 +287,9 @@ fn losses_of_code(
         if root == "rax" {
             return RESULT;
         }
+        if root == "xmm0" {
+            return FLOAT_RESULT;
+        }
         registers
             .iter()
             .position(|name| *name == root)
@@ -340,6 +346,16 @@ fn losses_of_code(
                         } else {
                             last &= !bit(&slice.root);
                         }
+                    }
+                    // An addition into XMM0, say; a comparison only reads.
+                    Effect::X86Float { op, register, .. }
+                        if owned
+                            && !matches!(
+                                op,
+                                X86FloatOp::CompareOrdered | X86FloatOp::CompareUnordered
+                            ) =>
+                    {
+                        own.lost |= bit(&register.root) & FLOAT_RESULT;
                     }
                     Effect::AbiCall { target, .. } => {
                         last = 0;

@@ -4796,13 +4796,10 @@ pub(crate) fn native(
     let Some((ir, side)) = again.filter(|_| !misread.calls.is_empty()) else {
         return output;
     };
-    // The readable view declares such a text `void /*~*/`. It stays as it is.
+    // The readable view declares a text that says this `void /*~*/`.
     let left_over = (output.decompilation.return_type.as_ref())
         .is_some_and(|shown| shown.evidence.contains(super::left_over::EVIDENCE));
     let partial = output.decompilation.status == DecompilationStatus::Partial;
-    if left_over && !partial && !misread.joined {
-        return output;
-    }
     let spent = |output: &Output| {
         output.stats.as_ref().map_or(0, |stats| stats.work)
             + output.simplify.as_ref().map_or(0, |stats| stats.work)
@@ -4828,12 +4825,16 @@ pub(crate) fn native(
             return output;
         }
         // The text returns RAX, and what it holds at every return is known.
-        // What a call left in RAX of a function that returned nothing is no
-        // result, unless the text could not tell without it.
+        // Without joined scalars a text that is complete before types are
+        // applied does not become partial for it, and what a call whose XMM0
+        // is read left in RAX is no result where the first text returned
+        // nothing or said that RAX looks left over.
         if left.returned
             && !left.unset
             && !left.unknown
-            && (!misread.nothing || misread.joined || left.made)
+            && (misread.joined
+                || !(left.scalar && (misread.nothing || left_over))
+                    && (partial || retried.decompilation.status != DecompilationStatus::Partial))
         {
             return retried;
         }
