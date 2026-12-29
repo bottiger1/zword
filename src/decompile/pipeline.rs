@@ -4864,6 +4864,10 @@ fn calls_over_rax(
 const RAX_MISREAD: &str = "RAX is after this call what it was before, which may be the result, and \
      the text does not show that";
 
+/// Why a text that returns XMM0 beside a value set in RAX is partial
+/// (`call_results::rax_beside_joined_scalars`).
+const RAX_BESIDE: &str = "RAX may hold the result, and the text shows no integer register";
+
 /// [`native`] with RAX kept over the calls at `rax_kept`, whatever reads it,
 /// and the calls the text still misreads RAX after
 /// (`call_results::rax_misread`), which make it partial where it is to
@@ -5746,6 +5750,9 @@ fn native_keeping(
                             .and_then(super::return_type::Claim::unshown)
                         {
                             decompilation.unknown(None, reason.to_owned());
+                        }
+                        if super::call_results::rax_beside_joined_scalars(&function) {
+                            decompilation.unknown(None, RAX_BESIDE.to_owned());
                         }
                         for &call in misread.calls.iter().filter(|_| tell) {
                             decompilation.unknown(Some(call), RAX_MISREAD);

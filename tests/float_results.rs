@@ -449,3 +449,17 @@ fn a_number_beside_the_result_of_a_call_hides_no_rax() {
         );
     }
 }
+
+/// What the calls left in XMM0 is read, which says nothing about the function:
+/// the text shows XMM0 and is partial for the integer it leaves out.
+#[test]
+fn a_joined_number_is_no_sure_result_beside_an_integer() {
+    let store = fixtures::Scratch::new("float_results_kept_settled");
+    let image = "float_results/kept_results.so";
+    let text = exports::body(&exports::decompile(&store.0, image, "settled", &[]));
+    assert!(text.contains("/*xmm0*/ uint128_t settled("), "{text}");
+    assert!(
+        text.contains("// partial: RAX may hold the result"),
+        "{text}"
+    );
+}

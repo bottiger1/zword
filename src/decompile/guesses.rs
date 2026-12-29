@@ -2265,6 +2265,10 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     let Some(rest) = lines[at].strip_prefix(UNCLAIMED).map(str::to_owned) else {
         return 0;
     };
+    // The returns show the whole register, which is no double.
+    if rest.starts_with("/*xmm0*/ ") {
+        return 0;
+    }
     let Some(ty) = return_type_line(&lines[..at])
         .and_then(|line| line.strip_prefix("inferred "))
         .and_then(|inferred| inferred.split(' ').next())

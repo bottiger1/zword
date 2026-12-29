@@ -110,3 +110,21 @@ API double pour_either(Tank *t, int k) {
     t->volume = v;
     return v;
 }
+
+APART int tallied(int k) {
+    rounds = rounds * 9 + k;
+    return rounds & 15;
+}
+
+// Both calls leave a number in XMM0, which the store reads. The result is in
+// EAX, which calls set after it.
+API int settled(Tank *t, int k) {
+    double v = k > 4 ? spilled(t->volume) : poured(t, k);
+    t->volume = v;
+    if (t->inflow == 0) {
+        int grade = graded(t);
+        limit = 0;
+        return grade;
+    }
+    return tallied(k);
+}
