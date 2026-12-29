@@ -29,13 +29,27 @@
 //!
 //! A variable `A` or `C` declares and the second `if` reads is declared above
 //! all statements.
+//!
+//! The layout prints a short `T` at both places, where no jump needs it:
+//!
+//! ```c
+//! if (a) { A; if (b) { T } else { W } } else { C; T }
+//! ```
+//!
+//! That is `if (a) { A } else { C } if (b) { T } else { W }` where what `C`
+//! ends with decides `b` ([`super::outcomes`]), as in `else { v = 0; T }` and
+//! `b` is `v == 0`. The compiler knew it and left the test out there; `b`
+//! reads numbers of this function alone then, and nothing else runs on that
+//! way that did not. Else it is the second form above, for a `T` of
+//! [`LONG`] lines or more.
 
-use super::equal_ends::{notes, settle, tested};
+use super::equal_ends::{copies, notes, settle, tested};
 use super::guesses::{code_ranges, identifier_places, in_code};
 use super::jump_tests::{any_of, assigned, is_type, kind_of, listed, lone_jump, reads_only};
+use super::outcomes::decided;
 use super::tail_copies::{
-    Item, Path, declares, jumps_to, leaves, list_at_mut, lists, mentions, one_statement, printed,
-    remark, word,
+    Item, Path, declares, jumps_to, leaves, list_at, list_at_mut, lists, mentions, one_statement,
+    printed, remark, seen, word,
 };
 use super::truth::Bools;
 
@@ -48,6 +62,10 @@ const SHORT: usize = 40;
 const STATEMENT: usize = 48;
 /// Variables declared above for one `if`.
 const MOST_DECLARED: usize = 6;
+/// Lines of a `T` that stands twice for which `a` is tested twice.
+const LONG: usize = 3;
+/// Lines that may go one level in for each line of a `T` that stood twice.
+const MOVED_PER_LINE: usize = 6;
 
 /// The parts of `if (a) { A; if (b) goto L; W } else { C; L: T }`.
 struct Parts<'t> {
@@ -57,10 +75,13 @@ struct Parts<'t> {
     home: &'t [Item],
     /// `W`.
     rest: Vec<Item>,
-    /// `b` as the tests of the jumps, with the remarks of each.
-    jumps: Vec<(&'t str, &'t str)>,
+    /// `b` as the tests of the jumps, whether `T` runs where each holds, and
+    /// the remarks of each.
+    jumps: Vec<(&'t str, bool, &'t str)>,
     /// Where the first jump stands in its arm.
     at: usize,
+    /// For a `T` that stands twice, whether `C` decides `b`.
+    twice: Option<bool>,
 }
 
 /// The tree with the `if` at `index` of the list at `path` in the second form,
@@ -78,38 +99,51 @@ pub(super) fn split(
         then_,
         else_: Some(else_),
         ..
-    } = &super::tail_copies::list_at(tree, path)[index]
+    } = &list_at(tree, path)[index]
     else {
         return None;
     };
     let (first, "") = tested(head)? else {
         return None;
     };
+    let mut found = Vec::new();
     for (home, arm, holds) in [(then_, else_, true), (else_, then_, false)] {
-        let Some(parts) = parts(tree, home, arm) else {
-            continue;
-        };
-        let mut inside = path.clone();
-        inside.push((index, usize::from(holds)));
+        found.extend(parts(tree, home, arm).map(|parts| (parts, holds)));
+        let places = (
+            within(path, index, usize::from(!holds)),
+            within(path, index, usize::from(holds)),
+        );
+        for runs in [true, false] {
+            let parts = copied(tree, (home, &places.0), (arm, &places.1), runs, bools);
+            found.extend(parts.map(|parts| (parts, holds)));
+        }
+    }
+    for (parts, holds) in found {
+        let inside = within(path, index, usize::from(holds));
         let kinds = |name: &str| kind_of(tree, &inside, parts.at, name, Some(bools));
         let jumps: Vec<(&str, bool)> = (parts.jumps.iter())
-            .map(|(test, _)| (*test, true))
+            .map(|(test, runs, _)| (*test, *runs))
             .collect();
-        if let Some(next) = once(tree, path, index, holds, &parts, &jumps, &kinds) {
+        if parts.twice.is_none()
+            && let Some(next) = once(tree, path, index, holds, &parts, &jumps, &kinds)
+        {
             return Some((next, 0));
         }
-        if !stays(tree, path, index, first, own, &parts) {
+        let known = parts.twice == Some(true);
+        if parts.twice.is_some() && goes_in(tree, path, &parts)
+            || !known && !stays(tree, path, index, first, own, &parts)
+        {
             continue;
         }
-        let tests = [vec![(first, holds)], jumps].concat();
-        let Some(second) = any_of(&tests, &kinds) else {
+        let again = if known { vec![] } else { vec![(first, holds)] };
+        let Some(second) = any_of(&[again, jumps].concat(), &kinds) else {
             continue;
         };
         let lines = printed(parts.home).len().min(LINES);
-        if second.len() > CONDITION + PER_LINE * lines {
+        if !known && second.len() > CONDITION + PER_LINE * lines {
             continue;
         }
-        let remarks: Vec<&str> = parts.jumps.iter().map(|(_, note)| *note).collect();
+        let remarks: Vec<&str> = parts.jumps.iter().map(|(.., note)| *note).collect();
         let (mut before, mut other) = (parts.before.to_vec(), parts.other.to_vec());
         let mut above = Vec::new();
         let mut read = Vec::new();
@@ -122,8 +156,15 @@ pub(super) fn split(
         mentions(parts.home, &mut read, &mut Vec::new());
         if !without_types(&mut before, &read, &mut above)
             || !without_types(&mut other, &read, &mut above)
-            || above.len() > MOST_DECLARED
         {
+            continue;
+        }
+        if parts.twice.is_some() {
+            // (Declared in both arms, it is one; with two types it is refused.)
+            above.sort();
+            above.dedup();
+        }
+        if above.len() > MOST_DECLARED {
             continue;
         }
         let (then_, else_) = if holds {
@@ -131,6 +172,8 @@ pub(super) fn split(
         } else {
             (before, other)
         };
+        // (A test that stands once keeps its arms in their order.)
+        let kept = known && parts.jumps.iter().all(|(_, runs, _)| !runs);
         let mut one = Item::If {
             head: head.clone(),
             then_,
@@ -138,10 +181,16 @@ pub(super) fn split(
             short: false,
             chained: false,
         };
+        let (second, yes, no) = if kept {
+            let (test, ..) = parts.jumps[0];
+            (format!("if ({test})"), parts.rest, parts.home.to_vec())
+        } else {
+            (second, parts.home.to_vec(), parts.rest)
+        };
         let mut two = Item::If {
             head: second + &notes(&remarks),
-            then_: parts.home.to_vec(),
-            else_: Some(parts.rest),
+            then_: yes,
+            else_: Some(no),
             short: false,
             chained: false,
         };
@@ -171,7 +220,7 @@ fn once(
     jumps: &[(&str, bool)],
     kinds: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<Item>> {
-    let list = super::tail_copies::list_at(tree, path);
+    let list = list_at(tree, path);
     let names = |list: &[Item]| {
         let mut names = Vec::new();
         mentions(list, &mut names, &mut Vec::new());
@@ -210,7 +259,7 @@ fn once(
     } else {
         (parts.rest.clone(), Vec::new())
     };
-    let remarks: Vec<&str> = parts.jumps.iter().map(|(_, note)| *note).collect();
+    let remarks: Vec<&str> = parts.jumps.iter().map(|(.., note)| *note).collect();
     let mut test = Item::If {
         head: any_of(jumps, kinds)? + &notes(&remarks),
         then_: inner.clone(),
@@ -263,7 +312,7 @@ fn parts<'t>(tree: &[Item], home: &'t [Item], arm: &'t [Item]) -> Option<Parts<'
     let mut rest = Vec::new();
     let mut end = at;
     while let Some((test, note, other)) = arm.get(end).and_then(|item| jump(item, label)) {
-        jumps.push((test, note));
+        jumps.push((test, true, note));
         end += 1;
         if !other.is_empty() {
             rest = other.to_vec();
@@ -285,9 +334,15 @@ fn parts<'t>(tree: &[Item], home: &'t [Item], arm: &'t [Item]) -> Option<Parts<'
         rest,
         jumps,
         at,
+        twice: None,
     };
+    (fits(&parts) && !jumps_to(tree, label, parts.jumps.len() + 1)).then_some(parts)
+}
+
+/// Whether the two `if`s can stand in a row.
+fn fits(parts: &Parts<'_>) -> bool {
     let none = |list: &[Item]| list.iter().all(remark);
-    let fits = !(none(parts.before) && none(parts.other))
+    !(none(parts.before) && none(parts.other))
         && !none(parts.home)
         && !leaves(parts.other)
         && !entered(parts.before)
@@ -295,8 +350,125 @@ fn parts<'t>(tree: &[Item], home: &'t [Item], arm: &'t [Item]) -> Option<Parts<'
         && ![parts.home, &parts.rest]
             .iter()
             .any(|list| list.iter().any(|item| matches!(item, Item::Case(_))))
-        && !jumps_to(tree, label, parts.jumps.len() + 1);
-    fits.then_some(parts)
+}
+
+fn within(path: &Path, index: usize, slot: usize) -> Path {
+    let mut path = path.clone();
+    path.push((index, slot));
+    path
+}
+
+/// Reads `{ A; if (b) { T } else { W } }`, `arm`, and `{ C; T }`, `home`, each
+/// with its path. `T` is the arm that runs where `b` comes out as `runs`.
+fn copied<'t>(
+    tree: &'t Vec<Item>,
+    (home, there): (&'t [Item], &Path),
+    (arm, here): (&'t [Item], &Path),
+    runs: bool,
+    bools: &Bools,
+) -> Option<Parts<'t>> {
+    let at = arm.len().checked_sub(1)?;
+    let Item::If {
+        head, then_, else_, ..
+    } = &arm[at]
+    else {
+        return None;
+    };
+    let (test, note) = tested(head)?;
+    let none: &'t [Item] = &[];
+    let other = else_.as_deref().unwrap_or(none);
+    let (tail, rest) = if runs {
+        (&then_[..], other)
+    } else {
+        (other, &then_[..])
+    };
+    let start = home.len().checked_sub(tail.len())?;
+    let inner = within(here, at, usize::from(!runs));
+    let mut apart = Vec::new();
+    if !copies(
+        tree,
+        (tail, (&inner, 0)),
+        (&home[start..], (there, start)),
+        &mut apart,
+    ) {
+        return None;
+    }
+    // Each arm may have a variable of that name, which is one above both.
+    let of = |path: &Path, index: usize, list: &Path, name: &str| {
+        seen(tree, path, index, name).is_some_and(|(at, _)| at == *list)
+    };
+    if !(apart.iter()).all(|name| of(&inner, 0, here, name) && of(there, start, there, name)) {
+        return None;
+    }
+    let mut parts = Parts {
+        before: &arm[..at],
+        other: &home[..start],
+        home: tail,
+        rest: rest.to_vec(),
+        jumps: vec![(test, runs, note)],
+        at,
+        twice: Some(false),
+    };
+    let known = decided(test, &|name| {
+        let kind = kind_of(tree, here, at, name, Some(bools))?;
+        let same = kind_of(tree, there, start, name, Some(bools))? == kind;
+        (same && value_type(&kind) && !addressed(tree, name))
+            .then(|| last_value(parts.other, name))?
+            .map(|value| (kind, value))
+    });
+    parts.twice = Some(known == Some(runs));
+    let long = known == Some(runs) || printed(tail).len() >= LONG;
+    (long && fits(&parts)).then_some(parts)
+}
+
+/// Whether the two `if`s in a row read no better: where the `if` is all of an
+/// `else` it stands behind that now, so its arms go one level in.
+fn goes_in(tree: &Vec<Item>, path: &Path, parts: &Parts<'_>) -> bool {
+    fn depth(list: &[Item]) -> usize {
+        (list.iter().flat_map(lists))
+            .map(|inner| 1 + depth(inner))
+            .max()
+            .unwrap_or(0)
+    }
+    let one = path.split_last().is_some_and(|((parent, slot), above)| {
+        list_at(tree, path).len() == 1
+            && *slot == 1
+            && matches!(list_at(tree, above)[*parent], Item::If { .. })
+    });
+    let front = depth(parts.before).max(depth(parts.other));
+    if parts.twice == Some(false) {
+        // (One test alone becomes a part of the one around it, which then
+        // stands in three conditions.)
+        return one || matches!(parts.before, [Item::If { else_: None, .. }]);
+    }
+    one && (front > depth(parts.home).max(depth(&parts.rest))
+        || printed(parts.before).len() + printed(parts.other).len()
+            > MOVED_PER_LINE * printed(parts.home).len())
+}
+
+/// What `name` was given last in `list`, where that is one of its statements.
+fn last_value<'t>(list: &'t [Item], name: &str) -> Option<&'t str> {
+    for item in list.iter().rev() {
+        if let Item::Line(text) = item
+            && let Some((_, given, value)) = assigned(text)
+            && given == name
+        {
+            return Some(value);
+        }
+        if (printed(std::slice::from_ref(item)).iter()).any(|line| writes(line, name)) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether the text takes the address of `name`.
+pub(super) fn addressed(tree: &[Item], name: &str) -> bool {
+    printed(tree).iter().any(|line| {
+        places(line, name).any(|(before, _)| {
+            before.ends_with('&') && !before.ends_with("&&") || before.ends_with("&(")
+        })
+    })
 }
 
 /// Whether control may come into `list` from outside it.
@@ -348,7 +520,6 @@ fn stays(
     if names.len() != 1 {
         return false;
     }
-    let lines = printed(tree);
     let changed = [printed(parts.before), printed(parts.other)].concat();
     names.iter().all(|name| {
         let kind = kind_of(tree, path, index, name, None);
@@ -358,13 +529,7 @@ fn stays(
                 own.contains(name) && super::tail_copies::seen(tree, path, index, name).is_none()
             }
         };
-        known
-            && !lines.iter().any(|line| {
-                places(line, name).any(|(before, _)| {
-                    before.ends_with('&') && !before.ends_with("&&") || before.ends_with("&(")
-                })
-            })
-            && !changed.iter().any(|line| writes(line, name))
+        known && !addressed(tree, name) && !changed.iter().any(|line| writes(line, name))
     })
 }
 
@@ -377,7 +542,7 @@ fn value_type(kind: &str) -> bool {
 }
 
 /// What stands before and behind each `name` in the code of `line`.
-fn places<'l>(line: &'l str, name: &str) -> impl Iterator<Item = (&'l str, &'l str)> {
+pub(super) fn places<'l>(line: &'l str, name: &str) -> impl Iterator<Item = (&'l str, &'l str)> {
     let length = name.len();
     identifier_places(line, name, &code_ranges(line))
         .into_iter()
@@ -385,7 +550,7 @@ fn places<'l>(line: &'l str, name: &str) -> impl Iterator<Item = (&'l str, &'l s
 }
 
 /// Whether `line` gives `name` a value, or may.
-fn writes(line: &str, name: &str) -> bool {
+pub(super) fn writes(line: &str, name: &str) -> bool {
     places(line, name).any(|(before, behind)| {
         let (before, behind) = (before.trim_end(), behind.trim_start());
         if before.ends_with("->") || before.ends_with('.') {

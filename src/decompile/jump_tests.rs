@@ -496,6 +496,37 @@ pub(super) fn any_of(
     (test.len() <= MAX_TESTS).then(|| format!("if ({})", test.text(0)))
 }
 
+/// What the condition `text` comes to, where `one` says it of the tests C makes.
+/// None where it says nothing of one of them.
+pub(super) fn outcome(text: &str, one: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+    fn of(test: &Test, one: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+        match test {
+            Test::One(text) => one(text),
+            Test::Many { any, parts } => {
+                for part in parts {
+                    if of(part, one)? == *any {
+                        return Some(*any);
+                    }
+                }
+                Some(!any)
+            }
+        }
+    }
+    of(&Test::read(text, 0)?, one)
+}
+
+/// The operands of the one comparison `text` is, and its sign.
+pub(super) fn compared(text: &str) -> Option<(&str, &str, &str)> {
+    const OTHERS: [&str; 5] = [" ? ", " && ", " || ", "= ", ","];
+    let [(at, sign)] = top(text, &COMPARES)[..] else {
+        return None;
+    };
+    let (left, right) = (&text[..at], &text[at + sign.len()..]);
+    ([left, right].iter())
+        .all(|side| top(side, &OTHERS).is_empty())
+        .then(|| (left, sign.trim(), right))
+}
+
 /// The type and the names of `T a, b;` or `T a = e;`, where the names have it
 /// as it is written.
 pub(super) fn listed(text: &str) -> Option<(&str, Vec<String>)> {
@@ -552,7 +583,7 @@ pub(super) fn converted(kind: &str, value: &str) -> String {
 }
 
 /// Whether `text` is one operand of whatever stands beside it.
-fn one(text: &str) -> bool {
+pub(super) fn one(text: &str) -> bool {
     let ranges = code_ranges(text);
     let mut depth = 0_i32;
     text.bytes().enumerate().all(|(at, byte)| {
@@ -572,7 +603,7 @@ fn one(text: &str) -> bool {
 
 /// `test` with `value` in the place of `name`, which it compares with a
 /// literal, or a bit of it, before all else.
-fn inside(test: &str, name: &str, value: &str) -> Option<String> {
+pub(super) fn inside(test: &str, name: &str, value: &str) -> Option<String> {
     let ranges = code_ranges(test);
     let at = *identifier_places(test, name, &ranges).first()?;
     let (before, behind) = (&test[..at], &test[at + name.len()..]);
@@ -623,7 +654,7 @@ fn inside(test: &str, name: &str, value: &str) -> Option<String> {
 /// `test` with `value` in the place of `name` where all of its first operand of
 /// `||` or `&&` only reads, and `value` too: which of them C reads first
 /// makes no difference.
-fn beside(test: &str, name: &str, value: &str) -> Option<String> {
+pub(super) fn beside(test: &str, name: &str, value: &str) -> Option<String> {
     let end = (top(test, &[" && ", " || "]).first()).map_or(test.len(), |(at, _)| *at);
     let leaf = &test[..end];
     let ranges = code_ranges(leaf);
@@ -743,7 +774,7 @@ fn top(text: &str, signs: &[&'static str]) -> Vec<(usize, &'static str)> {
     found
 }
 
-const COMPARES: [&str; 6] = [" == ", " != ", " <= ", " >= ", " < ", " > "];
+pub(super) const COMPARES: [&str; 6] = [" == ", " != ", " <= ", " >= ", " < ", " > "];
 
 /// A condition as its tests.
 #[derive(Debug, Clone)]

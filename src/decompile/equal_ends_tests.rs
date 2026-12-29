@@ -1344,3 +1344,130 @@ fn a_loop_that_leaves_first_has_its_test_in_the_head() {
     return a;",
     );
 }
+
+#[test]
+fn values_the_next_statement_alone_reads_go_into_the_test() {
+    becomes(
+        "
+    if (a == b) {
+        g(1);
+    } else {
+        uint64_t v1 = _InterlockedCompareExchange64(m, a, 0);
+        bool v2 = v1 == 0;
+        if (v2) {
+            g(1);
+        } else {
+            k(a);
+        }
+    }",
+        "
+    if (a == b || _InterlockedCompareExchange64(m, a, 0) == 0) {
+        g(1);
+    } else {
+        k(a);
+    }",
+    );
+    // `v2` is not zero where the copy runs.
+    becomes(
+        "
+    if (a == b) {
+        g(1);
+    } else {
+        uint32_t v1 = h(a);
+        bool v2 = v1 == 0;
+        if (!v2) {
+            g(1);
+        } else {
+            k(a);
+        }
+    }",
+        "
+    if (a == b || (uint32_t)h(a) != 0) {
+        g(1);
+    } else {
+        k(a);
+    }",
+    );
+    // Both are read later.
+    stays(
+        "
+    if (a == b) {
+        g(1);
+    } else {
+        uint32_t v1 = h(a);
+        uint32_t v2 = h(v1);
+        if (v2 == 0) {
+            g(1);
+        } else {
+            k(v1, v2);
+        }
+    }",
+    );
+    // The call may write what `*q` reads.
+    stays(
+        "
+    uint32_t *q = h(9);
+    if (a == b) {
+        g(1);
+    } else {
+        uint32_t v1 = h(a);
+        bool v2 = *q == v1;
+        if (v2) {
+            g(1);
+        } else {
+            k(a);
+        }
+    }",
+    );
+}
+
+#[test]
+fn a_byte_and_its_copy_are_one_name() {
+    let body = |read: &str, other: &str| {
+        format!(
+            "
+    int32_t v2;
+    const unsigned char *v1 = h(a);
+    if (v1 >= b) {{
+        v2 = g(1);
+    }} else {{
+        v2 = {read};
+        uint8_t v3 = v2;
+        if (v3 >= 0x80) {{
+            v2 = g(1);
+        }} else {{
+            {other}
+        }}
+    }}
+    k(v2);"
+        )
+    };
+    becomes(
+        &body("*v1", "p[0] = v3;"),
+        "
+    int32_t v2;
+    const unsigned char *v1 = h(a);
+    if (v1 >= b || (v2 = *v1) >= 0x80) {
+        v2 = g(1);
+    } else {
+        p[0] = v2;
+    }
+    k(v2);",
+    );
+    // Not a byte; a reader that sees another type; `v2` is another by then.
+    stays(&body("v1[1] << 1", "p[0] = v3;"));
+    stays(&body("*(int32_t*)v1", "p[0] = v3;"));
+    stays(&body("*v1", "g(v3);"));
+    stays(&body("*v1", "p[0] = v3 - 300;"));
+    stays(&body("*v1", "if (v3 > 5 - a) g(2);"));
+    stays(&body("*v1", "p[0] = (uint32_t)v3++;"));
+    stays(&body("*v1", "v2 = h(1);\n            p[0] = v3;"));
+    stays(
+        &body("*v1", "while (h(2)) p[0] = v3;")
+            .replace(") p[0]", ") {\n                p[0]")
+            .replace(
+                "v3;\n        }\n    }",
+                "v3;\n            }\n        }\n    }",
+            ),
+    );
+}

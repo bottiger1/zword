@@ -374,3 +374,227 @@ fn several_ifs_of_one_function() {
         ),
     );
 }
+
+#[test]
+fn a_tail_at_two_places_whose_test_an_arm_decides() {
+    // `v1` is 0xffff behind the `else`, where the test has one result.
+    becomes(
+        "
+    uint32_t v1;
+    if (a != 7) {
+        v1 = h(a);
+        if (v1 == 0xffff) {
+            k(1);
+        } else {
+            k(v1);
+        }
+    } else {
+        g(2);
+        v1 = 0xffff;
+        k(1);
+    }
+    k(3);",
+        "
+    uint32_t v1;
+    if (a != 7) {
+        v1 = h(a);
+    } else {
+        g(2);
+        v1 = 0xffff;
+    }
+    if (v1 == 0xffff) {
+        k(1);
+    } else {
+        k(v1);
+    }
+    k(3);",
+    );
+    // The arms the other way round; the copies leave.
+    becomes(
+        "
+    uint32_t v1;
+    if (a == 7) {
+        v1 = 0;
+        k(1);
+        return 0;
+    } else {
+        v1 = h(a);
+        if (v1 != 0) {
+            k(v1);
+        } else {
+            k(1);
+            return 0;
+        }
+    }
+    return v1;",
+        "
+    uint32_t v1;
+    if (a == 7) {
+        v1 = 0;
+    } else {
+        v1 = h(a);
+    }
+    if (v1 != 0) {
+        k(v1);
+    } else {
+        k(1);
+        return 0;
+    }
+    return v1;",
+    );
+    // What both arms declare is one variable above them.
+    becomes(
+        "
+    if (a != 7) {
+        uint32_t v1 = h(a);
+        if (v1 == 0) {
+            k(1);
+        } else {
+            k(v1);
+        }
+    } else {
+        g(2);
+        uint32_t v1 = 0;
+        k(1);
+    }",
+        "
+    uint32_t v1;
+    if (a != 7) {
+        v1 = h(a);
+    } else {
+        g(2);
+        v1 = 0;
+    }
+    if (v1 == 0) {
+        k(1);
+    } else {
+        k(v1);
+    }",
+    );
+}
+
+#[test]
+fn a_test_an_arm_does_not_decide_stays_in_the_other() {
+    let body = |given: &str, test: &str| {
+        format!(
+            "
+    uint16_t v1, v2;
+    if (a != 7) {{
+        v1 = h(a);
+        v2 = h(b);
+        if ({test}) {{
+            k(1);
+        }} else {{
+            k(v1);
+        }}
+    }} else {{
+        {given}
+        k(1);
+    }}"
+        )
+    };
+    for (given, test) in [
+        // Another value than the test asks for.
+        ("v1 = 1;", "v1 == 0"),
+        // -1 as a `uint16_t` is no -1.
+        ("v1 = 0xffff;", "v1 == -1"),
+        // It may be changed behind the assignment.
+        ("v1 = 0; if (b != 0) v1 = 3;", "v1 == 0"),
+        ("v1 = 0; v1++;", "v1 == 0"),
+        ("v1 = 0; g(&v1);", "v1 == 0"),
+        // Not a value the text knows.
+        ("v1 = h(0);", "v1 == 0"),
+        ("v2 = 0;", "v1 == 0"),
+        // The other way would read memory or call.
+        ("v1 = 0;", "p->x == 0"),
+        ("v1 = 0;", "h(v1) == 0"),
+        ("v1 = 0;", "v1 == v2"),
+    ] {
+        let given = given.replace("; ", ";\n        ");
+        stays(&body(&given, test));
+    }
+    // `v2` is read on the second way only where it was.
+    becomes(
+        &body("v1 = 0;", "v1 == 0 || v2 == 0"),
+        "
+    uint16_t v1, v2;
+    if (a != 7) {
+        v1 = h(a);
+        v2 = h(b);
+    } else {
+        v1 = 0;
+    }
+    if (v1 == 0 || v2 == 0) {
+        k(1);
+    } else {
+        k(v1);
+    }",
+    );
+}
+
+#[test]
+fn a_long_tail_at_two_places_has_the_first_test_again() {
+    let body = |tail: &str| {
+        format!(
+            "
+    if (a != 0) {{
+        g(1);
+        g(2);
+        if (h(b) == 0) {{
+{tail}
+        }} else {{
+            k(9);
+        }}
+    }} else {{
+{tail}
+    }}"
+        )
+    };
+    let long = body("k(1);\nk(2);\nk(3);")
+        .replace("\nk(", "\n            k(")
+        .replace(
+            "else {\n            k(1);\n            k(2);\n            k(3);",
+            "else {\n        k(1);\n        k(2);\n        k(3);",
+        );
+    becomes(
+        &long,
+        "
+    if (a != 0) {
+        g(1);
+        g(2);
+    }
+    if (a == 0 || h(b) == 0) {
+        k(1);
+        k(2);
+        k(3);
+    } else {
+        k(9);
+    }",
+    );
+    // `a` is written between the two.
+    stays(&long.replace("g(2)", "a = g(2)"));
+    // `A` is one `if`, which would test `a` too.
+    stays(&long.replace("g(1);\n        g(2);", "if (b == 3) return 0;"));
+    // It is all of an `else`, and would go one level in.
+    stays(&format!(
+        "\n    if (b == 9) {{\n        g(7);\n    }} else {}",
+        long.trim_start()
+    ));
+    // Two lines are no more than the test.
+    stays(
+        "
+    if (a != 0) {
+        g(1);
+        g(2);
+        if (h(b) == 0) {
+            k(1);
+            k(2);
+        } else {
+            k(9);
+        }
+    } else {
+        k(1);
+        k(2);
+    }",
+    );
+}

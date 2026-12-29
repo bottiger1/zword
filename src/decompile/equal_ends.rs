@@ -20,8 +20,9 @@
 //! alone: a jump may come to it.
 //!
 //! What stands between two tests may be one assignment, which then is a part
-//! of the second: `if (a || (v = e) != 0)`. `if (a) { if (b) { X } }` is
-//! `if (a && b) { X }` ([`nested`]).
+//! of the second: `if (a || (v = e) != 0)`. More than one may where all but
+//! one are read by the next statement alone ([`one_value`]).
+//! `if (a) { if (b) { X } }` is `if (a && b) { X }` ([`nested`]).
 //!
 //! A loop whose test stands twice, or in it as its first statement, has it in
 //! its head ([`early_tests`]).
@@ -30,13 +31,14 @@ use std::collections::BTreeMap;
 
 use crate::types::register_locals::all_writes;
 
-use super::guesses::{code_ranges, declaration};
+use super::guesses::{code_ranges, declaration, identifier_places};
 use super::jump_tests::{
-    Given, Join, assigned, both, condition, find_ifs, is_type, kind_of, made, opposed,
+    COMPARES, Given, Join, assigned, beside, both, compared, condition, converted, find_ifs,
+    inside, is_type, kind_of, made, one as operand, opposed,
 };
 use super::tail_copies::{
-    Item, Kind, MAX_LINES, Path, declares, leaves, list_at, list_at_mut, lists, mentions, numbered,
-    one_statement, printed, remark, seen, tree_of,
+    Item, Kind, MAX_LINES, Path, declared, declares, leaves, list_at, list_at_mut, lists, mentions,
+    numbered, one_statement, printed, remark, seen, tree_of,
 };
 use super::tests_again;
 use super::truth::Bools;
@@ -53,6 +55,8 @@ const CONDITION_LINES: usize = 10;
 /// many of those for each line of the tail.
 const LONG_TAIL: usize = 3;
 const MOVED_PER_LINE: usize = 6;
+/// Assignments looked at in front of one test.
+const MOST_VALUES: usize = 4;
 /// What a remark behind the brace of a head starts with while the text is a
 /// tree.
 const HELD: &str = " /*\u{1}";
@@ -340,12 +344,12 @@ fn labelled(list: &[Item]) -> bool {
 }
 
 /// A list of the tree, and the index of an item in it.
-type Place<'a> = (&'a [(usize, usize)], usize);
+pub(super) type Place<'a> = (&'a [(usize, usize)], usize);
 
 /// Whether the lists `one` and `other` at two places are copies of each other:
 /// the same lines, and so none with a label, which stands once. `apart` are the
 /// names that are not the same variable at both.
-fn copies(
+pub(super) fn copies(
     tree: &Vec<Item>,
     (one, here): (&[Item], Place<'_>),
     (other, there): (&[Item], Place<'_>),
@@ -433,6 +437,20 @@ fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Opt
         None => {}
     }
     for (copy, slot, holds, arm, place, start) in ways {
+        let behind = (arm.iter())
+            .position(|item| matches!(item, Item::If { .. }))
+            .filter(|at| (1..=MOST_VALUES).contains(at));
+        // (The values cost a look at the whole text.)
+        if behind.is_some_and(|at| lists(&arm[at]).iter().any(|other| equal(copy, other))) {
+            let narrow = one_name(tree, (&place, start), bools);
+            // (Each has a line less, so this ends.)
+            let less = one_value(narrow.as_ref().unwrap_or(tree), (&place, start), bools);
+            if let Some(next) = less.or(narrow)
+                && let Some(joined) = equal_arms(&next, path, index, bools)
+            {
+                return Some(joined);
+            }
+        }
         let Some((before, note, at)) = second(arm) else {
             continue;
         };
@@ -499,6 +517,229 @@ fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Opt
         }
     }
     None
+}
+
+/// `T v = e; U w = f(v); if (t(w))`, which stands at `start` of the list at
+/// `path`, with one assignment in front of the `if` or none: a value the next
+/// statement alone reads, and reads before all else, is written there.
+fn one_value(tree: &Vec<Item>, (path, start): (&Path, usize), bools: &Bools) -> Option<Vec<Item>> {
+    let arm = &list_at(tree, path)[start..];
+    let count = (arm.iter())
+        .position(|item| !matches!(item, Item::Line(text) if assigned(text).is_some()))
+        .filter(|count| (1..=MOST_VALUES).contains(count))?;
+    let Item::If { head, .. } = &arm[count] else {
+        return None;
+    };
+    let (test, note) = tested(head)?;
+    let text = printed(tree);
+    let mentioned = |name: &str| -> usize {
+        (text.iter())
+            .map(|line| identifier_places(line, name, std::slice::from_ref(&(0..line.len()))).len())
+            .sum()
+    };
+    let mut test = test.to_owned();
+    // The assignments that stay, the last first.
+    let mut kept: Vec<(&str, &str, String)> = Vec::new();
+    for item in arm[..count].iter().rev() {
+        let Item::Line(text) = item else {
+            return None;
+        };
+        let (kind, name, value) = assigned(text)?;
+        let next = kept.last_mut().map_or(&mut test, |(.., value)| value);
+        if !kind.is_empty()
+            && mentioned(name) == 2
+            && let Some(read) = read_there(next, (kind.trim_end(), name, value), &|name| {
+                kind_of(tree, path, start, name, Some(bools))
+            })
+        {
+            *next = read;
+        } else {
+            kept.push((kind, name, value.to_owned()));
+        }
+        if kept.len() > 1 {
+            return None;
+        }
+    }
+    if kept.len() == count {
+        return None;
+    }
+    let lines = (kept.iter()).map(|(kind, name, value)| format!("{kind}{name} = {value};"));
+    let lines: Vec<Item> = lines.map(Item::Line).collect();
+    let mut next = tree.clone();
+    let list = list_at_mut(&mut next, path)?;
+    let Item::If { head, .. } = &mut list[start + count] else {
+        return None;
+    };
+    *head = format!("if ({test}){}", notes(&[note]));
+    list.splice(start..start + count, lines);
+    Some(next)
+}
+
+/// `v = *p; uint8_t w = v;`, which stands at `start` of the list at `path`,
+/// with `v` for `w`: the byte `p` points to is the same number in both. Only
+/// where each place that reads `w` runs before `v` changes and takes the
+/// number whatever its type is.
+fn one_name(tree: &Vec<Item>, (path, start): (&Path, usize), bools: &Bools) -> Option<Vec<Item>> {
+    const WIDE: [&str; 4] = ["int32_t", "uint32_t", "int64_t", "uint64_t"];
+    let [Item::Line(first), Item::Line(second), ..] = &list_at(tree, path)[start..] else {
+        return None;
+    };
+    let ((kind, name, value), (small, copy, of)) = (assigned(first)?, assigned(second)?);
+    let small = small.trim_end();
+    let kinds = |name: &str| kind_of(tree, path, start, name, Some(bools));
+    let kind = match kind.trim_end() {
+        "" => kinds(name)?,
+        kind => kind.to_owned(),
+    };
+    if of != name
+        || !numbered(copy)
+        || !numbered(name)
+        || !WIDE.contains(&kind.as_str())
+        || !["uint8_t", "uint16_t"].contains(&small)
+        || width_read(value, &kinds)? != small
+        || tests_again::addressed(tree, name)
+        || tests_again::addressed(tree, copy)
+    {
+        return None;
+    }
+    let mut next = tree.clone();
+    let list = list_at_mut(&mut next, path)?;
+    let mut changed = false;
+    renamed(&mut list[start + 2..], (copy, name), &mut changed)?;
+    list.remove(start + 1);
+    Some(next)
+}
+
+/// The type of what `*p` reads.
+fn width_read(value: &str, kinds: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let read = value.strip_prefix('*')?;
+    let kind = match read.strip_prefix('(') {
+        Some(cast) => {
+            let (kind, pointer) = cast.split_once(')')?;
+            operand(pointer).then(|| kind.to_owned())?
+        }
+        None if numbered(read) => kinds(read)?,
+        None => return None,
+    };
+    let kind = kind.strip_suffix('*')?.trim_end();
+    match kind.strip_prefix("const ").unwrap_or(kind) {
+        "uint8_t" | "unsigned char" => Some("uint8_t"),
+        "uint16_t" | "unsigned short" => Some("uint16_t"),
+        _ => None,
+    }
+}
+
+/// Write `name` for `copy` in `list`. None where a place reads it that may run
+/// when `name` has another value (`changed`), or that needs its type.
+fn renamed(list: &mut [Item], (copy, name): (&str, &str), changed: &mut bool) -> Option<()> {
+    let one = |text: &mut String, changed: bool| -> Option<()> {
+        let ranges = code_ranges(text);
+        let places = identifier_places(text, copy, &ranges);
+        if places.is_empty() {
+            return Some(());
+        }
+        let fits = (places.iter()).all(|&at| {
+            let (before, behind) = (&text[..at], &text[at + copy.len()..]);
+            let cast = (before.strip_suffix(')'))
+                .and_then(|before| before.rsplit_once('('))
+                .is_some_and(|(_, kind)| is_type(kind) && !kind.ends_with('*'));
+            let whole = before.ends_with(" = ") && behind == ";" && declared(text).is_empty();
+            let compares = ["if (", "&& ", "|| "]
+                .iter()
+                .any(|left| before.ends_with(left))
+                && COMPARES.iter().any(|sign| {
+                    (behind.strip_prefix(sign)).is_some_and(|rest| {
+                        let end = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+                        rest.starts_with(|c: char| c.is_ascii_digit())
+                            && (end.is_empty()
+                                || [")", " && ", " || "]
+                                    .iter()
+                                    .any(|sign| end.starts_with(sign)))
+                    })
+                });
+            cast || whole || compares
+        });
+        if changed || !fits || tests_again::writes(text, copy) {
+            return None;
+        }
+        for &at in places.iter().rev() {
+            text.replace_range(at..at + copy.len(), name);
+        }
+        Some(())
+    };
+    let writes = |text: &str| tests_again::writes(text, name);
+    for item in list {
+        match item {
+            Item::Line(text) => {
+                one(text, *changed)?;
+                *changed |= writes(text);
+            }
+            Item::If {
+                head, then_, else_, ..
+            } => {
+                one(head, *changed)?;
+                *changed |= writes(head);
+                let mut other = *changed;
+                renamed(then_, (copy, name), changed)?;
+                if let Some(else_) = else_ {
+                    renamed(else_, (copy, name), &mut other)?;
+                }
+                *changed |= other;
+            }
+            // (A body runs again after what stands behind it.)
+            Item::Block { .. } => {
+                let lines = printed(std::slice::from_ref(item));
+                if lines.iter().any(|line| mentions_name(line, copy)) {
+                    return None;
+                }
+                *changed |= lines.iter().any(|line| writes(line));
+            }
+            Item::Label(_) | Item::Case(_) => return None,
+        }
+    }
+    Some(())
+}
+
+fn mentions_name(line: &str, name: &str) -> bool {
+    !identifier_places(line, name, &code_ranges(line)).is_empty()
+}
+
+/// `text` with the value of `T v = e;` for the one `v` in it.
+fn read_there(
+    text: &str,
+    (kind, name, value): Given<'_>,
+    kinds: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if !is_type(kind) {
+        return None;
+    }
+    let end = [" && ", " || "]
+        .iter()
+        .filter_map(|sign| text.find(sign))
+        .min()
+        .unwrap_or(text.len());
+    let (first, rest) = text.split_at(end);
+    if kind == "bool" && compared(value).is_some() {
+        if first == name {
+            return Some(format!("{value}{rest}"));
+        }
+        if first.strip_prefix('!') == Some(name) {
+            let test = opposed(value, kinds)?;
+            return Some(format!("{}{rest}", condition(&test)?));
+        }
+    }
+    // (An integer of up to 64 bits is zero as a `uint64_t` where it is one.)
+    let zero = [" == 0", " != 0"].map(|sign| format!("{name}{sign}"));
+    let plain = kind == "uint64_t"
+        && value.starts_with("_Interlocked")
+        && value.ends_with(')')
+        && operand(value)
+        && zero.iter().any(|test| test == first);
+    let value = match plain {
+        true => value.to_owned(),
+        false => converted(kind, value),
+    };
+    inside(text, name, &value).or_else(|| beside(text, name, &value))
 }
 
 /// `if (a) { if (b) { X } }`.

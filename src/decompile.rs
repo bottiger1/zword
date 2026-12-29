@@ -119,6 +119,7 @@ pub mod objc_messages;
 mod objc_messages_tests;
 mod or_chains;
 pub mod origin;
+mod outcomes;
 pub mod pac;
 mod packed_shifts;
 pub(crate) mod pad_entry;
