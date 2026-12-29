@@ -1940,7 +1940,13 @@ fn apply_under(
                 (Header::Prototype, Some((_, sig, _))) => context.stack_parameters(sig),
                 _ => BTreeMap::new(),
             };
-            neighbours.keep_stack_types(entry, crate::onecall::StackTypes { objects, received });
+            let taken = context.taken(function);
+            let types = crate::onecall::StackTypes {
+                objects,
+                received,
+                taken,
+            };
+            neighbours.keep_stack_types(entry, types);
         }
     }
     context.plan_sums(function);

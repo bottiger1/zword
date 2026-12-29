@@ -830,3 +830,35 @@ fn a_store_stays_where_a_fault_leaves_it_to_a_handler() {
     // Nothing sees the frame there: the load may stand where it is used.
     order("alone", &["frame.slot_10 = ", "frame.slot_34 = rcx[2];"]);
 }
+
+/// `tests/fixtures/typed_objects/ranges.cpp`: `fill(line, line + 4, first)`
+/// of `int line[4]` is `fill<int>` of `int *`. What follows the array is no
+/// `int`, so its address is a number there; `line` is an `int *` by itself,
+/// and `&seen` is one to a `Seen`, to the `Spot` it begins with and to
+/// nothing in particular.
+#[test]
+fn a_template_is_handed_an_address_its_parameter_takes() {
+    for fixture in [
+        Fixture::typed("ranges_o1.dll"),
+        Fixture::typed("ranges_o2.so"),
+    ] {
+        let text = fixture.text("ranged", &["--readable"]);
+        for part in [
+            "fill<int>(frame.line, (uint64_t)&frame.",
+            "rated<int>(frame.line, (uint64_t)&frame.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = fixture.text("taken", &["--readable"]);
+        for part in [
+            "weighed<Seen>(&seen, ",
+            "weighed<Spot>(&seen, ",
+            "hashed<unsigned char>(&seen, ",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = fixture.text("crossed", &["--readable"]);
+        assert!(text.contains("%(*(const struct Spot *)&"), "{text}");
+        assert!(!text.contains("(uint64_t)&"), "{text}");
+    }
+}

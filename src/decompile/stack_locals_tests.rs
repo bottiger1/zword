@@ -2,10 +2,11 @@
 //! function's instructions store and read, so a slot may become a variable
 //! only where no other name of its bytes stays.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::guesses::{Guesses, apply_framed_with};
 use super::stack_floor::StackFacts;
+use super::stack_types::Pointee;
 
 /// The facts of a Windows function that makes the addresses `addresses` and
 /// writes the slots `rewritten`.
@@ -503,4 +504,181 @@ fn a_prologue_that_copies_the_stack_pointer_keeps_no_address() {
     // Read: it stays, and so do the addresses.
     let source = source.replace("use(rcx)", "use(v1)");
     unchanged(&source, &windows(&[], &[0x10]));
+}
+
+/// No identifier ends the names of `T::operator=`, `find<int>` or the
+/// conversion `T::operator U *`: what they are handed is an address as any
+/// other argument is. The types of their parameters are fixed, so a pointer
+/// that C++ does not make one of them by itself stays a number.
+/// `v1 < v2 > (…)` is no name.
+#[test]
+fn an_operator_or_a_template_is_handed_a_home_slot() {
+    let source = |call: &str| {
+        format!(
+            "uint64_t f(uint64_t rcx) {{\n\
+             \x20   *(uint32_t*)(rsp + 8) = 0;\n\
+             \x20   {call};\n\
+             \x20   return *(uint32_t*)(rsp + 8);\n\
+             }}"
+        )
+    };
+    let mut facts = windows(&[8], &[8]);
+    let pointee = |spelled: &str, exact| Pointee {
+        spelled: spelled.to_owned(),
+        exact,
+        constant: false,
+    };
+    for name in [
+        "a::B::operator=",
+        "operator<<",
+        "operator!",
+        "a::B<c::D>::operator c::D *",
+        "find<int>",
+        "a::find<b::C<int,4>,D const *>",
+    ] {
+        for (taken, handed) in [
+            (Some(pointee("unsigned int", Some("uint32_t"))), "home_8"),
+            (Some(pointee("void", None)), "home_8"),
+            (Some(pointee("int", Some("int32_t"))), "(uint64_t)home_8"),
+            (Some(pointee("struct Hit", None)), "(uint64_t)home_8"),
+            (None, "(uint64_t)home_8"),
+        ] {
+            for at in 0..2 {
+                let mut list = vec![Some(pointee("void", None)); 2];
+                list[at] = taken.clone();
+                facts.taken = BTreeMap::from([(name.to_owned(), list)]);
+                let call = |slot: &str| match at {
+                    0 => format!("{name}({slot}, rcx)"),
+                    _ => format!("{name}(rcx, {slot})"),
+                };
+                let text = readable(&source(&call("rsp + 8")), &facts);
+                assert!(text.contains(&format!("    {};\n", call(handed))), "{text}");
+                assert!(!text.contains("*)(rsp"), "{text}");
+            }
+        }
+        // The comma of `g<a,b>` may be read as one between arguments.
+        facts.taken = BTreeMap::from([(name.to_owned(), vec![None, Some(pointee("void", None))])]);
+        for (first, handed) in [("g(rcx, 1)", "home_8"), ("g<a,b>(rcx)", "(uint64_t)home_8")] {
+            let text = readable(&source(&format!("{name}({first}, rsp + 8)")), &facts);
+            assert!(
+                text.contains(&format!("    {name}({first}, {handed});\n")),
+                "{text}"
+            );
+        }
+        // Without types, or with those of another name.
+        for other in [None, Some(format!("z{name}")), Some(format!("z::{name}"))] {
+            let list = vec![Some(pointee("void", None))];
+            facts.taken = other.map(|other| (other, list)).into_iter().collect();
+            let text = readable(&source(&format!("{name}(rsp + 8, rcx)")), &facts);
+            assert!(
+                text.contains(&format!("    {name}((uint64_t)home_8, rcx);\n")),
+                "{text}"
+            );
+        }
+    }
+    for text in [
+        "v1 = rcx < v2 > (x)",
+        "v1 = v3 = (rcx <v2 > (x))",
+        "v1 = operators<(x)",
+        "v1 = v2 >> (x)",
+    ] {
+        let at = text.find('x').unwrap();
+        let handed = crate::decompile::stack_objects::call_argument(text, at, at + 1);
+        assert!(!handed, "{text}");
+    }
+}
+
+/// `if (&value >= first && &value < last)`, then `&value - first` as a number
+/// of elements: neither steps the address. How it lies to another address of
+/// the stack is not what two variables say.
+#[test]
+fn a_home_slot_whose_address_is_compared_is_a_variable() {
+    let source = |use_: &str| {
+        format!(
+            "uint64_t f(uint64_t rcx, uint64_t rdx) {{\n\
+             \x20   *(uint64_t*)(rsp + 0x10) = rdx;\n\
+             \x20   {use_}\n\
+             \x20   return *(uint64_t*)(rsp + 0x10);\n\
+             }}"
+        )
+    };
+    // Slot 8 holds a register for the caller, so 0x10 is not its end.
+    let mut facts = windows(&[0x10], &[0x10]);
+    facts.saved = BTreeSet::from([8]);
+    for use_ in [
+        "if (rsp + 0x10 >= v1 || (v2 = *(uint64_t*)rcx) > rsp + 0x10) g(v1);",
+        "if (v1 != 0 && rsp + 0x10 < v1) g(v1);",
+        "v3 = (int64_t)(rsp + 0x10 - v1) >> 3;",
+    ] {
+        let text = readable(&source(use_), &facts);
+        let named = use_.replace("rsp + 0x10", "(uint64_t)&home_10");
+        assert!(text.contains(&format!("    {named}\n")), "{text}");
+        assert!(text.contains("    home_10 = rdx;\n"), "{text}");
+    }
+    for use_ in [
+        "if (rsp + 0x10 + v2 >= v1) g(v1);",
+        "if (v1 >= rsp + 0x10 + v2) g(v1);",
+        "if (rsp + 0x10 >= rsp + v1) g(v1);",
+        "if (v1 != 0 && (rsp + v1) * 1 < rsp + 0x10) g(v1);",
+        "v3 = rsp + 0x10 - v1;",
+        "v3 = (int64_t)(rsp + 0x10 - v1 * 8) >> 3;",
+        "v3 = (int64_t)(rsp + 0x10 - 8) >> 3;",
+    ] {
+        unchanged(&source(use_), &facts);
+    }
+}
+
+/// `show(const color &)`: a reference is to an object, so the address is not
+/// the end of the one below, whether that is used or not.
+#[test]
+fn a_home_slot_taken_by_reference_is_a_variable_of_its_own() {
+    let source = "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint32_t*)(rsp + 0x20) = 7;\n\
+         \x20   return show(*(const struct color *)(rsp + 0x20));\n\
+         }";
+    let facts = windows(&[0x20], &[0x20]);
+    let text = readable(source, &facts);
+    assert!(!text.contains("struct home_f"), "{text}");
+    assert!(
+        text.contains("return show(*(const struct color*)home_20);"),
+        "{text}"
+    );
+    // By address in another call: it may be the end of what lies below.
+    let both = source.replace("    return", "    down(rsp + 0x20);\n    return");
+    let text = readable(&both, &facts);
+    assert!(text.contains("struct home_f {"), "{text}");
+    assert!(text.contains("down(home.home_20);"), "{text}");
+}
+
+/// `seen.digit[c - '0'] = 1` of a structure in the slot at 8 adds `c` to
+/// `rsp - 0x28`: no constant says which slot an index is into.
+#[test]
+fn a_home_slot_beside_an_index_has_no_name_for_a_comparison_or_an_operator() {
+    let source = |lines: &[&str]| {
+        format!(
+            "uint64_t f(uint64_t rcx, uint64_t rdx) {{\n    {}\n    \
+             return *(uint64_t*)(rsp + 0x10);\n}}",
+            lines.join("\n    ")
+        )
+    };
+    let mut facts = windows(&[0x10], &[0x10]);
+    facts.saved = BTreeSet::from([8]);
+    let store = "*(uint64_t*)(rsp + 0x10) = rdx;";
+    // Kept in a variable: the text does not show an index into the slot.
+    let index = "uint8_t *v9 = (uint8_t *)(rsp - 0x28);";
+    for use_ in [
+        "if (rsp + 0x10 >= v1) g(v1);",
+        "v3 = (int64_t)(rsp + 0x10 - v1) >> 3;",
+        "find<int>(rsp + 0x10);",
+        "a::B::operator=(rcx, rsp + 0x10);",
+        "a::B::operator=(rcx, *(const struct color *)(rsp + 0x10));",
+        "show(*(const struct color *)(rsp + 0x10));",
+    ] {
+        let alone = readable(&source(&[store, use_]), &facts);
+        assert!(!alone.contains("*)(rsp"), "{alone}");
+        let beside = readable(&source(&[store, index, use_, "v9[rdx] = 1;"]), &facts);
+        if !use_.starts_with("show") {
+            assert!(beside.contains("(rsp + 0x10) = rdx;"), "{beside}");
+        }
+    }
 }

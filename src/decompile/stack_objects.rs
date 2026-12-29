@@ -61,6 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::guesses::{MARKER, code_ranges, in_code};
 use super::stack_floor::StackFacts;
 use super::stack_locals::{self, Edits, Storage, storages};
+use super::stack_types::Pointee;
 
 /// The largest frame declared, in bytes.
 const MAX_FRAME: i64 = 0x10000;
@@ -149,12 +150,75 @@ fn past_note(rest: &str) -> &str {
 /// Whether the argument starting at `start` and ending at `end` is a whole
 /// argument of a call, by name or through a pointer (`(*v1)(`).
 pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
+    argument_list(code, start, end)
+        .is_some_and(|(callee, _)| called(callee) || symbolic_name(callee))
+}
+
+/// Whether that call names an operator or an instance of a template
+/// ([`symbolic_name`]).
+pub(super) fn symbolic_argument(code: &str, start: usize, end: usize) -> bool {
+    argument_list(code, start, end)
+        .is_some_and(|(callee, _)| !called(callee) && symbolic_name(callee))
+}
+
+/// Whether the argument at `span` of `line`, a pointer that `fits` the
+/// parameters it says, needs no cast to an integer. The arguments of a
+/// template's name fix the types of its parameters, so a pointer to anything
+/// else does not compile there, and an operator is chosen by the type. A
+/// callee whose name is an identifier is handed every address as it is.
+pub(super) fn converts(
+    line: &str,
+    span: &std::ops::Range<usize>,
+    facts: &StackFacts,
+    fits: &dyn Fn(&Pointee) -> bool,
+) -> bool {
+    let Some((callee, index)) = argument_list(line, span.start, span.end) else {
+        return true;
+    };
+    if called(callee) || !symbolic_name(callee) {
+        return true;
+    }
+    let whole = |name: &str| {
+        callee.strip_suffix(name).is_some_and(|before| {
+            !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        })
+    };
+    let known = facts.taken.iter().filter(|(name, _)| whole(name));
+    known
+        .max_by_key(|(name, _)| name.len())
+        .and_then(|(_, taken)| taken.get(index)?.as_ref())
+        .is_some_and(fits)
+}
+
+/// Whether `callee`, before a `(`, ends with an identifier that is no keyword
+/// or with a function pointer.
+fn called(callee: &str) -> bool {
+    if callee.ends_with(')') {
+        return called_pointer(callee);
+    }
+    let name = callee
+        .bytes()
+        .rev()
+        .take_while(|&byte| ident_byte(byte) || byte == b':' || byte == b'~')
+        .count();
+    let name = &callee[callee.len() - name..];
+    !name.is_empty()
+        && !matches!(
+            name,
+            "if" | "while" | "for" | "switch" | "return" | "sizeof"
+        )
+}
+
+/// What stands before the parentheses in which `[start, end)` is a whole
+/// element of the list, and how many elements are before it: too many where
+/// the name of a callee among those may have a comma of its own.
+fn argument_list(code: &str, start: usize, end: usize) -> Option<(&str, usize)> {
     let bytes = code.as_bytes();
     if !past_note(&code[end..]).trim_start().starts_with([',', ')']) {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
-    let mut first = true;
+    let (mut first, mut index, mut symbols) = (true, 0, 0);
     let mut at = start;
     while at > 0 {
         at -= 1;
@@ -163,7 +227,7 @@ pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
             b'(' | b'[' if depth > 0 => depth -= 1,
             b'(' => {
                 if first && !code[at + 1..start].trim().is_empty() {
-                    return false;
+                    return None;
                 }
                 // `name/*~*/(`: a marked name.
                 let mut callee = code[..at].trim_end();
@@ -171,29 +235,74 @@ pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
                 {
                     callee = callee[..open].trim_end();
                 }
-                if callee.ends_with(')') {
-                    return called_pointer(callee);
-                }
-                let name = callee
-                    .bytes()
-                    .rev()
-                    .take_while(|&byte| ident_byte(byte) || byte == b':' || byte == b'~')
-                    .count();
-                let name = &callee[callee.len() - name..];
-                return !name.is_empty()
-                    && !matches!(
-                        name,
-                        "if" | "while" | "for" | "switch" | "return" | "sizeof"
-                    );
+                return Some((callee, index + symbols));
             }
-            b'[' => return false,
+            b'[' => return None,
+            b'<' | b','
+                if depth == 0 && at > 0 && ident_byte(bytes[at - 1]) && {
+                    bytes[at] == b'<' || code[..at].ends_with("operator")
+                } =>
+            {
+                if first {
+                    return None;
+                }
+                symbols = usize::MAX / 2;
+            }
             b',' if depth == 0 => {
                 if first && !code[at + 1..start].trim().is_empty() {
-                    return false;
+                    return None;
                 }
                 first = false;
+                index += 1;
             }
             _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `text` ends with the name of a function that no identifier ends:
+/// an operator (`T::operator=`, `T::operator U *`) or an instance of a
+/// template (`find<int>`). The printer has a space on each side of a binary
+/// operator, so `v1 < v2 > (v3)` is neither.
+fn symbolic_name(text: &str) -> bool {
+    const OPERATORS: [&str; 38] = [
+        "=", "==", "!=", "<", ">", "<=", ">=", "<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^",
+        "!", "~", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&&", "||", "++",
+        "--", "->", "->*", ",", "[]", "()",
+    ];
+    if let Some(at) = text.rfind("operator") {
+        let after = &text[at + "operator".len()..];
+        let whole = text[..at]
+            .bytes()
+            .last()
+            .is_none_or(|byte| !ident_byte(byte));
+        // A conversion: the type it gives, a pointer or a reference.
+        let converts = after.starts_with(' ')
+            && after.ends_with(['*', '&'])
+            && after
+                .bytes()
+                .all(|byte| ident_byte(byte) || b" :<>,*&".contains(&byte));
+        if whole && (OPERATORS.contains(&after) || converts) {
+            return true;
+        }
+    }
+    let bytes = text.as_bytes();
+    if !text.ends_with('>') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for at in (0..bytes.len()).rev() {
+        match bytes[at] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at > 0 && ident_byte(bytes[at - 1]) && bytes[at + 1] != b' ';
+                }
+            }
+            byte if ident_byte(byte) || b" :,*&".contains(&byte) => {}
+            _ => return false,
         }
     }
     false
@@ -788,12 +897,11 @@ pub fn apply(
     // kept: `(rsp - 8 + i)` is `p.on[i - '0']` of an argument in the slot at
     // 0x28 as well, so no constant says which object an index is into.
     let summed = all.iter().any(|occurrence| {
+        let line = &lines[occurrence.line];
+        let span = &occurrence.span;
         !matches!(occurrence.kind, Kind::Access { .. })
-            && !call_argument(
-                &lines[occurrence.line],
-                occurrence.span.start,
-                occurrence.span.end,
-            )
+            && !call_argument(line, span.start, span.end)
+            && !stack_locals::compared(line, span.start, span.end)
     });
     // Where a computed allocation starts, which the text keeps as it is:
     // the bytes below are no part of the frame declared. An address there
@@ -1452,6 +1560,9 @@ fn structure_of(
                 object,
             )
         });
+        let passed =
+            |fits: &dyn Fn(&Pointee) -> bool| converts(line, &occurrence.span, facts, fits);
+        let bytes = |pointee: &Pointee| pointee.takes("uint8_t");
         let text = match &occurrence.kind {
             Kind::Access { spelling, bytes }
                 if let Some((path, at, object)) = &object
@@ -1472,7 +1583,8 @@ fn structure_of(
             } if let Some((path, at, object)) = &object
                 && (*base || *reach == offset) =>
             {
-                object.address(path, *at, *argument)
+                let argument = *argument && passed(&|pointee| object.taken_by(*at, pointee));
+                object.address(path, *at, argument)
             }
             Kind::Access { spelling, bytes } => match bytes.and_then(|bytes| member(offset, bytes))
             {
@@ -1499,23 +1611,28 @@ fn structure_of(
                 match (object, member(offset, 1)) {
                     (Some((start, _)), _) if start == offset => {
                         let path = format!("frame.obj_{}", offset_name(start));
-                        if *argument {
+                        // An array of bytes, by its own address.
+                        if *argument && passed(&|pointee| pointee.spelled == "void") {
                             format!("&{path}")
                         } else {
                             format!("(uint64_t)&{path}")
                         }
                     }
-                    (Some(_), Some((path, storage))) => storage.address(&path, offset, *argument),
+                    (Some(_), Some((path, storage))) => {
+                        let argument =
+                            *argument && passed(&|pointee| storage.taken_by(offset, pointee));
+                        storage.address(&path, offset, argument)
+                    }
                     (Some((start, _)), None) => {
                         let path = format!("frame.obj_{}", offset_name(start));
                         let past = hex(offset - start);
-                        if *argument {
+                        if *argument && passed(&bytes) {
                             format!("(uint8_t*)&{path} + {past}")
                         } else {
                             format!("((uint64_t)&{path} + {past})")
                         }
                     }
-                    (None, _) if *argument => {
+                    (None, _) if *argument && passed(&bytes) => {
                         format!("(uint8_t*)&frame + {}", hex(relative(offset)))
                     }
                     // A slot an index starts at is what is indexed there.

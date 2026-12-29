@@ -11,7 +11,8 @@
 # reads_o1.dll and .pdb: reads.cpp by the same compiler; reads_o1.so: by g++ 13.
 # names_o1.dll, .pdb and .so: names.cpp by the same two; copies_o1.so: copies.cpp by g++ 13.
 # pads_o{1,2}.so and pads_o2.dll: pads.cpp by both; faults_o2.dll: faults.cpp by MSVC.
-# carry_o1.dll and .pdb: carry.cpp by the same compiler; carry_o2.so: by g++ 13.
+# carry_o1.dll and .pdb: carry.cpp by the same compiler; carry_o2.so: by g++ 13;
+# ranges_o1 and ranges_o2.so: ranges.cpp likewise.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -21,12 +22,14 @@ for level in 0 2; do
 done
 g++-13 -O2 -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions -fno-stack-protector \
     -o once_o2.so once.cpp
-g++-13 -O2 -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions -fno-stack-protector \
-    -o carry_o2.so carry.cpp
-cl /nologo /c /O1 /GS- /Z7 /Brepro /TP carry.cpp
-link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
-    /Brepro /PDB:carry_o1.pdb /PDBALTPATH:carry_o1.pdb /OUT:carry_o1.dll carry.obj
-rm -f carry.obj carry_o1.lib carry_o1.exp
+for name in carry ranges; do
+    g++-13 -O2 -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions \
+        -fno-stack-protector -o ${name}_o2.so $name.cpp
+    cl /nologo /c /O1 /GS- /Z7 /Brepro /TP $name.cpp
+    link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+        /Brepro /PDB:${name}_o1.pdb /PDBALTPATH:${name}_o1.pdb /OUT:${name}_o1.dll $name.obj
+    rm -f $name.obj ${name}_o1.lib ${name}_o1.exp
+done
 g++-13 -O1 -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions -fno-stack-protector \
     -fno-rtti -o reads_o1.so reads.cpp
 cl /nologo /c /O1 /GS- /GR- /Z7 /Brepro /TP reads.cpp

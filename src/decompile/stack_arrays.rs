@@ -1362,6 +1362,7 @@ fn array(
                     Scalar {
                         path: format!("[{}]", hex(element)),
                         spelled: spelled.clone(),
+                        declared: None,
                         bytes,
                         enumeration: false,
                         qualified: false,
