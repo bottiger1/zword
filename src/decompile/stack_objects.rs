@@ -149,9 +149,40 @@ fn past_note(rest: &str) -> &str {
 /// Whether the argument starting at `start` and ending at `end` is a whole
 /// argument of a call, by name or through a pointer (`(*v1)(`).
 pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
+    argument_list(code, start, end).is_some_and(|callee| called(callee) || symbolic_name(callee))
+}
+
+/// Whether that call names an operator or an instance of a template
+/// ([`symbolic_name`]).
+pub(super) fn symbolic_argument(code: &str, start: usize, end: usize) -> bool {
+    argument_list(code, start, end).is_some_and(|callee| !called(callee) && symbolic_name(callee))
+}
+
+/// Whether `callee`, before a `(`, ends with an identifier that is no keyword
+/// or with a function pointer.
+fn called(callee: &str) -> bool {
+    if callee.ends_with(')') {
+        return called_pointer(callee);
+    }
+    let name = callee
+        .bytes()
+        .rev()
+        .take_while(|&byte| ident_byte(byte) || byte == b':' || byte == b'~')
+        .count();
+    let name = &callee[callee.len() - name..];
+    !name.is_empty()
+        && !matches!(
+            name,
+            "if" | "while" | "for" | "switch" | "return" | "sizeof"
+        )
+}
+
+/// What stands before the parentheses in which `[start, end)` is a whole
+/// element of the list.
+fn argument_list(code: &str, start: usize, end: usize) -> Option<&str> {
     let bytes = code.as_bytes();
     if !past_note(&code[end..]).trim_start().starts_with([',', ')']) {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     let mut first = true;
@@ -163,7 +194,7 @@ pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
             b'(' | b'[' if depth > 0 => depth -= 1,
             b'(' => {
                 if first && !code[at + 1..start].trim().is_empty() {
-                    return false;
+                    return None;
                 }
                 // `name/*~*/(`: a marked name.
                 let mut callee = code[..at].trim_end();
@@ -171,29 +202,63 @@ pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
                 {
                     callee = callee[..open].trim_end();
                 }
-                if callee.ends_with(')') {
-                    return called_pointer(callee);
-                }
-                let name = callee
-                    .bytes()
-                    .rev()
-                    .take_while(|&byte| ident_byte(byte) || byte == b':' || byte == b'~')
-                    .count();
-                let name = &callee[callee.len() - name..];
-                return !name.is_empty()
-                    && !matches!(
-                        name,
-                        "if" | "while" | "for" | "switch" | "return" | "sizeof"
-                    );
+                return Some(callee);
             }
-            b'[' => return false,
+            b'[' => return None,
             b',' if depth == 0 => {
                 if first && !code[at + 1..start].trim().is_empty() {
-                    return false;
+                    return None;
                 }
                 first = false;
             }
             _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `text` ends with the name of a function that no identifier ends:
+/// an operator (`T::operator=`, `T::operator U *`) or an instance of a
+/// template (`find<int>`). The printer has a space on each side of a binary
+/// operator, so `v1 < v2 > (v3)` is neither.
+fn symbolic_name(text: &str) -> bool {
+    const OPERATORS: [&str; 38] = [
+        "=", "==", "!=", "<", ">", "<=", ">=", "<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^",
+        "!", "~", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&&", "||", "++",
+        "--", "->", "->*", ",", "[]", "()",
+    ];
+    if let Some(at) = text.rfind("operator") {
+        let after = &text[at + "operator".len()..];
+        let whole = text[..at]
+            .bytes()
+            .last()
+            .is_none_or(|byte| !ident_byte(byte));
+        // A conversion: the type it gives, a pointer or a reference.
+        let converts = after.starts_with(' ')
+            && after.ends_with(['*', '&'])
+            && after
+                .bytes()
+                .all(|byte| ident_byte(byte) || b" :<>,*&".contains(&byte));
+        if whole && (OPERATORS.contains(&after) || converts) {
+            return true;
+        }
+    }
+    let bytes = text.as_bytes();
+    if !text.ends_with('>') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for at in (0..bytes.len()).rev() {
+        match bytes[at] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at > 0 && ident_byte(bytes[at - 1]) && bytes[at + 1] != b' ';
+                }
+            }
+            byte if ident_byte(byte) || b" :,*&".contains(&byte) => {}
+            _ => return false,
         }
     }
     false
@@ -788,12 +853,11 @@ pub fn apply(
     // kept: `(rsp - 8 + i)` is `p.on[i - '0']` of an argument in the slot at
     // 0x28 as well, so no constant says which object an index is into.
     let summed = all.iter().any(|occurrence| {
+        let line = &lines[occurrence.line];
+        let span = &occurrence.span;
         !matches!(occurrence.kind, Kind::Access { .. })
-            && !call_argument(
-                &lines[occurrence.line],
-                occurrence.span.start,
-                occurrence.span.end,
-            )
+            && !call_argument(line, span.start, span.end)
+            && !stack_locals::compared(line, span.start, span.end)
     });
     // Where a computed allocation starts, which the text keeps as it is:
     // the bytes below are no part of the frame declared. An address there
