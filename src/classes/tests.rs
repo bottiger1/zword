@@ -93,6 +93,33 @@ fn finish_links_bases_derived_tables_and_slots() {
     assert_eq!(model.slot_name(0, 1), "Animal::slot_1");
 }
 
+/// The class that all others derive from names a function they have from it,
+/// wherever its table lies; one that no holder is a base of all others keeps
+/// the first table's name.
+#[test]
+fn a_function_is_named_after_the_class_it_is_inherited_from() {
+    let mut model = model();
+    let puppy = model.class("Puppy").unwrap();
+    model.vtables.push(table(0x1000, puppy, &[0x1070, 0x1020]));
+    model.classes.push(class("Stone", &[]));
+    model.classes.push(class("Cat", &[("Animal", false)]));
+    model.vtables.extend([
+        table(0x5000, 3, &[0x1080]),
+        table(0x7000, 4, &[0x1010, 0x1080]),
+        table(0x8000, 4, &[0x1070]),
+    ]);
+    model.finish();
+    let name = |function: u64| {
+        let (table, slot) = model.naming_slot(function).unwrap();
+        model.slot_name(table, slot)
+    };
+    assert_eq!(name(0x1020), "Animal::slot_1");
+    // Held by Dog and Cat, whose base has another function there.
+    assert_eq!(name(0x1010), "Dog::slot_0");
+    assert_eq!(name(0x1080), "Stone::slot_0");
+    assert_eq!(model.naming_slot(0x9999), None);
+}
+
 /// Slot 0 of a class's second table is another function than slot 0 of its
 /// first: calls to the two do not read the same.
 #[test]

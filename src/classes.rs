@@ -386,6 +386,40 @@ impl ClassModel {
         name
     }
 
+    /// The table and slot that name `function`: of the classes whose tables
+    /// hold it the one all others derive from, which they have it from; the
+    /// first table where there is none.
+    pub(crate) fn naming_slot(&self, function: u64) -> Option<(usize, usize)> {
+        let held = self.slot_functions.get(&function)?;
+        let first = *held.first()?;
+        let mut classes = BTreeSet::new();
+        for &(table, _) in held {
+            let Some(class) = self.vtables[table].class else {
+                return Some(first);
+            };
+            classes.insert(class);
+        }
+        // Where the list is cut short, the class may be in none of it.
+        if classes.len() < 2 || held.len() >= MAX_HELD {
+            return Some(first);
+        }
+        let mut common = classes.clone();
+        for &class in &classes {
+            let bases = export::with_bases(self, class);
+            common.retain(|base| bases.contains(base));
+            if common.is_empty() {
+                return Some(first);
+            }
+        }
+        (held.iter().copied())
+            .filter(|&(table, _)| {
+                self.vtables[table]
+                    .class
+                    .is_some_and(|class| common.contains(&class))
+            })
+            .min_by_key(|&(table, _)| (self.vtables[table].offset != 0, table))
+    }
+
     fn finish(&mut self) {
         self.classes.truncate(MAX_CLASSES);
         self.vtables.truncate(MAX_VTABLES);
