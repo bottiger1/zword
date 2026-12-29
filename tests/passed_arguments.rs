@@ -751,3 +751,63 @@ fn a_direct_call_passes_on_what_the_function_received() {
         );
     }
 }
+
+/// `say` keeps every register it may have been given, so its code does not say
+/// how many a call passes: the conversions of the format string do. What the
+/// format does not take stays, and is marked where it was.
+#[test]
+fn a_format_string_says_which_arguments_its_call_has() {
+    for file in ["format_o1.dll", "format_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("five", "say_at(2, \"%d: %s of %s, %d\\n\", a, b, t->name, "),
+            ("looked_at", "say(\"%d and %d\\n\", a, b"),
+            ("one", "say(\"got %d\\n\", a"),
+            ("chosen", " : \"none\\n\", a, b"),
+            ("too_many", "say(\"only %d\\n\", a, t->name, t->kind + 1"),
+        ] {
+            let text = fixture.typed_text(function).replace("(uint32_t)", "");
+            assert!(text.contains(call), "{file} {function}: {text}");
+        }
+        let five = fixture.typed_text("five");
+        assert!(!five.contains("/*?*/"), "{file}: {five}");
+        // `(__int64)a` is all of a register, and the text has an `int`: to `...`
+        // that is half of one. So is the `0` of a null pointer, and a `5`.
+        for (function, call, marked) in [
+            (
+                "widened",
+                "say_at(2, \"%d %d %I64d %d\\n\", a, b, ",
+                [true, false],
+            ),
+            (
+                "nothing",
+                "say_at(2, \"%d %d %s %d\\n\", a, b, ",
+                [true, false],
+            ),
+            (
+                "counted",
+                "say_at(2, \"%d %d %lld %d\\n\", a, b, ",
+                [true, false],
+            ),
+            (
+                "wide",
+                "say_at(2, \"%d %d %I64d %s\\n\", a, b, ",
+                [false, false],
+            ),
+        ] {
+            let text = fixture.typed_text(function).replace("(uint32_t)", "");
+            let (_, rest) = text
+                .split_once(call)
+                .unwrap_or_else(|| panic!("{file} {function}: {text}"));
+            let rest = rest.split_once(");").unwrap().0;
+            let found: Vec<bool> = rest
+                .split(", ")
+                .map(|one| one.starts_with("/*?*/"))
+                .collect();
+            assert_eq!(found, marked, "{file} {function}: {text}");
+        }
+        // A `*` takes one too, and which is not worked out.
+        let stars = fixture.typed_text("stars");
+        assert!(stars.contains("/*?*/ b, "), "{file}: {stars}");
+    }
+}

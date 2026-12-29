@@ -17,12 +17,12 @@ const MAX_LINES: usize = 20_000;
 const MAX_WORDS: usize = 400;
 
 /// What the types say of the names of the text shown.
-struct Said<'c, 'a> {
+pub(super) struct Said<'c, 'a> {
     context: &'c Context<'a>,
     /// The parameters the header declares, and the globals.
-    roots: HashMap<String, Ty>,
+    pub(super) roots: HashMap<String, Ty>,
     /// The functions by the name the text calls them; None for one of two.
-    callees: HashMap<String, Option<u64>>,
+    pub(super) callees: HashMap<String, Option<u64>>,
     /// The calls of the lines by the end of the callee's name.
     calls: HashMap<(usize, usize), Signature>,
     /// What the virtual functions called so far take, by the callee's text
@@ -366,6 +366,23 @@ impl Context<'_> {
             && matches!(self.abi.name, "sysv-x86_64" | "win64")
     }
 
+    /// What the types say of the globals; of nothing else yet.
+    pub(super) fn globals_said(&self) -> Said<'_, '_> {
+        let mut said = Said {
+            context: self,
+            roots: HashMap::new(),
+            callees: HashMap::new(),
+            calls: HashMap::new(),
+            tables: RefCell::default(),
+        };
+        for (start, label) in self.labelled() {
+            if let Some(global) = self.globals.get(&start) {
+                said.roots.insert(label, global.ty.clone());
+            }
+        }
+        said
+    }
+
     /// Writes the lines of the whole function with the conversions its
     /// integers need, and gives what each line changed reads as. The header
     /// has the result of `signature` where `result_shown`.
@@ -403,18 +420,7 @@ impl Context<'_> {
         let returns = returns
             .filter(|ty| matches!(ty, Type::Int(_)))
             .unwrap_or(Type::Other);
-        let mut said = Said {
-            context: self,
-            roots: HashMap::new(),
-            callees: HashMap::new(),
-            calls: HashMap::new(),
-            tables: RefCell::default(),
-        };
-        for (start, label) in self.labelled() {
-            if let Some(global) = self.globals.get(&start) {
-                said.roots.insert(label, global.ty.clone());
-            }
-        }
+        let mut said = self.globals_said();
         let mut stated = HashMap::new();
         // Shown as the same number by another name: the declaration's wins.
         let mut same = HashSet::new();
@@ -592,7 +598,7 @@ impl Context<'_> {
 
 /// Each call of a function known by its address in the lines from `first`
 /// on: the line, where the name stands in its text, and the function.
-fn called_names(
+pub(super) fn called_names(
     lines: &[SourceLine],
     edits: &[Vec<LineEdit>],
     texts: &[Shown],
@@ -612,17 +618,17 @@ fn called_names(
     found
 }
 
-struct Parameter {
+pub(super) struct Parameter {
     /// Where the header declares it.
     from: usize,
     to: usize,
-    ty: String,
-    name: String,
+    pub(super) ty: String,
+    pub(super) name: String,
 }
 
 /// The integer type of the result, where it is one ([`returned`]), and the
 /// parameters `head` declares.
-fn header_parts(head: &str) -> Option<(Option<String>, Vec<Parameter>)> {
+pub(super) fn header_parts(head: &str) -> Option<(Option<String>, Vec<Parameter>)> {
     let code = operand::code(head)?;
     let end = code.trim_end().strip_suffix('{')?.trim_end();
     let close = end.strip_suffix(')')?.len();

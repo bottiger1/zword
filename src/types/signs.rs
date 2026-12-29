@@ -1746,12 +1746,8 @@ pub(crate) struct Text<'t> {
     pub used: HashSet<String>,
 }
 
-/// The lines of `text` written anew, by their place, and the parameters
-/// that have the type of the prototype now.
-pub(crate) fn settle(
-    text: &Text<'_>,
-    places: &dyn Places,
-) -> (HashMap<usize, String>, HashSet<String>) {
+/// What `text` declares; `codes` are its lines without their comments.
+fn names_of(text: &Text<'_>, codes: &[Option<String>]) -> Names {
     let mut names = Names::default();
     let mut declare = |name: &str, ty: Type| {
         *names.declared.entry(name.to_owned()).or_default() += 1;
@@ -1765,7 +1761,6 @@ pub(crate) fn settle(
     for (name, ty) in &text.parameters {
         declare(name, spelled(ty));
     }
-    let codes: Vec<Option<String>> = text.lines.iter().map(|line| operand::code(line)).collect();
     for code in codes.iter().flatten() {
         let at = code.len() - code.trim_start().len();
         let head = match code[at..].strip_prefix("for (") {
@@ -1785,6 +1780,44 @@ pub(crate) fn settle(
         }
     }
     names.used = used;
+    names
+}
+
+/// The types C gives the expressions `spans` of `text`, each by its line and
+/// its place in that; [`Type::Other`] where that is not known.
+pub(crate) fn types(
+    text: &Text<'_>,
+    places: &dyn Places,
+    spans: &[(usize, usize, usize)],
+) -> Vec<Type> {
+    let codes: Vec<Option<String>> = text.lines.iter().map(|line| operand::code(line)).collect();
+    let names = names_of(text, &codes);
+    (spans.iter())
+        .map(|&(line, from, to)| {
+            let Some(code) = codes[line].clone().filter(|code| code.len() <= MAX_LINE) else {
+                return Type::Other;
+            };
+            let mut reader = Reader {
+                text: text.lines[line],
+                code,
+                names: &names,
+                places,
+                nodes: Vec::new(),
+            };
+            let root = reader.read(from, to, 0);
+            reader.nodes[root].ty
+        })
+        .collect()
+}
+
+/// The lines of `text` written anew, by their place, and the parameters
+/// that have the type of the prototype now.
+pub(crate) fn settle(
+    text: &Text<'_>,
+    places: &dyn Places,
+) -> (HashMap<usize, String>, HashSet<String>) {
+    let codes: Vec<Option<String>> = text.lines.iter().map(|line| operand::code(line)).collect();
+    let names = names_of(text, &codes);
     let lines: Vec<Option<Line>> = (text.lines.iter())
         .map(|text| line(text, &names, places))
         .collect();

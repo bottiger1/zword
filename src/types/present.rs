@@ -105,6 +105,7 @@ pub(crate) use mirrors::READ_IN_PLACE;
 pub(crate) use own::{GIVES_NOTHING, STATED_VOID, caller_reads, float_literal};
 mod declared_widths;
 mod elements;
+mod formats;
 mod globals;
 mod groups;
 mod members;
@@ -2453,6 +2454,14 @@ fn apply_under(
         } else {
             context.write_signs(&naming.signs, lines, &mut edits);
         }
+    }
+    // After the signs: an argument has the width the text gives it then.
+    if whole_text {
+        naming.formats = context.settle_formats(lines, &mut edits);
+    } else {
+        context.write_signs(&naming.formats, lines, &mut edits);
+    }
+    if neighbours.is_some_and(|neighbours| neighbours.readable()) {
         // After the signs: a variable now has its member's type.
         if function.len() == lines.len() {
             settled = (!context.parked.is_empty()).then(|| edits.clone());

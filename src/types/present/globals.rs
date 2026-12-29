@@ -67,6 +67,9 @@ pub(super) struct Naming {
     /// What lines read as with the conversions of their integers
     /// ([`Context::settle_signs`]).
     pub(super) signs: HashMap<String, String>,
+    /// What those read as whose arguments a format string proves
+    /// ([`Context::settle_formats`]).
+    pub(super) formats: HashMap<String, String>,
 }
 
 impl Naming {
@@ -697,6 +700,7 @@ impl Context<'_> {
             .collect();
         Naming {
             signs: HashMap::new(),
+            formats: HashMap::new(),
             labels,
             externs,
             notes,

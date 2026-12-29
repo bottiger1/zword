@@ -26,7 +26,7 @@ use crate::decompile::guesses::{code_ranges, in_code};
 use crate::decompile::literals::{self, StringWindow, string_literal};
 
 /// The address `&g_5000`, or `(uint64_t)&g_5000`, is.
-fn placeholder(text: &str) -> Option<u64> {
+pub(super) fn placeholder(text: &str) -> Option<u64> {
     let text = text.strip_prefix("(uint64_t)").unwrap_or(text);
     let digits = text.strip_prefix("&g_")?;
     let hexadecimal = digits.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -35,7 +35,7 @@ fn placeholder(text: &str) -> Option<u64> {
 
 /// `text` without the spaces around it, a comment behind it and parentheses
 /// around all of it, as a span.
-fn bare(text: &str, (mut from, mut to): (usize, usize)) -> (usize, usize) {
+pub(super) fn bare(text: &str, (mut from, mut to): (usize, usize)) -> (usize, usize) {
     loop {
         let part = &text[from..to];
         from += part.len() - part.trim_start().len();
@@ -54,7 +54,7 @@ fn bare(text: &str, (mut from, mut to): (usize, usize)) -> (usize, usize) {
 }
 
 /// The values of the choice in `span`, `c ? a : b`, or its one value.
-fn arms(text: &str, span: (usize, usize), depth: usize, out: &mut Vec<(usize, usize)>) {
+pub(super) fn arms(text: &str, span: (usize, usize), depth: usize, out: &mut Vec<(usize, usize)>) {
     let (from, to) = bare(text, span);
     let code = code_ranges(&text[from..to]);
     let mut open = 0i32;
@@ -93,6 +93,33 @@ fn arms(text: &str, span: (usize, usize), depth: usize, out: &mut Vec<(usize, us
 /// each argument it takes: whether it is `%s` for characters of one byte.
 /// `None` where it has one no C library knows.
 fn conversions(text: &str) -> Option<Vec<bool>> {
+    let taken = taken(text)?;
+    Some(
+        taken
+            .into_iter()
+            .map(|taken| taken == Taken::Text)
+            .collect(),
+    )
+}
+
+/// What a conversion of a format takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// Characters of one byte.
+    Text,
+    /// An integer of 64 bits or another pointer, on Windows.
+    Wide,
+    /// An integer of no more than 32 bits, on Windows.
+    Integer,
+    Float,
+    /// `printf` takes a width for a `*`, and `scanf` nothing; `%n` is none a
+    /// text means by accident, but a library may refuse it; `100% done` has the
+    /// conversion `% d`, and is as likely given nothing.
+    Doubtful,
+}
+
+/// What each conversion of the format literal `text` starts with takes.
+pub(super) fn taken(text: &str) -> Option<Vec<Taken>> {
     let end = literal_length(text).filter(|_| text.starts_with('"'))?;
     let mut rest = text[1..end - 1].chars().peekable();
     let mut out = Vec::new();
@@ -103,32 +130,41 @@ fn conversions(text: &str) -> Option<Vec<bool>> {
         if rest.next_if_eq(&'%').is_some() {
             continue;
         }
+        let mut spaced = false;
         while let Some(c) = rest.next_if(|c| "-+ #0123456789.*'".contains(*c)) {
+            spaced |= c == ' ';
             if c == '*' {
-                out.push(false);
+                out.push(Taken::Doubtful);
             }
         }
         let mut size = String::new();
         while let Some(c) = rest.next_if(|c| "hlLqjztwI".contains(*c)) {
             size.push(c);
             if c == 'I' {
-                while rest
-                    .next_if(|c| matches!(c, '3' | '2' | '6' | '4'))
-                    .is_some()
-                {}
+                while let Some(c) = rest.next_if(|c| matches!(c, '3' | '2' | '6' | '4')) {
+                    size.push(c);
+                }
             }
         }
-        match rest.next()? {
-            's' => out.push(matches!(size.as_str(), "" | "h")),
-            c if "diouxXcCSpneEfFgGaA".contains(c) => out.push(false),
+        out.push(match rest.next()? {
+            's' if matches!(size.as_str(), "" | "h") => Taken::Text,
+            'n' => Taken::Doubtful,
+            c if "sdiouxXcCSpeEfFgGaA".contains(c) && spaced => Taken::Doubtful,
+            's' | 'S' | 'p' => Taken::Wide,
+            'c' | 'C' => Taken::Integer,
+            c if "diouxX".contains(c) => match size.as_str() {
+                "" | "h" | "hh" | "l" | "I32" => Taken::Integer,
+                _ => Taken::Wide,
+            },
+            c if "eEfFgGaA".contains(c) => Taken::Float,
             _ => return None,
-        }
+        });
     }
     Some(out)
 }
 
 /// The length of the string literal `text` starts with.
-fn literal_length(text: &str) -> Option<usize> {
+pub(super) fn literal_length(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 1;
     while *bytes.get(at)? != b'"' {
@@ -138,7 +174,7 @@ fn literal_length(text: &str) -> Option<usize> {
 }
 
 /// The literal of `(uint64_t)"server"`, the cast left out.
-fn cast_literal(text: &str) -> Option<&str> {
+pub(super) fn cast_literal(text: &str) -> Option<&str> {
     text.strip_prefix("(uint64_t)").filter(|literal| {
         literal.starts_with('"') && literal_length(literal) == Some(literal.len())
     })
@@ -543,7 +579,7 @@ impl Context<'_> {
     /// The literal of the printable text from `address` up to a NUL, in memory
     /// nothing writes: what reads up to the NUL there reads the same of it.
     /// `None` where the set names the address.
-    fn text_there(&self, address: u64) -> Option<String> {
+    pub(super) fn text_there(&self, address: u64) -> Option<String> {
         if self.enclosing(address).is_some() || self.global_label(address).is_some() {
             return None;
         }
@@ -1133,6 +1169,21 @@ mod tests {
         assert_eq!(of(r#""%y %s""#), None);
         assert_eq!(of(r#"L"%s""#), None);
         assert_eq!(of("v1"), None);
+        use Taken::{Doubtful, Float, Integer, Text, Wide};
+        assert_eq!(
+            taken(r#""%s %I64d %ls %-5.2f %p""#).unwrap(),
+            [Text, Wide, Wide, Float, Wide]
+        );
+        assert_eq!(
+            taken(r#""%ld %I32u %hhx %lld %zu %Ix %S %c""#).unwrap(),
+            [Integer, Integer, Integer, Wide, Wide, Wide, Wide, Integer]
+        );
+        assert_eq!(taken(r#""%*d""#).unwrap(), [Doubtful, Integer]);
+        assert_eq!(taken(r#""100% done""#).unwrap(), [Doubtful]);
+        assert_eq!(taken(r#""%d%n""#).unwrap(), [Integer, Doubtful]);
+        assert_eq!(taken(r#""%2$s %1$s""#), None);
+        assert_eq!(taken(r#""%Z""#), None);
+        assert_eq!(taken(r#""100%% %%d""#).unwrap(), []);
     }
 
     #[test]
