@@ -339,6 +339,14 @@ pub struct Tree {
     /// the frame their address starts in (`hide_saves`), which the text
     /// states.
     pub stores_within_objects: u32,
+    /// Printed stores of unknown reach through an address no frame address
+    /// is found in, taken to stay within the object it points into
+    /// (`hide_saves`), which the text states.
+    pub stores_not_found: u32,
+    /// Those of [`Self::return_slot_stores`] that would be counted there if
+    /// the function were known to have its frame to itself
+    /// (`Function::own_frame`).
+    pub lone_frame_stores: u32,
     /// Frame addresses with an index, and the slots shown apart from the
     /// frame (`indexed_frame`).
     pub indexed: super::indexed_frame::IndexedFrame,
@@ -2951,6 +2959,9 @@ struct Plan {
     /// Other printed stores that could reach the return address only by
     /// leaving the object of the frame their address starts in.
     stores_within_objects: u32,
+    /// See [`Tree::stores_not_found`] and [`Tree::lone_frame_stores`].
+    stores_not_found: u32,
+    lone_frame_stores: u32,
     indexed: super::indexed_frame::IndexedFrame,
     homes: super::home_space::Homes,
     variadic: super::home_space::VariadicSpills,
@@ -3112,6 +3123,7 @@ fn hide_saves(
     let (mut return_slot_stores, mut bounded_stores) = (0_u32, 0_u32);
     let mut bounded_through_calls = false;
     let mut stores_within_objects = 0_u32;
+    let (mut stores_not_found, mut lone_frame_stores) = (0_u32, 0_u32);
     let mut indexed = super::indexed_frame::IndexedFrame::default();
     // Whether every access whose reach is not known starts from an object
     // that is no save (`local_origins`).
@@ -3171,7 +3183,7 @@ fn hide_saves(
             },
             |addr, bytes| variable_stack_reach(function, calls, addr, sp, &memory, bytes).flatten(),
         );
-        for (&Access { store, addr, reach }, &(_, all)) in accesses.iter().zip(&in_objects) {
+        for (&Access { store, addr, reach }, &(_, within)) in accesses.iter().zip(&in_objects) {
             if !store || !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
             }
@@ -3181,10 +3193,15 @@ fn hide_saves(
             {
                 bounded_stores += 1;
                 bounded_through_calls |= through_calls;
-            } else if all {
-                stores_within_objects += 1;
             } else {
-                return_slot_stores += 1;
+                match within {
+                    Some(Within::Found) => stores_within_objects += 1,
+                    Some(Within::Unfound) if function.own_frame => stores_not_found += 1,
+                    _ => {
+                        return_slot_stores += 1;
+                        lone_frame_stores += u32::from(within.is_some());
+                    }
+                }
             }
         }
     }
@@ -3457,6 +3474,8 @@ fn hide_saves(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        stores_not_found,
+        lone_frame_stores,
         indexed,
     }
 }
@@ -3467,6 +3486,17 @@ struct Access {
     store: bool,
     addr: ValueId,
     reach: Reach,
+}
+
+/// How an access of unknown reach is known to stay within an object, as in
+/// any valid C or C++ source ([`local_origins`]).
+#[derive(Clone, Copy)]
+enum Within {
+    /// One of the frame, below the saves.
+    Found,
+    /// The one its address points into. No frame address is found in that
+    /// address, though parts of one may be in it.
+    Unfound,
 }
 
 /// A printed store that only the compiler's own code reads back: the text
@@ -3496,12 +3526,16 @@ pub enum PrivateKind {
 /// a save of `saves` or the return address, and whether no other frame address
 /// can be in what it is made from: those objects are found and lie below the
 /// saves, and so is each frame address the function computes with
-/// ([`computed_with`]). The frame addresses an access is made
-/// from ([`object_origins`]) each are an address the function hands to a
-/// call (in a register or a slot it never reads), one in what it loads or stores at a constant offset or right after
-/// it (`*++p`), or one in the first element from such an address. Any other stack address (`fp - 2` of
-/// `__builtin_frame_address(0)`, one only stored or only indexed) is not
-/// known to be one of an object, and code may well use it to reach the
+/// ([`computed_with`]). Where all of those do, an address no frame address is
+/// found in has the second too ([`Within::Unfound`]). That holds only in a frame
+/// the function has to itself (`Function::own_frame`): what a landing pad leaves
+/// there, or the function a landing pad belongs to, is not looked at. The frame
+/// addresses an access is made from ([`object_origins`]) each are an address the
+/// function hands to a call (in a register or a slot it never reads), one in
+/// what it loads or stores at a constant offset or right after it (`*++p`), or
+/// one in the first element from such an address. Any other stack address
+/// (`fp - 2` of `__builtin_frame_address(0)`, one only stored or only indexed) is
+/// not known to be one of an object, and code may well use it to reach the
 /// saves; under Microsoft x64 it is, as that compiler has no such builtin.
 /// So are the stack arguments of a call, at the stack pointer it is made with.
 #[allow(clippy::too_many_arguments)]
@@ -3514,7 +3548,7 @@ fn local_origins(
     stored: &[ValueId],
     saves: &[(i64, i64)],
     accesses: &[Access],
-) -> Vec<(bool, bool)> {
+) -> Vec<(bool, Option<Within>)> {
     if accesses.is_empty() {
         return Vec::new();
     }
@@ -3602,15 +3636,19 @@ fn local_origins(
         let Some(Origins { origins, cut }) =
             object_origins(function, calls, access.addr, sp, memory, &stored)
         else {
-            return (false, false);
+            return (false, None);
         };
         let local = origins.iter().all(in_object);
-        let all = only_objects
-            && local
-            && !cut
-            && !origins.is_empty()
-            && origins.iter().all(|&(origin, _)| origin < lowest);
-        (local, all)
+        let all =
+            only_objects && local && !cut && origins.iter().all(|&(origin, _)| origin < lowest);
+        // Without an origin the address holds no frame address, or parts of
+        // some (an index cut from the result of a call that was handed one):
+        // with `only_objects` these are of an object's address.
+        let within = all.then_some(match origins.is_empty() {
+            true => Within::Unfound,
+            false => Within::Found,
+        });
+        (local, within)
     };
     accesses.iter().map(local).collect()
 }
@@ -4023,6 +4061,9 @@ struct Saves {
     /// Other printed stores that could reach the return address only by
     /// leaving the object of the frame their address starts in.
     stores_within_objects: u32,
+    /// See [`Tree::stores_not_found`] and [`Tree::lone_frame_stores`].
+    stores_not_found: u32,
+    lone_frame_stores: u32,
     /// Frame addresses with an index (`indexed_frame`).
     indexed: super::indexed_frame::IndexedFrame,
 }
@@ -4996,6 +5037,8 @@ fn plan(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        stores_not_found,
+        lone_frame_stores,
         indexed,
     } = hide_saves(function, calls, convention, &marked, &mut kind);
     // Under the readable-declarations layer: Microsoft x64 parameter
@@ -5067,6 +5110,8 @@ fn plan(
         bounded_stores,
         bounded_through_calls,
         stores_within_objects,
+        stores_not_found,
+        lone_frame_stores,
         indexed,
         homes,
         variadic,
@@ -9763,6 +9808,8 @@ fn build_layout(
         bounded_stores: builder.plan.bounded_stores,
         bounded_through_calls: builder.plan.bounded_through_calls,
         stores_within_objects: builder.plan.stores_within_objects,
+        stores_not_found: builder.plan.stores_not_found,
+        lone_frame_stores: builder.plan.lone_frame_stores,
         indexed: builder.plan.indexed.clone(),
         for_loops: Vec::new(),
         early_loads,

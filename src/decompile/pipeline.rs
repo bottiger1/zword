@@ -155,6 +155,10 @@ pub struct GraphSideInfo {
     /// memory has changed (`setjmp`). Not stored.
     #[serde(skip)]
     pub(crate) handled_frame: bool,
+    /// The function's code may go on after such code
+    /// (`stack_floor::goes_on_after_other_code`). Not stored.
+    #[serde(skip)]
+    pub(crate) resumed_frame: bool,
     /// Where the function's FH3 `FuncInfo` keeps the runtime's exception
     /// state, from the entry stack pointer. Not stored.
     #[serde(skip)]
@@ -275,6 +279,20 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 15] = [
     // routine: the text names it there.
     pe_catch::ROUTINE_EXIT_WARNING_PREFIX,
 ];
+
+impl GraphSideInfo {
+    /// Whether this code never goes on after other code has run in its frame,
+    /// as far as the exception tables say, and is itself no code that runs in
+    /// another function's or goes on there.
+    fn runs_alone(&self) -> bool {
+        !self.resumed_frame
+            && !self.landing_pad
+            && !self.continuation
+            && self.pad_entry.is_none()
+            && self.fragment_exits.is_empty()
+            && self.routine_exits.is_empty()
+    }
+}
 
 /// Whether code only an exception reaches may run in the function's frame, as
 /// far as the exception tables read say, or code after a `setjmp` again.
@@ -478,6 +496,7 @@ impl GraphSideInfo {
             pad_entry: None,
             handler_by_data: handler_by_data(&graph.warnings),
             handled_frame: handled_frame(graph),
+            resumed_frame: super::stack_floor::goes_on_after_other_code(graph),
             exception_state: exception_state(graph),
             lowest_stack_pointer: super::stack_floor::lowest_stack_pointer(graph),
         }
@@ -5741,16 +5760,30 @@ fn native_keeping(
                     && super::return_uses::hardening_zeroes(&ir).is_empty()
                     && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
                 super::x86_atomic::mark(&mut function, &ir);
-                match emit_text::emit_typed(
-                    &ir,
-                    &function,
-                    &table,
-                    &summary,
-                    profile,
-                    jump_tables,
-                    budget,
-                    types.as_ref(),
-                ) {
+                let emit = |function: &super::hir::Function, budget: Budget| {
+                    emit_text::emit_typed(
+                        &ir,
+                        function,
+                        &table,
+                        &summary,
+                        profile,
+                        jump_tables,
+                        budget,
+                        types.as_ref(),
+                    )
+                };
+                let mut text = emit(&function, budget.clone());
+                // Only then are the frame addresses this code leaves in the
+                // frame all that it may find there.
+                if (text.as_ref()).is_ok_and(|text| text.tree.lone_frame_stores > 0)
+                    && side.as_ref().is_some_and(GraphSideInfo::runs_alone)
+                    && callees.part_owner(function.entry).is_none()
+                    && callees.entered_by_call(function.entry)
+                {
+                    function.own_frame = true;
+                    text = emit(&function, budget);
+                }
+                match text {
                     Ok(result) => {
                         let mut decompilation = result.decompilation;
                         decompilation.return_type = function

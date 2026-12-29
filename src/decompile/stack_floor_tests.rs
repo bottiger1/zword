@@ -1,7 +1,7 @@
 //! The lowest stack pointer of a function (`stack_floor`), from one block
 //! of x86-64 instruction bytes.
 
-use super::stack_floor::{lowest_stack_pointer, stack_facts};
+use super::stack_floor::{goes_on_after_other_code, lowest_stack_pointer, stack_facts};
 use crate::analysis::{
     AnalysisStatus, Block, ExceptionCleanup, ExceptionCleanupEvidence, FunctionGraph,
     PeExceptionScopeEvidence, PeExceptionTermination,
@@ -325,7 +325,7 @@ fn the_stores_in_the_frame_are_known() {
 /// `__try` or a `catch` one that runs code of the program in the frame.
 #[test]
 fn a_cookie_check_is_no_code_an_exception_runs_in_the_frame() {
-    let guarded = |change: &dyn Fn(&mut ExceptionCleanup)| {
+    let shared = |change: &dyn Fn(&mut ExceptionCleanup)| {
         let mut graph = graph(&[&[0xc3]]);
         graph.warnings = vec![format!(
             "{}0x1700 is identified by its code: every path returns ExceptionContinueSearch",
@@ -360,9 +360,39 @@ fn a_cookie_check_is_no_code_an_exception_runs_in_the_frame() {
         };
         change(&mut cleanup);
         graph.exception_cleanup = Some(Box::new(cleanup));
-        stack_facts(&graph).unwrap().guarded
+        let guarded = stack_facts(&graph).unwrap().guarded;
+        let resumed = goes_on_after_other_code(&graph);
+        (guarded, resumed)
     };
+    let resumed = |change: &dyn Fn(&mut ExceptionCleanup)| shared(change).1;
+    let guarded = |change: &dyn Fn(&mut ExceptionCleanup)| shared(change).0;
     assert!(!guarded(&|_| {}));
+    // The cleanups of a function without a catch run when it is left.
+    let kind = |kind: &'static str| {
+        move |cleanup: &mut ExceptionCleanup| {
+            cleanup.evidence.pe_scope_table.as_mut().unwrap().kind = kind.to_owned();
+        }
+    };
+    assert!(!resumed(&|_| {}));
+    assert!(!resumed(&kind("fh3_catch")));
+    assert!(!resumed(&kind("fh4")));
+    assert!(resumed(&kind("c_scope")));
+    assert!(resumed(&|cleanup| cleanup.evidence.pe_scope_table = None));
+    assert!(resumed(&|cleanup| {
+        cleanup.evidence.lsda_address = Some(0x2000);
+    }));
+    let info = |unsupported: &[&str]| crate::analysis::PeFh4Evidence {
+        function_info_address: 0x4448,
+        unwind_actions: Vec::new(),
+        catch_continuations: Vec::new(),
+        unsupported: unsupported.iter().map(ToString::to_string).collect(),
+    };
+    for (unsupported, expected) in [(&[][..], false), (&["a catch"][..], true)] {
+        let found = resumed(&|cleanup| {
+            cleanup.evidence.pe_scope_table.as_mut().unwrap().fh4 = Some(info(unsupported));
+        });
+        assert_eq!(found, expected);
+    }
     for kind in ["c_scope", "fh3_catch", "fh4"] {
         assert!(guarded(&|cleanup| {
             cleanup.evidence.pe_scope_table.as_mut().unwrap().kind = kind.to_owned();

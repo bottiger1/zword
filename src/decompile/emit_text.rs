@@ -297,6 +297,12 @@ pub(crate) const BOUNDED_STORES: &str =
 pub(crate) const STORES_WITHIN_OBJECTS: &str =
     "stores through a frame address stay within the object it starts in";
 
+/// The assumption that a store through an address no frame address is found
+/// in, but parts of one may be, stays within the object it points into
+/// (`emit::Tree::stores_not_found`).
+pub(crate) const STORES_NOT_FOUND: &str =
+    "stores through an address no frame address is found in stay within the object it points into";
+
 /// The assumption that a call reaches only the objects it is handed: it
 /// keeps the saves of a frame address handed to it, and gives back only
 /// what it is handed.
@@ -8990,8 +8996,15 @@ impl Printer<'_> {
                 BOUNDED_STORES.to_owned()
             });
         }
-        if self.tree.stores_within_objects > 0 {
-            parts.push(format!("{STORES_WITHIN_OBJECTS}, {CALLS_REACH_HANDED}"));
+        let within = [
+            (self.tree.stores_within_objects, STORES_WITHIN_OBJECTS),
+            (self.tree.stores_not_found, STORES_NOT_FOUND),
+        ];
+        let within: Vec<&str> = (within.into_iter())
+            .filter_map(|(stores, clause)| (stores > 0).then_some(clause))
+            .collect();
+        if !within.is_empty() {
+            parts.push(format!("{}, {CALLS_REACH_HANDED}", within.join(", ")));
         }
         // An address that starts outside every object leaves the function
         // partial instead; the clause above covers those only stores use.

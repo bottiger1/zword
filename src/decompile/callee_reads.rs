@@ -4246,6 +4246,12 @@ impl StoredReads {
         built
     }
 
+    /// Whether the image shows that `entry` is entered by a call
+    /// ([`crate::entered_by_call`]).
+    pub fn entered_by_call(&self, entry: u64) -> bool {
+        (self.image()).is_some_and(|image| crate::entered_by_call::shown(image, entry, true))
+    }
+
     /// The function the code at `entry` is a part of, when the image's
     /// unwind table chains its row to another function's
     /// (`Image::pe_x64_chained_owner`) or makes it a cold part of one

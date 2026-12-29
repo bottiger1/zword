@@ -1293,6 +1293,12 @@ pub struct Function {
     /// clause. Not stored.
     #[serde(skip)]
     pub entry_registers_declared: bool,
+    /// The function is entered by a call and never goes on after other code has
+    /// run in its frame (`stack_floor::goes_on_after_other_code`); it is no
+    /// landing pad, funclet or part of a function. Set only where the text needs
+    /// it (`emit::Tree::lone_frame_stores`). Not stored.
+    #[serde(skip)]
+    pub own_frame: bool,
     /// The text reads the direction flag the function is entered with as
     /// clear, as every x86 convention requires (`entry_direction::run`).
     /// Not stored.

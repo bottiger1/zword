@@ -711,6 +711,14 @@ pub trait CalleeSource {
     fn part_owner(&self, _entry: u64) -> Option<PartOwner> {
         None
     }
+
+    /// Whether the image shows that `entry` is entered by a call, and is no
+    /// part, landing pad or funclet of another function
+    /// ([`crate::entered_by_call`]). The answer must be a function of the
+    /// image and the address alone.
+    fn entered_by_call(&self, _entry: u64) -> bool {
+        false
+    }
 }
 
 /// The function a part of another function belongs to

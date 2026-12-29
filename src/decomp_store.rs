@@ -3464,9 +3464,13 @@ mod callee_log {
         /// which are then written even when empty.
         declared_arguments: BTreeMap<u64, u32>,
         /// The addresses `CalleeSource::ignores_rax` answered yes for.
-        /// Encoded last, only when not empty; the declared arguments are
-        /// then written even when empty.
+        /// Encoded after the declared arguments, which are then written even
+        /// when empty.
         rax_ignored: BTreeSet<u64>,
+        /// The addresses `CalleeSource::entered_by_call` answered yes for.
+        /// Encoded last, only when not empty; the ignored RAX values are
+        /// then written even when empty.
+        called_entries: BTreeSet<u64>,
     }
 
     /// [`DeclaredArguments`] as one number, from the low bit up: the least
@@ -3531,6 +3535,7 @@ mod callee_log {
                 && self.left_alone.is_empty()
                 && self.declared_arguments.is_empty()
                 && self.rax_ignored.is_empty()
+                && self.called_entries.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3553,7 +3558,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let declared = !self.declared_arguments.is_empty() || !self.rax_ignored.is_empty();
+            let ignored = !self.rax_ignored.is_empty() || !self.called_entries.is_empty();
+            let declared = !self.declared_arguments.is_empty() || ignored;
             let left = !self.left_alone.is_empty() || declared;
             let uses = !self.argument_uses.is_empty() || left;
             let registers = !self.register_hand_ons.is_empty() || uses;
@@ -3725,13 +3731,11 @@ mod callee_log {
             if declared {
                 push_masks(out, entry, &self.declared_arguments);
             }
-            if !self.rax_ignored.is_empty() {
-                push_varint(out, self.rax_ignored.len() as u64);
-                let mut previous = entry;
-                for &address in &self.rax_ignored {
-                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    previous = address;
-                }
+            if ignored {
+                push_addresses(out, entry, &self.rax_ignored);
+            }
+            if !self.called_entries.is_empty() {
+                push_addresses(out, entry, &self.called_entries);
             }
         }
 
@@ -4129,22 +4133,23 @@ mod callee_log {
             let rax_ignored = if input.0.is_empty() {
                 BTreeSet::new()
             } else {
-                let count = input.varint()?;
+                let ignored = read_addresses(input, entry, "ignored RAX value")?;
+                // Empty only when called entries follow: one encoding.
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
-                    "callee answers have an invalid section of ignored RAX values"
+                    !ignored.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty section of ignored RAX values"
                 );
-                let mut addresses = BTreeSet::new();
-                let mut previous = entry;
-                for _ in 0..count {
-                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
-                    ensure!(
-                        addresses.insert(address),
-                        "callee answers repeat an ignored RAX value"
-                    );
-                    previous = address;
-                }
-                addresses
+                ignored
+            };
+            let called_entries = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let called = read_addresses(input, entry, "called entry")?;
+                ensure!(
+                    !called.is_empty(),
+                    "callee answers have an empty section of called entries"
+                );
+                called
             };
             let extension = Self {
                 defined_names,
@@ -4175,6 +4180,7 @@ mod callee_log {
                 left_alone,
                 declared_arguments,
                 rax_ignored,
+                called_entries,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4185,6 +4191,32 @@ mod callee_log {
     }
 
     /// Register masks by address, none of them 0.
+    /// The addresses `push_addresses` wrote, each once.
+    fn read_addresses(input: &mut Reader<'_>, entry: u64, what: &str) -> Result<BTreeSet<u64>> {
+        let count = input.varint()?;
+        ensure!(
+            count <= input.0.len() as u64,
+            "callee answers have an invalid {what} section"
+        );
+        let mut addresses = BTreeSet::new();
+        let mut previous = entry;
+        for _ in 0..count {
+            let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+            ensure!(addresses.insert(address), "callee answers repeat a {what}");
+            previous = address;
+        }
+        Ok(addresses)
+    }
+
+    fn push_addresses(out: &mut Vec<u8>, entry: u64, addresses: &BTreeSet<u64>) {
+        push_varint(out, addresses.len() as u64);
+        let mut previous = entry;
+        for &address in addresses {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            previous = address;
+        }
+    }
+
     fn read_masks<T: TryFrom<u64> + Default + PartialEq>(
         input: &mut Reader<'_>,
         entry: u64,
@@ -4628,6 +4660,10 @@ mod callee_log {
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             let json = self.extension.unread_results.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
+        }
+
+        fn entered_by_call(&self, entry: u64) -> bool {
+            self.extension.called_entries.contains(&entry)
         }
 
         fn part_owner(&self, entry: u64) -> Option<PartOwner> {
@@ -5075,6 +5111,15 @@ mod callee_log {
             answer
         }
 
+        /// What this run's image shows of an entry.
+        fn entered_by_call(&self, entry: u64) -> bool {
+            let answer = self.inner.entered_by_call(entry);
+            if answer {
+                self.log.borrow_mut().extension.called_entries.insert(entry);
+            }
+            answer
+        }
+
         /// The owner of a part, as this run's image tables gave it.
         fn part_owner(&self, entry: u64) -> Option<PartOwner> {
             let answer = self.inner.part_owner(entry);
@@ -5442,6 +5487,31 @@ mod callee_log_tests {
         let mut invalid = bytes;
         *invalid.last_mut().unwrap() = 6;
         assert!(CalleeLog::decode(&invalid, 0x1064).is_err());
+        Ok(())
+    }
+
+    /// Entries shown to be called replay from the log, after the sections
+    /// before them written empty, one address after another.
+    #[test]
+    fn called_entry_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Entries;
+        impl CalleeSource for Entries {
+            fn entered_by_call(&self, entry: u64) -> bool {
+                entry != 0x1064
+            }
+        }
+        let recording = Recording::new(&Entries);
+        let entries = [0x1064, 0x1087, 0x1080];
+        let answers = entries.map(|entry| recording.entered_by_call(entry));
+        assert_eq!(answers, [false, true, true]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1064)?;
+        let replay = CalleeLog::decode(&bytes, 0x1064)?;
+        assert_eq!(replay, log);
+        assert_eq!(entries.map(|entry| replay.entered_by_call(entry)), answers);
+        let mut twice = bytes;
+        *twice.last_mut().unwrap() = 0;
+        assert!(CalleeLog::decode(&twice, 0x1064).is_err());
         Ok(())
     }
 

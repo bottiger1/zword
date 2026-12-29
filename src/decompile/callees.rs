@@ -2541,6 +2541,10 @@ impl CalleeSource for CalleeNames {
         })
     }
 
+    fn entered_by_call(&self, entry: u64) -> bool {
+        (self.reads.as_ref()).is_some_and(|reads| reads.entered_by_call(entry))
+    }
+
     fn part_owner(&self, entry: u64) -> Option<super::calls::PartOwner> {
         self.reads.as_ref()?.part_owner(entry)
     }

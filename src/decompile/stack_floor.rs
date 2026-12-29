@@ -274,6 +274,38 @@ fn only_checks_the_cookie(cleanup: &crate::analysis::ExceptionCleanup) -> bool {
         })
 }
 
+/// Whether the function's code may go on after other code has run in its frame:
+/// a landing pad, a catch, a `__try`'s handler or a second return of a call.
+/// Not after a cookie check, nor after the cleanups of a C++ function without a
+/// catch that takes the exception up: the unwinder leaves the frame then. True
+/// as well where the exception tables were not all read.
+pub(super) fn goes_on_after_other_code(graph: &FunctionGraph) -> bool {
+    let resumed = graph.exception_cleanup.as_ref().is_some_and(|cleanup| {
+        let evidence = &cleanup.evidence;
+        evidence.lsda_address.is_some()
+            || evidence.go_recovery.is_some()
+            || !evidence.call_sites.is_empty()
+            || !evidence.pe_scope_table.as_ref().is_some_and(|scope| {
+                matches!(
+                    scope.kind.as_str(),
+                    "gs_cookie_check" | "fh3_catch" | "fh4" | "continue_search"
+                ) && scope.termination_callbacks.is_empty()
+                    && scope.fh4.as_ref().is_none_or(|fh4| {
+                        fh4.catch_continuations.is_empty() && fh4.unsupported.is_empty()
+                    })
+            })
+    });
+    // Each catch that goes on in the function, known or not, has a warning.
+    resumed
+        || graph.warnings.iter().any(|warning| {
+            warning.starts_with("Windows ")
+                && !warning.starts_with(crate::analysis::HANDLER_PROVENANCE_PREFIX)
+                || warning.starts_with(crate::analysis::RETURNS_TWICE_WARNING_PREFIX)
+                || warning.starts_with(crate::analysis::LANDING_PAD_WARNING_PREFIX)
+                || warning.contains(crate::image::PE_EXCEPTION_DIRECTORY_NOT_INDEXED)
+        })
+}
+
 /// The walk of both: without `facts` only the registers are followed.
 fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64> {
     if graph.architecture != "x86_64" {
