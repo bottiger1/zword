@@ -159,6 +159,10 @@ pub struct GraphSideInfo {
     /// state, from the entry stack pointer. Not stored.
     #[serde(skip)]
     pub(crate) exception_state: Option<i64>,
+    /// The lowest stack pointer (`stack_floor::lowest_stack_pointer`). Not
+    /// stored.
+    #[serde(skip)]
+    pub(crate) lowest_stack_pointer: Option<i64>,
 }
 
 /// The handler a graph's provenance warning says only its owners' data
@@ -475,6 +479,7 @@ impl GraphSideInfo {
             handler_by_data: handler_by_data(&graph.warnings),
             handled_frame: handled_frame(graph),
             exception_state: exception_state(graph),
+            lowest_stack_pointer: super::stack_floor::lowest_stack_pointer(graph),
         }
     }
 
@@ -4749,6 +4754,7 @@ fn call_shapes(
             function.assumptions.push(hir::Assumption { id, kind });
         }
     }
+    function.lowest_stack_pointer = side.and_then(|side| side.lowest_stack_pointer);
     if let Some(offset) = side.and_then(|side| side.exception_state) {
         let kind = hir::AssumptionKind::ExceptionState { offset };
         if !function.assumptions.iter().any(|known| known.kind == kind) {

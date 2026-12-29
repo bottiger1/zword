@@ -1332,6 +1332,11 @@ pub struct Function {
     /// debug information may name the slot. Not stored.
     #[serde(skip)]
     pub parked_in: Vec<(ValueId, i64, i64)>,
+    /// The lowest value the stack pointer takes, from the entry one, where
+    /// the graph gives it everywhere (`stack_floor::lowest_stack_pointer`).
+    /// Not stored.
+    #[serde(skip)]
+    pub lowest_stack_pointer: Option<i64>,
     /// What loads of 4, 8 or 16 bytes at a constant address in a section
     /// that is neither writable nor executable read, by load: the bytes
     /// cannot change at run time (`literals::read_only_loads`). Filled

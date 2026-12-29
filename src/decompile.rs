@@ -86,6 +86,9 @@ pub mod guesses;
 mod guesses_tests;
 pub mod hir;
 pub mod home_space;
+mod indexed_frame;
+#[cfg(test)]
+mod indexed_frame_tests;
 pub mod inferred_types;
 mod inline_copy;
 pub(crate) mod insert_demand;

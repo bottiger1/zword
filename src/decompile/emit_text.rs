@@ -8977,6 +8977,21 @@ impl Printer<'_> {
         if self.tree.stores_within_objects > 0 {
             parts.push(format!("{STORES_WITHIN_OBJECTS}, {CALLS_REACH_HANDED}"));
         }
+        // An address that starts outside every object leaves the function
+        // partial instead; the clause above covers those only stores use.
+        let open = |address: &&super::indexed_frame::Indexed| {
+            !address.outside && !(address.stored_only && self.tree.stores_within_objects > 0)
+        };
+        let indexed = &self.tree.indexed;
+        if indexed.unproven(&[]).any(|address| open(&address)) {
+            parts.push(super::indexed_frame::WITHIN_OBJECT.to_owned());
+        } else if indexed
+            .unproven(&named_frame_slots(self.decls))
+            .any(|address| open(&address))
+        {
+            frame_parts.push((parts.len(), FrameAssumption::Slots));
+            parts.push(super::indexed_frame::WITHIN_OBJECT.to_owned());
+        }
         if !self.tree.homes.registers.is_empty() {
             parts.push(format!(
                 "spills of {} to the home space not shown",
@@ -10414,6 +10429,21 @@ fn emit_laid_out(
     }
 }
 
+/// The frame slots the inferred-types layer names.
+fn named_frame_slots(decls: &super::inferred_types::Inferred) -> Vec<(i64, i64)> {
+    decls
+        .named
+        .iter()
+        .filter_map(|named| match named.place {
+            super::inferred_types::Place::Frame(at) => {
+                let bytes = u32::from(named.bits.div_ceil(8)).max(named.array);
+                Some((at, i64::from(bytes)))
+            }
+            super::inferred_types::Place::Global(_) => None,
+        })
+        .collect()
+}
+
 /// Whether the function itself, not a layout, leaves its text partial.
 fn partial_in_any_layout(function: &Function) -> bool {
     function.omitted_issues > 0
@@ -11165,6 +11195,20 @@ fn emit_tree(
                 "{} store{} through a frame address may write the return address",
                 return_slot_stores,
                 if return_slot_stores == 1 { "" } else { "s" },
+            ),
+        );
+    }
+    let indexed_outside = (tree.indexed.unproven(&named_frame_slots(&decls)))
+        .filter(|address| address.outside)
+        .count();
+    if indexed_outside > 0 {
+        result.unknown(
+            None,
+            format!(
+                "{} frame address{} with an index start{} outside every object of the frame and may reach a slot shown apart from it",
+                indexed_outside,
+                if indexed_outside == 1 { "" } else { "es" },
+                if indexed_outside == 1 { "s" } else { "" },
             ),
         );
     }
