@@ -1378,6 +1378,7 @@ fn array(
             name.clone(),
             format!("{spelled}{space}{name}[{}]", hex(count)),
         )),
+        sole: false,
         counted: true,
         fixed: false,
     };
@@ -1744,7 +1745,11 @@ fn with_arrays(
     for &line in dropped.iter().rev() {
         out.remove(line);
     }
-    let made = stack_objects::apply(&mut out, declaration, &facts, &private_slots);
+    let mut made = stack_objects::apply(&mut out, declaration, &facts, &private_slots);
+    if !alone {
+        // An index may start from another variable's bytes.
+        made.variables.clear();
+    }
     let declaration = super::guesses::declaration(&out)?;
     let say = |out: &mut Vec<String>| {
         if !registers.is_empty()

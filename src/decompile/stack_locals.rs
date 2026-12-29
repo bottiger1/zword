@@ -612,6 +612,8 @@ pub(super) struct Edits {
     pub replacements: Vec<(usize, Range<usize>, String)>,
     /// Whether they are the frame structure.
     pub structure: bool,
+    /// [`super::stack_objects::Made::variables`].
+    pub variables: Vec<(String, String)>,
     /// The function's declaration with the parameters it does not list.
     pub declaration: Option<String>,
     /// The objects with a loaded type, by what the text calls them.

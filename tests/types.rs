@@ -3063,7 +3063,7 @@ fn a_frame_object_has_the_type_its_callee_takes() {
         assert!(draw.contains("    struct Vec b;"), "{draw}");
         // `z` is stored by itself in both objects.
         assert_eq!(draw.matches(".z = ").count(), 2, "{draw}");
-        assert!(draw.contains("line(frame.a, frame.b)"), "{draw}");
+        assert!(draw.contains("line(a, b)"), "{draw}");
         let look = text("look");
         assert!(look.contains("    struct Hit hit;"), "{look}");
         assert!(look.contains("hit.gait"), "{look}");
@@ -5994,8 +5994,8 @@ fn frame_locals_have_their_types() {
     for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
         assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
     }
-    assert!(text.contains("pair(&frame.both)"), "{text}");
-    assert!(text.contains("trio(&frame.three)"), "{text}");
+    assert!(text.contains("pair(&both)"), "{text}");
+    assert!(text.contains("trio(&three)"), "{text}");
     for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
         assert!(text.contains(member), "{member}: {text}");
     }

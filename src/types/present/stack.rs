@@ -627,6 +627,17 @@ impl Context<'_> {
             object.settled = true;
             object.fixed = self.qualifiers(&var.ty) != Some((false, false));
             object.variable = Some((own.clone(), c::render(&ty, &own)));
+            object.sole = !self.shared_slots.contains(&offset)
+                && self.slots.iter().all(|(&other, var)| {
+                    let ends = || {
+                        i64::try_from(self.size_of(&var.ty)?)
+                            .ok()
+                            .and_then(|bytes| other.checked_add(bytes))
+                    };
+                    other == offset
+                        || other >= offset + object.bytes
+                        || other < offset && ends().is_some_and(|end| end <= offset)
+                });
             objects.insert(offset, object);
         }
         objects
@@ -642,6 +653,7 @@ impl Context<'_> {
             shared: Vec::new(),
             settled: false,
             variable: None,
+            sole: false,
             counted: false,
             fixed: false,
         };

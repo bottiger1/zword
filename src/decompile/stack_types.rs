@@ -36,6 +36,8 @@ pub struct ObjectType {
     /// The variable the debug information says it is: its name and its
     /// declaration.
     pub variable: Option<(String, String)>,
+    /// No other variable of the debug information has any of its bytes.
+    pub sole: bool,
     /// An array whose elements are the ones the function's own indices take
     /// (`super::stack_arrays`); a callee it is given to may know more.
     pub counted: bool,
@@ -810,6 +812,13 @@ impl ObjectType {
             Some((name, _)) => name.clone(),
             None => format!("obj_{offset}"),
         }
+    }
+
+    /// Whether it, or a structure inside it, is a `spelling` at `at`.
+    pub(super) fn has(&self, at: i64, spelling: &str) -> bool {
+        at == 0 && plain(spelling) == plain(&self.spelled)
+            || (self.parts.iter())
+                .any(|(offset, spelled, _)| *offset == at && plain(spelled) == plain(spelling))
     }
 
     /// Its declaration there.
