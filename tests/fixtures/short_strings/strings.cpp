@@ -115,3 +115,21 @@ OUT int changed(int n) {
 static const char letters[4] = {'a', 'b', 'c', 'd'};
 OUT int array_end(int n) { return between(letters, letters + 4) + n; }
 OUT int behind_array(int n) { return put("5", n) + 1; }
+
+// The empty literal is only here: it stands right behind the one before it.
+OUT int null_is_empty(const Label *label, int n) {
+    const char *name = name_of(label);
+    return put(name ? name : "", n) + 1;
+}
+// A null pointer means the end of the literal.
+OUT int null_is_the_end(const Label *label, int n) {
+    const char *text = "eight c", *end = name_of(label);
+    return between(text, end ? end : text + 8) + n;
+}
+OUT int behind_eight(int n) { return put("e", n) + 1; }
+// The end of an array of the same bytes as the literal.
+static const char eight[4] = {'8', '8', '8', '8'};
+OUT int null_is_array_end(const Label *label, int n) {
+    const char *end = name_of(label);
+    return between(eight, end ? end : eight + 4) + n;
+}

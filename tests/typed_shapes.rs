@@ -209,20 +209,21 @@ fn a_char_pointer_alone_is_no_literal() {
     }
 }
 
-/// What stands for a null string is an address, which may be an array's end,
-/// with the literal the PDB has there in a comment where a `char *` takes it
-/// or it stands for one.
+/// What stands for a null string is an address, which may be an array's end;
+/// in the readable view the literal the PDB has there, which stands behind
+/// another literal that the function does not have.
 #[test]
-fn what_stands_for_a_null_string_is_an_address() {
+fn what_stands_for_a_null_string_is_the_literal() {
     for (test, typed) in [("default", true), ("default-untyped", false)] {
         let library = library(test, typed);
         for readable in [false, true] {
             let text = library.text("default_string", readable);
             assert!(!text.contains(": (uint64_t)\"\""), "{text}");
-            let noted = text.matches(" /* \"\" */").count();
+            assert!(!text.contains(" /* \"\" */"), "{text}");
+            let shown = text.matches(" : \"\")").count();
             // Both are in place of a `const char *`, which the function called
             // returns: `keep(other ? other : "", 1)`.
-            assert_eq!(noted, 2 * usize::from(typed && readable), "{text}");
+            assert_eq!(shown, 2 * usize::from(typed && readable), "{text}");
             // The PDB has the names, the default view numbers them.
             let names: &[&str] = match readable {
                 true => &["name", "other"],

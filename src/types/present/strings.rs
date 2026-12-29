@@ -238,7 +238,7 @@ pub(super) struct Given {
 }
 
 /// A constant given to a `char *`, or that stands for one, with the literal a
-/// symbol says is there and the linker put nothing against.
+/// symbol says is there.
 #[derive(Debug, Clone)]
 pub(super) struct Noted {
     line: usize,
@@ -249,6 +249,9 @@ pub(super) struct Noted {
     /// Whether it is all of an argument, so that no other value beside it
     /// asks for a number.
     argument: bool,
+    /// Whether it is in place of a null pointer.
+    default: bool,
+    before: Before,
 }
 
 impl Context<'_> {
@@ -564,55 +567,57 @@ impl Context<'_> {
     }
 
     /// The literal of one character or none at `address`, where its symbol
-    /// says that one of that size and of `char` is there, and whether nothing
-    /// ends there.
-    fn short_literal(&self, address: u64) -> Option<(String, bool)> {
-        let (size, apart) = globals::short_literal(self.set, address)?;
+    /// says that one of that size and of `char` is there, and what ends there.
+    fn short_literal(&self, address: u64) -> Option<(String, Before)> {
+        let (size, before) = globals::short_literal(self.set, address)?;
         let (bytes, _) = self.neighbours?.string_at(address, 2)?;
         let length = bytes.iter().position(|&byte| byte == 0)? as u64 + 1;
         let literal = (length == size).then(|| self.text_there(address));
-        Some((literal.flatten()?, apart))
+        Some((literal.flatten()?, before))
     }
 
     /// The edit that says in a comment, in the readable view, which literal of
     /// one character or none starts at the `address` that ends at `end`. It
     /// does not say that it is meant: `f(a, a + 4)` is the end of the array
-    /// before it. Where nothing ends there, [`Self::meant_strings`] decides.
-    /// `line` is the line of `text`, and `argument` whether the constant is all
-    /// of an argument.
+    /// before it. [`Self::meant_strings`] decides on that where `line`, the line
+    /// of `text`, is given. `argument` says whether the constant is all of an
+    /// argument, and `default` whether it is in place of a null pointer.
     fn note_literal(
         &self,
         address: u64,
         (line, text): (Option<usize>, &str),
         end: usize,
-        argument: bool,
+        (argument, default): (bool, bool),
         out: &mut Vec<LineEdit>,
     ) {
         if self.neighbours.is_some_and(|world| world.readable())
             && !text[end..].starts_with(" /* ")
-            && let Some((literal, apart)) = self.short_literal(address)
+            && let Some((literal, before)) = self.short_literal(address)
         {
             let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
             let start = digits.len() - "&g_".len();
             let shown = format!("{} /* {literal} */", &text[start..end]);
             let noted = own::replace(out, text, start, end, shown, "string");
-            if let Some(line) = line.filter(|_| noted && apart) {
+            if let Some(line) = line.filter(|_| noted) {
                 self.noted_strings.borrow_mut().push(Noted {
                     line,
                     at: (start, end),
                     address,
                     literal,
                     argument,
+                    default,
+                    before,
                 });
             }
         }
     }
 
-    /// Shows the constants [`Self::note_literal`] kept as their literals. Each
-    /// is the address of the literal alone, a symbol says how many bytes that
-    /// has, and nothing ends there. All of a function's uses of an address are
-    /// shown so, or none: `h->n = "6"; id("6") == h->n` compares one object
-    /// with itself.
+    /// Shows the constants [`Self::note_literal`] kept as their literals. A
+    /// symbol says how many bytes the literal has, and nothing ends at its
+    /// address; or another literal does, the constant is in place of a null
+    /// pointer, and the function has no address in that literal, whose end it
+    /// would be. All of a function's uses of an address are shown so, or none:
+    /// `h->n = "6"; id("6") == h->n` compares one object with itself.
     pub(super) fn meant_strings(
         &self,
         lines: &[SourceLine],
@@ -628,14 +633,32 @@ impl Context<'_> {
         }
         for uses in noted.chunk_by(|one, other| one.address == other.address) {
             // However the text has the address, in a comment too.
-            let digits = format!("{:x}", uses[0].address);
+            let (address, before) = (uses[0].address, uses[0].before);
+            let digits = format!("{address:x}");
             let said = lines.iter().map(|line| line.text.matches(&digits).count());
             if said.sum::<usize>() != uses.len() {
+                continue;
+            }
+            let within = |start: u64| {
+                (lines.iter().flat_map(|line| &line.tokens)).any(|token| {
+                    matches!(token.entity, Some(EntityRef::Address { address: at })
+                        if (start..address).contains(&at))
+                })
+            };
+            let meant = match before {
+                Before::Nothing => true,
+                Before::Literal(start) => uses.iter().all(|noted| noted.default) && !within(start),
+                Before::Unknown => false,
+            };
+            if !meant {
                 continue;
             }
             for noted in uses {
                 let (text, edits) = (&lines[noted.line].text, &mut edits[noted.line]);
                 let (start, end) = noted.at;
+                if !edits.iter().any(|edit| (edit.start, edit.end) == noted.at) {
+                    continue;
+                }
                 // The literal has the type the conversion gives the address.
                 let typed = (edits.iter())
                     .find(|edit| edit.end == start && edit.text == "(const char *)")
@@ -669,7 +692,10 @@ impl Context<'_> {
             let literal = match placeholder(value) {
                 Some(address) if ends => self.text_there(address),
                 Some(address) => {
-                    self.note_literal(address, (self.line_index, text), end, whole, out);
+                    let place = value_place(text, start, end, "", ["", ""]);
+                    let default = matches!(place, Some(ValuePlace::NullsDefault { .. }));
+                    let at = (self.line_index, text);
+                    self.note_literal(address, at, end, (whole, default), out);
                     continue;
                 }
                 None if whole => cast_literal(value).map(str::to_owned),
@@ -831,7 +857,7 @@ impl Context<'_> {
                 // What another function compares the result with is not known.
                 let alone = matches!(place, ValuePlace::Returned);
                 let at = ((!alone).then_some(index), text);
-                self.note_literal(address, at, end, false, &mut edits[index]);
+                self.note_literal(address, at, end, (false, !alone), &mut edits[index]);
             }
         }
     }
