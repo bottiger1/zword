@@ -18064,6 +18064,42 @@ mod tests {
                 ],
                 Some(VOID_RESULT),
             ),
+            // Its own line reads it in the next round, unless that starts with
+            // another value.
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    do {",
+                    "        v1 = sub_2800(rdi);",
+                    "        if ((uint8_t)v1 != 0) v1 = sub_2700(v1);",
+                    "        rdi = rdi - 1;",
+                    "    } while (rdi != 0);",
+                    "    return 0;",
+                ],
+                None,
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    do {",
+                    "        if ((uint8_t)v1 != 0) v1 = sub_2700(v1);",
+                    "        rdi = rdi - 1;",
+                    "    } while (rdi != 0);",
+                    "    return 0;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "int",
+                &[
+                    "    v1 = 5;",
+                    "    while ((uint8_t)v1 != 0) v1 = sub_2700(3);",
+                    "    return 0;",
+                ],
+                Some(VOID_RESULT),
+            ),
             // The condition of the loop reads it, a `case` runs on into the
             // reader, and one that ends before does not.
             (

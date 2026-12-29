@@ -2048,18 +2048,24 @@ impl Context<'_> {
                 })
                 .collect()
         };
-        // `if (v->a) v = f();` reads the variable before the call; only a way
-        // back to the line reads it after.
-        let tested = named(code).len() > 1;
-        if tested {
-            let order = Order::new(codes);
-            let mut blocks = order.blocks.iter().zip(&order.loops);
-            if named(code).iter().any(|place| place.0 > step.place.0)
-                || order.jumps
-                || blocks.any(|(&(open, close), &looped)| looped && (open..=close).contains(&index))
-            {
+        // `if (v->a) v = f(v);` reads the variable before the call gives it a
+        // value; only a way back to the line reads it after.
+        let mut around = false;
+        if named(code).len() > 1 {
+            // Another statement of the line, or the line is a loop.
+            let looped = ["while", "for", "do"].iter().any(|keyword| {
+                code.trim_start()
+                    .strip_prefix(keyword)
+                    .is_some_and(|rest| rest.starts_with([' ', '(']))
+            });
+            if looped || named(code).iter().any(|place| place.0 >= step.value.1) {
                 return None;
             }
+            let order = Order::new(codes);
+            let mut blocks = order.blocks.iter().zip(&order.loops);
+            around = order.jumps
+                || blocks
+                    .any(|(&(open, close), &looped)| looped && (open..=close).contains(&index));
         }
         // The call is given what the variable held, or its address is
         // known: `v` may be read without its name.
@@ -2113,7 +2119,14 @@ impl Context<'_> {
                 reads.push(at);
             }
         }
+        if around {
+            reads.push(index);
+        }
         if !reads.is_empty() && !unread_after(function, index, &reads, &writes) {
+            // Only the order of the lines says that no way leads back.
+            if around {
+                return None;
+            }
             let order = Order::new(codes);
             reads.retain(|&read| !order.only_before(codes, index, read));
             if order.jumps && !reads.is_empty() {
