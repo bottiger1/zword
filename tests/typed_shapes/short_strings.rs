@@ -132,6 +132,22 @@ fn an_address_that_may_be_something_else_stays() {
     }
 }
 
+/// `name ? name : ""`: what is in place of a null pointer is no end of the
+/// literal before it, if the function has no address in that one.
+#[test]
+fn an_empty_literal_in_place_of_null_is_shown() {
+    let names = ["null_is_empty", "null_is_the_end", "null_is_array_end"];
+    for library in texts("null", (true, true), &names) {
+        let [empty, end, array] = library.try_into().unwrap();
+        assert!(empty.contains(" != 0 ? name : \"\")"), "{empty}");
+        assert!(!empty.contains("&g_"), "{empty}");
+        assert!(end.contains("\"eight c\", "), "{end}");
+        assert!(end.contains("&g_"), "{end}");
+        assert!(array.contains("&g_"), "{array}");
+        assert!(!array.contains(" : \""), "{array}");
+    }
+}
+
 /// `label->name = "6"; same("6") == label->name` compares one object with
 /// itself: the text does not have the address once and the literal once.
 #[test]

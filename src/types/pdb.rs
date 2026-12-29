@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
-    DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal, Function,
-    Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
+    Before, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal,
+    Function, Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
     PublicFunction, RegisterKind, RegisterLocal, RegisterRange, ShortLiteral, Signature, Ty,
     TypeDef, Variable, Virtual, debug_name,
 };
@@ -3273,34 +3273,51 @@ fn contributions(
     Some(out)
 }
 
-/// Whether the literal of `size` bytes at `address` is a contribution of its
-/// own, and what is before it ends before it: the bytes between are fewer than
-/// its alignment asks for, so that they are no object of their own. `placed`
-/// has all contributions by address.
-fn stands_apart(placed: &[Contribution], address: u64, size: u64) -> bool {
+/// What ends at the `address` of the literal of `size` bytes, which is a
+/// contribution of its own: nothing where the bytes between what is before it
+/// and it are fewer than its alignment asks for, so that they are no object of
+/// their own. `placed` has all contributions by address, and `literals` those
+/// whose symbols say so.
+fn before_literal(
+    placed: &[Contribution],
+    literals: &BTreeMap<u64, Option<(u64, bool)>>,
+    (address, size): (u64, u64),
+) -> Before {
     const COMDAT: u32 = 0x1000;
     const READ: u32 = 0x4000_0000;
     const WRITE_OR_EXECUTE: u32 = 0xa000_0000;
     let at = placed.partition_point(|one| one.address < address);
     let Some(own) = placed.get(at) else {
-        return false;
+        return Before::Unknown;
     };
     if (own.address, own.size) != (address, size)
-        || placed
-            .get(at + 1)
-            .is_some_and(|next| next.address == address)
+        || (placed.get(at + 1)).is_some_and(|next| next.address == address)
         || own.flags & COMDAT == 0
         || own.flags & READ == 0
         || own.flags & WRITE_OR_EXECUTE != 0
     {
-        return false;
+        return Before::Unknown;
     }
     let alignment = match own.flags >> 20 & 0xf {
         power @ 1..=14 => 1u64 << (power - 1),
-        _ => return false,
+        _ => return Before::Unknown,
     };
-    let before = at.checked_sub(1).map(|before| placed[before].reach);
-    before.is_some_and(|end| end < address && address - end < alignment)
+    let Some((last, others)) = placed[..at].split_last() else {
+        return Before::Unknown;
+    };
+    if last.reach < address {
+        return match address - last.reach < alignment {
+            true => Before::Nothing,
+            false => Before::Unknown,
+        };
+    }
+    let alone = others.last().is_none_or(|other| other.reach < address);
+    match literals.get(&last.address) {
+        Some(Some((size, _))) if alone && last.address + size == address && last.size == *size => {
+            Before::Literal(last.address)
+        }
+        _ => Before::Unknown,
+    }
 }
 
 /// Read a PDB. When `layout` is None, the PDB's own section header stream
@@ -3684,12 +3701,12 @@ fn read_bounded(
         .and_then(|bytes| contributions(bytes, |section, offset| ctx.address(section, offset)))
         .unwrap_or_default();
     ctx.info.short_literals = literals
-        .into_iter()
-        .filter_map(|(address, literal)| match literal {
+        .iter()
+        .filter_map(|(&address, &literal)| match literal {
             Some((size @ 1..=2, true)) => Some(ShortLiteral {
                 address,
                 size: size as u8,
-                apart: stands_apart(&placed, address, size),
+                before: before_literal(&placed, &literals, (address, size)),
             }),
             _ => None,
         })
@@ -4350,9 +4367,9 @@ mod tests {
 
     /// A literal of two bytes at 0x1010, aligned to 4, behind other data.
     #[test]
-    fn a_literal_stands_apart_from_what_ends_before_it() {
+    fn what_ends_where_a_literal_starts() {
         const LITERAL: u32 = 0x4030_1040;
-        let apart = |before: &[(u32, u32)], (at, size, flags): (u32, u32, u32)| {
+        let before = |before: &[(u32, u32)], (at, size, flags): (u32, u32, u32), literals| {
             let mut bytes = 0xf12e_ba2du32.to_le_bytes().to_vec();
             let before = before.iter().map(|&(at, size)| (at, size, 0x4030_0040));
             for (at, size, flags) in before.chain([(at, size, flags)]) {
@@ -4362,12 +4379,15 @@ mod tests {
                 }
             }
             let place = |section, offset: u32| (section == 2).then_some(u64::from(offset));
-            stands_apart(&contributions(&bytes, place).unwrap(), 0x1010, 2)
+            let placed = contributions(&bytes, place).unwrap();
+            before_literal(&placed, &literals, (0x1010, 2))
         };
+        let apart =
+            |others: &[(u32, u32)], own| before(others, own, BTreeMap::new()) == Before::Nothing;
         let own = (0x1010, 2, LITERAL);
         assert!(apart(&[(0x1000, 0xd)], own));
         assert!(apart(&[(0x100c, 1), (0x1000, 0xc)], own));
-        for before in [
+        for others in [
             // An array that ends there, also one that starts further before.
             &[(0x1000, 0x10)][..],
             &[(0x1000, 0x10), (0x1008, 4)],
@@ -4379,7 +4399,7 @@ mod tests {
             &[(0x1000, 0xd), (0x1010, 2)],
             &[(0x1000, 0xd), (0x1010, 0)],
         ] {
-            assert!(!apart(before, own), "{before:x?}");
+            assert!(!apart(others, own), "{others:x?}");
         }
         // Not placed by itself, larger, writable, of no known alignment.
         for own in [
@@ -4390,6 +4410,29 @@ mod tests {
             (0x1010, 2, 0x4000_1040),
         ] {
             assert!(!apart(&[(0x1000, 0xd)], own), "{own:x?}");
+        }
+        // The literal `"seven c"` ends there, alone, whole and with a symbol.
+        for (others, literal, found) in [
+            (&[(0x1008, 8)][..], (0x1008, Some((8, true))), true),
+            (&[(0x1008, 8), (0x1000, 8)], (0x1008, Some((8, true))), true),
+            (
+                &[(0x1008, 8), (0x1000, 0x10)],
+                (0x1008, Some((8, true))),
+                false,
+            ),
+            (
+                &[(0x1008, 8), (0x1000, 0x20)],
+                (0x1008, Some((8, true))),
+                false,
+            ),
+            (&[(0x1008, 8)], (0x1008, Some((6, true))), false),
+            (&[(0x1008, 8)], (0x1008, None), false),
+            (&[(0x1008, 8)], (0x100c, Some((4, true))), false),
+            (&[(0x1000, 0x10)], (0x1008, Some((8, true))), false),
+        ] {
+            let ends = before(others, own, BTreeMap::from([literal]));
+            assert_eq!(ends == Before::Literal(0x1008), found, "{others:x?}");
+            assert!(found || ends == Before::Unknown, "{others:x?}");
         }
         assert_eq!(contributions(&[1, 2, 3, 4], |_, _| Some(0)), None);
         assert_eq!(contributions(&[], |_, _| Some(0)), None);

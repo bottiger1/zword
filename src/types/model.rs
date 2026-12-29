@@ -550,9 +550,18 @@ pub struct ShortLiteral {
     pub address: u64,
     /// Its bytes, the NUL with them.
     pub size: u8,
-    /// Whether the linker placed nothing that ends at `address`: a pointer
-    /// there is one to the literal, not the end of what is before it.
-    pub apart: bool,
+    pub before: Before,
+}
+
+/// What ends where a [`ShortLiteral`] starts: a pointer there may be its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Before {
+    /// The linker placed nothing that ends there.
+    Nothing,
+    /// Another string literal alone, which starts at this address.
+    Literal(u64),
+    /// Something else, or it is not known.
+    Unknown,
 }
 
 /// What one debug-info reader found.

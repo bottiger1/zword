@@ -79,7 +79,7 @@ use super::{
     c::{self, Resolver},
     flow,
     layout::{self, PathStep},
-    model::{Abi, DefKind, Encoding, Signature, Ty, TypeDef},
+    model::{Abi, Before, DefKind, Encoding, Signature, Ty, TypeDef},
     operand, ranges,
     store::{self, Resolvers},
     value::{self, Kind},

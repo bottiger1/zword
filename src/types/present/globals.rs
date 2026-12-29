@@ -160,7 +160,7 @@ pub(super) struct Names {
     /// see [`names_every`].
     every: bool,
     /// See [`short_literal`].
-    literals: HashMap<u64, (u64, bool)>,
+    literals: HashMap<u64, (u64, Before)>,
 }
 
 /// Whether a public symbol's `name` is one the source gives a variable or
@@ -271,9 +271,9 @@ pub(super) const UNSIZED_DATA: &str = "sizes of data are not known (public symbo
      &name may also be the end of the object before it";
 
 /// The bytes, its NUL with them, of the literal of one character of `char` or
-/// none that starts at `address`, where a PDB has its symbol, and whether it
-/// says that nothing ends there.
-pub(super) fn short_literal(set: &AnnotationSet, address: u64) -> Option<(u64, bool)> {
+/// none that starts at `address`, where a PDB has its symbol, and what it
+/// says ends there.
+pub(super) fn short_literal(set: &AnnotationSet, address: u64) -> Option<(u64, Before)> {
     names(set).literals.get(&address).copied()
 }
 
