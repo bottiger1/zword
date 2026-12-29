@@ -103,6 +103,7 @@ pub mod limits;
 pub mod listing;
 pub mod literals;
 pub mod liveness;
+mod loop_blocks;
 mod loop_entry;
 mod loop_forms;
 mod loop_steps;
@@ -143,6 +144,7 @@ pub mod return_type;
 pub mod return_uses;
 pub(crate) mod rides;
 pub mod rules;
+mod same_order;
 pub(crate) mod scan;
 #[cfg(test)]
 mod scan_tests;
