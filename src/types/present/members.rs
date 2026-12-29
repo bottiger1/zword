@@ -94,6 +94,14 @@ pub(super) fn sites(line: &SourceLine) -> Vec<u64> {
     }
 }
 
+/// The direct calls `line` shows; for no call, every one of its function.
+fn direct(line: &SourceLine) -> Vec<u64> {
+    (line.call_sites.iter())
+        .filter(|site| !site.indirect)
+        .map(|site| site.source.address)
+        .collect()
+}
+
 /// The bytes a cast to the integer type `spelled` keeps.
 fn integer_bytes(spelled: &str) -> Option<u64> {
     let digits = spelled
@@ -206,9 +214,13 @@ pub(super) fn edited(text: &str, (from, to): (usize, usize), edits: &[LineEdit])
     Some(out)
 }
 
+/// The kind of the note of [`guesses::shows_fewer`] behind a list that has been
+/// filled since ([`Context::handed_arguments`]).
+pub(super) const FILLED: &str = "filled";
+
 /// Whether `edit` notes behind the list that ends at `close` that it was not
 /// checked, or how many arguments it shows.
-fn says_fewer(edit: &LineEdit, close: usize) -> bool {
+pub(super) fn says_fewer(edit: &LineEdit, close: usize) -> bool {
     edit.start == close + 1
         && (edit.text == format!(" /* {UNCHECKED} */") || edit.text.contains("; the call shows "))
 }
@@ -807,7 +819,8 @@ impl Context<'_> {
     /// Counts anew the arguments the notes of [`guesses::shows_fewer`] among
     /// `edits` give, once all edits of `text` are known: a later one may show
     /// that what is in a register is not known (`/*xmm0*/ ?`).
-    pub(super) fn recount_shown(&self, text: &str, edits: &mut [LineEdit]) {
+    /// The note behind a list that was filled goes where it shows them all.
+    pub(super) fn recount_shown(&self, text: &str, edits: &mut Vec<LineEdit>) {
         for index in 0..edits.len() {
             let Some((parameters, _)) = edits[index]
                 .text
@@ -821,8 +834,14 @@ impl Context<'_> {
                 .checked_sub(1)
                 .and_then(|close| Some((guesses::opening(text, close)?, close)))
                 .and_then(|list| self.shown_with(text, list, edits));
-            edits[index].text = format!(" {}", guesses::shows_fewer(parameters, shown));
+            let note = guesses::shows_fewer(parameters, shown);
+            let count = parameters.split(' ').next().and_then(|n| n.parse().ok());
+            if edits[index].kind != FILLED || count.is_none() || shown != count {
+                edits[index].text = format!(" {note}");
+                edits[index].kind = "argument";
+            }
         }
+        edits.retain(|edit| edit.kind != FILLED);
     }
 
     /// `return ((*f)(x)); /* tail call */` without the parentheses a call
@@ -935,7 +954,9 @@ impl Context<'_> {
         if self.abi.name != "win64" && floats && spans.len() > 1 {
             return None;
         }
-        let open = text[spans.last()?.0..spans.last()?.1].trim() == "?";
+        let last = text[spans.last()?.0..spans.last()?.1].trim();
+        // `f()` lists nothing: what is added stands between the brackets.
+        let open = last == "?" || last.is_empty() && spans.len() == 1;
         let listed = spans.len() - usize::from(open);
         let mut list = Vec::new();
         let mut registers = Vec::new();
@@ -967,6 +988,9 @@ impl Context<'_> {
             .collect::<Vec<_>>()[..]
             && *from != close
         {
+            if last.is_empty() {
+                return Some((*from, *to, own.clone()));
+            }
             let start = from + text[*from..*to].find('?')?;
             return Some((start, start + 1, own.clone()));
         }
@@ -990,8 +1014,76 @@ impl Context<'_> {
         if !open {
             return Some((close, close, format!(", {}", own.join(", "))));
         }
-        let start = from + text[from..to].find('?')?;
+        let start = from + text[from..to].find('?').unwrap_or(0);
         Some((start, close, format!("{}{rest}", own.join(", "))))
+    }
+
+    /// The arguments of a direct call of `callee`, whose name ends at `after`
+    /// in `text`, that the list lacks at its end (`f(s, ?)`, `f()`), where
+    /// the function shown received each itself and hands it on
+    /// ([`Self::received_arguments`]). One that the callee's code is not seen
+    /// to read is marked: with link-time code generation cl passes none
+    /// there, and the register holds what it held.
+    pub(super) fn handed_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        (callee, line): (u64, &SourceLine),
+        signature: &Signature,
+    ) -> Option<(usize, usize, String)> {
+        let count = signature.params.len();
+        if count == 0
+            || signature.variadic
+            || !self.neighbours?.readable()
+            || self.folded(callee)
+            || self.hidden_return(signature) != Ok(None)
+            || self.has_namesakes(callee, count)
+            || !super::calls::note_entries(text, after).is_empty()
+        {
+            return None;
+        }
+        let (spans, close) = super::argument_list(text, after)?;
+        let shown = |&(from, to): &(usize, usize)| !matches!(text[from..to].trim(), "" | "?");
+        let listed = spans.iter().take_while(|span| shown(span)).count();
+        // Only the end of the list lacks something.
+        if listed >= count || spans.len() > listed + 1 {
+            return None;
+        }
+        let sites = direct(line);
+        let called = (flow::Called::Function(callee), &sites[..]);
+        let (start, stop, list) =
+            self.received_arguments(text, (spans, close), called, signature, Some(String::new()))?;
+        const MARK: &str = "/*?*/ ";
+        let read = self.callee_reads(callee, count..count, true);
+        let read = read.map_or(0, |read| read.registers);
+        let places = self.parameter_registers(signature);
+        let given = |&(register, index): &(&str, usize)| {
+            (self.vars.get(register))
+                .is_some_and(|own| self.given_as_it_is(&own.ty, &signature.params[index].1))
+        };
+        if !places.get(listed..)?.iter().all(given) {
+            return None;
+        }
+        let is_read = |index: usize| {
+            let register = places.get(index).map_or("", |place| place.0);
+            let position = match register.strip_prefix("xmm") {
+                Some(number) if self.abi.name == "win64" => number.parse().ok(),
+                _ => (crate::types::store::argument_registers(&self.abi).iter())
+                    .position(|name| *name == register),
+            };
+            position.is_some_and(|position| read >> position & 1 == 1)
+        };
+        let (before, own) = match list.strip_prefix(", ") {
+            Some(own) => (", ", own),
+            None => ("", &list[..]),
+        };
+        let own: Vec<String> = (own.split(", ").enumerate())
+            .map(|(index, own)| {
+                let mark = if is_read(listed + index) { "" } else { MARK };
+                format!("{mark}{own}")
+            })
+            .collect();
+        Some((start, stop, format!("{before}{}", own.join(", "))))
     }
 
     /// The registers `call` passes the parameters of its prototype in, where

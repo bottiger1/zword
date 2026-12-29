@@ -700,3 +700,54 @@ fn a_bool_is_passed_as_the_low_byte_of_what_the_register_holds() {
     let text = Fixture::of("passed_arguments", "bytes_o2.dll").typed_text("option_flag");
     assert!(text.contains("flag(v2, (uint8_t)v1)"), "{text}");
 }
+
+/// A call passes on what the function received, where its registers still hold
+/// that. `add`, `scale` and `low` read what they are given. `told` hands it to
+/// code that is not known, and `one` and `last` do not read all of it: with
+/// link-time code generation cl passes none then, so those are marked. Not
+/// where one way to the call writes the register, nor a pointer for a number.
+#[test]
+fn a_direct_call_passes_on_what_the_function_received() {
+    for file in ["received_o1.dll", "received_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, call) in [
+            ("add_on", "add(t, by)"),
+            ("add_past", "add(t, by)"),
+            ("scale_on", "scale(t, /*xmm1*/ by)"),
+            ("tell", "told(/*?*/ t, /*?*/ by)"),
+            ("tell_next", "told(t->next, /*?*/ by)"),
+            ("tell_less", "told(t, by - 1)"),
+            ("count_one", "one(/*?*/ t)"),
+            ("last_on", "last(t, /*?*/ by, to)"),
+            ("low_on", "low(t, by)"),
+            ("flag_same", "flag(t, by)"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(text.contains(call), "{file} {function}: {text}");
+            assert!(
+                !text.contains("the call shows"),
+                "{file} {function}: {text}"
+            );
+        }
+        for (function, wrong) in [
+            ("add_either", "add(t, by)"),
+            ("count_next", "one(t)"),
+            ("count_next", "one(/*?*/ t)"),
+            ("count_address", "count(t)"),
+            ("count_address", "count(/*?*/ t)"),
+            // The low byte, by a prototype that says `bool`.
+            ("flag_on", "flag(t, by)"),
+            ("flag_on", "flag(t, /*?*/ by)"),
+        ] {
+            let text = fixture.typed_text(function);
+            assert!(!text.contains(wrong), "{file} {function}: {text}");
+        }
+        // Never a list with an argument that is not known and no note of it.
+        let text = fixture.typed_text("mixed_on");
+        let line = text.lines().find(|line| line.contains("mixed(t")).unwrap();
+        assert!(
+            !line.contains(" ?") || line.contains("; the call shows "),
+            "{file}: {text}"
+        );
+    }
+}

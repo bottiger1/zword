@@ -541,6 +541,45 @@ impl Context<'_> {
             .is_some_and(|first| first >= used.next_multiple_of(8) + 8)
     }
 
+    /// Whether another function of the callee's name takes `count` parameters.
+    pub(super) fn has_namesakes(&self, callee: u64, count: usize) -> bool {
+        !self.namesakes(callee, count).is_empty()
+    }
+
+    /// Whether a value of type `own` is given to a parameter of type `ty`
+    /// without a conversion the text would have to spell: numbers for numbers, a
+    /// pointer to the same or to a class that begins with the other. An
+    /// enumeration, a `bool` and a reference are given to their like alone.
+    pub(super) fn given_as_it_is(&self, own: &Ty, ty: &Ty) -> bool {
+        use super::Encoding;
+        let number = |ty: &Ty| {
+            matches!(ty, Ty::Base { encoding, .. }
+                if matches!(encoding, Encoding::Signed | Encoding::Unsigned
+                    | Encoding::SignedChar | Encoding::UnsignedChar))
+        };
+        let (own, ty) = (self.strip(own), self.strip(ty));
+        match (&own, &ty) {
+            (
+                Ty::Pointer {
+                    to: from,
+                    reference: false,
+                    ..
+                },
+                Ty::Pointer {
+                    to,
+                    reference: false,
+                    ..
+                },
+            ) => {
+                matches!(self.strip(to), Ty::Void)
+                    || self.canonical(from, 0) == self.canonical(to, 0)
+                    || self.base(&own, &ty) == Base::Begins
+            }
+            (Ty::Pointer { .. }, _) | (_, Ty::Pointer { .. }) => false,
+            _ => number(&own) && number(&ty) || own == ty,
+        }
+    }
+
     /// Whether C++ makes another address of a pointer `from` where it gives
     /// it to a pointer `to`: one to a base that does not begin the class, or that
     /// may be a virtual one, of which the types say nothing.
