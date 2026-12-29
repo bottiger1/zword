@@ -360,8 +360,8 @@ pub(super) struct RaxMisread {
     pub joined: bool,
     /// The text returns what RAX holds.
     pub returned: bool,
-    /// What RAX holds at every return, an instruction of the function made.
-    pub made: bool,
+    /// RAX holds at some return what a call left there whose XMM0 is read.
+    pub scalar: bool,
     /// RAX holds at some return what the function was entered with, or the
     /// stack pointer, which a prologue copies there: no result.
     pub unset: bool,
@@ -373,9 +373,9 @@ pub(super) struct RaxMisread {
 /// would take RAX all the same, beside what other paths leave there, or whose
 /// result in RAX was left out as none ([`forget_integer_results`]) and left
 /// the function without one. Such a function may return what RAX held before
-/// them. Where RAX comes from such calls alone, the callers may read the
-/// scalar they return, and the text says that; in a function that reads joined
-/// scalars they are named all the same.
+/// them. Where RAX comes from such calls alone and nothing reads the scalar
+/// one of them returns, the callers may, and the text says that; in a function
+/// that reads joined scalars they are named all the same.
 pub(super) fn rax_misread(
     function: &Function,
     returns_nothing: bool,
@@ -428,6 +428,7 @@ pub(super) fn rax_misread(
             }));
         }
     }
+    let scalars = read_scalars(function);
     let (mut calls, mut others, mut results) = (Vec::new(), false, false);
     let mut seen = BTreeSet::new();
     while let Some(id) = work.pop() {
@@ -438,7 +439,10 @@ pub(super) fn rax_misread(
             Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
             Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
             Op::CallResult { call, .. } if callee(*call) => calls.push(*call),
-            Op::CallResult { .. } => results = true,
+            Op::CallResult { call, .. } => {
+                results = true;
+                found.scalar |= scalars.contains(call);
+            }
             // Not set on some path: no result. Another register the function
             // was entered with may be: `return p;`.
             Op::LiveIn(var) if matches!(function.var_name(*var).as_str(), "rax" | "rsp") => {
@@ -448,12 +452,13 @@ pub(super) fn rax_misread(
             _ => others = true,
         }
     }
-    found.made = calls.is_empty() && !results;
     let known = !found.unset && !found.unknown;
     if found.joined && found.unknown {
         forgotten(&mut found);
     }
-    if found.joined || known && (others || results) {
+    // `return f(p);` reads no scalar and stays.
+    let read = !calls.is_empty() && calls.iter().all(|call| scalars.contains(call));
+    if found.joined || known && (others || results || read) {
         found.calls.extend(calls.into_iter().filter_map(address));
     }
     found

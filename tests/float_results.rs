@@ -527,3 +527,34 @@ fn a_stated_void_wins_over_what_calls_leave() {
     assert!(text.contains("\nint count_twice(struct Tank *t"), "{text}");
     assert!(text.contains("return v1;"), "{text}");
 }
+
+const ONE: &str = "float_results/one_call.dll";
+
+/// `count` stays in EAX over one call of a function that returns a float,
+/// and over what follows it: the text returns what `counted` gave.
+#[test]
+fn a_count_held_over_one_call_is_returned() {
+    let store = fixtures::Scratch::new("float_results_one");
+    for name in ["count_once", "count_noted", "count_either"] {
+        for flags in [&[][..], &["--readable"]] {
+            let text = exports::body(&exports::decompile(&store.0, ONE, name, flags));
+            assert!(text.contains(&format!("uint64_t {name}(")), "{text}");
+            assert!(
+                text.contains("uint64_t v2 = sub_180001000(rcx, v1)"),
+                "{text}"
+            );
+            assert!(text.contains("return /*?*/ v2;"), "{text}");
+            assert!(!text.contains("// partial"), "{text}");
+        }
+    }
+}
+
+/// What a function that returns a float computed it from in RAX is not taken
+/// for the result of one that returns nothing.
+#[test]
+fn what_a_number_was_made_from_is_no_result() {
+    let store = fixtures::Scratch::new("float_results_one_void");
+    let text = exports::body(&exports::decompile(&store.0, ONE, "drain", &[]));
+    assert!(text.contains("/*?*/ void drain("), "{text}");
+    assert!(!text.contains("return /*"), "{text}");
+}
