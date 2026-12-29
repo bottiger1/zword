@@ -64,6 +64,33 @@ fn a_home_slot_a_callee_is_handed_is_declared_whole() {
     }
 }
 
+/// `void adv(int *&)`, `adv(int **&)`, `adv(int ***&)` with the parameter
+/// `p` of the caller in its home slot: the callee stores there, so it is
+/// given the slot, not the value in it, and what comes back is read there.
+#[test]
+fn a_reference_to_a_pointer_is_given_the_slot() {
+    for pointer in ["int *", "int **", "int ***", "const char **"] {
+        let text = readable(
+            &format!(
+                "uint64_t f(uint64_t rcx) {{\n\
+                 \x20   *(uint64_t*)(rsp + 8) = rcx;\n\
+                 \x20   adv(*({pointer}*)(rsp + 8));\n\
+                 \x20   return *(uint64_t*)(rsp + 8);\n\
+                 }}"
+            ),
+            &windows(&[8], &[8]),
+        );
+        let place = text
+            .split_once(&format!("adv(*({pointer}*)"))
+            .unwrap_or_else(|| panic!("a value is given: {text}"))
+            .1;
+        assert!(
+            place.starts_with("&home_8") || place.starts_with("(rsp + 8)"),
+            "{text}"
+        );
+    }
+}
+
 /// `down(pair + 2)`: the end of the object in slot 0x10 is the address of
 /// slot 0x18, so both are one structure; past the last home slot the text
 /// keeps the addresses.

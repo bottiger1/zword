@@ -390,8 +390,12 @@ pub(super) fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
         if line[stop..].starts_with(')')
             && let Some((star, spelling)) = dereference_before(before)
         {
-            let bytes = crate::classes::fields::spelling_bytes(&spelling)
-                .and_then(|bytes| i64::try_from(bytes).ok());
+            // A pointer has one size, whatever it is to.
+            let bytes = match spelling.ends_with('*') {
+                true => Some(8),
+                false => crate::classes::fields::spelling_bytes(&spelling)
+                    .and_then(|bytes| i64::try_from(bytes).ok()),
+            };
             out.push(Occurrence {
                 line: index,
                 span: star..stop + 1,
@@ -780,6 +784,17 @@ pub fn apply(
     for index in body.clone() {
         occurrences(index, &lines[index], &mut all);
     }
+    // Something is added to an address of the frame, or may be where it is
+    // kept: `(rsp - 8 + i)` is `p.on[i - '0']` of an argument in the slot at
+    // 0x28 as well, so no constant says which object an index is into.
+    let summed = all.iter().any(|occurrence| {
+        !matches!(occurrence.kind, Kind::Access { .. })
+            && !call_argument(
+                &lines[occurrence.line],
+                occurrence.span.start,
+                occurrence.span.end,
+            )
+    });
     // Where a computed allocation starts, which the text keeps as it is:
     // the bytes below are no part of the frame declared. An address there
     // that is a whole call argument is the lowest object's.
@@ -882,7 +897,7 @@ pub fn apply(
     // which may have handed any of them on: they keep their addresses.
     let caller = facts
         .entered_by_call
-        .then(|| stack_locals::caller(lines, declaration, &upper, below_reach, facts));
+        .then(|| stack_locals::caller(lines, declaration, &upper, (below_reach, summed), facts));
     let (frame, guessed) = if lower.is_empty() {
         (None, 0)
     } else if let Some(edits) = facts
@@ -939,6 +954,7 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
         replacements.extend(edit.replacements);
         definitions.extend(edit.definitions);
         locals.extend(stack_locals::declarations(&edit.locals));
+        locals.extend(edit.initial);
         clauses.extend(edit.clauses);
         objects.extend(edit.objects);
     }
@@ -984,7 +1000,11 @@ pub(super) fn settle_clauses(lines: &mut Vec<String>, added: &[&str]) {
         .split("; ")
         .filter(|clause| named || *clause != STACK_POINTER)
         .collect();
-    clauses.extend(added);
+    for clause in added {
+        if !clauses.contains(clause) {
+            clauses.push(clause);
+        }
+    }
     if clauses.is_empty() {
         lines.remove(at);
     } else {

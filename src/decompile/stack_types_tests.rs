@@ -259,16 +259,58 @@ fn a_local_that_does_not_fit_keeps_its_declaration() {
     }
 }
 
-/// What a callee takes by reference is the place itself: it may write it.
+/// What a callee takes by reference is the place itself: it may write it. The
+/// prototype has the pointer in a declaration's spelling, whatever it is to;
+/// the text's own load of a number, `int64_t*`, is a value.
 #[test]
 fn a_reference_is_given_the_place() {
     let place = |line: &str| {
-        let start = line.find("*(int").unwrap();
+        let start = line.find("*(").unwrap();
         let end = line.rfind(')').unwrap();
         super::super::stack_locals::needs_place(line, &(start..end))
     };
-    assert!(place("    f(*(int64_t *)(rsp - 0x10));"));
-    assert!(!place("    f(*(int64_t*)(rsp - 0x10));"));
+    for taken in [
+        // `T &` for `int64_t`, `int *`, `int **` and `int ***`.
+        "int64_t *",
+        "int **",
+        "int ***",
+        "int ****",
+        "struct Node ***",
+        // `const char **&`, `T *const &` and qualifiers between the stars.
+        "const char ***",
+        "int *const *",
+        "int *const **",
+        "int **const *",
+        "const int *volatile *const *",
+        "int *const volatile *",
+        // A pointer to a function, to one that takes one, and a pointer to
+        // that.
+        "int (**)(int)",
+        "void (**)(int (*)(char *), int)",
+        "int (***)(int)",
+        // A pointer to a member and to an array.
+        "int (Node::**)(int)",
+        "int (*)[4]",
+        "int *(*)[4]",
+    ] {
+        assert!(place(&format!("    f(*({taken})(rsp - 0x10));")), "{taken}");
+        assert!(
+            place(&format!("    f(a, *({taken})&frame.slot_10);")),
+            "{taken}"
+        );
+    }
+    for value in ["int64_t*", "uint32_t*", "float*"] {
+        assert!(
+            !place(&format!("    f(*({value})(rsp - 0x10));")),
+            "{value}"
+        );
+        // Written, it is a place under any spelling.
+        let written = format!("    *({value})(rsp - 0x10) = f(1);");
+        let end = written.find(" = ").unwrap();
+        assert!(super::super::stack_locals::needs_place(&written, &(4..end)));
+    }
+    // A star that is no part of the cast.
+    assert!(!place("    f(*(uint64_t*)(rsp - 0x10 + 2 *(1)));"));
 }
 
 /// `struct Mix { int n; float at; bool a, b, c, d; short lo, hi; void *p;

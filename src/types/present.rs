@@ -1936,7 +1936,11 @@ fn apply_under(
         context.plan_float_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
             let objects = context.stack_types(function, &travelled.solved);
-            neighbours.keep_stack_types(entry, objects);
+            let received = match (kept, &signature) {
+                (Header::Prototype, Some((_, sig, _))) => context.stack_parameters(sig),
+                _ => BTreeMap::new(),
+            };
+            neighbours.keep_stack_types(entry, crate::onecall::StackTypes { objects, received });
         }
     }
     context.plan_sums(function);
