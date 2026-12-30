@@ -73,7 +73,9 @@ fn a_member_of_a_stack_object_takes_the_number() {
         }
         assert!(to.contains(" = body->place.z;"), "{to}");
         assert!(from.contains("v.z"), "{from}");
-        line(&both, "frame.two.z = frame.one.z;");
+        // The two are variables of their own, or members of the frame.
+        let named = both.replace("frame.", "");
+        line(&named, "two.z = one.z;");
     }
 }
 
