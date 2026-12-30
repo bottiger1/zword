@@ -108,6 +108,7 @@ pub mod liveness;
 mod loop_blocks;
 mod loop_entry;
 mod loop_forms;
+mod loop_heads;
 mod loop_steps;
 mod loop_tests;
 mod low_lane;

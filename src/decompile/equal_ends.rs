@@ -99,7 +99,8 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
             changed = true;
         }
     }
-    let last = super::jump_tests::joined_late(&mut tree, &own, bools);
+    let mut last = super::jump_tests::joined_late(&mut tree, &own, bools);
+    last |= super::loop_heads::apply(&mut tree, &own, bools);
     if last {
         chain(&mut tree);
     }

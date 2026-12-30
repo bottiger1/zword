@@ -494,6 +494,32 @@ fn stays(
     own: &[String],
     parts: &Parts<'_>,
 ) -> bool {
+    let changed = [printed(parts.before), printed(parts.other)].concat();
+    lone_variable(tree, path, index, first, own)
+        .is_some_and(|name| !changed.iter().any(|line| writes(line, &name)))
+}
+
+/// Whether the condition `text`, tested at `index` of the list at `path`, is a
+/// short one of a variable of the function that nothing but its own
+/// assignments changes, with no load and no call.
+pub(super) fn plain_variable(
+    tree: &Vec<Item>,
+    path: &Path,
+    index: usize,
+    text: &str,
+    own: &[String],
+) -> bool {
+    lone_variable(tree, path, index, text, own).is_some()
+}
+
+/// The one variable of such a condition.
+fn lone_variable(
+    tree: &Vec<Item>,
+    path: &Path,
+    index: usize,
+    first: &str,
+    own: &[String],
+) -> Option<String> {
     const WORDS: [&str; 3] = ["true", "false", "nullptr"];
     // (`2.0f` and no member.)
     let points = (first.match_indices('.'))
@@ -503,10 +529,10 @@ fn stays(
         || first.contains("->")
         || first.contains(['*', '[', '"', '\'', '?', '/', ':'])
     {
-        return false;
+        return None;
     }
     if first.len() > SHORT || first.contains("&&") || first.contains("||") {
-        return false;
+        return None;
     }
     let mut names = Vec::new();
     mentions(
@@ -517,20 +543,14 @@ fn stays(
     names.sort_unstable();
     names.dedup();
     names.retain(|name| !WORDS.contains(&name.as_str()) && !is_type(name));
-    if names.len() != 1 {
-        return false;
-    }
-    let changed = [printed(parts.before), printed(parts.other)].concat();
-    names.iter().all(|name| {
-        let kind = kind_of(tree, path, index, name, None);
-        let known = match &kind {
-            Some(kind) => value_type(kind),
-            None => {
-                own.contains(name) && super::tail_copies::seen(tree, path, index, name).is_none()
-            }
-        };
-        known && !addressed(tree, name) && !changed.iter().any(|line| writes(line, name))
-    })
+    let [name] = names.as_slice() else {
+        return None;
+    };
+    let known = match &kind_of(tree, path, index, name, None) {
+        Some(kind) => value_type(kind),
+        None => own.contains(name) && super::tail_copies::seen(tree, path, index, name).is_none(),
+    };
+    (known && !addressed(tree, name)).then(|| name.clone())
 }
 
 /// Whether `kind` is the type of a number, an enumeration or a pointer.
