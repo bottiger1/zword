@@ -4370,6 +4370,36 @@ mod derived {
         )))
     }
 
+    /// The fork revision under which `encoded` has the ID `artifact_id`. The
+    /// ID covers the name of the analyzer, and with it the revision, so a
+    /// match says who wrote the entry and that it is undamaged.
+    fn other_revision(encoded: &EncodedGraph, artifact_id: &str) -> Result<Option<String>> {
+        /// Revisions after this build's that are tried too.
+        const LATER: u32 = 200;
+        /// A larger manifest is not hashed some hundred times for a message.
+        const MAX_BYTES: usize = 256 * 1024;
+        if encoded.encoded_manifest.len() > MAX_BYTES {
+            return Ok(None);
+        }
+        let Some((name, own)) = ANALYZER
+            .rsplit_once("fork/")
+            .and_then(|(name, own)| Some((name, own.parse::<u32>().ok()?)))
+        else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(&encoded.encoded_manifest)?;
+        let Some((before, after)) = text.split_once(ANALYZER) else {
+            return Ok(None);
+        };
+        Ok((1..=own + LATER)
+            .rev()
+            .find(|revision| {
+                let manifest = format!("{before}{name}fork/{revision}{after}");
+                format!("{:x}", Sha256::digest(manifest)) == artifact_id
+            })
+            .map(|revision| format!("fork/{revision}")))
+    }
+
     /// Decode the graph a container entry holds and write its pack again.
     fn rebuild(
         located: &batch_pack::Located,
@@ -4424,11 +4454,20 @@ mod derived {
         );
         let mut pack = Vec::new();
         let encoded = encode_graph(&mut pack, binary_id, &graph)?;
-        ensure!(
-            encoded.manifest_digest == artifact_id,
-            "the graph stored at 0x{address:x} does not reproduce its pinned artifact ID \
-             {artifact_id}: the batch container is damaged"
-        );
+        if encoded.manifest_digest != artifact_id {
+            match other_revision(&encoded, artifact_id)? {
+                Some(revision) => bail!(
+                    "the graph stored at 0x{address:x} was written by {revision}, and this \
+                     build ({}) does not read what another revision stored: sweep or \
+                     analyze the function again",
+                    crate::revision::FORK_REVISION
+                ),
+                None => bail!(
+                    "the graph stored at 0x{address:x} does not reproduce its pinned artifact ID \
+                     {artifact_id}: another build wrote it, or the batch container is damaged"
+                ),
+            }
+        }
         // We just serialized this typed manifest and authenticated its digest.
         // Validate the layout as for a loaded pack without parsing it again.
         validate_manifest(&encoded.manifest, Some(pack.len() as u64))?;
@@ -5451,6 +5490,45 @@ mod tests {
             updated.artifact_id
         );
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A graph another revision stored is refused as that, with the number;
+    /// one under an ID of no revision may be damage.
+    #[test]
+    fn a_graph_of_another_revision_is_not_called_damaged() -> Result<()> {
+        use crate::strings::{fixtures, import_fixture};
+        const MAIN: u64 = 0x400100;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let own = crate::revision::FORK_REVISION;
+        for (writer, said) in [
+            ("fork/500", "was written by fork/500, and this build ("),
+            ("other/5", "another build wrote it, or the batch container"),
+        ] {
+            let scratch = fixtures::Scratch::new("compact-revision");
+            let root = &scratch.0;
+            let binary_id = import_fixture(root, &fixtures::elf64());
+            let image = crate::image::Image::open(&open_snapshot(root, &binary_id)?)?;
+            let graph = crate::analysis::analyze_function(&image, MAIN, limits)?;
+            // The manifest as the other revision writes it names that
+            // revision; its hash is the ID the entry is stored under.
+            let manifest = encode_graph(&mut Vec::new(), &binary_id, &graph)?.encoded_manifest;
+            let manifest = String::from_utf8(manifest)?;
+            assert_eq!(manifest.matches(own).count(), 1);
+            let pin = format!("{:x}", Sha256::digest(manifest.replace(own, writer)));
+            let mut container = batch_pack::BatchWriter::new(root, &binary_id)?;
+            container.append(derived::stage(&graph, &pin)?.context("the graph is encoded")?)?;
+            container.commit()?;
+            batch_pack::clear_caches();
+            let error = load_function_graph(root, &binary_id, MAIN, Some(&pin), 1 << 20, 1 << 16)
+                .expect_err("only this revision's graphs are read");
+            let error = format!("{error:#}");
+            assert!(error.contains(said), "{writer}: {error}");
+            assert_eq!(error.contains("damaged"), writer == "other/5", "{error}");
+        }
         Ok(())
     }
 
