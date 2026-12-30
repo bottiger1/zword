@@ -16,16 +16,17 @@
 //! - the entry stack pointer plus a constant: a place in the frame, which
 //!   the text prints relative to `rsp`;
 //! - a constant;
-//! - a parameter the header lists, or a variable the text assigns once,
-//!   declared as a 64-bit integer or a pointer, plus a constant. A pointer
-//!   is read as the integer `(uint64_t)name`, since C scales what it adds
-//!   to a pointer.
+//! - a parameter the header lists, or a variable the text assigns once and
+//!   on every way to the call, declared as a 64-bit integer or a pointer,
+//!   plus a constant. A pointer is read as the integer `(uint64_t)name`,
+//!   since C scales what it adds to a pointer.
 //!
-//! Anything else (a variable assigned on several paths, a value the text
-//! does not name, a name of a narrower type) is not described, and the
-//! pad keeps the register's name. The values of the calls whose
-//! exceptions go to one pad are joined register by register: a register
-//! is described only when every such call is recorded and all agree.
+//! Anything else (a variable assigned on several paths, or only on some of
+//! the ways to the call, a value the text does not name, a name of a
+//! narrower type) is not described, and the pad keeps the register's name.
+//! The values of the calls whose exceptions go to one pad are joined
+//! register by register: a register is described only when every such call
+//! is recorded and all agree.
 //!
 //! The pad's routine is then built with its entry values replaced
 //! ([`apply`]): its stack pointer becomes the function's entry stack
@@ -65,11 +66,13 @@ use crate::ir::BinaryOp;
 use crate::ssa::Variable;
 
 use super::SourceLine;
+use super::dom::Ancestry;
 use super::emit::Tree;
 use super::hir::{
-    ArgLoc, Class, Const128, Function, Op, RetLoc, Terminator, Value, ValueId, VarId,
+    ArgLoc, BlockId, Class, Const128, Function, Op, RetLoc, Terminator, Value, ValueId, VarId,
 };
 use super::origin::{Basis, EMPTY_ORIGIN};
+use super::pipeline::Emitted;
 use super::tokens::TokenKind;
 
 /// What a preserved register holds at a protected call, as the function's
@@ -145,6 +148,21 @@ pub(crate) struct Text<'a> {
     pub var_numbers: &'a [u32],
     pub var_types: &'a [Option<String>],
     pub params_shown: &'a [(VarId, String, String)],
+    places: Vec<Option<(BlockId, usize)>>,
+    dominators: Ancestry,
+}
+
+/// Where `function` computes each value: its block, and the position there.
+fn places(function: &Function) -> Vec<Option<(BlockId, usize)>> {
+    let mut places = vec![None; function.values.len()];
+    for (index, block) in function.blocks.iter().enumerate() {
+        for (position, &id) in block.phis.iter().chain(&block.body).enumerate() {
+            if let Some(place) = places.get_mut(id as usize) {
+                *place = Some((index as BlockId, position));
+            }
+        }
+    }
+    places
 }
 
 /// Whether C reads a name declared with `ty` as a 64-bit integer, to which
@@ -174,7 +192,19 @@ fn pointee(ty: &str) -> Option<u16> {
         .map(|index| 8 << index)
 }
 
-impl Text<'_> {
+impl<'a> Text<'a> {
+    pub fn new(function: &'a Function, emitted: &'a Emitted) -> Self {
+        Self {
+            function,
+            tree: &emitted.tree,
+            var_numbers: &emitted.var_numbers,
+            var_types: &emitted.var_types,
+            params_shown: &emitted.params_shown,
+            places: places(function),
+            dominators: Ancestry::new(function.blocks.iter().map(|block| block.idom).collect()),
+        }
+    }
+
     /// The register an HIR variable is, by name.
     fn root(&self, var: VarId) -> Option<&str> {
         match &self.function.vars.get(usize::from(var))?.variable {
@@ -188,8 +218,9 @@ impl Text<'_> {
         self.var_numbers.iter().copied().max().unwrap_or(0)
     }
 
-    /// How the text shows `id`, when it shows it in a way a pad can name.
-    fn describe(&self, id: ValueId, depth: usize) -> Option<Held> {
+    /// How the text shows `id`, when it shows it in a way a pad entered from
+    /// `call` can name.
+    fn describe(&self, id: ValueId, call: ValueId, depth: usize) -> Option<Held> {
         let value = self.function.values.get(id as usize)?;
         if value.class != Class::Int || value.bits != 64 {
             return None;
@@ -219,14 +250,14 @@ impl Text<'_> {
                 let (base, step) = match (constant(*a), constant(*b)) {
                     (_, Some(step)) => (*a, step),
                     (Some(step), None) if *op == BinaryOp::Add => (*b, step),
-                    _ => return self.variable(id),
+                    _ => return self.variable(id, call),
                 };
                 let step = if *op == BinaryOp::Subtract {
                     step.wrapping_neg()
                 } else {
                     step
                 };
-                match self.describe(base, depth + 1) {
+                match self.describe(base, call, depth + 1) {
                     Some(Held::Frame(offset)) => Some(Held::Frame(offset.wrapping_add(step))),
                     Some(Held::Named {
                         name,
@@ -239,21 +270,21 @@ impl Text<'_> {
                         converted,
                         pointee,
                     }),
-                    _ => self.variable(id),
+                    _ => self.variable(id, call),
                 }
             }
-            _ => self.variable(id),
+            _ => self.variable(id, call),
         }
     }
 
-    /// The variable the text assigns `id` to, when it is assigned once and
-    /// declared as a 64-bit integer or a pointer.
-    fn variable(&self, id: ValueId) -> Option<Held> {
+    /// The variable the text assigns `id` to, when it is assigned once, on
+    /// every way to `call`, and declared as a 64-bit integer or a pointer.
+    fn variable(&self, id: ValueId, call: ValueId) -> Option<Held> {
         let var = self.tree.var(id)?;
         let info = self.tree.vars.get(var as usize)?;
         let number = *self.var_numbers.get(var as usize)?;
         let declared = self.var_types.get(var as usize)?.as_deref()?;
-        if info.web || number == 0 {
+        if info.web || number == 0 || !self.set_before(id, call) {
             return None;
         }
         whole(declared).map(|converted| Held::Named {
@@ -264,12 +295,28 @@ impl Text<'_> {
         })
     }
 
+    /// Whether the text computes `id` on every way to `call`, before it. A
+    /// recorded value is no operand of the call, so a pass that computes a
+    /// value closer to its readers (`loop_steps`) does not count the call as
+    /// one of them.
+    fn set_before(&self, id: ValueId, call: ValueId) -> bool {
+        let place = |id: ValueId| self.places.get(id as usize).copied().flatten();
+        let (Some(set), Some(at)) = (place(id), place(call)) else {
+            return false;
+        };
+        if set.0 == at.0 {
+            set.1 < at.1
+        } else {
+            self.dominators.is_ancestor(set.0, at.0)
+        }
+    }
+
     /// What each protected call recorded, described: by call instruction
     /// address, each register by name. A call whose registers no value
     /// describes is listed with none.
     pub fn observed(&self) -> BTreeMap<u64, Vec<(String, Held)>> {
         let mut observed = BTreeMap::new();
-        for value in &self.function.values {
+        for (id, value) in self.function.values.iter().enumerate() {
             let Op::Call(site) = &value.op else {
                 continue;
             };
@@ -295,7 +342,7 @@ impl Text<'_> {
                 {
                     continue;
                 }
-                if let Some(description) = self.describe(arg.value, 0) {
+                if let Some(description) = self.describe(arg.value, id as ValueId, 0) {
                     held.push((root.to_owned(), description));
                 }
             }
