@@ -2388,6 +2388,8 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     let ty = match ty {
         "void" => "void",
         "integer" => "uint64_t",
+        // The callers' read says XMM0; the text may show a `float` there.
+        "double" if rest.starts_with("float ") => "float",
         "double" => "double",
         _ => return 0,
     };
@@ -2420,7 +2422,7 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
             let Some(value) = expression.strip_prefix(UNCLAIMED) else {
                 continue;
             };
-            let replaced = if ty == "double" {
+            let replaced = if ty != "uint64_t" {
                 // The double itself, not the bits the register holds.
                 let value = value
                     .strip_prefix("/*double*/ __double_bits(")

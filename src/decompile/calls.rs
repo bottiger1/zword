@@ -1550,8 +1550,9 @@ pub(crate) fn sign_idiom(function: &Function, id: ValueId) -> Option<(SignOp, Va
 ///
 /// Where paths meet, a scalar lane one path wrote is the lane of the join
 /// when the other paths hand the register on whole; two different scalar
-/// lanes leave the join a register.
-fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatLane> {
+/// lanes leave the join a register. With `joins`, joins of joins, which a
+/// loop closes, are one join of what the paths wrote.
+fn written_lane(function: &Function, value: ValueId, joins: bool, depth: u8) -> Option<FloatLane> {
     if let Some((_, _, lane)) = sign_idiom(function, value) {
         return Some(lane);
     }
@@ -1565,8 +1566,8 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
         Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 4 => {
             let scalar = |lane: Option<FloatLane>| lane.filter(|lane| *lane != FloatLane::Register);
             match (
-                scalar(written_lane(function, *a, depth + 1)),
-                scalar(written_lane(function, *b, depth + 1)),
+                scalar(written_lane(function, *a, joins, depth + 1)),
+                scalar(written_lane(function, *b, joins, depth + 1)),
             ) {
                 (Some(left), Some(right)) => (left == right).then_some(left),
                 (lane, None) | (None, lane) => lane,
@@ -1612,19 +1613,31 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                     .zip(args.iter())
                     .find(|&(&var, _)| function.var_name(var).starts_with("xmm"))
                     .map(|(_, &arg)| arg)?;
-                return (depth < 4 && written_lane(function, source, depth + 1) == Some(from))
-                    .then(|| FloatLane::of_bits(*bits))
-                    .flatten();
+                return (depth < 4
+                    && written_lane(function, source, joins, depth + 1) == Some(from))
+                .then(|| FloatLane::of_bits(*bits))
+                .flatten();
             }
             FloatLane::of_bits(*bits)
         }
-        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+        Op::Phi { inputs, .. } if depth < 4 && (joins || inputs.len() <= 16) => {
             let mut lane = None;
-            for &(_, input) in inputs.iter() {
-                if input == value {
+            let (mut seen, mut work) = (Vec::new(), vec![value]);
+            while let Some(input) = work.pop() {
+                if seen.contains(&input) {
                     continue;
                 }
-                let here = written_lane(function, input, depth + 1)?;
+                if seen.len() >= 64 {
+                    return None;
+                }
+                seen.push(input);
+                if let Op::Phi { inputs, .. } = &function.value(input).op
+                    && (joins || input == value)
+                {
+                    work.extend(inputs.iter().map(|&(_, input)| input));
+                    continue;
+                }
+                let here = written_lane(function, input, joins, depth + 1)?;
                 lane = Some(match lane {
                     Some(FloatLane::Register) | None => here,
                     Some(known) if here == FloatLane::Register || here == known => known,
@@ -1772,6 +1785,16 @@ pub(crate) fn packed_conversion(
 /// `None` when the register holds a vector (see [`written_lane`]) or is
 /// not 128 bits wide.
 pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId, FloatLane)> {
+    lane_shown(function, value, false)
+}
+
+/// [`float_lane`] of a value returned: where the code settles that it is the
+/// result (`Function::float_result`), a loop's joins are looked through.
+pub(super) fn returned_lane(function: &Function, value: ValueId) -> Option<(ValueId, FloatLane)> {
+    lane_shown(function, value, function.float_result.is_some())
+}
+
+fn lane_shown(function: &Function, value: ValueId, joins: bool) -> Option<(ValueId, FloatLane)> {
     if function.value(value).bits != 128 || function.value(value).class != Class::Int {
         return None;
     }
@@ -1787,11 +1810,11 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
     if let Op::Insert { lo: 0, v, .. } = &function.value(value).op
         && function.value(*v).class == Class::Int
         && let Some(lane) = FloatLane::of_bits(function.value(*v).bits)
-        && written_lane(function, value, 0) == Some(lane)
+        && written_lane(function, value, joins, 0) == Some(lane)
     {
         return Some((*v, lane));
     }
-    Some((value, written_lane(function, value, 0)?))
+    Some((value, written_lane(function, value, joins, 0)?))
 }
 
 /// [`held`] for an XMM argument register: a value the function moved
@@ -1855,7 +1878,7 @@ fn moved_unknown(function: &Function, arg: &Arg) -> Option<FloatLane> {
             Op::Unknown { var: source, .. } if *source != var => unknown = true,
             Op::Unknown { .. } => return None,
             Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-            _ => match written_lane(function, id, 0)? {
+            _ => match written_lane(function, id, false, 0)? {
                 FloatLane::Register => {}
                 here if lane == FloatLane::Register || lane == here => lane = here,
                 // Two scalar widths: no one lane says what is passed.
@@ -2673,8 +2696,10 @@ fn temporary_on_a_path(function: &Function, arg: &Arg) -> bool {
 /// by its own reads at entry: under Microsoft x64 a direct callee that
 /// reads XMM N as a number and not the integer register of position N
 /// ([`positional_reads`]), under System V a callee that reads XMM N as a
-/// number. A result an earlier call left in the register is handed on to
-/// such a callee (`xmm_results::Sites::results`).
+/// number. A library function takes the registers of the numbers it declares,
+/// and a System V callee those below one it reads and the function set
+/// ([`handed_below`]). A result an earlier call left in the register is
+/// handed on to such a callee (`xmm_results::Sites::results`).
 pub(super) fn callee_takes_float(
     function: &Function,
     site: &CallSite,
@@ -2682,6 +2707,25 @@ pub(super) fn callee_takes_float(
     callees: &dyn CalleeSource,
 ) -> bool {
     let name = function.var_name(var);
+    let callee = match site.target {
+        Target::Direct { address } => Some(Callee::Address(address)),
+        Target::Indirect { value } => loaded_slot(function, value).map(Callee::Slot),
+    };
+    if callee
+        .and_then(|callee| callees.prototype(&callee))
+        .and_then(|prototype| prototype.numbers(site.convention?))
+        .is_some_and(|places| {
+            (places.iter()).any(|&(root, number)| root == name && number.is_some())
+        })
+    {
+        return true;
+    }
+    if (site.args.iter())
+        .find(|arg| arg.loc == ArgLoc::Register(var))
+        .is_some_and(|arg| handed_below(function, site, arg, callees))
+    {
+        return true;
+    }
     match site.convention {
         Some(CallConvention::MicrosoftX64) => {
             let Some(index) = super::xmm_results::argument_register(&name) else {
@@ -5806,7 +5850,8 @@ fn declared_arguments(
                     float: None,
                 });
             };
-            if float_held(function, arg) == Held::Unknown {
+            // What an earlier call left there is handed on.
+            if float_held(function, arg) == Held::Unknown && !left_by_a_call(function, arg) {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)
@@ -6007,12 +6052,17 @@ fn sysv_float_arguments(
                     Held::Unknown if reads & (1 << index) != 0 => {
                         Some((arg, arg.value, FloatLane::Register))
                     }
+                    Held::Unknown if handed_below(function, site, arg, callees) => {
+                        Some((arg, arg.value, FloatLane::Register))
+                    }
                     Held::Unknown => None,
                     // One the callee reads is its argument also where the width
                     // of its content is not known.
                     Held::Set => {
                         let (value, lane) = float_lane(function, arg.value).or_else(|| {
-                            (reads & (1 << index) != 0).then_some((arg.value, FloatLane::Register))
+                            moved_unknown(function, arg)
+                                .or((reads & (1 << index) != 0).then_some(FloatLane::Register))
+                                .map(|lane| (arg.value, lane))
                         })?;
                         Some((arg, value, lane))
                     }
@@ -6101,6 +6151,53 @@ fn sysv_float_arguments(
         });
     }
     args
+}
+
+/// Whether the result register `arg` holds what an earlier call left in it.
+fn left_by_a_call(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    matches!(function.value(arg.value).op, Op::Unknown { var: source, cause }
+    if source == var
+        && matches!(function.var_name(var).as_str(), "xmm0" | "xmm1")
+        && function.blocks.iter().flat_map(|block| &block.body).any(|&id| {
+            matches!(function.value(id).op, Op::Call(_))
+                && function.origins.members(function.value(id).origin) == [cause]
+        }))
+}
+
+/// Whether `arg` of the System V call `site` holds what an earlier call left
+/// in XMM0 or XMM1, below a register the function set for this one: it is
+/// handed on. The callee's code reads one above; what is set above for a
+/// callee without known code may be the function's own (a 0 it returns on
+/// another path).
+fn handed_below(
+    function: &Function,
+    site: &CallSite,
+    arg: &Arg,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    let reads = reads_address(function, site, CallConvention::SysvAmd64)
+        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
+        .map_or(0, |mask| {
+            u64::from(mask) >> super::callee_reads::FLOAT_READS_SHIFT
+        });
+    site.convention == Some(CallConvention::SysvAmd64)
+        && left_by_a_call(function, arg)
+        && (super::ssa_build::SYSV_FLOAT_ARGUMENTS.iter())
+            .position(|root| *root == function.var_name(var))
+            .is_some_and(|index| {
+                (index + 1..super::ssa_build::SYSV_FLOAT_ARGUMENTS.len())
+                    .any(|above| reads & (1 << above) != 0 && set_for_call(function, site, above))
+            })
+}
+
+/// Whether the function set the System V argument register XMM `index` for
+/// the call `site`: nothing has read it since.
+fn set_for_call(function: &Function, site: &CallSite, index: usize) -> bool {
+    register(function, super::ssa_build::SYSV_FLOAT_ARGUMENTS[index])
+        .and_then(|var| (site.args.iter()).find(|arg| arg.loc == ArgLoc::Register(var)))
+        .is_some_and(|arg| !arg.spare && float_held(function, arg) == Held::Set)
 }
 
 /// [`RecoveredCall::handed_on`] of a call with arguments `args`.
