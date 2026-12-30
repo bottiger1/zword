@@ -76,6 +76,15 @@ fn constant(function: &Function, id: ValueId) -> Option<i128> {
     }
 }
 
+/// `value` as a value that is no sum with a constant, and the constant added
+/// to it; None where that is a constant or a register's entry value.
+pub(crate) fn split_value(function: &Function, value: ValueId) -> Option<(ValueId, i128)> {
+    match split(function, value)? {
+        (Base::Value(base), offset) => Some((base, offset)),
+        _ => None,
+    }
+}
+
 /// `addr` as a base and an offset.
 fn split(function: &Function, mut addr: ValueId) -> Option<(Base, i128)> {
     let mut offset: i128 = 0;

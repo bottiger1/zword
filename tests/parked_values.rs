@@ -294,6 +294,40 @@ fn a_store_below_a_pointer_kept_unseen_writes_the_element_there() {
     }
 }
 
+/// The pointer is moved down before the store, once, twice, in a loop, by a
+/// variable amount or in a vector: unoptimised code keeps the new pointer in
+/// a slot, and the store has no constant offset. The source returns the elements the store wrote.
+#[test]
+fn a_store_through_a_kept_pointer_moved_down_writes_the_element_there() {
+    let store = fixtures::Scratch::new("parked_moved");
+    for image in ["kept_o0.so", "kept_od.dll"] {
+        for (function, elements) in [
+            ("stepped", 1),
+            ("twice", 2),
+            ("walked", 2),
+            ("back", 2),
+            ("paired", 2),
+        ] {
+            for more in [&[][..], &["--readable"][..]] {
+                let text = text(&store.0, image, function, more);
+                let body = statements(&text);
+                let store = body
+                    .iter()
+                    .rposition(|line| line.contains("*)(") && line.contains(") = "))
+                    .unwrap_or(0);
+                let after = body[store + 1..].join("\n");
+                let read: usize = ["frame.", "rsp - "]
+                    .iter()
+                    .map(|name| after.matches(name).count())
+                    .sum();
+                assert!(read >= elements, "{image} {function}:\n{text}");
+                let last = body.last().unwrap();
+                assert!(!last.contains("local_"), "{image} {function}:\n{text}");
+            }
+        }
+    }
+}
+
 /// A thread that was given the address of a member goes back to the object and
 /// writes it while the function waits, in a loop or by one look at the state
 /// (`waits.cpp`). No call is between the member's store and its load, and the

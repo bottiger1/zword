@@ -2804,7 +2804,12 @@ impl Pass<'_> {
             // A load or store below a pointer that may be a frame address
             // kept elsewhere reaches the bytes before the object it was let
             // go of as. `reloads` are those followed exactly.
-            let below = sp.and_then(|sp| super::condense_alias::lowest_kept_access(function, sp));
+            // So does one moved down before the access.
+            let below = sp.and_then(|sp| {
+                let access = super::condense_alias::lowest_kept_access(function, sp).unwrap_or(0);
+                let below = access.saturating_add(related.moved_down(function, sp));
+                (below < 0).then_some(below)
+            });
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
