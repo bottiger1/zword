@@ -19,11 +19,10 @@
 //!   from the stack pointer, other than as an escaped frame address plus
 //!   an index proven never negative (`stack_derived`): a negative index, a
 //!   realigned (`and rsp, -16`), variably
-//!   lowered (`sub rsp, rax`) or merged stack pointer, a load that may
-//!   read back such a value stored in memory (a pointer variable at -O0, a
-//!   pointer to it, one kept in a global), or, once one is passed to a
-//!   call, any load and any call's result (a callee may keep it and hand
-//!   it back), may reach any byte of the frame.
+//!   lowered (`sub rsp, rax`) or merged stack pointer, or, once any such
+//!   value is stored in memory (a pointer variable at -O0, one kept in a
+//!   global, a call's argument on the stack) or passed to a call, any load
+//!   and any call's result, may reach any byte of the frame.
 //!   No pointer the function was given or
 //!   loads can then reach those bytes, and a constant address is in the
 //!   image, not on the stack. This rests on the assumption the stack-save
@@ -181,19 +180,12 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
     }
     let entry_based =
         |id: ValueId| matches!(split(function, id), Some((Base::Entry(var), _)) if var == sp);
-    // A value computed from the stack pointer that is stored in memory and
-    // loaded back (a pointer variable at -O0, a spill, a pointer kept
-    // through another) may reach any byte of the frame: a load of a frame
-    // slot such a value is stored in, any load through an address computed
-    // from the stack pointer while one is, and any load at all once one is
-    // stored at another address (a global, a caller's object, a variable
-    // frame index). Once one is passed to a call, a callee may keep it and
-    // hand it back: then any load and any call's result may be one.
-    let slot = |id: ValueId| match split(function, id) {
-        Some((Base::Entry(var), offset)) if var == sp => Some(offset),
-        _ => None,
-    };
-    let mut spilled: Vec<i128> = Vec::new();
+    // Once a value computed from the stack pointer is stored in memory or
+    // passed to a call, any load and any call's result may be one that
+    // reaches any byte of the frame. Which load reads it back is not
+    // followed: the store may be an argument of a call on the stack, which a
+    // callee keeps (alone or in a structure given by value), and the bytes
+    // may be copied elsewhere, by a wider load and store or by `rep movs`.
     let mut anywhere = false;
     loop {
         propagate(function, &users, &mut state, &mut work, entry_based);
@@ -206,35 +198,17 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
             {
                 anywhere = true;
             }
-            if let Op::Store { addr, v, .. } = value.op
+            if let Op::Store { v, .. } = value.op
                 && state[v as usize] != Derivation::None
             {
-                match slot(addr) {
-                    Some(offset) if !spilled.contains(&offset) => spilled.push(offset),
-                    Some(_) => {}
-                    None => anywhere = true,
-                }
+                anywhere = true;
             }
         }
         for (id, value) in function.values.iter().enumerate() {
-            let addr = match value.op {
-                Op::Load { addr, .. } => addr,
-                Op::CallResult { .. } if anywhere => {
-                    if state[id] != Derivation::Stack {
-                        state[id] = Derivation::Stack;
-                        work.push(id as ValueId);
-                        changed = true;
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            let reads = anywhere
-                || match slot(addr) {
-                    Some(offset) => spilled.contains(&offset),
-                    None => !spilled.is_empty() && state[addr as usize] != Derivation::None,
-                };
-            if reads && state[id] != Derivation::Stack {
+            if anywhere
+                && matches!(value.op, Op::Load { .. } | Op::CallResult { .. })
+                && state[id] != Derivation::Stack
+            {
                 state[id] = Derivation::Stack;
                 work.push(id as ValueId);
                 changed = true;

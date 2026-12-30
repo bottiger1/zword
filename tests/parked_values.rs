@@ -262,3 +262,32 @@ fn an_argument_popped_after_the_call_is_the_calls() {
         assert_eq!(call.matches(", ").count(), 6, "{image}: {call}\n{text}");
     }
 }
+
+/// A pointer into an array is kept where the code does not name the place it
+/// is read back from: by a callee that got it on the stack, in the upper half
+/// of a wide copy, in a structure copied by `rep movsb`. A store below it then
+/// writes the element before, which is below every address the code names. The
+/// source reads that element after the store, and in `before` ahead of it.
+#[test]
+fn a_store_below_a_pointer_kept_unseen_writes_the_element_there() {
+    let store = fixtures::Scratch::new("parked_kept");
+    for (image, function, again) in [
+        ("kept_o0.so", "argument", true),
+        ("kept_o0.so", "before", false),
+        ("kept_od.dll", "half", true),
+        ("kept_od.dll", "copied", true),
+    ] {
+        let text = text(&store.0, image, function, &[]);
+        let body = statements(&text);
+        let through = |line: &&str| line.contains(" - 4) = ") || line.starts_with("    *v1 = ");
+        let at = body.iter().rposition(through);
+        let at = at.unwrap_or_else(|| panic!("no store in {function}:\n{text}"));
+        let line = *body.last().unwrap();
+        assert!(line.contains("return "), "{function}:\n{text}");
+        assert_eq!(names_stack(line), again, "{function}:\n{text}");
+        if !again {
+            let read = |line: &&str| line.contains(" v2 = ") && names_stack(line);
+            assert!(body[..at].iter().any(read), "{function}:\n{text}");
+        }
+    }
+}
