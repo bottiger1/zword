@@ -12,6 +12,15 @@ use std::collections::HashMap;
 
 use super::text_flow::{Flow, code};
 
+/// Whether the line opens or closes a block that runs once, or opens a loop
+/// without a test.
+fn opens(text: &str) -> bool {
+    matches!(
+        text,
+        "do {" | "} while (0);" | "while (true) {" | "for (;;) {"
+    )
+}
+
 /// Whether the line runs nothing and goes on to one place or the end.
 fn passes(text: &str) -> bool {
     matches!(
@@ -29,16 +38,26 @@ fn passes(text: &str) -> bool {
 struct Order {
     texts: Vec<String>,
     next: Vec<Vec<usize>>,
+    /// Whether the lines of [`opens`] run nothing.
+    blocks: bool,
 }
 
 impl Order {
-    fn of(body: &[String]) -> Option<Order> {
+    fn passes(&self, line: usize) -> bool {
+        passes(&self.texts[line]) || self.blocks && opens(&self.texts[line])
+    }
+
+    fn of(body: &[String], blocks: bool) -> Option<Order> {
         // The end of the body is a line that runs nothing.
         let mut body = body.to_vec();
         body.push("return;".to_owned());
         let next = Flow::of(&body)?.into_next();
         let texts = body.iter().map(|line| code(line)).collect();
-        Some(Order { texts, next })
+        Some(Order {
+            texts,
+            next,
+            blocks,
+        })
     }
 
     /// The line that runs when control comes to `at`: `Some(None)` for the
@@ -48,7 +67,7 @@ impl Order {
             let Some(line) = at.filter(|&line| line < self.texts.len()) else {
                 return Some(None);
             };
-            if !passes(&self.texts[line]) {
+            if !self.passes(line) {
                 return Some(Some(line));
             }
             at = match self.next[line][..] {
@@ -74,18 +93,24 @@ impl Order {
 /// Whether `new`, whose line `at` was line `from[at]` of `old`, runs what
 /// `old` runs. A new line is `None` there and may run nothing.
 pub(super) fn same(old: &[String], new: &[String], from: &[Option<usize>]) -> bool {
-    same_order(old, new, from).is_some()
+    same_order(old, new, from, false).is_some()
 }
 
-fn same_order(old: &[String], new: &[String], from: &[Option<usize>]) -> Option<()> {
-    let (was, now) = (Order::of(old)?, Order::of(new)?);
+/// The same where a `do { } while (0);` may come or go: its lines, and the
+/// head of a loop without a test, count as none that run.
+pub(super) fn same_statements(old: &[String], new: &[String], from: &[Option<usize>]) -> bool {
+    same_order(old, new, from, true).is_some()
+}
+
+fn same_order(old: &[String], new: &[String], from: &[Option<usize>], blocks: bool) -> Option<()> {
+    let (was, now) = (Order::of(old, blocks)?, Order::of(new, blocks)?);
     if from.len() != new.len() {
         return None;
     }
     let from: Vec<Option<usize>> = from.iter().copied().chain([None]).collect();
     let mut place = HashMap::new();
     for (at, text) in now.texts.iter().enumerate() {
-        if passes(text) || text == "}" {
+        if now.passes(at) || text == "}" {
             continue;
         }
         let line = from[at]?;
@@ -93,7 +118,7 @@ fn same_order(old: &[String], new: &[String], from: &[Option<usize>]) -> Option<
             return None;
         }
     }
-    let runs = |at: &usize| !passes(&was.texts[*at]) && was.texts[*at] != "}";
+    let runs = |at: &usize| !was.passes(*at) && was.texts[*at] != "}";
     let known = |at: usize| from[at].unwrap_or(usize::MAX);
     if now.first(Some(0))?.map(known) != was.first(Some(0))? {
         return None;

@@ -117,6 +117,7 @@ pub mod narrow_args;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
+mod once_blocks;
 mod or_chains;
 pub mod origin;
 mod outcomes;

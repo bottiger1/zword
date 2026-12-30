@@ -82,47 +82,22 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         return none;
     };
     let own = parameters(&held[0]);
-    let mut changed = false;
-    for _ in 0..MAX_ROUNDS {
-        let mut ifs = Vec::new();
-        find_ifs(&tree, &mut Vec::new(), &mut ifs);
-        // The inmost first.
-        let next = ifs.iter().rev().find_map(|(path, index)| {
-            equal_arms(&tree, path, *index, bools)
-                .or_else(|| shared_end(&tree, path, *index, bools))
-                .or_else(|| exit_behind(&tree, path, *index, bools))
-                .or_else(|| nested(&tree, path, *index, bools))
-        });
-        if let Some(next) = next {
-            tree = next;
+    let before = tree.clone();
+    let blocks = super::once_blocks::apply(&mut tree, &own, bools);
+    let mut changed = joined(&mut tree, &own, bools);
+    if blocks {
+        // What follows may print an end of the new text again.
+        let mut kept = before;
+        let ends = joined(&mut kept, &own, bools);
+        if super::once_blocks::grown(&kept, &tree) {
+            (tree, changed) = (kept, ends);
+        } else {
             changed = true;
-            continue;
         }
-        // Where no copy is left to join: all at once, as each leaves the
-        // places of the ones in front of it, but for what it declares above.
-        let (mut split, mut above) = (false, 0);
-        for (path, index) in ifs.iter().rev() {
-            let (mut path, mut index) = (path.clone(), *index);
-            match path.first_mut() {
-                Some((first, _)) => *first += above,
-                None => index += above,
-            }
-            if let Some((next, more)) = tests_again::split(&tree, &path, index, &own, bools) {
-                tree = next;
-                above += more;
-                split = true;
-            }
-        }
-        if !split {
-            break;
-        }
-        changed = true;
     }
-    changed |= early_tests(&mut tree, &mut Vec::new(), bools);
     if !changed {
         return none;
     }
-    chain(&mut tree);
     let mut body = printed(&tree);
     body.push("}".to_owned());
     for line in &mut body {
@@ -137,6 +112,51 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         }
     }
     writes
+}
+
+/// Join equal arms and ends of `tree`. False: there are none.
+fn joined(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
+    let mut changed = false;
+    for _ in 0..MAX_ROUNDS {
+        let mut ifs = Vec::new();
+        find_ifs(tree, &mut Vec::new(), &mut ifs);
+        // The inmost first.
+        let next = ifs.iter().rev().find_map(|(path, index)| {
+            equal_arms(tree, path, *index, bools)
+                .or_else(|| shared_end(tree, path, *index, bools))
+                .or_else(|| exit_behind(tree, path, *index, bools))
+                .or_else(|| nested(tree, path, *index, bools))
+        });
+        if let Some(next) = next {
+            *tree = next;
+            changed = true;
+            continue;
+        }
+        // Where no copy is left to join: all at once, as each leaves the
+        // places of the ones in front of it, but for what it declares above.
+        let (mut split, mut above) = (false, 0);
+        for (path, index) in ifs.iter().rev() {
+            let (mut path, mut index) = (path.clone(), *index);
+            match path.first_mut() {
+                Some((first, _)) => *first += above,
+                None => index += above,
+            }
+            if let Some((next, more)) = tests_again::split(tree, &path, index, own, bools) {
+                *tree = next;
+                above += more;
+                split = true;
+            }
+        }
+        if !split {
+            break;
+        }
+        changed = true;
+    }
+    changed |= early_tests(tree, &mut Vec::new(), bools);
+    if changed {
+        chain(tree);
+    }
+    changed
 }
 
 /// `if (c) {  // r` as `if (c) /* r */ {`: a head the tree knows.
@@ -280,7 +300,7 @@ fn tested_first(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> O
 }
 
 /// `else { if (a) .. }` as `else if (a) ..`.
-fn chain(list: &mut [Item]) {
+pub(super) fn chain(list: &mut [Item]) {
     for item in list {
         match item {
             Item::If { then_, else_, .. } => {

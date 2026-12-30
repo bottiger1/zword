@@ -245,7 +245,7 @@ fn gives_nothing(header: &str) -> bool {
 }
 
 /// The label a statement jumps to.
-fn jump(text: &str) -> Option<&str> {
+pub(super) fn jump(text: &str) -> Option<&str> {
     let (label, rest) = text.strip_prefix("goto ")?.split_once(';')?;
     (label.bytes().all(ident_byte) && blank(rest)).then_some(label)
 }
