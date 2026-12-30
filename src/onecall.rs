@@ -977,6 +977,8 @@ pub struct Session<'a> {
     /// A read-time layer needed the reference index and the budget ended
     /// before it was built.
     references_pending: Cell<bool>,
+    /// The functions whose virtual calls this call analysed and stored.
+    pub(crate) calls_stored: Cell<usize>,
     /// Whether the text of this answer is shown with what the indexes say
     /// (the class layer, constant tables). False until the caller says so.
     pub index_layers: Cell<bool>,
@@ -1147,6 +1149,7 @@ impl<'a> Session<'a> {
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
+            calls_stored: Cell::new(0),
             index_layers: Cell::new(false),
             sweep_texts: OnceCell::new(),
             annotations_shown: Cell::new(false),
@@ -1367,21 +1370,16 @@ impl<'a> Session<'a> {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    pub(crate) fn note_worked(&self) {
-        self.worked.set(true);
-    }
-
-    /// True when a search that keeps what it finds must stop: this call did
-    /// some work, and its budget ended. The default budget is waited past as
-    /// for the indexes ([`INDEX_LAYERS_WAIT`]).
-    pub(crate) fn search_ends(&self) -> bool {
+    /// Whether the time for a search that keeps what it finds is over. The
+    /// default budget is waited past as for the indexes
+    /// ([`INDEX_LAYERS_WAIT`]).
+    pub(crate) fn search_time_ended(&self) -> bool {
         let wait = if self.budget.asked {
             Duration::ZERO
         } else {
             INDEX_LAYERS_WAIT
         };
-        self.worked.get()
-            && (self.budget.deadline()).is_some_and(|deadline| Instant::now() >= deadline + wait)
+        (self.budget.deadline()).is_some_and(|deadline| Instant::now() >= deadline + wait)
     }
 
     /// The function index: cached, loaded, or built from the image.

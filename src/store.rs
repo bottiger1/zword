@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1931,11 +1931,22 @@ pub fn open_snapshot(root: &Path, binary_id: &str) -> Result<PathBuf> {
 
 /// How long after its folder last changed a missing input is waited for.
 const IMPORT_WAIT: Duration = Duration::from_secs(1);
+/// How long it is waited for in all, when the folder keeps changing.
+const MAX_IMPORT_WAIT: Duration = Duration::from_secs(3);
 
 pub(crate) fn open_snapshot_with_max_bytes(
     root: &Path,
     binary_id: &str,
     max_bytes: Option<u64>,
+) -> Result<PathBuf> {
+    open_snapshot_within(root, binary_id, max_bytes, Instant::now() + MAX_IMPORT_WAIT)
+}
+
+fn open_snapshot_within(
+    root: &Path,
+    binary_id: &str,
+    max_bytes: Option<u64>,
+    wait_end: Instant,
 ) -> Result<PathBuf> {
     validate_binary_id(binary_id)?;
     let dir = object_directory(root, binary_id, false)?;
@@ -1957,9 +1968,9 @@ pub(crate) fn open_snapshot_with_max_bytes(
     // An import makes the folder before it moves the file into it.
     if candidates.len() == 1 && fs::symlink_metadata(&canonical).is_err() {
         let made = fs::metadata(&dir).and_then(|folder| folder.modified())?;
-        if made.elapsed().is_ok_and(|age| age < IMPORT_WAIT) {
+        if made.elapsed().is_ok_and(|age| age < IMPORT_WAIT) && Instant::now() < wait_end {
             std::thread::sleep(Duration::from_millis(10));
-            return open_snapshot_with_max_bytes(root, binary_id, max_bytes);
+            return open_snapshot_within(root, binary_id, max_bytes, wait_end);
         }
         bail!(
             "no verified input snapshot for {binary_id}: its folder holds no input file (an import that did not finish, or the file was removed)"
@@ -5529,6 +5540,27 @@ mod tests {
         fs::remove_file(&input)?;
         let error = open_snapshot(&scratch.0, &binary_id).unwrap_err();
         assert!(error.to_string().contains("holds no input file"), "{error}");
+        // The wait ends also where the folder keeps changing.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                while !done.load(std::sync::atomic::Ordering::Relaxed)
+                    && started.elapsed() < Duration::from_secs(60)
+                {
+                    let other = folder.join("other");
+                    fs::write(&other, b"").unwrap();
+                    fs::remove_file(&other).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let started = Instant::now();
+            let error = open_snapshot(&scratch.0, &binary_id).unwrap_err();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(started.elapsed() < Duration::from_secs(30));
+            error
+        });
+        assert!(error.to_string().contains("holds no input file"), "{error}");
         Ok(())
     }
 
@@ -5959,7 +5991,6 @@ mod tests {
     #[test]
     #[ignore]
     fn graph_codec_cost() -> Result<()> {
-        use std::time::Instant;
         let Some(spec) = std::env::var_os("ZWORD_GRAPH_BENCH") else {
             return Ok(());
         };

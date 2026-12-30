@@ -263,27 +263,22 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
 
     let matches = zword(&store, &["find-function", path, "use_animal"]);
     assert_eq!(matches["total"], 2, "{matches}");
-    // With no time a call searches one function more than the call before
-    // and its note starts with that; the last one is whole.
+    // With no time the first call still analyses six functions, and its note
+    // starts with how far it got. The second one gets to the end.
     let slow = scratch.0.join("slow");
     zword(&slow, &["classes", path]);
-    let subject = "_ZNK6Animal8describeEi";
-    let mut before = 0;
-    let last = loop {
-        let answer = zword(&slow, &["callers", path, subject, "--budget-ms", "0"]);
-        let found = &answer["virtual_callers"];
-        let searched = found["candidates_searched"].as_u64().unwrap();
-        assert_eq!(answer["status"], "partial", "{answer}");
-        if found.get("unfinished").is_none() {
-            break answer;
-        }
-        assert_eq!(searched, before + 1, "{answer}");
-        assert_eq!(found["status"], "partial", "{answer}");
-        let note = answer["note"].as_str().unwrap();
-        assert!(note.starts_with("Not finished: "), "{answer}");
-        before = searched;
+    let ask = || {
+        let subject = "_ZNK6Animal8describeEi";
+        zword(&slow, &["callers", path, subject, "--budget-ms", "0"])
     };
-    assert!(before >= 2, "{last}");
+    let first = ask();
+    assert_eq!(first["status"], "partial", "{first}");
+    assert_eq!(first["virtual_callers"]["status"], "partial", "{first}");
+    assert_eq!(first["virtual_callers"]["candidates_searched"], 6);
+    let note = first["note"].as_str().unwrap();
+    assert!(note.starts_with("Not finished: "), "{first}");
+    assert!(note.contains("after 6 of the 8 functions"), "{first}");
+    let last = ask();
     assert_eq!(last["virtual_callers"], callers["virtual_callers"]);
     for subject in ["_Z10use_animalPK6Animal@plt", "0x3140"] {
         let thunk = zword(&store, &["decompile", path, subject]);

@@ -59,6 +59,18 @@ use crate::{
 
 /// Candidate functions searched for the virtual callers of one function.
 pub const MAX_CALLER_CANDIDATES: usize = 64;
+/// The fewest of them a call analyses before its budget ends the search. The
+/// first one pays for the tables of the image, which every call computes
+/// again.
+const MIN_CALLER_CANDIDATES: usize = 6;
+
+/// Whether a caller search with this many functions analysed and stored, and
+/// this many failed, ends when its time is over. What is stored is there for
+/// a repeated call, and what failed is tried again by it: with nothing
+/// stored yet the search goes on, or the repeat would end at the same place.
+fn caller_search_ends(stored: usize, failed: usize, time_ended: impl Fn() -> bool) -> bool {
+    stored > 0 && stored + failed >= MIN_CALLER_CANDIDATES && time_ended()
+}
 const MAX_ROWS: usize = 256;
 
 const NOTE: &str = "Virtual calls resolved from the class model (RTTI, vtables) and the \
@@ -2166,7 +2178,7 @@ fn calls_record(
         Ok(Some(record)) if record.inputs_hold(holds) => Arc::new(record),
         _ => {
             let record = Arc::new(compute_record(session, entry, &decompilation, &graph)?);
-            session.note_worked();
+            session.calls_stored.set(session.calls_stored.get() + 1);
             // A store that cannot be written still gets its answer.
             let _ = persist::save_calls(session.root, session.binary_id, &key, &record);
             record
@@ -3504,8 +3516,9 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     let searched = total.min(MAX_CALLER_CANDIDATES);
     let mut done = 0usize;
     for &candidate in candidates.iter().take(searched) {
-        // Every record found is stored, so a repeated call gets further.
-        if session.search_ends() {
+        if caller_search_ends(session.calls_stored.get(), failed, || {
+            session.search_time_ended()
+        }) {
             break;
         }
         done += 1;
@@ -3557,9 +3570,20 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_callee;
     use super::signature::{Passed, Returned, classify, parameter_types, returned, returned_with};
+    use super::{MIN_CALLER_CANDIDATES, caller_search_ends, replace_callee};
     use crate::classes::demangle::itanium_symbol;
+
+    #[test]
+    fn a_function_that_fails_counts_as_searched() {
+        let few = MIN_CALLER_CANDIDATES;
+        assert!(!caller_search_ends(few - 1, 0, || true));
+        assert!(caller_search_ends(few, 0, || true));
+        assert!(caller_search_ends(1, few - 1, || true));
+        assert!(!caller_search_ends(few, few, || false));
+        // The repeat would stop at the same place.
+        assert!(!caller_search_ends(0, few, || true));
+    }
 
     fn placed(mangled: &str, shown: usize) -> Result<Vec<String>, &'static str> {
         let symbol = itanium_symbol(mangled).unwrap();
