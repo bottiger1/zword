@@ -12,9 +12,10 @@
 
 use super::references::{Shown, shown};
 use super::{
-    Context, DefKind, INTEGER_CAST, LineEdit, Signature, SourceLine, Ty, TypeDef, call_arguments,
-    called, globals, in_name, name_end, name_start, stack, unary_star,
+    Context, DefKind, Encoding, INTEGER_CAST, LineEdit, Signature, SourceLine, Ty, TypeDef,
+    call_arguments, called, globals, in_name, name_end, name_start, stack, unary_star,
 };
+use crate::classes::fields;
 use crate::types::c::{self, Resolver};
 use crate::types::operand;
 
@@ -89,14 +90,52 @@ impl Context<'_> {
             given.push((from, to, ty.clone(), Vec::new()));
         }
         let mut changes: Vec<(usize, String)> = Vec::new();
+        let mut gone: Vec<(usize, usize)> = Vec::new();
         for (from, to, ty, others) in given {
             let arms = arms(&code, from, to);
-            // Beside an integer C++ converts no pointer.
-            if arms.len() > 1
-                && arms
-                    .iter()
-                    .any(|arm| code[arm.0..].starts_with(INTEGER_CAST))
-            {
+            // C++ converts neither an integer to a pointer nor a pointer to an
+            // integer: beside one the other arms are the pointer taken, too.
+            let whole = |&(from, to): &(usize, usize)| self.integer_word(&code, from, to, &calls);
+            if arms.len() > 1 && arms.iter().any(whole) {
+                // One of no known type leaves the choice as it is.
+                let known = |arm: &(usize, usize)| {
+                    whole(arm)
+                        || is_zero(&code, *arm)
+                        || (self.value_type(&code, arm.0, arm.1, &calls, 0))
+                            .is_some_and(|own| matches!(self.strip(&own), Ty::Pointer { .. }))
+                };
+                if matches!(
+                    self.strip(&ty),
+                    Ty::Pointer {
+                        reference: false,
+                        ..
+                    }
+                ) && arms.iter().all(known)
+                {
+                    let cast = format!("({})", c::render(&self.strip(&ty), ""));
+                    for arm in arms {
+                        let own = self.value_type(&code, arm.0, arm.1, &calls, 0);
+                        let moved = own.as_ref().is_some_and(|own| self.moved(own, &ty));
+                        if code[arm.0..].starts_with(&cast) || is_zero(&code, arm) {
+                            continue;
+                        }
+                        if self.address_word(&code, arm, &calls) {
+                            // The conversion to a number goes, not two of
+                            // them.
+                            gone.push((arm.0, arm.0 + INTEGER_CAST.len()));
+                            let text = &code[arm.0 + INTEGER_CAST.len()..arm.1];
+                            if !(text.starts_with('"') && cast == "(const char *)") {
+                                changes.push((arm.0, cast.clone()));
+                            }
+                        } else if moved {
+                            convert(&code, arm, cast.clone() + "(void *)", &mut changes);
+                        } else if own.is_some_and(|own| !self.given_as_it_is(&own, &ty))
+                            || whole(&arm)
+                        {
+                            convert(&code, arm, cast.clone(), &mut changes);
+                        }
+                    }
+                }
                 continue;
             }
             let object = match &ty {
@@ -143,14 +182,18 @@ impl Context<'_> {
         self.chosen(&code, &calls, &mut changes);
         self.compared(&code, &calls, &mut changes);
         self.converted(&code, &calls, &mut changes);
+        let mut changes: Vec<((usize, usize), String)> = (changes.into_iter())
+            .map(|(at, new)| ((at, at), new))
+            .chain(gone.into_iter().map(|range| (range, String::new())))
+            .collect();
         if changes.is_empty() {
             return;
         }
         // The last first, so those before keep their places.
         changes.sort();
         changes.dedup();
-        for (at, new) in changes.into_iter().rev() {
-            shown.respell(line, edits, (at, at), &new);
+        for (range, new) in changes.into_iter().rev() {
+            shown.respell(line, edits, range, &new);
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
     }
@@ -489,6 +532,18 @@ impl Context<'_> {
                     convert(code, (from, to), "(void *)".into(), changes);
                 }
             }
+            // The pointer beside an integer is its address.
+            if (arms.iter()).any(|&(from, to)| self.integer_word(code, from, to, calls))
+                && !arms.iter().any(|&(from, _)| changed(changes, from))
+                && !used_as_typed(code, from, to)
+            {
+                let pointer =
+                    |own: &Option<Ty>| (own.as_ref()).is_some_and(|own| self.points_to_value(own));
+                for (&arm, _) in (arms.iter().zip(&owns)).filter(|(_, own)| pointer(own)) {
+                    convert(code, arm, INTEGER_CAST.into(), changes);
+                }
+                continue;
+            }
             // One `void *` makes the other one too.
             if arms.iter().any(|&(from, _)| changed(changes, from))
                 || used_as_typed(code, from, to)
@@ -501,6 +556,70 @@ impl Context<'_> {
                 convert(code, arm, "(void *)".into(), changes);
             }
         }
+    }
+
+    /// Whether `code[from..to]` is a number of 64 bits: a variable the text
+    /// declares as one, or a sum that begins with a conversion to one or with
+    /// a register of no known type: `rsp - 0x38`.
+    fn integer_word(&self, code: &str, from: usize, to: usize, calls: &[Call]) -> bool {
+        let (from, to) = bare(code, from, to);
+        let text = &code[from..to];
+        let name = &text[..name_end(text.as_bytes(), 0)];
+        let register = matches!(
+            name.strip_prefix('r').unwrap_or(""),
+            "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp"
+        ) || matches!(
+            name,
+            "r8" | "r9" | "r10" | "r11" | "r12" | "r13" | "r14" | "r15"
+        );
+        if text.starts_with(INTEGER_CAST)
+            || register
+                && !self.decls.contains_key(name)
+                && !(self.value_type(code, from, from + name.len(), calls, 0))
+                    .is_some_and(|ty| matches!(self.strip(&ty), Ty::Pointer { .. }))
+        {
+            let all = operand::operators(code, from, to);
+            let end = all.first().map_or(to, |first| first.at);
+            return all
+                .iter()
+                .all(|operator| matches!(operator.text, "+" | "-"))
+                && (!register || code[from..end].trim_end() == name);
+        }
+        if text.starts_with("*(uint64_t*)") {
+            return operand::operators(code, from, to).is_empty();
+        }
+        if text.is_empty() || name != text {
+            return false;
+        }
+        if let Some(own) = self.value_type(code, from, to, calls, 0) {
+            // A parameter, by the name its type gives it.
+            return matches!(self.strip(&own), Ty::Base { encoding, .. }
+                    if !matches!(encoding, Encoding::Float | Encoding::Other))
+                && self.size_of(&own) == Some(8);
+        }
+        let declared = self.decls.get(text).and_then(|decl| decl.declared.as_ref());
+        matches!(declared, Some(fields::Declared::Integer(spelled)) if spelled == "uint64_t")
+            && !self.retyped.contains_key(text)
+            && !self.replaced.contains_key(text)
+    }
+
+    /// Whether the arm is an address converted to a number, and nothing
+    /// more: `(uint64_t)&x`, `(uint64_t)""`, `(uint64_t)p` of a pointer.
+    fn address_word(&self, code: &str, (from, to): (usize, usize), calls: &[Call]) -> bool {
+        let Some(text) = code[from..to].strip_prefix(INTEGER_CAST) else {
+            return false;
+        };
+        let inner = from + INTEGER_CAST.len();
+        operand::operators(code, from, to).is_empty()
+            && (text.starts_with('"')
+                || text.starts_with('&')
+                || self.integer_word(code, inner, to, calls)
+                || matches!(
+                    self.decls.get(text).and_then(|decl| decl.declared.as_ref()),
+                    Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
+                )
+                || (self.value_type(code, inner, to, calls, 0))
+                    .is_some_and(|ty| matches!(self.strip(&ty), Ty::Pointer { .. })))
     }
 
     /// `d == t` of a class and its base compares the address of the base.
@@ -731,6 +850,12 @@ fn convert(
         changes.push((from, cast + "("));
         changes.push((to, ")".into()));
     }
+}
+
+/// Whether the arm is the null pointer.
+fn is_zero(code: &str, (from, to): (usize, usize)) -> bool {
+    let (from, to) = bare(code, from, to);
+    &code[from..to] == "0"
 }
 
 /// Whether the group `(from..to)` is read through or added to, which a

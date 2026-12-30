@@ -17358,6 +17358,50 @@ mod tests {
         }
     }
 
+    /// Both arms are the pointer the function returns, with one conversion
+    /// each.
+    #[test]
+    fn a_number_beside_an_address_is_the_pointer_returned() {
+        for (given, expected) in [
+            (
+                "    return rsi != 0 ? rsi : (uint64_t)&g_5000;",
+                "return k != 0 ? (struct one *)k : (struct one *)&g_5000;",
+            ),
+            (
+                "    return rsi == 0 ? 0 : rsi;",
+                "return k == 0 ? 0 : (struct one *)k;",
+            ),
+            (
+                "    return rdi == 0 ? 0 : rdi + 8;",
+                "return s == 0 ? 0 : (struct one *)((uint64_t)s + 8);",
+            ),
+            (
+                "    return rsi != 0 ? rsi : rsp - 0x38;",
+                "return k != 0 ? (struct one *)k : (struct one *)(rsp - 0x38);",
+            ),
+            (
+                "    return rsi != 0 ? *(uint64_t*)(rsi + 0x30) : rsp - 0x38;",
+                "(struct one *)*(uint64_t*)(k + 0x30) : (struct one *)(rsp - 0x38);",
+            ),
+            (
+                "    return rsi != 0 ? sub_9000(rsi) : rsp - 0x38;",
+                "return k != 0 ? sub_9000(k) : rsp - 0x38;",
+            ),
+        ] {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                given,
+                "}",
+            ];
+            let prototypes = [(
+                "0x1000",
+                "struct one *run(struct shown *s, unsigned long k)",
+            )];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+
     /// Accesses through a variable the text declares as a typed pointer
     /// step by its element, in each form the printer writes; a member read
     /// as another kind of value, and a declaration, are left alone; a type

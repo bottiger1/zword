@@ -126,3 +126,17 @@ fn a_pointer_copied_to_one_to_a_number_has_a_cast() {
     let text = text("joined", &["--readable"]);
     assert!(text.contains(" = (uint64_t *)t;"), "{text}");
 }
+
+/// `p ? p : h` where the text has `p` as a number: both are the pointer the
+/// function returns.
+#[test]
+fn a_number_beside_a_pointer_is_one_too() {
+    let scratch = fixtures::Scratch::new("typed-addresses-number");
+    let text = typed(&scratch.0, "handed_object", &["handed.so"]);
+    let text = text("turned", &["--readable"]);
+    let returned = text.lines().rfind(|line| line.contains("return ")).unwrap();
+    assert!(
+        returned.contains(" h : (struct Node *)v") || returned.contains("? (struct Node *)v"),
+        "{text}"
+    );
+}

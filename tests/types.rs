@@ -3048,9 +3048,24 @@ fn a_pointer_read_as_another_class_keeps_its_address() {
         assert_eq!(many.matches("(void *)").count(), 3, "{many}");
         // A number, which C++ converts to no pointer.
         assert!(text("again").contains("uint64_t v3 = d;"));
-        assert!(!text("stepped").contains("void *"));
         assert!(!text("first_same").contains("void *"));
     }
+    // The compiler steps to the base itself, and null stays null: both arms are
+    // the address passed.
+    holds(
+        &msvc,
+        &[(
+            "stepped",
+            "d == 0 ? 0 : (const struct Tag *)((uint64_t)d + 8)",
+        )],
+    );
+    holds(
+        &gcc,
+        &[(
+            "stepped",
+            "d != 0 ? (const struct Tag *)((uint64_t)d + 8) : (const struct Tag *)(void *)d",
+        )],
+    );
     holds(
         &msvc,
         &[
