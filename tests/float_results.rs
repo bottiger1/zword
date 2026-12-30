@@ -582,7 +582,7 @@ fn a_float_of_a_copied_function_leaves_the_text_complete() {
                 text.contains(&format!("\nvoid {name}(struct Tank *t")),
                 "{text}"
             );
-            assert!(text.contains(" = scaled("), "{text}");
+            assert!(text.contains(" = scaled_isra_0("), "{text}");
             assert!(!text.contains("// partial"), "{text}");
         }
     }
