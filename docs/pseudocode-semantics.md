@@ -445,7 +445,7 @@ With loaded types, an address the code computes from a typed pointer, a constant
 ### Names from loaded types (`plan_names`, `src/types/present/calls.rs`)
 
 - The text declares every local at the function's start, where the source may have one `i` in each of three loops. Each variable gets a name of its own: the parameters first, then the frame slots in the order the text names them; the later ones are shown with a number (`i_2`). A name the text gives to a value of its own (`v1`), a function or a global is taken as well.
-- A compiler's copy of a function (`.constprop.N`, `.isra.N`, `.part.N`) keeps its symbol's name, `part_constprop_0(c)`: debug information calls it `part`, which takes other parameters and may be in the image too. Without a symbol it is `part_copy_<address>`.
+- A compiler's copy or part of a function (`.constprop.N`, `.isra.N`, `.part.N`, `.cold`) keeps its symbol's name, `part_constprop_0(c)`, also where a C++ symbol is shown demangled (`ns::part_constprop_0(c)`), with types or without: debug information calls it `part`, which takes other parameters and may be in the image too. Without a symbol it is `part_copy_<address>`.
 - Debug information without types (GCC's `-g1`) gives a function its name alone. Whether a unit has types is read from what it holds, not from the options its producer lists.
 
 ### Under a callee's prototype (`src/types/present/calls.rs`)
