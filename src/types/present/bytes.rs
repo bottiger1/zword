@@ -170,6 +170,82 @@ impl Context<'_> {
         own::replace(edits, text, at, at + MARK.len(), String::new(), "return");
     }
 
+    /// The type and size of the structure or union `signature` returns in RAX,
+    /// as the header names it: System V alone, where the text returns the
+    /// register that a class of up to eight bytes with a member that is no
+    /// `float` or `double` comes back in.
+    pub(super) fn struct_result(&self, signature: &Signature) -> Option<(String, u64)> {
+        if self.abi.name != "sysv-x86_64" || self.hidden_return(signature) != Ok(None) {
+            return None;
+        }
+        let ret = signature.ret.as_ref()?;
+        self.aggregate(ret)?;
+        let size = self.size_of(ret).filter(|size| matches!(size, 4 | 8))?;
+        if self.homogeneous(ret, 0).is_some() {
+            return None;
+        }
+        let spelled = c::render(ret, "");
+        (!spelled.contains(['(', '[', '*'])).then(|| (spelled.trim().to_owned(), size))
+    }
+
+    /// `return v1 | v2 << 0x20;` under a header that returns a structure:
+    /// C converts no integer to one, so the structure of the same bits is
+    /// written, `return __builtin_bit_cast(struct P, (uint64_t)(v1 | v2 <<
+    /// 0x20));`. A call that returns the structure itself is handed on.
+    pub(super) fn struct_return(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let Some((spelled, size)) = &self.struct_result else {
+            return;
+        };
+        let text = line.text.as_str();
+        let Some(mut at) = returned(text) else {
+            return;
+        };
+        if let Some(value) = text[at..].strip_prefix("/*?*/ ") {
+            at = text.len() - value.len();
+        }
+        let Some(end) = text.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        // The note of another register, no value, or two registers.
+        if end <= at || text[at..].starts_with("/*") || text[at..].starts_with('{') {
+            return;
+        }
+        let gives_record = line.tokens.iter().any(|token| {
+            token.start as usize == at
+                && called(token)
+                    .and_then(|callee| self.callee_signature(callee))
+                    .is_some_and(|signature| {
+                        signature
+                            .ret
+                            .as_ref()
+                            .is_some_and(|ret| self.aggregate(ret).is_some())
+                    })
+        });
+        if gives_record
+            || edits
+                .iter()
+                .any(|edit| edit.start < at && at < edit.end || edit.start < end && end < edit.end)
+        {
+            return;
+        }
+        let bits = size * 8;
+        let whole = is_identifier(&text[at..end]);
+        let insert = |at: usize, new: String| LineEdit {
+            start: at,
+            end: at,
+            text: new,
+            kind: "return",
+            was: String::new(),
+        };
+        let (open, close) = if whole { ("", ")") } else { ("(", "))") };
+        edits.push(insert(
+            at,
+            format!("__builtin_bit_cast({spelled}, (uint{bits}_t){open}"),
+        ));
+        edits.push(insert(end, close.to_owned()));
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
     /// Leaves out `(uint8_t)` before a variable or member of the type `bool`
     /// or `uint8_t`: C gives either as an `int` of the same value.
     pub(super) fn byte_conversions(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {

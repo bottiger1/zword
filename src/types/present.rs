@@ -549,6 +549,9 @@ struct Context<'a> {
     /// RAX under an x86-64 convention, once the header shows it: a
     /// `return` converts its value to that width.
     integer_result: Option<u64>,
+    /// The structure the shown header returns in RAX, and its bytes
+    /// ([`Self::struct_result`]).
+    struct_result: Option<(String, u64)>,
     /// The same of a pointer too.
     register_result: Option<u64>,
     /// Every line of the function, as stored, or those of the page.
@@ -1817,6 +1820,7 @@ fn apply_under(
         bits_in_both: bits_in_both(if function.is_empty() { lines } else { function }),
         bool_result: false,
         integer_result: None,
+        struct_result: None,
         register_result: None,
         function: declaring,
         extension_assumed: std::cell::Cell::new(false),
@@ -2188,6 +2192,7 @@ fn apply_under(
             context.bool_result = context.bool_result(sig);
             context.integer_result = context.integer_result(sig);
             context.register_result = context.register_result(sig);
+            context.struct_result = context.struct_result(sig);
             if context.float_result.is_some() && returns_nothing(line) {
                 context.unproven.set(Some(NO_FLOAT_SHOWN));
             }
@@ -2256,6 +2261,7 @@ fn apply_under(
                 &mut line_edits,
             );
             context.bool_return(&line.text, &mut line_edits);
+            context.struct_return(line, &mut line_edits);
             if !(context.void_calls.is_empty() && context.float_calls.is_empty())
                 && !context.byte_returned(&line.text, &line_edits)
             {
