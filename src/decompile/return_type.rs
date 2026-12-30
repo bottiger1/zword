@@ -1154,14 +1154,27 @@ pub(crate) fn classify(
         Double::CallLeft(evidence) => evidence.clone(),
         // The text shows XMM0 alone.
         Double::Value if shows_float && ty.is_none() && rax_of_a_call(function) => {
-            "XMM0 may hold a double result, or RAX that of a call".to_owned()
+            let second = match function.float_result {
+                Some(settled) if settled.second.xmm1 => ", XMM1 a second one",
+                _ => "",
+            };
+            format!("XMM0 may hold a double result, or RAX that of a call{second}")
         }
         Double::Value => match bits_in_both(function) {
             Some(size) if shows_integer && !shows_float => {
                 let register = if size == 4 { "EAX" } else { "RAX" };
                 format!("XMM0 may hold a double result{BITS_IN_BOTH}{register}")
             }
-            _ => "XMM0 may hold a double result".to_owned(),
+            _ => {
+                let second = function.float_result.map(|settled| settled.second);
+                let second = match second.map(|second| (second.rax, second.xmm1)) {
+                    Some((true, true)) => ", RAX or XMM1 a second one",
+                    Some((true, false)) => ", RAX a second one",
+                    Some((false, true)) => ", XMM1 a second one",
+                    _ => "",
+                };
+                format!("XMM0 may hold a double result{second}")
+            }
         },
     };
     let allows = match pair {

@@ -823,6 +823,53 @@ fn a_sum_beside_a_counter_is_shown() {
     let store = fixtures::Scratch::new("float_results_counter");
     let text = exports::body(&exports::decompile(&store.0, STRAY, "product", &[]));
     assert!(text.contains("\n/*?*/ float product("), "{text}");
-    assert!(text.contains("// return type: unknown"), "{text}");
+    let note = "// return type: unknown (XMM0 may hold a double result, RAX or XMM1 a second one)";
+    assert!(text.contains(note), "{text}");
     assert!(!text.contains("// partial"), "{text}");
+}
+
+/// Structures of two parts built at -O1, -O2 and -O3 (second_results.cpp). A
+/// second part made for the return alone is a result: shown with the first, or
+/// the text is partial. One that is a counter, a divisor or a factor too cannot
+/// be told from what is left over: the number is shown, marked, and the note
+/// names the register of the other. `weighed` returns the sum on every path
+/// at -O1 and -O2, declared without a mark (`emit::certain_alone`).
+#[test]
+fn the_second_part_of_a_structure_is_not_passed_over() {
+    for level in 1..=3 {
+        let store = fixtures::Scratch::new(&format!("float_results_second_{level}"));
+        let image = format!("float_results/second_results_o{level}.so");
+        let show = |function| exports::body(&exports::decompile(&store.0, &image, function, &[]));
+        let partial = "// partial: floating-point return value is not rendered";
+        let text = show("sum_and_next");
+        assert!(text.contains(partial), "-O{level} {text}");
+        let text = show("sum_and_scaled");
+        assert!(
+            text.contains(partial)
+                || text.starts_with("zw_xmm0_xmm1")
+                || text.contains("\nzw_xmm0_xmm1 "),
+            "-O{level} {text}"
+        );
+        for (function, register, from) in [
+            ("mean", "RAX", 1),
+            ("weighed", "XMM1", 3),
+            ("halved", "XMM1", 1),
+        ] {
+            if level < from {
+                continue;
+            }
+            let text = show(function);
+            let header = format!("\n/*?*/ double {function}(");
+            assert!(text.contains(&header), "-O{level} {text}");
+            assert!(!text.contains("// partial"), "-O{level} {text}");
+            let note = text
+                .lines()
+                .find(|line| line.starts_with("// return type: unknown ("));
+            assert!(
+                note.is_some_and(|note| note.contains(register)),
+                "-O{level} {text}"
+            );
+        }
+        assert!(show("total").contains("double total("), "-O{level}");
+    }
 }

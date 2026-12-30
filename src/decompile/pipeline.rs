@@ -5571,6 +5571,7 @@ fn native_keeping(
                         sysv_float
                             && super::xmm_results::written_for_return(&ir, float_abi, 1, &fixed)
                                 .is_some(),
+                        sysv_float && super::xmm_results::second_held(&ir),
                         super::xmm_results::rax_spent(&ir),
                     );
                 }

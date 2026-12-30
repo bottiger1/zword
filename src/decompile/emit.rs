@@ -1306,6 +1306,20 @@ pub struct SettledFloat {
     /// The value may also be left of a loop whose result nothing uses
     /// ([`super::xmm_results::Written::sure`]): shown, and marked.
     pub unsure: bool,
+    /// Under System V, the registers whose value at the returns may be the
+    /// second part of a structure the text does not show; the note on the
+    /// return type names them.
+    pub second: SecondPart,
+}
+
+/// Where the second part of a returned structure may be
+/// ([`SettledFloat::second`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecondPart {
+    /// RAX: no return is seen to leave it unset ([`rax_unset`]).
+    pub rax: bool,
+    /// XMM1 ([`super::xmm_results::second_held`]).
+    pub xmm1: bool,
 }
 
 /// Whether every return shows XMM0 and one of them holds a number made for
@@ -1344,7 +1358,8 @@ fn certain_alone(function: &Function) -> bool {
 /// every path, not each time for something else, may return that as well
 /// ([`rax_unset`]): nothing is settled. An argument, a loop's counter or a
 /// temporary left in RAX or XMM1 may be the second part all the same: a System
-/// V result is shown and marked, unless it is certain without this
+/// V result is shown and marked, and the note names the register
+/// ([`SettledFloat::second`]), unless it is certain without this
 /// ([`certain_alone`]). A value that may be left of a loop (not `sure`) settles
 /// nothing beside one a call left in RAX.
 pub(crate) fn float_result(
@@ -1352,17 +1367,15 @@ pub(crate) fn float_result(
     calls: &CallTable,
     written: Option<super::xmm_results::Written>,
     second: bool,
+    second_held: bool,
     rax_spent: bool,
 ) -> Option<SettledFloat> {
     let super::xmm_results::Written { computed, sure } = written?;
     let rax_spent = rax_spent && computed;
     let sysv = function.sysv_float_returns;
+    let rax_set = sysv && !rax_unset(function, calls);
     if function.rax_result.is_some()
-        || sysv
-            && (!computed
-                || second
-                || !rax_spent && !rax_unset(function, calls)
-                || certain_alone(function))
+        || sysv && (!computed || second || rax_set && !rax_spent || certain_alone(function))
     {
         return None;
     }
@@ -1387,6 +1400,10 @@ pub(crate) fn float_result(
     Some(SettledFloat {
         computed,
         unsure: !sure || sysv,
+        second: SecondPart {
+            rax: rax_set,
+            xmm1: second_held,
+        },
         parameter: sysv
             || !(0..function.values.len() as ValueId).any(|id| match &function.value(id).op {
                 Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| integer(input)),

@@ -2929,6 +2929,53 @@ fn settle(mut pass: impl FnMut() -> bool) -> Option<()> {
     (0..MAX_PASSES).any(|_| !pass()).then_some(())
 }
 
+/// Whether XMM1 may hold the second part of a structure at the returns: a
+/// value the function wrote reaches one, or the argument it received there
+/// and reads (`return {sum, b};`), and none is reached with an entry value
+/// nothing reads. What a call left there is no sign of either.
+pub(crate) fn second_held(ir: &FunctionIr) -> bool {
+    const WRITTEN: u8 = 1;
+    const ENTRY: u8 = 2;
+    let own = 1u16 << 1;
+    let index: BTreeMap<u64, usize> = (ir.blocks.iter().enumerate())
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_at = vec![0u8; ir.blocks.len()];
+    if let Some(&first) = index.get(&ir.entry) {
+        held_at[first] = ENTRY;
+    }
+    let (mut returned, mut read) = (0, false);
+    let settled = settle(|| {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut held = held_at[position];
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { reads, writes, .. } => {
+                        read |= held & ENTRY != 0 && reads & own != 0;
+                        if writes & own != 0 {
+                            held = WRITTEN;
+                        }
+                    }
+                    _ => held = 0,
+                }
+            }
+            if (block.instructions.last()).is_some_and(|last| {
+                (last.effects.iter()).any(|effect| matches!(effect, Effect::Return { .. }))
+            }) {
+                returned |= held;
+            }
+            for next in (block.successors.iter()).filter_map(|start| index.get(start).copied()) {
+                changed |= held & !held_at[next] != 0;
+                held_at[next] |= held;
+            }
+        }
+        changed
+    });
+    // Too many passes: the note names it rather than say nothing.
+    settled.is_none() || returned != 0 && (returned & ENTRY == 0 || read)
+}
+
 /// Whether no path leaves in RAX, at a return, a value made for it: every
 /// instruction whose write of RAX reaches a return has a reader on some
 /// path, of RAX or of the flags the instruction set (`mov eax, 0x100; test
