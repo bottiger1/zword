@@ -71,3 +71,97 @@ EXPORT int told_none(Thing *t, int a, int b) { BEFORE say("done\n"); return ++le
 EXPORT int told_more(Thing *t, int a, int b) { BEFORE say("only %d\n", a, b); return ++level; }
 extern "C" __declspec(dllexport) const char *format = 0;
 EXPORT int told_any(Thing *t, int a, int b) { BEFORE say(format, a); return ++level; }
+
+// Values the caller computed for itself are still in RDX, R8 or R9 at a call
+// that takes none of them.
+struct Row { int size, used, limit, step; Thing *owner; };
+EXPORT int left_values(Row *row, int a, int b) {
+    int more = row->used + a;
+    if (more > row->limit) more = row->limit;
+    row->used = more;
+    return row->owner->none() + 1;
+}
+EXPORT int left_result(Row *row, int a, int b) {
+    int more = hook(a, b, 1, 2) * 3;
+    row->used = more;
+    row->step = more + a;
+    return same(b) + more;
+}
+EXPORT void left_loop(Row *row, int count, int by) {
+    for (int i = 0; i < count; i++) {
+        int next = row[i].used * by;
+        if (next > row[i].limit) row[i].owner->one(next);
+    }
+}
+// One name, of two parameters and of four: the call of the second gives four.
+NOINLINE int joined(int a, int b) { tell(); return hook(a, b, 1, 2) * 23; }
+NOINLINE int joined(int a, int b, int c, int d) { tell(); return hook(a, b, c, d) * 29; }
+EXPORT int call_joined(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    return joined(more, b) + 1;
+}
+EXPORT int call_joined_four(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    return joined(more, b, more + b, 7) + 1;
+}
+// By value, and of two prototypes after the link: nothing goes.
+EXPORT int left_pair(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    row->step = more * b;
+    Pair p = {a, b};
+    return row->owner->pair(p) + 1;
+}
+EXPORT int left_merged(Row *row, int a, int b) {
+    int more = row->used * b;
+    row->used = more;
+    row->step = more + b;
+    return merged(a) + merged_too(b, more);
+}
+// RDX holds one thing or another at the call, both by chance.
+EXPORT void *left_join(Row *row, int a) {
+    size_t size = 64;
+    if (a > 7) size = (size_t)(row->used / 10);
+    return make(size);
+}
+// Of two parameters by its prototype, and each hands the third register on as
+// it came, on one way at least: past a call, round a loop, through a case, to
+// a function of three and to a pointer. Called through a pointer to a
+// function of three, each uses the third value.
+typedef int (*Two)(int, int);
+typedef int (*Three)(int, int, int);
+NOINLINE int takes_three(int a, int b, int c) { tell(); return hook(a, b, c, 4) + 104; }
+NOINLINE int past_if(int a, int b) { if (a) tell(); return ((Two)takes_three)(b, a); }
+NOINLINE int past_call(int a, int b) { if (a) tell(); return ((Two)takes_three)(b, a) * 3; }
+NOINLINE int past_else(int a, int b) { if (a > 5) level = b; else tell(); return ((Two)takes_three)(b, a) + 7; }
+NOINLINE int past_loop(int a, int b) {
+    int sum = 0;
+    for (int i = 0; i < a; i++) sum += ((Two)takes_three)(b, i);
+    return sum;
+}
+NOINLINE int past_switch(int a, int b) {
+    switch (a) {
+    case 1: tell(); break;
+    case 2: level = 5; break;
+    case 3: hook(1, 1, 1, 1); break;
+    default: level = 3;
+    }
+    return ((Two)takes_three)(a, b) + 9;
+}
+NOINLINE int past_pointer(int a, int b) { return ((Two)hook)(b, a) + 11; }
+#define GIVES(name) \
+    EXPORT int gives_##name(Row *row, int a, int b) { \
+        int more = row->used * b; \
+        row->used = more; \
+        return ((Three)past_##name)(a, b, more) + 1; \
+    }
+GIVES(if)
+GIVES(call)
+GIVES(else)
+GIVES(loop)
+GIVES(switch)
+GIVES(pointer)
+// Its own third parameter, as it came.
+EXPORT int gives_own(int a, int b, int c) { return ((Three)past_if)(a, b, c) + 1; }

@@ -6,6 +6,7 @@
 //! written from the instructions of each body by hand.
 
 use super::*;
+use crate::decompile::register_flow;
 use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
@@ -1975,6 +1976,90 @@ fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
         ..body()
     };
     assert!(takes(&[(0x1000, variadic)], &[], 1));
+}
+
+/// `test ecx, ecx; je L; call 0x9000; L: jmp 0x3000`: the jump finds in R8
+/// what the caller set where the call was left out.
+#[test]
+fn a_way_without_a_call_hands_a_register_on() {
+    const X64: CallConvention = CallConvention::MicrosoftX64;
+    type Code<'a> = (u64, &'a [&'a str], &'a [u64]);
+    let of = |blocks: &[Code]| {
+        let mut ir = program(vec![ret()]);
+        let model = ir.blocks.remove(0);
+        for &(start, code, successors) in blocks {
+            let mut one = model.clone();
+            one.start = start;
+            one.successors = successors.to_vec();
+            let mut address = start;
+            one.instructions = (code.iter())
+                .map(|bytes| {
+                    let effects = if bytes.starts_with("e8") {
+                        vec![call(X64, None)]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut made = instruction(address, LiftStatus::Exact, effects);
+                    made.bytes = (*bytes).into();
+                    made.size = (bytes.len() / 2) as u32;
+                    address += u64::from(made.size);
+                    made
+                })
+                .collect();
+            ir.blocks.push(one);
+        }
+        ir.entry = blocks[0].0;
+        let found = register_flow::passed_on(&ir, X64);
+        assert!(!found.open && found.lost == 0);
+        found.to
+    };
+    let every: Vec<u32> = (0..4).chain(16..20).map(|bit| 1 << bit).collect();
+    let all = |to: u64| -> Vec<_> { every.iter().map(|&bit| (Some(to), bit, bit)).collect() };
+    let to = |found: &[(Option<u64>, u32, u32)], at: u64| -> Vec<_> {
+        (found.iter().copied())
+            .filter(|one| one.0 == Some(at))
+            .collect()
+    };
+    let some = of(&[
+        (0x1000, &["85c9", "7405"], &[0x1004, 0x1009]),
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&some, 0x3000), all(0x3000));
+    assert_eq!(to(&some, 0x9000), all(0x9000));
+    // The call on every way.
+    let none = of(&[
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&none, 0x3000), []);
+    // Round a loop: the first time it is still there, in R9 too.
+    let round = of(&[
+        (0x1001, &["4d89c1"], &[0x1004]),
+        (0x1004, &["e8f70f0000"], &[0x1004, 0x1009]),
+        (0x1009, &["c3"], &[]),
+    ]);
+    assert!(round.contains(&(Some(0x9000), 4, 4)) && round.contains(&(Some(0x9000), 4, 8)));
+    assert!(!round.contains(&(Some(0x9000), 8, 8)));
+
+    let takes = |to: Option<u64>, stated: Option<usize>| {
+        let hands = BodyReads {
+            passed_on: PassedOn {
+                to: vec![(to, 4, 4)],
+                ..PassedOn::default()
+            },
+            ..BodyReads::default()
+        };
+        takes_past(
+            0x1000,
+            2,
+            |at| (at == 0x1000).then(|| hands.clone()),
+            &|_| stated,
+        )
+    };
+    // To a function of three, of two, of a number not known, to a pointer.
+    assert!(takes(Some(0x3000), Some(3)) && !takes(Some(0x3000), Some(2)));
+    assert!(takes(Some(0x3000), None) && takes(None, None));
 }
 
 #[test]

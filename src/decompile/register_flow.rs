@@ -1195,6 +1195,161 @@ fn assigned(source: &InstructionIr) -> Registers {
         .fold(0, |mask, register| mask | 1 << register)
 }
 
+/// Where the values a function received in its argument registers go on some
+/// way through it ([`passed_on`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PassedOn {
+    /// Per call and jump out: the function there, `None` for one reached
+    /// through a pointer; the registers received whose value may stand there;
+    /// and the argument register it stands in. Bits as in
+    /// [`BodyReads::direct`](super::callee_reads::BodyReads::direct).
+    pub to: Vec<(Option<u64>, u32, u32)>,
+    /// Registers received that go where this does not follow.
+    pub lost: u32,
+    /// An instruction does not decode: nothing is known.
+    pub open: bool,
+}
+
+/// What the calls and jumps out of `ir` find in the argument registers of the
+/// values the function received there, on any way that leads to them: past a
+/// call on another way, round a loop, through one case of a switch. A call is
+/// taken to leave nothing in the registers `convention` lets it destroy,
+/// so a value counts only where a way without a call before leads to the place
+/// (or it was kept in a register that calls preserve).
+pub fn passed_on(ir: &FunctionIr, convention: CallConvention) -> PassedOn {
+    const COUNT: usize = 24;
+    let mut found = PassedOn::default();
+    let general = argument_registers(convention);
+    // Each argument register: its number here and its bit there.
+    let arguments: Vec<(usize, u32)> = (general.iter().enumerate())
+        .filter_map(|(bit, name)| Some((number(name)?, 1 << bit)))
+        .chain((0..general.len().min(8)).map(|at| (16 + at, 1 << (FLOAT_READS_SHIFT + at as u32))))
+        .collect();
+    let mut entry = [0u32; COUNT];
+    for &(register, bit) in &arguments {
+        entry[register] = bit;
+    }
+    let inside = places(ir);
+    let mut factory = InstructionInfoFactory::new();
+    let mut code = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut steps = Vec::with_capacity(block.instructions.len());
+        for source in &block.instructions {
+            let Some(step) = step(source, &mut factory) else {
+                found.open = true;
+                return found;
+            };
+            steps.push(step);
+        }
+        code.push(steps);
+    }
+    let Some(&first) = inside.get(&ir.entry) else {
+        found.open = true;
+        return found;
+    };
+    let destroyed = volatile(convention);
+    let mut to = BTreeSet::new();
+    let mut held_in: Vec<Option<[u32; COUNT]>> = vec![None; ir.blocks.len()];
+    held_in[first] = Some(entry);
+    let mut work = vec![first];
+    // Bits are only ever added to what a block starts with.
+    while let Some(position) = work.pop() {
+        let Some(mut held) = held_in[position] else {
+            continue;
+        };
+        let block = &ir.blocks[position];
+        for step in &code[position] {
+            let out = match &step.call {
+                Some((Callee::Direct(address), _)) => Some(Some(*address)),
+                Some(_) => Some(None),
+                None => leaves(step, &block.successors, &inside),
+            };
+            if let Some(callee) = out {
+                to.extend(
+                    (arguments.iter())
+                        .filter(|(register, _)| held[*register] != 0)
+                        .map(|&(register, bit)| (callee, held[register], bit)),
+                );
+            }
+            if step.call.is_some() {
+                let gone = destroyed & !handed_back(step.source);
+                for (register, held) in held.iter_mut().enumerate() {
+                    if gone & (1 << register) != 0 {
+                        *held = 0;
+                    }
+                }
+                continue;
+            }
+            let copy = copied_whole(&step.decoded);
+            let value = match copy {
+                Some((from, into)) => {
+                    let value = from.map_or(0, |from| held[from]);
+                    if into.is_none() {
+                        found.lost |= value;
+                    }
+                    value
+                }
+                None => 0,
+            };
+            for (register, held) in held.iter_mut().enumerate() {
+                if step.writes & !step.maybe & (1 << register) != 0 {
+                    *held = 0;
+                }
+            }
+            if let Some((_, Some(into))) = copy {
+                held[into] = value;
+            }
+        }
+        for &next in (block.successors.iter()).filter_map(|next| inside.get(next)) {
+            let known = held_in[next];
+            let mut joined = known.unwrap_or([0; COUNT]);
+            for (all, held) in joined.iter_mut().zip(held) {
+                *all |= held;
+            }
+            if known != Some(joined) {
+                held_in[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    found.to = to.into_iter().collect();
+    found
+}
+
+/// The registers a move of a whole register, or of the lower half with the
+/// upper one cleared, names, from and into; `None` for one that [`Registers`]
+/// has no bit for.
+fn copied_whole(instruction: &Instruction) -> Option<(Option<usize>, Option<usize>)> {
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let (into, from) = (instruction.op0_register(), instruction.op1_register());
+    let whole = match instruction.mnemonic() {
+        Mnemonic::Mov => into.is_gpr64() && from.is_gpr64() || into.is_gpr32() && from.is_gpr32(),
+        Mnemonic::Movaps
+        | Mnemonic::Movapd
+        | Mnemonic::Movups
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu
+        | Mnemonic::Vmovaps
+        | Mnemonic::Vmovapd
+        | Mnemonic::Vmovups
+        | Mnemonic::Vmovupd
+        | Mnemonic::Vmovdqa
+        | Mnemonic::Vmovdqu => true,
+        _ => false,
+    };
+    let place = |register| match bit(register) {
+        0 => None,
+        mask => Some(mask.trailing_zeros() as usize),
+    };
+    whole.then(|| (place(from), place(into)))
+}
+
 /// Who takes what an integer argument register holds after a call: the bit's
 /// number among [`argument_registers`], and the function called next with the
 /// register in place, `None` for an instruction that reads it.

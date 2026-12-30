@@ -59,7 +59,7 @@ use super::calls::{
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
-use super::register_flow::{Late, LateUses, Registers, Writes};
+use super::register_flow::{Late, LateUses, PassedOn, Registers, Writes};
 use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -159,6 +159,10 @@ pub struct BodyReads {
     pub variadic_unless: Vec<(u64, u32)>,
     /// What the other fields leave out, for [`unread_may_take`].
     pub handed_on: HandedOn,
+    /// Microsoft x64: where the argument registers go on some way, for
+    /// [`takes_past`]. `forwarded`, `moved` and `handed_unknown` ask for every
+    /// way.
+    pub passed_on: PassedOn,
     /// Registers whose entry value the body reads or hands on after calls
     /// that must leave it alone (`register_flow::late_reads`); see
     /// [`StoredReads::argument_reads`].
@@ -4054,6 +4058,9 @@ fn analyze_within(
             }
         }
     }
+    if convention == CallConvention::MicrosoftX64 {
+        reads.passed_on = super::register_flow::passed_on(&ir, convention);
+    }
     if abi.is_some()
         && let Some(late) = super::register_flow::late_reads(&ir, convention)
     {
@@ -5930,8 +5937,9 @@ pub(crate) fn unread_may_take(
 /// on, under Microsoft x64: its code, or that of a function it hands one on to,
 /// reads its register or stack slot before anything is written there, or is not
 /// known. A function called or jumped to on the way may be answered for by its
-/// prototype, `stated`: how many arguments it takes. A jump through a pointer
-/// with the register as it came hands it to nobody knows whom. What a call
+/// prototype, `stated`: how many arguments it takes. A call or jump through a
+/// pointer that finds the register as it came, on whatever way leads there
+/// ([`BodyReads::passed_on`]), hands it to nobody knows whom. What a call
 /// leaves in an argument register is no argument of the caller's any more.
 ///
 /// [`unread_may_take`] asks more: that nothing can see what is there at all.
@@ -5975,8 +5983,17 @@ pub(crate) fn takes_past(
         {
             return true;
         }
+        let sometimes = &reads.passed_on;
+        if sometimes.open
+            || sometimes.lost & both(registers) != 0
+            || (sometimes.to.iter())
+                .any(|&(to, from, _)| to.is_none() && from & both(registers) != 0)
+        {
+            return true;
+        }
         let handed = (reads.forwarded.iter().map(|&(to, bits)| (to, bits, bits)))
-            .chain(reads.moved.iter().copied());
+            .chain(reads.moved.iter().copied())
+            .chain((sometimes.to.iter()).filter_map(|&(to, from, bit)| Some((to?, from, bit))));
         for (to, from, bits) in handed {
             for index in 0..REGISTERS {
                 let bit = 1u32 << index;

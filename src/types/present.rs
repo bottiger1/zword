@@ -588,6 +588,11 @@ struct Context<'a> {
     /// The arguments left out by a guess, by where they start in the line,
     /// with the comment that names their registers ([`calls::BEYOND`]).
     beyond_prototype: std::cell::RefCell<HashMap<usize, String>>,
+    /// The variables only arguments past a prototype read
+    /// ([`Context::plan_left_alone`]).
+    left_alone: HashSet<String>,
+    /// What [`Context::surplus_values`] left out of the line shown last.
+    surplus: Vec<calls::Surplus>,
     /// The names the text gives a value.
     written: HashSet<String>,
     /// The lines that only give a value to a variable nothing reads once
@@ -1729,6 +1734,8 @@ fn apply_under(
         header: kept,
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
+        left_alone: HashSet::new(),
+        surplus: Vec::new(),
         beyond_prototype: Default::default(),
         written: HashSet::new(),
         unread_lines: unread.clone(),
@@ -2120,6 +2127,7 @@ fn apply_under(
     }
     context.plan_sums(function);
     context.stored_params.clear();
+    context.plan_left_alone(if function.is_empty() { lines } else { function });
     let mut places = Vec::with_capacity(lines.len());
     let mut arguments = Vec::with_capacity(lines.len());
     let mut edits = Vec::with_capacity(lines.len());
@@ -2138,6 +2146,7 @@ fn apply_under(
     let mut header_line = None;
     let readable = neighbours.is_some_and(|neighbours| neighbours.readable());
     let mut wide_stores = Vec::new();
+    let mut surplus = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let mut line_edits = Vec::new();
         if !header_done
@@ -2182,6 +2191,8 @@ fn apply_under(
             );
             context.line_index = (function.len() == lines.len()).then_some(index);
             context.line(line, &mut line_edits);
+            // What follows may look at other lines the same way.
+            surplus.extend(context.surplus.drain(..).map(|one| (index, one)));
             // The readable view alone writes a store as several.
             if readable && let Some(wide) = context.wide_store(line) {
                 wide_stores.push((edits.len(), wide));
@@ -2251,6 +2262,10 @@ fn apply_under(
         edits.push(line_edits);
         bools.push(context.bools.take());
     }
+    if function.len() == lines.len() && !readable {
+        context.keep_left_alone(lines, &mut surplus, &mut edits);
+    }
+    context.extra_arguments_dropped |= !surplus.is_empty();
     context.settle_bools(lines, function, &bools, &mut edits);
     // Under a `float` or `double` prototype that is not shown, the text
     // still has to return XMM0.
@@ -4544,6 +4559,7 @@ impl Context<'_> {
         let text = line.text.as_str();
         self.source = line.source.as_ref().map(|source| source.address);
         self.beyond_prototype.borrow_mut().clear();
+        self.surplus.clear();
         self.float_reads.borrow_mut().clear();
         self.places.borrow_mut().clear();
         self.enum_arguments.borrow_mut().clear();
@@ -4558,6 +4574,9 @@ impl Context<'_> {
         // the arguments of the line no parameter takes.
         let mut prototyped: Vec<LineEdit> = Vec::new();
         let mut removed: Vec<(usize, usize)> = Vec::new();
+        // Those of them that [`Self::surplus_values`] found, with the edits
+        // inside.
+        let mut surplus: Vec<calls::Surplus> = Vec::new();
         // The parts of arguments a parameter's type leaves out or respells.
         let mut cut: Vec<LineEdit> = Vec::new();
         // The callee stands before its arguments, a member of any kind.
@@ -4852,7 +4871,15 @@ impl Context<'_> {
                             if removed.len() == kept
                                 && !self.beyond_prototype.borrow().keys().any(|at| *at >= after)
                             {
-                                removed.extend(self.surplus_mark(text, after, callee));
+                                let mark = self.surplus_mark(text, after, callee);
+                                removed.extend(mark);
+                                if mark.is_none()
+                                    && let Some(range) =
+                                        self.surplus_values(line, after, callee, &signature)
+                                {
+                                    removed.push(range);
+                                    surplus.push((range, Vec::new()));
+                                }
                             }
                         }
                     } else if !header {
@@ -4877,6 +4904,14 @@ impl Context<'_> {
                 && edit.end <= to
                 && !(edit.start == edit.end && (edit.start == from || edit.end == to))
         };
+        for ((from, to), within) in &mut surplus {
+            within.extend(
+                edits
+                    .iter()
+                    .filter(|edit| inside(*from, *to, edit))
+                    .cloned(),
+            );
+        }
         for &(from, to) in &removed {
             edits.retain(|edit| !inside(from, to, edit));
             prototyped.retain(|edit| !inside(from, to, edit));
@@ -4898,7 +4933,10 @@ impl Context<'_> {
                 continue;
             }
             let beyond = self.beyond_prototype.borrow_mut().remove(&from);
-            self.extra_arguments_dropped |= beyond.is_none();
+            match surplus.iter().position(|(range, _)| *range == (from, to)) {
+                Some(at) => self.surplus.push(surplus.swap_remove(at)),
+                None => self.extra_arguments_dropped |= beyond.is_none(),
+            }
             prototyped.push(LineEdit {
                 start: from,
                 end: to,

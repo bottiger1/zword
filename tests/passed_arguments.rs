@@ -31,6 +31,11 @@ impl Fixture {
 
     /// The readable text of `function` with the types of the image's PDB.
     fn typed_text(&self, function: &str) -> String {
+        self.typed(function, &["--readable"])
+    }
+
+    /// The text of `function` under `flags`, with the types of the image's PDB.
+    fn typed(&self, function: &str, flags: &[&str]) -> String {
         let run = |arguments: &[&std::ffi::OsStr]| {
             let output = Command::new(env!("CARGO_BIN_EXE_zword"))
                 .env("ZWORD_SYMBOL_PATH", "")
@@ -48,14 +53,10 @@ impl Fixture {
         };
         let (image, pdb) = (self.image.as_os_str(), self.image.with_extension("pdb"));
         run(&["types-load".as_ref(), image, pdb.as_os_str()]);
-        let (text, readable) = ("--text".as_ref(), "--readable".as_ref());
-        run(&[
-            "decompile".as_ref(),
-            image,
-            function.as_ref(),
-            text,
-            readable,
-        ])
+        let mut arguments = vec!["decompile".as_ref(), image, function.as_ref()];
+        arguments.push("--text".as_ref());
+        arguments.extend(flags.iter().map(std::ffi::OsStr::new));
+        run(&arguments)
     }
 
     fn text(&self, function: &str, flags: &[&str]) -> String {
@@ -949,5 +950,68 @@ fn a_prototype_ends_the_list_of_a_callee_that_takes_no_more() {
             let text = fixture.typed_text(function).replace("(uint32_t)", "");
             assert!(text.contains(given), "{file} {function}: {text}");
         }
+    }
+}
+
+/// What a caller computed for itself is still in RDX, R8 or R9 at a call of a
+/// function that takes none of them, as the source of both says.
+#[test]
+fn values_past_a_prototype_are_no_arguments() {
+    for file in ["surplus_o1.dll", "surplus_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for flags in [&["--readable"][..], &[]] {
+            let list = |function: &str, callee: &str| {
+                let text = fixture.typed(function, flags);
+                let mut lists = lists(&text, callee);
+                assert!(!lists.is_empty(), "{file} {function}: {text}");
+                let list = lists.remove(0).join(", ").replace("(uint32_t)", "");
+                (list, text)
+            };
+            for (function, callee, wanted) in [
+                ("left_values", "Thing::none", "row->owner"),
+                ("call_joined", "joined", "row->used, b"),
+                // The function calls itself: its header names it first.
+                ("Thing::again", "Thing::again", "v1, k"),
+                // Another function of that name takes four, and is given four.
+                ("call_joined_four", "joined", "v1, b, b + v1, 7"),
+            ] {
+                let (list, text) = list(function, callee);
+                assert_eq!(list, wanted, "{file} {function} {flags:?}: {text}");
+            }
+            // A structure by value, and a function of two prototypes: the
+            // calls stay as they are.
+            let (list_of_pair, text) = list("left_pair", "Thing::pair");
+            assert!(list_of_pair.ends_with(", b, r9"), "{file}: {text}");
+            let (merged, text) = list("left_merged", "merged_too");
+            assert!(merged.ends_with(", b, r9"), "{file}: {text}");
+        }
+        // Callees that hand the third register on as it came, on some way: the
+        // third value the source gives them is used. The readable text may
+        // leave it out where it says that the callee's code does not agree.
+        for name in ["if", "call", "else", "loop", "switch", "pointer", "own"] {
+            let callee = if name == "own" { "if" } else { name };
+            for flags in [&["--readable"][..], &[]] {
+                let text = fixture.typed(&format!("gives_{name}"), flags);
+                let given = lists(&text, &format!("past_{callee}"));
+                assert_eq!(given.len(), 1, "{file} {name}: {text}");
+                let told = !flags.is_empty()
+                    && text.lines().any(|line| {
+                        line.starts_with("// assumes:")
+                            && line.contains("though their code does not show it: past_")
+                    });
+                assert!(
+                    given[0].len() >= 3 || told,
+                    "{file} {name} {flags:?}: {text}"
+                );
+            }
+        }
+        // The two values RDX may hold are in a variable nothing else reads.
+        let readable = fixture.typed("left_join", &["--readable"]);
+        assert_eq!(lists(&readable, "make"), [["v1"]], "{file}: {readable}");
+        assert!(!readable.contains("v2"), "{file}: {readable}");
+        let whole = fixture.typed("left_join", &[]);
+        let given = whole.lines().any(|line| line.trim().starts_with("v2 = "));
+        let read = lists(&whole, "make")[0].contains(&"v2".to_owned());
+        assert_eq!(given, read, "{file}: {whole}");
     }
 }
