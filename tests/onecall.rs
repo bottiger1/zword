@@ -2459,6 +2459,43 @@ fn equal_calls_with_different_landing_pads_stay_apart() {
     assert_eq!(calls("0x680", "twice(rsi)"), (2, false));
 }
 
+/// `tests/fixtures/pad_values` (see its README): in `sometimes` the value
+/// in ebp is read as 64 bits only under the `if (may(1) > 200)`, and the
+/// call behind it (0x479), which runs without that arm as well, throws to
+/// the same cleanup. A variable set in the arm holds nothing there when the
+/// arm did not run, so the pad reads the register. In `always` the variable
+/// is set before each call that reaches the cleanup, which names it. In
+/// `kept` the text copies the value to a variable only behind the calls.
+#[test]
+fn a_landing_pad_names_no_variable_that_a_call_to_it_finds_unset() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_values/pads.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-pad-values", &bytes);
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let sometimes = text("0x430");
+    let (body, pad) = sometimes.split_once("\nvoid landing_pad_").unwrap();
+    assert!(
+        body.contains("\n        uint64_t v2 = v1;\n"),
+        "{sometimes}"
+    );
+    assert!(pad.contains("drop((uint32_t)rbp)"), "{sometimes}");
+    assert!(!pad.contains("v2"), "{sometimes}");
+    let always = text("0x4a0");
+    let (body, pad) = always.split_once("\nvoid landing_pad_").unwrap();
+    assert!(body.contains("\n    uint64_t v2 = v1;\n"), "{always}");
+    assert!(pad.contains("drop((uint32_t)v2)"), "{always}");
+    let kept = text("0x510");
+    let (body, pad) = kept.split_once("\nvoid landing_pad_").unwrap();
+    let copied = body.find(" = v1;\n").unwrap();
+    assert!(body.find("may(3)").unwrap() < copied, "{kept}");
+    assert!(pad.contains("drop_pair(2, (uint32_t)rbp)"), "{kept}");
+}
+
 /// `tests/fixtures/pushed_args` (see its README): the unwinder pops the
 /// stack arguments a call pushed before it enters the call's landing pad,
 /// so a pad addresses the frame objects of its function from the stack

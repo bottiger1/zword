@@ -1189,13 +1189,7 @@ fn with_exception_continuations(
         (Some(function), Some(emitted))
             if sections.iter().any(|section| !section.sites.is_empty()) =>
         {
-            let text = super::pad_entry::Text {
-                function,
-                tree: &emitted.tree,
-                var_numbers: &emitted.var_numbers,
-                var_types: &emitted.var_types,
-                params_shown: &emitted.params_shown,
-            };
+            let text = super::pad_entry::Text::new(function, emitted);
             (text.observed(), text.last_var_number())
         }
         _ => Default::default(),
