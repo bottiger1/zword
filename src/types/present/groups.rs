@@ -51,6 +51,8 @@ type TypesUnder<'a> = dyn Fn(&[SourceLine], &Applied) -> Option<Applied> + 'a;
 /// `types` only the pointer types the variables of those are declared with,
 /// under a header like that of the text it gets.
 ///
+/// `refused` hears that the variables stay whole though some were to be split.
+///
 /// The last lines `shown` is given have to be those of the answer: it tells the
 /// session the types of their stack objects (`flow::World::keep_stack_types`).
 pub(super) fn apply(
@@ -59,6 +61,7 @@ pub(super) fn apply(
     lines: &[SourceLine],
     held: Option<&str>,
     types: &TypesUnder,
+    refused: &dyn Fn(),
     shown: &dyn Fn(&[SourceLine]) -> Option<Applied>,
 ) -> Option<Applied> {
     let whole = shown(lines)?;
@@ -75,6 +78,7 @@ pub(super) fn apply(
             && applied.declares == whole.declares
     });
     let Some(applied) = applied else {
+        refused();
         return shown(lines).map(|whole| standing_alone(whole, lines));
     };
     let applied = standing_alone(applied, &split);

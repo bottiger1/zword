@@ -688,3 +688,26 @@ fn a_void_call_that_declares_a_variable_stands_alone() {
     assert!(!text.contains("gives nothing"), "{text}");
     assert!(!text.contains("= act("), "{text}");
 }
+
+/// `v1` holds the name of the object in one block and a text in the other,
+/// where nothing reads it: split or not, it is as without the text.
+#[test]
+fn a_text_nothing_reads_does_not_keep_a_variable_whole() {
+    let body = |text: &'static str| {
+        shown(&[
+            "    uint64_t v1;",
+            "    if (rdx <= 3) {",
+            "        v1 = *(uint64_t*)(rcx + 8);",
+            "        sub_3000(*(uint32_t*)(v1 + 4));",
+            "    } else {",
+            "        sub_3000(4);",
+            text,
+            "    }",
+            "    return 3;",
+        ])
+    };
+    let text = body("        v1 = (uint64_t)\"text\";");
+    let number = body("        v1 = 0x1234;");
+    assert!(text.contains("pick(c->next->state);"), "{text}");
+    assert_eq!(text.replace("(uint64_t)\"text\"", "0x1234"), number);
+}

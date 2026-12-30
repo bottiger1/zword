@@ -167,7 +167,7 @@ pub(super) fn declares(code: &str, name: &str) -> bool {
 
 /// An assignment that is a statement of its own.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Move {
+pub(in crate::types) struct Move {
     pub place: (usize, usize),
     pub value: (usize, usize),
     /// The place is a variable declared here.
@@ -176,7 +176,7 @@ pub(super) struct Move {
 
 /// The plain assignments of the line `code` whose value goes nowhere else,
 /// a declared variable's first value among them.
-pub(super) fn moves(code: &str) -> Vec<Move> {
+pub(in crate::types) fn moves(code: &str) -> Vec<Move> {
     let mut out: Vec<Move> = Vec::new();
     if let Some(first) = declaration(code)
         && let Some(equals) = code[first..].find(" = ").map(|at| first + at)
@@ -1554,6 +1554,19 @@ impl Context<'_> {
                 replace(edits, text, at - cast.len(), at, String::new(), "variable");
                 continue;
             }
+            // The text of a literal, or the address of one.
+            if let Some(literal) = value.strip_prefix(cast)
+                && self.points_to_char(ty)
+                && let at = from + code[from..to].find(cast).unwrap_or(0) + cast.len()
+                && let address = strings::placeholder(literal)
+                && (address.is_some_and(|address| self.short_literal(address).is_some())
+                    || literal.starts_with('"') && flow::Stated::to_const(self, ty))
+            {
+                let shown =
+                    address.map_or_else(String::new, |_| format!("({})", c::render(ty, "")));
+                replace(edits, text, at - cast.len(), at, shown, "variable");
+                continue;
+            }
             // The conversion to what the stored text declares it as.
             let mut was = 0;
             if let Some(decl) = self.decls.get(name).and_then(|decl| decl.declared.as_ref())
@@ -2869,6 +2882,56 @@ fn cast_star(text: &str) -> bool {
         .is_some_and(unary_star)
 }
 
+/// Whether the statement of the variable at `start..end` of `code` may write
+/// through it: `*v = 0;`, `*(uint32_t*)(v + 4) = 0;`, `v[1]++;`. True for what
+/// a call given `v` returns as well.
+pub(in crate::types) fn stored_through(code: &str, start: usize, end: usize) -> bool {
+    let bytes = code.as_bytes();
+    if code[..start].ends_with("++*") || code[..start].ends_with("--*") {
+        return true;
+    }
+    let bare = !unary_star(&code[..start]) && !cast_star(&code[..start]);
+    if bare && code[end..].starts_with(" = ") {
+        return false;
+    }
+    let (mut depth, mut inner) = (0_usize, start);
+    for at in end..bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth > 0 => depth -= 1,
+            // An index is not written through.
+            b']' => return false,
+            b')' => {
+                let Ok(Some((open, _))) = operand::enclosing(code, inner, at) else {
+                    return true;
+                };
+                inner = open;
+                if ["if", "while", "for", "switch"]
+                    .iter()
+                    .any(|word| code[..open].trim_end().ends_with(word))
+                {
+                    return false;
+                }
+            }
+            b';' | b',' | b'{' if depth == 0 => return false,
+            b'+' | b'-' if depth == 0 && at > end && bytes[at] == bytes[at - 1] => return true,
+            b'=' if depth == 0 => {
+                let before = &code[..at];
+                let compares = bytes.get(at + 1) == Some(&b'=')
+                    || before.ends_with(['=', '!'])
+                    || before.ends_with(['<', '>'])
+                        && !before.ends_with("<<")
+                        && !before.ends_with(">>");
+                if !compares {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the variable at `start..end` of `code` stands where a pointer in
 /// place of an integer of its width gives C the same value: not updated, no
 /// address taken, no arm of a conditional (whose other arm may be an
@@ -3040,6 +3103,42 @@ fn blank(code: &str, from: usize, to: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_through_a_variable_is_told_from_a_read() {
+        let stored = |text: &str| {
+            let start = text.find("v1").expect(text);
+            stored_through(text, start, start + 2)
+        };
+        for text in [
+            "*v1 = 0;",
+            "*(uint8_t*)v1 = 0;",
+            "*(uint32_t*)(v1 + 4) = v2;",
+            "if (v2 == 3) *(uint8_t*)((v1 + v2) + 1) = 0;",
+            "v1[2] = 0;",
+            "v1[v2 + 1] |= 4;",
+            "*(uint32_t*)v1 <<= 2;",
+            "v1->field_8 = 0;",
+            "v1[1]++;",
+            "(*v1)++;",
+            "++*v1;",
+        ] {
+            assert!(stored(text), "{text}");
+        }
+        for text in [
+            "v1 = v2;",
+            "if (*v1 == 0) v2 = 3;",
+            "if (v2 <= *v1 && *v1 >= 3) v2 = 3;",
+            "while (v1[v2] != 0) v2 += 1;",
+            "v3 = v1[2];",
+            "v3[*v1] = 2;",
+            "sub_9000(v1, v2);",
+            "for (v3 = v1; *v3 != 0; v3 += 1) {",
+            "return v1;",
+        ] {
+            assert!(!stored(text), "{text}");
+        }
+    }
 
     /// `x << 32` of 64 bits keeps the low 32 of `x`, `x << 31` one more;
     /// `x << 32` of a wider conversion keeps all of them.

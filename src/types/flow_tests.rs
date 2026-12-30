@@ -287,6 +287,23 @@ impl Stated for Types {
         }
     }
 
+    /// `struct Text *` stands for `const char *`; a literal is at 0x5000.
+    fn text(&self) -> Option<Ty> {
+        Some(named("Text"))
+    }
+
+    fn takes_text(&self, ty: &Ty) -> bool {
+        *ty == named("Text")
+    }
+
+    fn text_param(&self, signature: &Signature, index: usize) -> bool {
+        (signature.params.get(index)).is_none_or(|(_, ty)| self.takes_text(ty))
+    }
+
+    fn literal(&self, address: u64) -> bool {
+        address == 0x5000
+    }
+
     fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
         *pointer == named("Puppy") && self.puppy_slots.contains(&offset)
     }
@@ -1921,4 +1938,165 @@ fn a_call_whose_result_decides_says_nothing_of_the_ways_after_it() {
         ],
     );
     assert_eq!(whole, [("rdi".into(), named("Dog"))]);
+}
+
+/// What `lines`, the body of a function given a pointer to a function in `rdx`,
+/// is found to hold text in.
+fn holds_text(lines: &[&str], types: &mut Types) -> Vec<String> {
+    let mut texts = vec![(
+        "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+        None,
+    )];
+    texts.extend(lines.iter().map(|line| (*line, None)));
+    texts.push(("}", None));
+    let graph = Graph::default().add(0x1000, &texts);
+    let mut propagator = Propagator::new(&graph, types, 8);
+    let solved = propagator
+        .solve(0x1000, Mode::Full, MAX_DEPTH)
+        .expect("solved");
+    solved.numbers.keys().cloned().collect()
+}
+
+/// `x = &a[2]` may give the address of a literal the linker put behind `a`.
+#[test]
+fn an_address_with_the_symbol_of_a_literal_is_no_text_by_itself() {
+    let found = |first: &str| {
+        let first = format!("    v1 = {first};");
+        let lines = [
+            "    uint64_t v1;",
+            &first,
+            "    if (rsi > 3) v1 = 0;",
+            "    sub_300(v1, rsi);",
+            "    if (rsi > 5) v1 = (uint64_t)&g_5000;",
+            "    sub_300(v1, rsi);",
+            "    return 0;",
+        ];
+        holds_text(&lines, &mut Types::default())
+    };
+    assert!(found("(uint64_t)&g_5000").is_empty());
+    assert_eq!(found("(uint64_t)\"low\""), ["v1"]);
+    // No literal is known there.
+    assert!(found("(uint64_t)&g_5008").is_empty());
+}
+
+/// Whether `lines` leave `v1`, a literal of two, one of text.
+fn stays_text(lines: &[&str], types: &mut Types) -> bool {
+    let mut texts = vec![
+        "    uint64_t v1, v2;",
+        "    v1 = (uint64_t)\"low\";",
+        "    if (rsi > 3) v1 = (uint64_t)\"high\";",
+    ];
+    texts.extend(lines);
+    holds_text(&texts, types).contains(&"v1".to_owned())
+}
+
+#[test]
+fn text_stands_in_the_places_that_are_known_to_take_it() {
+    for line in [
+        "    sub_300(v1, rsi);",
+        "    sub_300(rsi, v1) /* arguments inferred */;",
+        "    sub_300(rsi, /*?*/ v1);",
+        "    if (v1 == 0) return 1;",
+        "    if (rsi != 0 && v1 != 0) return 1;",
+        "    v2 = v1 != 0;",
+        "    if (*(uint8_t*)v1 == 0) return 1;",
+        "    v2 = (uint32_t)*(uint8_t*)(v1 + 2);",
+        "    *(uint32_t*)rdi = *(uint32_t*)(v1 + 0x10);",
+    ] {
+        assert!(stays_text(&[line], &mut Types::default()), "{line}");
+    }
+}
+
+#[test]
+fn text_is_a_number_in_any_other_place() {
+    for line in [
+        // An argument that is a choice.
+        "    sub_300(rsi == 0 ? 0 : v1, 2);",
+        "    v2 = rsi == 0 ? v1 : 0;",
+        // Two places in one statement.
+        "    *(uint64_t*)(rdi + 0x10) = *(uint64_t*)(rdi + 0x18) = v1;",
+        "    v2 = *(uint64_t*)(rdi + 0x18) = v1;",
+        // Places nothing states a type of.
+        "    *(uint64_t*)(g_3fb0) = v1;",
+        "    *(uint64_t*)(rdi + 0x18) = v1;",
+        "    g_4000 = v1;",
+        "    home.home_18 = v1;",
+        "    frame.slot_18 = v1;",
+        "    *(uint64_t*)(rsp - 0x18) = v1;",
+        "    local_18 = v1;",
+        "    return v1;",
+        "    (*rdx)(v1, 2);",
+        "    (*(uint64_t(**)(...))(rdi + 8))(v1);",
+        // Computed with, in part or as another number.
+        "    sub_300((uint32_t)v1);",
+        "    sub_300(v1 + 1);",
+        "    sub_300((uint64_t)v1);",
+        "    if (v1 == rsi) return 1;",
+        "    if (v1 > 4) return 1;",
+        "    if (rsi == v1 == 0) return 1;",
+        "    v2 = rsi + v1;",
+        "    v2 = *(uint8_t*)(rdi + v1);",
+        "    v2 = ~v1;",
+        // Written through.
+        "    *(uint8_t*)v1 = 0;",
+        "    *(uint8_t*)(v1 + 2) |= 4;",
+        "    sub_300(&v1);",
+    ] {
+        assert!(!stays_text(&[line], &mut Types::default()), "{line}");
+    }
+}
+
+/// What is stated to take a number does, called by its name or through a
+/// pointer; so does a member, a global and the result.
+#[test]
+fn text_stays_a_number_where_a_type_says_so() {
+    let long = || Ty::Base {
+        name: "unsigned long".into(),
+        size: 8,
+        encoding: crate::types::model::Encoding::Unsigned,
+    };
+    let types = |ty: Ty| {
+        let mut types = Types::default().sign(0x300, Some(ty.clone()), &[ty.clone(), int()]);
+        types.globals.insert(0x4000, ty);
+        types
+    };
+    for line in [
+        "    sub_300(v1, 2);",
+        "    sub_300(/*?*/ v1, 2);",
+        "    g_4000 = v1;",
+    ] {
+        assert!(stays_text(&[line], &mut types(named("Text"))), "{line}");
+        assert!(!stays_text(&[line], &mut types(long())), "{line}");
+        assert!(!stays_text(&[line], &mut types(named("Dog"))), "{line}");
+    }
+    let result = |ty: Ty| {
+        let mut types = Types::default().sign(0x1000, Some(ty), &[long(), long(), long()]);
+        stays_text(&["    return v1;"], &mut types)
+    };
+    assert!(result(named("Text")));
+    assert!(!result(long()));
+}
+
+/// All of the variables a text goes through are text, or none.
+#[test]
+fn text_and_its_copies_go_together() {
+    let copy = |then: &str| {
+        let lines = [
+            "    uint64_t v1, v2;",
+            "    v1 = (uint64_t)\"low\";",
+            "    if (rsi > 3) v1 = (uint64_t)\"high\";",
+            "    sub_300(v1);",
+            "    v2 = v1;",
+            then,
+            "    sub_300(v2);",
+            "    return 0;",
+        ];
+        holds_text(&lines, &mut Types::default())
+    };
+    assert_eq!(copy("    if (rsi > 5) v2 = 0;"), ["v1", "v2"]);
+    assert!(copy("    if (rsi > 5) v2 = rsi;").is_empty());
+    assert!(copy("    sub_300(v2 + 1);").is_empty());
+    // None that nothing reads.
+    let unread = ["    uint64_t v1;", "    v1 = (uint64_t)\"low\";"];
+    assert!(holds_text(&unread, &mut Types::default()).is_empty());
 }
