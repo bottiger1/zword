@@ -665,6 +665,10 @@ struct Context<'a> {
     /// The function's own variables declared with the type of what they
     /// hold ([`Context::plan_locals`]).
     retyped: HashMap<String, own::Retyped>,
+    /// The `float` and `double` members of the stack objects the readable
+    /// view declares: their offsets from the entry stack pointer and bytes
+    /// ([`Context::frame_numbers`]).
+    frame_numbers: BTreeMap<i64, u64>,
     /// The variables of these typed as pointers to numbers by what is
     /// written to them ([`flow::Solved::numbers`]): one that holds a sum is
     /// still the place that sum reaches ([`Context::plan_sums`]).
@@ -1692,6 +1696,7 @@ fn apply_under(
         enum_arguments: std::cell::RefCell::new(Vec::new()),
         given_strings: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
+        frame_numbers: BTreeMap::new(),
         number_pointers: HashSet::new(),
         placed: std::collections::BTreeSet::new(),
         held: HashMap::new(),
@@ -1969,6 +1974,9 @@ fn apply_under(
             source: PROPAGATED.to_owned(),
         };
         context.vars.insert((*name).clone(), var);
+    }
+    if function.len() == lines.len() && neighbours.is_some_and(|world| world.readable()) {
+        context.frame_numbers = context.frame_numbers(function, &travelled.solved);
     }
     context.plan_locals(function, &body, held);
     for name in numbers {
