@@ -1588,3 +1588,106 @@ fn the_parameters_of_a_header_have_their_names() {
         assert_eq!(parameter_names(header), names, "{header}");
     }
 }
+
+/// The text of a landing pad whose code is `code`, as it stands behind a
+/// function.
+fn pad(code: &str) -> Vec<String> {
+    let text = format!(
+        "// landing pad 0x40 (cleanup): code of this function that an exception runs\n\
+         // inferred: it runs in this function's frame\n\
+         void landing_pad_40() {{\n{code}\n    _Unwind_Resume(rax);\n}}"
+    );
+    text.lines().map(str::to_owned).collect()
+}
+
+/// A function with a variable, a frame slot, a label and a parameter it
+/// writes, and the same with its equal arms once.
+const WITH_PAD: [&str; 2] = [
+    "
+    uint32_t local_40;
+    uint32_t v1 = h(a);
+    b = v1 + 1;
+    local_40 = b;
+    if (v1 == 3) goto L_30;
+    if (a == 0) {
+        g(1);
+        h(b);
+    } else {
+        if (b != 7) {
+            g(1);
+            h(b);
+        } else {
+            k(local_40);
+        }
+    }
+    k(v1);
+    L_30:
+    k(b);",
+    "
+    uint32_t local_40;
+    uint32_t v1 = h(a);
+    b = v1 + 1;
+    local_40 = b;
+    if (v1 == 3) goto L_30;
+    if (a == 0 || b != 7) {
+        g(1);
+        h(b);
+    } else {
+        k(local_40);
+    }
+    k(v1);
+    L_30:
+    k(b);",
+];
+
+#[track_caller]
+fn with_pads(pads: &[&str], changes: bool) {
+    const HEAD: &str = "uint32_t f(uint32_t a, uint32_t b) {";
+    // A label stands one level out.
+    let text = |body: &str| {
+        let mut lines = function(HEAD, &body.replace("    L_30:", "L_30:"));
+        lines.extend(pads.iter().flat_map(|code| pad(code)));
+        lines
+    };
+    let mut lines = text(WITH_PAD[0]);
+    apply(&mut lines, &Bools::default());
+    assert_eq!(lines, text(WITH_PAD[usize::from(changes)]), "{pads:?}");
+}
+
+#[test]
+fn a_landing_pad_that_names_nothing_of_the_function_stays_behind_it() {
+    with_pads(&[], true);
+    with_pads(&["    drop(rbx);"], true);
+    // Its own `v1`, and a parameter that nothing writes.
+    with_pads(&["    uint64_t v1 = rax;\n    drop(v1, a);"], true);
+    with_pads(
+        &["    uint64_t v1 = rax;\n    drop(v1);", "    drop(rbx);"],
+        true,
+    );
+}
+
+#[test]
+fn a_landing_pad_that_names_something_of_the_function_keeps_the_text() {
+    // The value the function left in its variable.
+    with_pads(&["    drop(v1);"], false);
+    with_pads(&["    drop(rbx);", "    drop(v1);"], false);
+    // One routine's own `v1` is none of the next, nor one in a block of the
+    // code behind that.
+    with_pads(
+        &["    uint64_t v1 = rax;\n    drop(v1);", "    drop(v1);"],
+        false,
+    );
+    with_pads(
+        &[
+            "    if (rbx != 0) {\n        uint64_t v1 = rax;\n        drop(v1);\n    }\n    drop(v1);",
+        ],
+        false,
+    );
+    with_pads(&["    drop(v1);\n    uint64_t v1 = rax;"], false);
+    // One place of the frame, though both declare it.
+    with_pads(&["    uint32_t local_40;\n    drop(local_40);"], false);
+    // A parameter with another value than the caller's.
+    with_pads(&["    drop(b);"], false);
+    // A jump back into the function.
+    with_pads(&["    goto L_30;"], false);
+}

@@ -576,7 +576,7 @@ fn jumps_in(list: &[Item]) -> bool {
     !count.is_empty()
 }
 
-fn names(list: &[Item], labels: &mut Vec<String>) {
+pub(super) fn names(list: &[Item], labels: &mut Vec<String>) {
     for item in list {
         if let Item::Label(label) = item {
             labels.push(label.clone());

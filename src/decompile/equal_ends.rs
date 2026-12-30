@@ -74,6 +74,24 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
     let Some(at) = declaration(lines) else {
         return none;
     };
+    let Some(end) = lines[at..].iter().position(|line| line == "}") else {
+        return none;
+    };
+    let behind = lines.split_off(at + end + 1);
+    let writes = body(lines, at, &behind, bools);
+    lines.extend(behind);
+    writes
+}
+
+/// [`apply`] for the function that starts at `at` and ends the text `lines`;
+/// `behind` is the text of its landing pads.
+fn body(
+    lines: &mut Vec<String>,
+    at: usize,
+    behind: &[String],
+    bools: &Bools,
+) -> BTreeMap<String, usize> {
+    let none = BTreeMap::new();
     let mut held: Vec<String> = lines[at..].to_vec();
     for line in &mut held[1..] {
         hold(line);
@@ -82,7 +100,7 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         return none;
     };
     let own = parameter_names(&held[0]);
-    if names_an_object(&tree, &own) {
+    if names_an_object(&tree, &own) || named_behind(&tree, &own, behind) {
         return none;
     }
     let first = super::jump_tests::joined_late(&mut tree, &own, bools);
@@ -148,6 +166,57 @@ fn names_an_object(tree: &[Item], own: &[String]) -> bool {
     }
     let made: BTreeSet<String> = made.into_iter().collect();
     (read.iter()).any(|name| !made.contains(name) || objects.contains(name))
+}
+
+/// Whether the texts `behind` a function, which run in its frame when an
+/// exception leaves it, name what the rules here may move, rename or drop: a
+/// label or a variable of `tree`, or a parameter of `own` that it writes. A
+/// `v1` that such a text declares itself is another variable; a `local_40`
+/// of both is one place of the frame.
+fn named_behind(tree: &[Item], own: &[String], behind: &[String]) -> bool {
+    if behind.is_empty() {
+        return false;
+    }
+    let mut names = BTreeSet::new();
+    let mut labels = Vec::new();
+    super::tail_copies::names(tree, &mut labels);
+    names.extend(labels);
+    for line in printed(tree) {
+        names.extend(
+            (own.iter())
+                .filter(|name| tests_again::writes(&line, name))
+                .cloned(),
+        );
+        if !line.trim_start().starts_with("extern ") {
+            names.extend(declared_in(&line));
+        }
+    }
+    // What the routine at hand declares, and how far in.
+    let mut made: Vec<(String, usize)> = Vec::new();
+    for line in behind {
+        let depth = line.len() - line.trim_start().len();
+        if !line.is_empty() {
+            made.retain(|(_, declared)| *declared <= depth);
+        }
+        if depth > 0 {
+            made.extend(declared_in(line).map(|name| (name, depth)));
+        }
+        // (In a remark too.)
+        let named = line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| names.contains(*word))
+            .any(|word| !numbered(word) || !made.iter().any(|(name, _)| name == word));
+        if named {
+            return true;
+        }
+    }
+    false
+}
+
+/// The variables that a line declares, whatever their types are.
+fn declared_in(line: &str) -> impl Iterator<Item = String> {
+    let numbered = numbered_last(line.trim_start()).map(str::to_owned);
+    declared(line).into_iter().chain(numbered)
 }
 
 /// The `v1` and `v2` of `T *v1, *v2;` or `T v1 = e;` whatever the type `T`
