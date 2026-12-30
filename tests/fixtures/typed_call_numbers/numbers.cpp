@@ -47,3 +47,5 @@ EX void on_the_stack(Body *body) { float value = roll(1, 2); fifth(1, 2, 3, 4, v
 EX void bits_alone(Body *body) { float value = roll(1, 2); body->count = *(int *)&value; }
 // All of the register is read.
 EX void all_four(Body *body) { _mm_storeu_ps(body->four, four(3)); }
+// The low lane of a vector a function returns.
+EX void one_of_four(Body *body) { body->size = _mm_cvtss_f32(four(3)); }

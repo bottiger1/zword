@@ -6,9 +6,9 @@ Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `numbers.dll` | `d1f20c3056466c26ff230453636b962ed33af39f34ff131396d02ae34b3339bd` |
-| `numbers.pdb` | `a557daf6143571b87a99695e5f31a290672e6f96368ace78195c41f76e25a13f` |
-| `numbers.so` | `a89c30288926a0c8c8db008b4cdabe7f896a4d24ddb407c53acd2f864cf13bd7` |
+| `numbers.dll` | `56e269a2886ea9b47bebc86276da8bece2dfd19c29447fed60475d2e323ded48` |
+| `numbers.pdb` | `5e54381e840fda7fb05881cfca7def1a30327f9deaaacee5bae138e22a0ffabf` |
+| `numbers.so` | `53919c73fac56589764881f0c229ad593cdd704448b9cedb5653caa7e433136b` |
 
 What `float` and `double` functions return, stored in members and handed to other functions; its bits
 read alone, and a vector. Read by `tests/typed_call_numbers.rs`.
