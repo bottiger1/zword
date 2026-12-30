@@ -724,6 +724,9 @@ struct Context<'a> {
     /// registers: where the text of the line lies, and which call of it it is
     /// ([`noted::nth`]).
     register_calls: std::cell::RefCell<BTreeSet<(usize, usize)>>,
+    /// The prototypes of the functions a line, by the address of its text,
+    /// calls through a pointer or a table.
+    pointed_results: std::cell::RefCell<HashMap<usize, Vec<Signature>>>,
     /// The calls judged for [`Applied::settled`].
     widths_declared: std::cell::RefCell<declared_widths::Judged>,
     /// See [`Applied::counted`].
@@ -1786,6 +1789,7 @@ fn apply_under(
         ),
         unproven: std::cell::Cell::new(None),
         register_calls: Default::default(),
+        pointed_results: Default::default(),
         widths_declared: Default::default(),
         counts_declared: Default::default(),
         float_result: None,
@@ -2338,6 +2342,9 @@ fn apply_under(
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.enum_conversions(line, labels, edits);
         context.byte_conversions(line, edits);
+    }
+    if readable {
+        context.mark_other_results(lines, &mut edits);
     }
     if !wide_stores.is_empty() {
         let taken = context.taken_names(lines);

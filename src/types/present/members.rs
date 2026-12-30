@@ -712,8 +712,13 @@ impl Context<'_> {
 
     /// Keeps the call whose list starts at `after` of the line `text` where
     /// Microsoft x64 passes all `signature` has in registers
-    /// ([`Context::register_calls`]).
+    /// ([`Context::register_calls`]), and its prototype
+    /// ([`Context::pointed_results`]).
     pub(super) fn register_call(&self, text: &str, after: usize, signature: &Signature) {
+        (self.pointed_results.borrow_mut())
+            .entry(text.as_ptr() as usize)
+            .or_default()
+            .push(signature.clone());
         let hidden = match self.hidden_return(signature) {
             Ok(hidden) => usize::from(hidden.is_some()),
             Err(_) => return,
