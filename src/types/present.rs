@@ -2548,6 +2548,10 @@ fn apply_under(
     if !names.is_empty() {
         summary[crate::decompile::guesses::REFERENCES] = json!(names);
     }
+    let others = context.other_results(lines);
+    if !others.is_empty() {
+        summary[crate::decompile::guesses::OTHER_RESULTS] = json!(others);
+    }
     if whole_text && neighbours.is_some_and(|neighbours| neighbours.readable()) {
         let known = context.shown_bools(lines, &edits, &bools);
         if !known.is_empty() {

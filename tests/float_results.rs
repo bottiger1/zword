@@ -587,3 +587,37 @@ fn a_float_of_a_copied_function_leaves_the_text_complete() {
         }
     }
 }
+
+/// `negated` returns an `__m128` by its prototype, of which the caller takes
+/// the low lane: the call alone is no `float`. `doubled` returns one.
+#[test]
+fn a_call_that_returns_a_vector_is_no_float() {
+    const VECTORS: &str = "float_results/vector_results.so";
+    let store = fixtures::Scratch::new("float_results_vector");
+    let image = exports::fixture(VECTORS);
+    let loaded = std::process::Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg("types-load")
+        .arg(&image)
+        .arg("--store")
+        .arg(&store.0)
+        .output()
+        .unwrap();
+    assert!(loaded.status.success());
+    let text = |function: &str| {
+        exports::body(&exports::decompile(
+            &store.0,
+            VECTORS,
+            function,
+            &["--readable"],
+        ))
+    };
+    let vector = text("lane_of_vector");
+    assert!(vector.contains("    negated(s);\n"), "{vector}");
+    assert!(!vector.contains("= negated(s)"), "{vector}");
+    assert!(
+        vector.contains(" = _mm_cvtss_f32((__m128)__result_xmm0());"),
+        "{vector}"
+    );
+    let number = text("number");
+    assert!(number.contains("= doubled(s);"), "{number}");
+}

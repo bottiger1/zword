@@ -125,6 +125,11 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 /// the objects they refer to.
 pub const REFERENCES: &str = "references";
 
+/// The key of the type layer's object that lists the callees that return no
+/// `float` or `double` by their prototype, but something else, where the
+/// line after the call reads one out of XMM0.
+pub const OTHER_RESULTS: &str = "other_results";
+
 /// The field that says a function has a signature the text does not follow.
 pub const SIGNATURE_NOT_APPLIED: &str = "signature_not_applied";
 
@@ -319,6 +324,8 @@ pub struct Guesses {
     /// The parameters that are references by their type
     /// ([`Self::with_references`]).
     references: Vec<String>,
+    /// The callees of [`OTHER_RESULTS`] ([`Self::with_references`]).
+    other_results: Vec<String>,
     /// What the text calls the `bool`s of the loaded types
     /// ([`Self::with_references`]).
     bools: super::truth::Bools,
@@ -393,6 +400,9 @@ impl Guesses {
     #[must_use]
     pub fn with_references(mut self, types: &Value) -> Self {
         self.references = references(types);
+        self.other_results = (types[OTHER_RESULTS].as_array().into_iter().flatten())
+            .filter_map(|name| Some(name.as_str()?.to_owned()))
+            .collect();
         self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
         self.signed = types["signature"].is_object() || types[SIGNATURE_NOT_APPLIED] == true;
         self.used_types = (types["types_used"].as_array().into_iter().flatten())
@@ -558,7 +568,10 @@ fn rewrite(
         );
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
-        guesses.add(Candidate::FloatResult, float_results(lines));
+        guesses.add(
+            Candidate::FloatResult,
+            float_results(lines, &prior.other_results),
+        );
         let (count, callees) = past_prototypes(lines);
         guesses.add(Candidate::PrototypeArguments, count);
         guesses.bounded_callees = callees;
@@ -1562,8 +1575,9 @@ fn no_integer_arguments(lines: &mut [String]) -> usize {
 /// /*~*/;`. The default text joins the two where the callee's code and
 /// callers show it returns that scalar; what is left are calls through a
 /// pointer, whose callee might return a vector. A call of a `sub_X` the
-/// default text did not join stays.
-fn float_results(lines: &mut Vec<String>) -> usize {
+/// default text did not join stays, and so does one of `others`, whose
+/// prototype says it returns something else (an `__m128`).
+fn float_results(lines: &mut Vec<String>, others: &[String]) -> usize {
     let mut count = 0;
     let mut at = 0;
     while at + 1 < lines.len() {
@@ -1589,6 +1603,10 @@ fn float_results(lines: &mut Vec<String>) -> usize {
             || call.starts_with("return")
             || !call.ends_with(");")
             || call.ends_with("*/")
+            || (others.iter()).any(|name| {
+                call.strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with('('))
+            })
         {
             continue;
         }

@@ -1028,6 +1028,33 @@ fn float_results_of_calls_through_pointers_join_the_call() {
     }
 }
 
+/// What a prototype calls something else than a number is none, whatever else
+/// is called by its side.
+#[test]
+fn a_callee_known_to_return_something_else_gives_no_float() {
+    let types = serde_json::json!({ "other_results": ["neg"] });
+    let shown = |callee: &str| {
+        let mut lines: Vec<String> = [
+            "void f(uint64_t rcx) {",
+            &format!("    {callee}(rcx);"),
+            "    float v2 = _mm_cvtss_f32((__m128)__result_xmm0());",
+            "    g(v2);",
+            "}",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        apply(
+            &mut lines,
+            true,
+            &Guesses::default().with_references(&types),
+        );
+        lines.join("\n")
+    };
+    assert!(shown("neg").contains("    neg(rcx);\n"), "{}", shown("neg"));
+    let other = "    float v2 = negate(rcx) /*~*/;";
+    assert!(shown("negate").contains(other), "{}", shown("negate"));
+}
+
 #[test]
 fn named_leftover_arguments_move_into_a_comment() {
     let (text, guesses) = readable(&format!(

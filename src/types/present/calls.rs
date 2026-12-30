@@ -2255,6 +2255,36 @@ impl Context<'_> {
         }
     }
 
+    /// The names of the functions `lines` call whose prototype gives a result
+    /// that is no `float` or `double`, an `__m128`, where the next line reads
+    /// one out of XMM0: the call is not that number.
+    pub(super) fn other_results(&self, lines: &[SourceLine]) -> Vec<String> {
+        let mut names = Vec::new();
+        for pair in lines.windows(2) {
+            if read_from_xmm0(&pair[1].text).is_none() {
+                continue;
+            }
+            for (token, callee) in (pair[0].tokens.iter())
+                .filter_map(|token| called(token).map(|callee| (token, callee)))
+            {
+                let other = self.callee_signature(callee).is_some_and(|signature| {
+                    !matches!(signature.ret, None | Some(Ty::Void))
+                        && self.float_result(&signature).is_none()
+                });
+                if !other {
+                    continue;
+                }
+                let start = token.start as usize;
+                let stored = pair[0].text.get(start..start + usize::from(token.len));
+                names.extend(stored.map(str::to_owned));
+                names.extend(self.function_label(callee));
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Whether the statement `at..` of `line` is one call of a function
     /// declared to return a `float` or a `double` of `size` bytes.
     fn returns_scalar(&self, line: &SourceLine, code: &str, at: usize, size: u64) -> bool {

@@ -28,4 +28,6 @@ g++-13 -O1 -g -fdebug-prefix-map="$PWD"=. -fPIC -shared -fvisibility=hidden \
 g++-13 -O2 -g -fdebug-prefix-map="$PWD"=. -fPIC -shared -fvisibility=hidden \
     -o copied_callee.so copied_callee.cpp
 g++-13 -O1 -fPIC -shared -s -o kept_results.so kept_results.cpp
+g++-13 -O1 -g -fdebug-prefix-map="$PWD"=. -fPIC -shared \
+    -o vector_results.so vector_results.cpp
 rm -f one_call.obj one_call.lib one_call.exp held_results.obj held_results.lib held_results.exp kept_results.obj kept_results.lib kept_results.exp int_results.obj int_results.lib int_results.exp joined_results.obj joined_results.lib joined_results.exp table_calls.obj table_calls.lib table_calls.exp copied_numbers.obj copied_numbers.lib copied_numbers.exp float_results.obj msvc_o2.lib msvc_o2.exp
