@@ -365,7 +365,6 @@ struct StoredModel {
     extent_unknown: Vec<(u64, Vec<(u64, u64)>)>,
     symbol_vtables: Vec<u64>,
     deleting: Vec<u64>,
-    apart: bool,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -476,7 +475,6 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
             .collect(),
         symbol_vtables: model.symbol_vtables.iter().copied().collect(),
         deleting: model.deleting.iter().copied().collect(),
-        apart: model.apart,
     }
 }
 
@@ -641,7 +639,6 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         extent_unknown: stored.extent_unknown.into_iter().collect(),
         symbol_vtables: stored.symbol_vtables.into_iter().collect(),
         deleting: stored.deleting.into_iter().collect(),
-        apart: stored.apart,
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -953,7 +950,6 @@ mod tests {
             extent_unknown: Default::default(),
             symbol_vtables: Default::default(),
             deleting: Default::default(),
-            apart: false,
         };
         model.finish();
         model

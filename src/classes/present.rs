@@ -2581,14 +2581,10 @@ fn class_line(
         super::Naming::Table(..) => None,
         super::Naming::Base(class, _) => Some(format!(
             "// class: {} inferred (the nearest base of the {} classes whose vtables hold the \
-             function; the image has no vtable of its own){}",
+             function; the image has no vtable of its own), or the same code of {}",
             model.classes[class].name,
             classes.len(),
-            if model.apart {
-                String::new()
-            } else {
-                format!(", or the same code of {}", listed_classes(&model, &classes))
-            }
+            listed_classes(&model, &classes)
         )),
         super::Naming::First(..) if classes.len() < 2 => None,
         super::Naming::First(..) => Some(format!(

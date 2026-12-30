@@ -267,9 +267,6 @@ pub struct ClassModel {
     pub symbol_vtables: BTreeSet<u64>,
     /// The deleting destructors in slots, by their code ([`folding`]).
     pub deleting: BTreeSet<u64>,
-    /// Functions of equal code were left apart, so that one in the tables of
-    /// several classes is one function of the source.
-    pub apart: bool,
 }
 
 /// What a function vtables hold is named after ([`ClassModel::naming`]).
@@ -306,7 +303,6 @@ impl ClassModel {
             extent_unknown: BTreeMap::new(),
             symbol_vtables: BTreeSet::new(),
             deleting: BTreeSet::new(),
-            apart: false,
         }
     }
 
@@ -488,15 +484,10 @@ impl ClassModel {
     /// one of them is from it. So is one in a slot that a class derived from
     /// the base does not have, or has as a pure one.
     ///
-    /// Overrides of equal code, kept once, look like one function of the base.
-    /// Microsoft's linker folds them in all of an image, so there the image
-    /// has to show that it did not ([`Self::apart`]); GCC does in one source
-    /// file, and the line of the name says so.
+    /// Overrides of equal code of which a compiler or a linker kept one look
+    /// like one function of the base: the line that comes with the name says so.
     fn find_base_names(&self) -> HashMap<u64, (usize, usize)> {
         let mut found: BTreeMap<(usize, usize), Vec<u64>> = BTreeMap::new();
-        if self.abi == Abi::Msvc && !self.apart {
-            return HashMap::new();
-        }
         for &function in self.slot_functions.keys() {
             if let Some(place) = self.base_without_table(function) {
                 found.entry(place).or_default().push(function);
@@ -1347,7 +1338,7 @@ pub fn build(
         model.extent_unknown = unknown;
     }
     model.symbol_vtables = symbol_vtables(&groups, &model);
-    (model.deleting, model.apart) = folding::read(image, &data, &model);
+    model.deleting = folding::deleting_destructors(image, &data, &model);
     model
 }
 

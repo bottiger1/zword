@@ -74,7 +74,6 @@ fn model() -> ClassModel {
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
         deleting: Default::default(),
-        apart: false,
     };
     model.finish();
     model
@@ -206,13 +205,9 @@ fn a_function_is_named_after_a_base_without_a_table() {
     }
     pair.finish();
     assert_eq!(first(&pair, 0x1200), "One::slot_1");
-    // Microsoft's linker folds equal functions unless the image shows equal
-    // ones.
+    // The same with Microsoft's ABI: no evidence of folding is asked for.
     let mut linked = model.clone();
     linked.abi = Abi::Msvc;
-    linked.finish();
-    assert_eq!(first(&linked, 0x1200), "One::slot_1");
-    linked.apart = true;
     linked.finish();
     assert_eq!(linked.function_name(0x1200).unwrap(), "Shape::slot_1");
     // A class derived from the base without the slot, or with a pure one.
@@ -336,7 +331,6 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
         deleting: Default::default(),
-        apart: false,
     };
     SCAN_WORK.with(|work| work.set(0));
     model.finish();

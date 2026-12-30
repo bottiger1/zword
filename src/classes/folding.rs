@@ -1,7 +1,7 @@
-//! What tells a function that classes have from a common base from functions
-//! of theirs with the same code, of which a linker or a compiler kept one.
+//! Functions of several classes with the same code, of which a linker or a
+//! compiler kept one, that are known not to come from a common base.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
@@ -12,39 +12,25 @@ use crate::image::Image;
 
 /// Bytes of a function read.
 const READ: usize = 256;
-/// Instructions of the shortest functions, which are compared.
-const SHORT: usize = 6;
-/// Slot functions beyond the first of their code that show that equal
-/// functions stay apart.
-const COPIES: usize = 3;
-
-/// The deleting destructors among the functions in slots, and whether equal
-/// functions were left apart: `(deleting, apart)`.
-pub(super) fn read(image: &Image, data: &Data, model: &ClassModel) -> (BTreeSet<u64>, bool) {
-    let mut deleting = BTreeSet::new();
+/// The deleting destructors among the functions in slots.
+pub(super) fn deleting_destructors(
+    image: &Image,
+    data: &Data,
+    model: &ClassModel,
+) -> BTreeSet<u64> {
     if model.architecture != "x86_64" {
-        return (deleting, false);
+        return BTreeSet::new();
     }
-    let mut short: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-    for &function in model.slot_functions.keys() {
-        let Ok(bytes) = image.read_code(function, READ) else {
-            continue;
-        };
-        let found = match model.abi {
-            Abi::Msvc => msvc_deleting(&bytes, function),
-            _ => itanium_deleting(image, data, &bytes, function),
-        };
-        if found {
-            deleting.insert(function);
-        }
-        if let Some(code) = short_code(&bytes, function) {
-            *short.entry(code).or_default() += 1;
-        }
-    }
-    // A compiler folds equal functions of one source file without the linker,
-    // so copies prove nothing where GCC may have built the image.
-    let copies: usize = short.values().map(|count| count - 1).sum();
-    (deleting, model.abi == Abi::Msvc && copies >= COPIES)
+    (model.slot_functions.keys().copied())
+        .filter(|&function| {
+            image
+                .read_code(function, READ)
+                .is_ok_and(|bytes| match model.abi {
+                    Abi::Msvc => msvc_deleting(&bytes, function),
+                    _ => itanium_deleting(image, data, &bytes, function),
+                })
+        })
+        .collect()
 }
 
 fn decode(bytes: &[u8], at: u64) -> impl Iterator<Item = Instruction> + '_ {
@@ -100,26 +86,6 @@ fn itanium_deleting(image: &Image, data: &Data, bytes: &[u8], at: u64) -> bool {
     false
 }
 
-/// The bytes of a function of a few instructions that means the same at
-/// every address: no call, no jump, no address of its own.
-fn short_code(bytes: &[u8], at: u64) -> Option<Vec<u8>> {
-    for (position, instruction) in decode(bytes, at).take(SHORT).enumerate() {
-        if instruction.flow_control() == FlowControl::Return {
-            let end = (instruction.next_ip() - at) as usize;
-            return (position < SHORT).then(|| bytes[..end].to_vec());
-        }
-        if instruction.flow_control() != FlowControl::Next
-            || instruction.is_ip_rel_memory_operand()
-            || instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op1_kind() == OpKind::Immediate64
-            || instruction.memory_base() == Register::RSP
-        {
-            return None;
-        }
-    }
-    None
-}
-
 /// Whether the function in `slot` of `table` is a destructor: a deleting one,
 /// or the one before it, which is the complete destructor of the Itanium ABI.
 /// Each class has its own.
@@ -133,22 +99,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_flags_test_is_a_deleting_destructor_and_a_short_function_has_its_bytes() {
+    fn a_flags_test_before_a_branch_is_a_deleting_destructor() {
         // push rbx; sub rsp,20h; mov rbx,rcx; test dl,1; je +5; call; ...; ret
         let deleting = [
             0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0xf6, 0xc2, 1, 0x74, 5, 0xe8, 0,
             0, 0, 0, 0xc3,
         ];
         assert!(msvc_deleting(&deleting, 0x1000));
-        assert_eq!(short_code(&deleting, 0x1000), None);
         // xor eax,eax; ret, and what lies behind it.
         assert!(!msvc_deleting(
             &[0x33, 0xc0, 0xc3, 0xf6, 0xc2, 1, 0x74, 0],
             0x1000
         ));
-        let zero = short_code(&[0x33, 0xc0, 0xc3, 0xcc], 0x1000);
-        assert_eq!(zero.as_deref(), Some(&[0x33, 0xc0, 0xc3][..]));
-        // lea rax,[rip+8]; ret
-        assert_eq!(short_code(&[0x48, 0x8d, 5, 8, 0, 0, 0, 0xc3], 0x1000), None);
     }
 }
