@@ -4367,6 +4367,10 @@ impl<'a> Builder<'a> {
                 self.vars.intern_register(root, &self.budget)?;
             }
         }
+        // `float f(float x) { return x; }` names no register at all.
+        if self.float_sites.stated {
+            self.vars.intern_register("xmm0", &self.budget)?;
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }

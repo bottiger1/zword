@@ -471,7 +471,12 @@ impl Manifest {
         let callees = if profile.is_legacy() {
             std::borrow::Cow::Borrowed("")
         } else {
-            crate::decompile::callees::source_digest_for_binary(profile.id, root, &self.binary_id)
+            crate::decompile::callees::source_digest_for_function(
+                profile.id,
+                root,
+                &self.binary_id,
+                self.address,
+            )
         };
         self.matches_profile_with(profile, &callees)
     }
@@ -1207,7 +1212,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         types: None,
         names: None,
         summary: None,
-        dependencies: native_dependencies(semantic_profile, root, binary_id),
+        dependencies: native_dependencies(semantic_profile, root, binary_id, decomp.entry, *hir),
         confidence: decomp.confidence.clone(),
         documents_sha256,
         line_encoding: derive.then_some(line_codec::LINE_ENCODING),
@@ -1282,7 +1287,7 @@ pub fn cached_decompilation_for_profile(
     let callees = if profile.is_legacy() {
         std::borrow::Cow::Borrowed("")
     } else {
-        crate::decompile::callees::source_digest_for_binary(profile.id, root, binary_id)
+        crate::decompile::callees::source_digest_for_function(profile.id, root, binary_id, address)
     };
     let index_path = cache_path_with(&directory, graph_artifact_id, profile, &callees);
     let batch = || cached_batch_decompilation(root, binary_id, address, graph_artifact_id, profile);
@@ -1495,19 +1500,36 @@ fn cache_path_with(
 const CALLEE_SOURCES: &str = "callee_sources";
 
 /// Content-addressed inputs outside the function that a profile's output
-/// depends on: for a native profile, the callee name rules.
+/// depends on: for a native profile, the callee name rules, with the result
+/// the function's prototype states. A text derived with a stated result
+/// (`hir`) is filed as one, also when the prototype changed meanwhile.
 fn native_dependencies(
     semantic_profile: ProfileId,
     root: &Path,
     binary_id: &str,
+    address: u64,
+    hir: Option<&hir::Function>,
 ) -> Option<std::collections::BTreeMap<String, String>> {
+    use crate::{decompile::callees, types::stated};
+    let derived = hir
+        .and_then(|function| function.float_result)
+        .and_then(|settled| {
+            Some(stated::FloatResult {
+                bits: settled.stated?,
+                of_float: settled.parameter,
+            })
+        });
+    let stated = derived.or_else(|| stated::float_result(root, binary_id, address));
     profile::profile(semantic_profile)
         .filter(|profile| !profile.is_legacy())
         .map(|profile| {
             std::collections::BTreeMap::from([(
                 CALLEE_SOURCES.to_owned(),
-                crate::decompile::callees::source_digest_for_binary(profile.id, root, binary_id)
-                    .into_owned(),
+                callees::with_stated_result(
+                    callees::source_digest_for_binary(profile.id, root, binary_id),
+                    stated,
+                )
+                .into_owned(),
             )])
         })
 }

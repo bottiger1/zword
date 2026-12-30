@@ -7,7 +7,8 @@
 # held_results.cpp, one_call.dll from one_call.cpp, copied_callee.so from
 # copied_callee.cpp with GCC, running_results.dll and running_results.so from
 # running_results.cpp, stray_numbers.so from stray_numbers.cpp,
-# second_results_o1.so to _o3.so from second_results.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no PDB),
+# second_results_o1.so to _o3.so from second_results.cpp, stated_results.dll
+# with its PDB and stated_results.so from stated_results.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no other PDB),
 # its bin/x64 on PATH and WINEPREFIX set.
 set -eu
 cd "$(dirname "$0")"
@@ -40,4 +41,10 @@ g++-13 -O2 -fPIC -shared -s -o stray_numbers.so stray_numbers.cpp
 for o in 1 2 3; do
     g++-13 -O$o -fPIC -shared -s -o second_results_o$o.so second_results.cpp
 done
+cl /nologo /O2 /Zi /LD /GS- /GR- /Brepro stated_results.cpp /Fe:stated_results.dll \
+    /Fd:compiler.pdb /link /Brepro /NOENTRY /NODEFAULTLIB /OPT:REF \
+    /PDB:stated_results.pdb /PDBALTPATH:stated_results.pdb
+g++-13 -O2 -g -fdebug-prefix-map="$PWD"=. -fPIC -shared -fvisibility=hidden \
+    -o stated_results.so stated_results.cpp
+rm -f compiler.pdb stated_results.obj stated_results.lib stated_results.exp
 rm -f running_results.obj running_results.lib running_results.exp one_call.obj one_call.lib one_call.exp held_results.obj held_results.lib held_results.exp kept_results.obj kept_results.lib kept_results.exp int_results.obj int_results.lib int_results.exp joined_results.obj joined_results.lib joined_results.exp table_calls.obj table_calls.lib table_calls.exp copied_numbers.obj copied_numbers.lib copied_numbers.exp float_results.obj msvc_o2.lib msvc_o2.exp

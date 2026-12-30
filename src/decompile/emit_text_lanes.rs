@@ -815,12 +815,24 @@ impl Printer<'_> {
         .then_some(bits)
     }
 
-    /// The registers whose low lane MOVSS or MOVSD stores, with its width.
+    /// The registers whose low lane MOVSS or MOVSD stores, with its width, and
+    /// those returned as the `float` or `double` the prototype states.
     fn scalar_stores(&self) -> Vec<(ValueId, u16)> {
         let function = self.function;
         if function.scalar_results.is_empty() {
             return Vec::new();
         }
+        let returned = crate::decompile::emit::stated_bits(function)
+            .into_iter()
+            .flat_map(|bits| {
+                function.blocks.iter().filter_map(move |block| {
+                    let crate::decompile::hir::Terminator::Return { values, .. } = &block.term
+                    else {
+                        return None;
+                    };
+                    crate::decompile::emit::float_returned(function, values).map(|id| (id, bits))
+                })
+            });
         let called = |id: ValueId| {
             matches!(function.value(id).op, Op::CallResult { .. }) && self.bits(id) == 128
         };
@@ -848,6 +860,7 @@ impl Printer<'_> {
                         .all(|instruction| instruction.mnemonic() == mnemonic))
                 .then(|| (from, self.bits(v)))
             })
+            .chain(returned)
             .collect()
     }
 

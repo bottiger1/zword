@@ -39,6 +39,7 @@ pub mod present;
 mod ranges;
 pub(crate) mod register_locals;
 pub(crate) mod signs;
+pub mod stated;
 pub mod store;
 pub mod symbols;
 pub mod tools;

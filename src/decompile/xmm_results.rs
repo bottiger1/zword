@@ -232,6 +232,9 @@ pub struct Sites {
     pub copied: BTreeMap<u64, u8>,
     /// The return instructions XMM0 reaches with such a value.
     pub returns: BTreeSet<u64>,
+    /// The prototype states a `float` or `double` result: XMM0 is observed at
+    /// every return, also where no instruction names it.
+    pub stated: bool,
     /// A direct call, by its address, with the result registers of the
     /// convention (XMM0, and XMM1 under System V) that hold what an earlier
     /// call left there, nothing having written them since: that call's
@@ -291,6 +294,7 @@ impl Sites {
         copied: BTreeMap::new(),
         results: BTreeMap::new(),
         returns: BTreeSet::new(),
+        stated: false,
         sysv: false,
         shared: false,
         pair: None,
@@ -341,6 +345,19 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
     sites_for(ir, Abi::Microsoft)
 }
 
+/// The addresses of the returns of `ir`.
+pub(crate) fn returns_of(ir: &FunctionIr) -> impl Iterator<Item = u64> + '_ {
+    ir.blocks
+        .iter()
+        .filter_map(|block| block.instructions.last())
+        .filter(|last| {
+            last.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Return { .. }))
+        })
+        .map(|last| last.address)
+}
+
 /// [`sites`] under `abi`. Under System V the masks cover XMM0 to XMM7,
 /// and XMM0 is observed at every return (`Sites::sysv`).
 pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
@@ -369,17 +386,7 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     // The function returns a value in XMM0 on every path, whatever the
     // register holds there.
     if abi == Abi::Microsoft && written_for_return(ir, abi, 0, &BTreeSet::new()).is_some() {
-        sites.returns.extend(
-            ir.blocks
-                .iter()
-                .filter_map(|block| block.instructions.last())
-                .filter(|last| {
-                    last.effects
-                        .iter()
-                        .any(|effect| matches!(effect, Effect::Return { .. }))
-                })
-                .map(|last| last.address),
-        );
+        sites.returns.extend(returns_of(ir));
     }
     for entry in all {
         sites.insert(&entry);

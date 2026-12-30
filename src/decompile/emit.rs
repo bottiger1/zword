@@ -1310,6 +1310,26 @@ pub struct SettledFloat {
     /// second part of a structure the text does not show; the note on the
     /// return type names them.
     pub second: SecondPart,
+    /// The width in bits of the result the function's prototype states
+    /// ([`stated_result`]).
+    #[serde(default)]
+    pub stated: Option<u8>,
+}
+
+/// The settled result of a function whose prototype states a `float` or
+/// `double` (`library_types::stated_float`): what XMM0 holds at each return is
+/// the result whatever else reads it.
+pub(crate) fn stated_result(stated: crate::types::stated::FloatResult) -> SettledFloat {
+    SettledFloat {
+        computed: true,
+        parameter: stated.of_float,
+        unsure: false,
+        second: SecondPart {
+            rax: false,
+            xmm1: false,
+        },
+        stated: Some(stated.bits),
+    }
 }
 
 /// Where the second part of a returned structure may be
@@ -1400,6 +1420,7 @@ pub(crate) fn float_result(
     Some(SettledFloat {
         computed,
         unsure: !sure || sysv,
+        stated: None,
         second: SecondPart {
             rax: rax_set,
             xmm1: second_held,
@@ -1760,7 +1781,29 @@ fn loaded(function: &Function, op: &Op) -> bool {
 /// result are returned alike). Under Microsoft x64, which returns a
 /// `__m128` in XMM0 as well, the whole register where it holds the result
 /// of a packed operation on every path that nothing but the return reads.
+///
+/// Where the prototype states a `float` or `double`
+/// ([`SettledFloat::stated`]), the lane of that width of a register the code
+/// alone does not say more of.
 pub(crate) fn shown_float_lane(
+    function: &Function,
+    value: ValueId,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    use super::calls::FloatLane;
+    let shown = float_lane_of_code(function, value);
+    match (stated_bits(function), shown) {
+        (Some(_), Some((_, FloatLane::Float | FloatLane::Double))) | (None, _) => shown,
+        (Some(bits), _) => FloatLane::of_bits(bits).map(|lane| (value, lane)),
+    }
+}
+
+/// The width of the `float` or `double` the function's prototype states.
+pub(crate) fn stated_bits(function: &Function) -> Option<u16> {
+    function.float_result?.stated.map(u16::from)
+}
+
+/// [`shown_float_lane`] by the code alone.
+fn float_lane_of_code(
     function: &Function,
     value: ValueId,
 ) -> Option<(ValueId, super::calls::FloatLane)> {
@@ -2541,6 +2584,9 @@ pub(crate) fn conversion_return_bits(
 /// Whether the XMM0 value a System V return shows may be no result
 /// ([`FloatResult::Uncertain`]).
 pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)]) -> bool {
+    if stated_bits(function).is_some() {
+        return false;
+    }
     // A shuffle's low lane (`shuffle_result`).
     if !function.vector_result_read
         && matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))

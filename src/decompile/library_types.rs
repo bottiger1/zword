@@ -84,6 +84,13 @@ pub const EFI_ENTRY_ROW: u32 = u32::MAX - 4;
 /// (`callees::forwarded_driver_entry`).
 pub const FORWARDED_DRIVER_ENTRY_ROW: u32 = u32::MAX - 5;
 
+/// A function whose prototype, declared by the user or stated by the
+/// matched debug information, returns a `float` or `double`
+/// (`crate::types::stated`). `Prototype::parameters` is the width in bits.
+pub const STATED_FLOAT_ROW: u32 = u32::MAX - 6;
+/// The same, and what XMM0 holds at the entry is a parameter of it.
+pub const STATED_FLOAT_OF_FLOAT_ROW: u32 = u32::MAX - 7;
+
 /// How the pass asks the name source for an entry signature of the
 /// function at `address`: as a pointer slot at that address, a question
 /// call recovery never asks of a function's own start, so the callee logs
@@ -93,7 +100,30 @@ pub const fn entry_query(address: u64) -> Callee<'static> {
 }
 
 pub const fn is_entry_row(row: u32) -> bool {
-    row == DRIVER_ENTRY_ROW || row == EFI_ENTRY_ROW || row == FORWARDED_DRIVER_ENTRY_ROW
+    row == DRIVER_ENTRY_ROW
+        || row == EFI_ENTRY_ROW
+        || row == FORWARDED_DRIVER_ENTRY_ROW
+        || is_stated_row(row)
+}
+
+const fn is_stated_row(row: u32) -> bool {
+    row == STATED_FLOAT_ROW || row == STATED_FLOAT_OF_FLOAT_ROW
+}
+
+/// Whether the prototype of the function at `address` states a `float` or
+/// `double` result, of which width, and whether XMM0 holds a parameter at the
+/// entry.
+pub(crate) fn stated_float(
+    callees: &dyn CalleeSource,
+    address: u64,
+) -> Option<crate::types::stated::FloatResult> {
+    callees
+        .prototype(&entry_query(address))
+        .filter(|prototype| is_stated_row(prototype.row))
+        .map(|prototype| crate::types::stated::FloatResult {
+            bits: prototype.parameters,
+            of_float: prototype.row == STATED_FLOAT_OF_FLOAT_ROW,
+        })
 }
 
 /// Where a declaration came from.
@@ -1571,7 +1601,10 @@ impl<'a> Pass<'a> {
         if self.model.pointer_bytes() != 8 {
             return None;
         }
-        let Some(prototype) = self.callees.prototype(&entry_query(self.function.entry)) else {
+        let Some(prototype) = (self.callees)
+            .prototype(&entry_query(self.function.entry))
+            .filter(|prototype| !is_stated_row(prototype.row))
+        else {
             if let Some(own) = self
                 .callees
                 .prototype(&Callee::Address(self.function.entry))

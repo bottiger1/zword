@@ -1,0 +1,100 @@
+//! What the prototypes of a binary's store state about a function that its
+//! decompilation rests on: that it returns a `float` or a `double`, which is
+//! then what XMM0 holds at each return, whatever else the code does with it.
+//! Only a prototype a user declared or the matched debug information gives
+//! counts.
+
+use std::{collections::HashMap, path::Path};
+
+use super::{
+    c::Resolver,
+    model::{DefKind, Encoding, Signature, Ty},
+    store,
+};
+use crate::annotations::{self, AnnotationSet};
+
+/// A function whose prototype states a `float` or `double` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloatResult {
+    /// The width of the result: 32 or 64.
+    pub bits: u8,
+    /// What XMM0 holds at the entry is a parameter: under Microsoft x64 the
+    /// first one is a `float` or `double`, under System V any one is.
+    pub of_float: bool,
+}
+
+/// The result the prototype of the function at `address` states, when it is
+/// a `float` or `double` under an x86-64 convention.
+pub fn float_result(root: &Path, binary_id: &str, address: u64) -> Option<FloatResult> {
+    let set = annotations::load(root, binary_id).ok()?;
+    set.memo("types.stated_floats", || float_results(&set))
+        .get(&address)
+        .copied()
+}
+
+fn float_results(set: &AnnotationSet) -> HashMap<u64, FloatResult> {
+    let Some((abi, platform)) = store::config_of(set) else {
+        return HashMap::new();
+    };
+    let microsoft = match abi.name {
+        "win64" => true,
+        "sysv-x86_64" => false,
+        _ => return HashMap::new(),
+    };
+    let resolvers = store::Resolvers::new(set, &abi, platform);
+    set.kind(store::SIGNATURE)
+        .filter_map(|(key, entry)| {
+            let address = annotations::parse_address_key(key)?;
+            if !matches!(
+                store::provenance(set, &entry.value),
+                store::DECLARED | store::DEBUG_INFO
+            ) {
+                return None;
+            }
+            let signature = store::signature_from_json(&entry.value).ok()?;
+            stated(&signature, microsoft, &resolvers).map(|stated| (address, stated))
+        })
+        .collect()
+}
+
+fn stated(signature: &Signature, microsoft: bool, resolver: &dyn Resolver) -> Option<FloatResult> {
+    let bits = float_bits(signature.ret.as_ref()?, resolver)?;
+    let mut params = signature
+        .params
+        .iter()
+        .map(|(_, ty)| float_bits(ty, resolver).is_some());
+    Some(FloatResult {
+        bits,
+        of_float: if microsoft {
+            params.next().unwrap_or(false)
+        } else {
+            params.any(|float| float)
+        },
+    })
+}
+
+/// The width of `ty` where it is a `float` or `double`, by whatever name.
+fn float_bits(ty: &Ty, resolver: &dyn Resolver) -> Option<u8> {
+    let mut ty = ty.clone();
+    for _ in 0..32 {
+        ty = match ty {
+            Ty::Qualified { ty, .. } => *ty,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                name,
+            } => resolver.lookup(DefKind::Typedef, &name)?.target?,
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: 4,
+                ..
+            } => return Some(32),
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: 8,
+                ..
+            } => return Some(64),
+            _ => return None,
+        };
+    }
+    None
+}

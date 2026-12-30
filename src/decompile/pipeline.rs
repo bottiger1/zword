@@ -5034,6 +5034,17 @@ fn native_keeping(
     } else {
         super::xmm_results::Abi::Microsoft
     };
+    // The prototype states a `float` or `double` result: every return
+    // observes XMM0, whatever the code does with the value otherwise, and
+    // also where the function names no XMM register (`renders_xmm_values`).
+    let stated_float = (calls_pass
+        && profile.has_library_types()
+        && (sysv_float
+            || calls::function_convention(&ir, side.as_ref())
+                == Some(CallConvention::MicrosoftX64)))
+    .then(|| super::library_types::stated_float(callees, ir.entry))
+    .flatten();
+    let renders_xmm_values = renders_xmm_values || !sysv_float && stated_float.is_some();
     let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         let mut sites = if sysv_float {
             super::xmm_results::sites_for(ir, float_abi)
@@ -5042,6 +5053,10 @@ fn native_keeping(
         } else {
             return super::xmm_results::Sites::default();
         };
+        if stated_float.is_some() {
+            sites.returns.extend(super::xmm_results::returns_of(ir));
+            sites.stated = true;
+        }
         sites.read_integers = super::xmm_results::read_integers(ir, float_abi);
         sites.read_elsewhere = super::xmm_results::read_elsewhere(ir, float_abi);
         sites.read_for_more = super::xmm_results::read_for_more(ir, float_abi);
@@ -5090,7 +5105,7 @@ fn native_keeping(
     let mut sites = float_sites(&ir, side.as_ref());
     // A two-register result the code or its callers prove (the
     // return-types layer): its second register is observed at returns.
-    if sysv_float && profile.has_return_types() {
+    if sysv_float && profile.has_return_types() && stated_float.is_none() {
         sites.pair = super::return_uses::result_pair(&ir, || {
             profile
                 .has_library_types()
@@ -5564,7 +5579,7 @@ fn native_keeping(
                         .filter_map(|&insn| function.insns.get(insn as usize))
                         .map(|insn| insn.address)
                         .collect();
-                    function.float_result = super::emit::float_result(
+                    let settled = super::emit::float_result(
                         &function,
                         &table,
                         super::xmm_results::written_for_return(&ir, float_abi, 0, &fixed),
@@ -5574,6 +5589,8 @@ fn native_keeping(
                         sysv_float && super::xmm_results::second_held(&ir),
                         super::xmm_results::rax_spent(&ir),
                     );
+                    function.float_result =
+                        (stated_float.map(super::emit::stated_result)).or(settled);
                 }
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not
@@ -5779,6 +5796,7 @@ fn native_keeping(
                 )
                 .map(|claim| {
                     if !claim.inferred_void()
+                        && !claim.is_stated()
                         && super::return_type::returns_rax_of_another(&function, callees)
                     {
                         super::return_type::Claim::rax_or_xmm0()

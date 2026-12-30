@@ -873,3 +873,107 @@ fn the_second_part_of_a_structure_is_not_passed_over() {
         assert!(show("total").contains("double total("), "-O{level}");
     }
 }
+
+/// The builds of `stated_results.cpp`, each with the file that holds its types.
+const STATED: [(&str, &str); 2] = [
+    (
+        "float_results/stated_results.dll",
+        "float_results/stated_results.pdb",
+    ),
+    (
+        "float_results/stated_results.so",
+        "float_results/stated_results.so",
+    ),
+];
+
+fn types(store: &std::path::Path, command: &str, image: &str, arguments: &[&str]) {
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg(command)
+        .arg(exports::fixture(image))
+        .args(arguments)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .expect("running zword");
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+fn load_types(store: &std::path::Path, image: &str, debug: &str) {
+    let debug = exports::fixture(debug);
+    types(
+        store,
+        "types-load",
+        image,
+        &[debug.to_str().expect("a path")],
+    );
+}
+
+/// The prototype says `float` or `double`: what XMM0 holds at each return is
+/// the result, though the code stored, compared or loaded the number too.
+#[test]
+fn a_stated_number_is_the_result() {
+    for (index, (image, debug)) in STATED.into_iter().enumerate() {
+        let store = fixtures::Scratch::new(&format!("float_results_stated_{index}"));
+        load_types(&store.0, image, debug);
+        for flags in [&[][..], &["--readable"]] {
+            let show = |name| exports::body(&exports::decompile(&store.0, image, name, flags));
+            for (name, ty) in [
+                ("filter_step", "float"),
+                ("wrap_turn", "float"),
+                ("gun_damage", "float"),
+                ("keep_scaled", "double"),
+                ("clamp_gun", "float"),
+                ("squared_edge", "float"),
+                ("same", "float"),
+            ] {
+                let text = show(name);
+                let header = text
+                    .lines()
+                    .find(|line| line.contains(&format!("{name}(")))
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert!(header.starts_with(&format!("{ty} ")), "{text}");
+                assert!(!text.contains("return /*?*/"), "{text}");
+                assert!(!text.contains("return;"), "{text}");
+                assert!(!text.contains("// partial"), "{text}");
+                assert!(!text.contains("// return type"), "{text}");
+            }
+            assert!(show("gun_damage").contains("return gun->damage;"));
+            assert!(show("clamp_gun").contains("return -1.0f"));
+            assert!(show("same").contains("return x;"));
+            // The sum that is stored and then taken into the next two.
+            let step = show("filter_step");
+            assert!(step.contains("float v1 = "), "{step}");
+            assert!(step.contains("return v1;"), "{step}");
+            // The callee's number, not a register.
+            let edge = show("squared_edge");
+            assert!(edge.contains(" dot("), "{edge}");
+            assert!(!edge.contains("__result_xmm0"), "{edge}");
+            // Declared `int`: the sum in XMM0 is no result.
+            let stored = show("store_sum");
+            assert!(stored.contains("int "), "{stored}");
+            assert!(stored.contains(" > 2.0f"), "{stored}");
+            assert!(!stored.contains("return v1;"), "{stored}");
+        }
+    }
+}
+
+/// Without a prototype the code alone does not tell, before the types are
+/// loaded and after they are removed.
+#[test]
+fn a_result_is_stated_only_while_the_prototype_is() {
+    for (index, (image, debug)) in STATED.into_iter().enumerate() {
+        let store = fixtures::Scratch::new(&format!("float_results_unstated_{index}"));
+        let show = || exports::body(&exports::decompile(&store.0, image, "gun_damage", &[]));
+        let before = show();
+        assert!(before.contains("return /*?*/ "), "{before}");
+        load_types(&store.0, image, debug);
+        let stated = show();
+        assert!(stated.contains("return gun->damage;"), "{stated}");
+        types(&store.0, "types-remove", image, &["--all-debug-info"]);
+        assert_eq!(show(), before);
+    }
+}

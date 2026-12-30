@@ -2350,10 +2350,10 @@ fn a_double_moved_into_the_high_half_stays_a_double() {
     }
 }
 
-/// `gathered_lanes/masks.so`: both functions return the low lane of a mask,
-/// which the text does not show, and have the bits of another number in EAX.
-/// Those are not the result, under the header of the prototype either; in
-/// `doubled` XMM0 holds the same bits, and they are.
+/// `gathered_lanes/masks.so`: `below` and `below_moved` return the low lane of
+/// a mask they also store, and have the bits of another number in EAX. The
+/// prototype says that the lane is the result, and the text returns it. In
+/// `doubled` XMM0 holds the same bits as EAX.
 #[test]
 fn bits_left_in_eax_are_no_float_result() {
     let scratch = fixtures::Scratch::new("types-gathered-masks");
@@ -2362,30 +2362,44 @@ fn bits_left_in_eax_are_no_float_result() {
     let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
     assert_eq!(loaded["status"], "applied", "{loaded}");
     let id = loaded["binary_id"].as_str().unwrap();
-    for name in ["below", "below_moved"] {
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "below",
+            &[
+                "\nfloat below(struct Marks *p, float x) {",
+                "float v3 = __float_from_bits((v2[0] < v1) ? 0xffffffff : 0);",
+                "__m128 v4 = _mm_setr_ps(v3, ",
+                "    return v4[0];",
+            ],
+        ),
+        (
+            "below_moved",
+            &[
+                "\nfloat below_moved(struct Marks *p, float x) {",
+                " < v1) ? 0xffffffff : 0);",
+                "    p->out[0] = v3;",
+                "    return v3;",
+            ],
+        ),
+        (
+            "doubled",
+            &[
+                "\nfloat doubled(struct Marks *p) {",
+                "    float v2 = v1 + v1;",
+                "    return v2;",
+            ],
+        ),
+    ];
+    for (name, lines) in cases {
         for more in [&[][..], &["--readable"][..]] {
             let shown = run(&store, &[&["decompile", id, name][..], more].concat());
             let text = shown["pseudocode"].as_str().unwrap();
-            assert_eq!(shown["status"], "partial", "{text}");
-            for holds in [
-                format!("\nfloat {name}(struct Marks *p, float x) {{"),
-                "the floating-point result of the prototype is not shown".to_owned(),
-                "    return /*?*/;".to_owned(),
-            ] {
-                assert!(text.contains(&holds), "no `{holds}` in\n{text}");
+            assert_eq!(shown["status"], "complete", "{text}");
+            for holds in lines {
+                assert!(text.contains(holds), "no `{holds}` in\n{text}");
             }
+            assert!(!text.contains("return type"), "{text}");
         }
-    }
-    let shown = run(&store, &["decompile", id, "doubled"]);
-    let text = shown["pseudocode"].as_str().unwrap();
-    assert_eq!(shown["status"], "complete", "{text}");
-    for holds in [
-        "(XMM0 may hold a double result, the same bits as EAX)",
-        "\nfloat doubled(struct Marks *p) {",
-        "    float v2 = v1 + v1;",
-        "    return /*?*/ v2;",
-    ] {
-        assert!(text.contains(holds), "no `{holds}` in\n{text}");
     }
 }
 

@@ -333,6 +333,36 @@ pub fn source_digest_for_binary(
     with_library_signatures(source_digest_for_profile(profile), root, binary_id)
 }
 
+/// [`source_digest_for_binary`] for one function: joined with the result its
+/// prototype states (`crate::types::stated`), which its text rests on. Every
+/// other function keeps the binary's digest, whatever types are loaded.
+pub fn source_digest_for_function(
+    profile: super::profile::ProfileId,
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+) -> std::borrow::Cow<'static, str> {
+    with_stated_result(
+        source_digest_for_binary(profile, root, binary_id),
+        crate::types::stated::float_result(root, binary_id, address),
+    )
+}
+
+/// `digest` joined with the result a function's prototype states.
+pub(crate) fn with_stated_result(
+    digest: std::borrow::Cow<'static, str>,
+    stated: Option<crate::types::stated::FloatResult>,
+) -> std::borrow::Cow<'static, str> {
+    let Some(stated) = stated else {
+        return digest;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(digest.as_bytes());
+    hasher.update(b"\0stated-float-result/");
+    hasher.update([stated.bits, u8::from(stated.of_float)]);
+    std::borrow::Cow::Owned(format!("sha256:{:x}", hasher.finalize()))
+}
+
 /// `digest` (a callee-source digest) joined with the binary's
 /// [`library_signature_digest`], or `digest` itself when they name nothing.
 pub fn with_library_signatures<'a>(
@@ -580,6 +610,9 @@ pub struct CalleeNames {
     /// The store and binary of a stored PE image, whose resources and
     /// linked `.mui` file `CalleeSource::resource_note` reads on first use.
     resources: Option<(PathBuf, String)>,
+    /// The store and binary whose prototypes state results
+    /// (`crate::types::stated`), read as they are when asked.
+    prototypes: Option<(PathBuf, String)>,
     resource_index: OnceLock<Option<super::resource_calls::ResourceIndex>>,
     /// The store and binary whose published function index gives the
     /// image's function starts (`CalleeSource::function_start`), read on
@@ -2251,6 +2284,24 @@ impl CalleeSource for CalleeNames {
                 variadic: false,
                 row: super::library_types::FORWARDED_DRIVER_ENTRY_ROW,
             }),
+            // A prototype of the store that states a floating-point result
+            // (library_types::stated_float).
+            Callee::Slot(address)
+                if let Some((root, binary_id)) = &self.prototypes
+                    && !self.slots.contains_key(&address)
+                    && let Some(stated) =
+                        crate::types::stated::float_result(root, binary_id, address) =>
+            {
+                Some(Prototype {
+                    parameters: stated.bits,
+                    variadic: false,
+                    row: if stated.of_float {
+                        super::library_types::STATED_FLOAT_OF_FLOAT_ROW
+                    } else {
+                        super::library_types::STATED_FLOAT_ROW
+                    },
+                })
+            }
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
             Callee::Address(address)
@@ -5018,6 +5069,7 @@ impl Builder {
             entry_signature: None,
             forwarded_entry: None,
             resources: None,
+            prototypes: None,
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
@@ -5416,6 +5468,7 @@ fn build_stored(
         super::callee_reads::StoredReads::new(root.to_path_buf(), binary_id.to_owned())
             .with_registrars(registrars),
     );
+    names.prototypes = Some((root.to_path_buf(), binary_id.to_owned()));
     if names.format == "pe" {
         names.resources = Some((root.to_path_buf(), binary_id.to_owned()));
     }

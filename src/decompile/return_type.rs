@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::calls::{Callee, CalleeSource};
-use super::hir::{Function, IssueKind, Op, RetLoc, Terminator, ValueId, VarId};
+use super::hir::{Function, IssueKind, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::return_uses::{RegisteredAs, UnreadResult};
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr};
 
@@ -67,7 +67,44 @@ pub struct Claim {
 /// The evidence of a two-register System V result.
 pub(super) const PAIR_EVIDENCE: &str = "may hold a two-register result";
 
+/// The evidence of a result the function's prototype states.
+const STATED_EVIDENCE: &str = "the prototype states it";
+
+/// Whether the prototype states a `float` or `double` result and the text
+/// shows it at every exit: XMM0 at a return, and at a tail call what the
+/// callee leaves there, unless the callee is known to leave XMM0 alone.
+fn states_every_result(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    convention: Option<CallConvention>,
+) -> bool {
+    super::emit::stated_bits(function).is_some()
+        && function.blocks.iter().all(|block| match &block.term {
+            Terminator::Return {
+                values,
+                target: None,
+                ..
+            } => matches!(
+                super::emit::returned_at(function, values),
+                Some((RetLoc::Vector(_), _))
+            ),
+            Terminator::TailCall { site, .. } => match (&site.target, convention) {
+                (Target::Direct { address }, Some(convention)) => {
+                    !super::tail_results::left_alone(callees, *address, convention).1
+                }
+                _ => true,
+            },
+            _ => true,
+        })
+}
+
 impl Claim {
+    /// Whether the type is the one the function's prototype states
+    /// ([`states_every_result`]).
+    pub(crate) fn is_stated(&self) -> bool {
+        self.stored.status == ReturnTypeStatus::Proven && self.stored.evidence == STATED_EVIDENCE
+    }
+
     /// The claim with an unknown type always told: the line, and the
     /// header and returns marked, a float header too, so that a plain
     /// header is a proven or inferred type.
@@ -912,6 +949,9 @@ pub(crate) fn classify(
                 _ => {}
             }
         }
+    }
+    if !unrendered && !shows_integer && states_every_result(function, callees, convention) {
+        return Some(Claim::proven_by(STATED_EVIDENCE.to_owned()));
     }
     // XMM0 computed for the return while the text shows RAX: the result
     // may be the double.
