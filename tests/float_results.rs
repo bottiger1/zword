@@ -774,3 +774,43 @@ fn a_result_handed_to_a_library_function_is_its_argument() {
     assert!(text.contains(" v1 = __result_xmm0();"), "{text}");
     assert!(text.contains(" = tanf(/*xmm0*/ v1);"), "{text}");
 }
+
+const STRAY: &str = "float_results/stray_numbers.so";
+
+/// `on->steep(3)`, `rolled(0, n)` and `emitted(from, id, loud, 75)`: the number
+/// that lies in XMM0 for a path that returns it, and the one in XMM1 that is
+/// the source of the copy or the `double` compared, are no sure arguments.
+#[test]
+fn a_number_made_for_something_else_is_no_sure_argument() {
+    let store = fixtures::Scratch::new("float_results_stray");
+    let call = |function, callee: &str| {
+        let text = exports::body(&exports::decompile(
+            &store.0,
+            STRAY,
+            function,
+            &["--readable"],
+        ));
+        let line = text.lines().rfind(|line| line.contains(callee));
+        line.unwrap_or_else(|| panic!("the call\n{text}"))
+            .to_owned()
+    };
+    for (function, callee, number) in [
+        ("step_down", "(**(uint64_t*)(*", "/*float*/ 1.0f"),
+        ("drawn", " rolled(", "/*xmm0*/ 0"),
+    ] {
+        let line = call(function, callee);
+        assert!(line.contains(&format!("/*?*/ {number}")), "{line}");
+    }
+    for function in ["announced", "reported"] {
+        let line = call(function, " emitted(");
+        let sure = line.matches(", /*float*/").count() + line.matches(", /*double*/").count();
+        assert!(sure <= 1, "{line}");
+    }
+    for (function, number) in [
+        ("told", "(?, /*float*/ 1.0f"),
+        ("told_first", "(?, /*float*/ "),
+    ] {
+        let line = call(function, "(**(uint64_t*)(*");
+        assert!(line.contains(number), "{line}");
+    }
+}

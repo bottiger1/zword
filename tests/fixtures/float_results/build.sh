@@ -6,7 +6,7 @@
 # from the same source with GCC 13, held_results.dll and held_results.so from
 # held_results.cpp, one_call.dll from one_call.cpp, copied_callee.so from
 # copied_callee.cpp with GCC, running_results.dll and running_results.so from
-# running_results.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no PDB),
+# running_results.cpp, stray_numbers.so from stray_numbers.cpp: MSVC cl.exe (x64, under Wine with msvc-wine, no PDB),
 # its bin/x64 on PATH and WINEPREFIX set.
 set -eu
 cd "$(dirname "$0")"
@@ -35,4 +35,5 @@ rm -f one_call.obj one_call.lib one_call.exp held_results.obj held_results.lib h
 cl /nologo /O2 /LD /GS- /GR- /Brepro running_results.cpp /Fe:running_results.dll \
     /link /Brepro /NOENTRY /NODEFAULTLIB
 g++-13 -O2 -fPIC -shared -s -o running_results.so running_results.cpp -lm
+g++-13 -O2 -fPIC -shared -s -o stray_numbers.so stray_numbers.cpp
 rm -f running_results.obj running_results.lib running_results.exp one_call.obj one_call.lib one_call.exp held_results.obj held_results.lib held_results.exp kept_results.obj kept_results.lib kept_results.exp int_results.obj int_results.lib int_results.exp joined_results.obj joined_results.lib joined_results.exp table_calls.obj table_calls.lib table_calls.exp copied_numbers.obj copied_numbers.lib copied_numbers.exp float_results.obj msvc_o2.lib msvc_o2.exp

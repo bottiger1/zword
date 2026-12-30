@@ -6123,6 +6123,7 @@ fn sysv_float_arguments(
     let count = told
         .floats_most
         .map_or(count, |most| count.min(usize::from(most)));
+    let doubtful = made_for_more(function, &entries[..count]);
     let mut args = Vec::new();
     for (index, entry) in entries.iter().take(count).enumerate() {
         let Some((arg, value, lane)) = *entry else {
@@ -6141,7 +6142,8 @@ fn sysv_float_arguments(
             place: ArgPlace::Register(var),
             value,
             float: Some(lane),
-            confidence: if arg.spare && reads & !guessed & (1 << index) == 0
+            confidence: if (arg.spare || doubtful & (1 << index) != 0)
+                && reads & !guessed & (1 << index) == 0
                 || guessed & (1 << index) != 0 && float_held(function, arg) != Held::Set
             {
                 Confidence::Low
@@ -6151,6 +6153,69 @@ fn sysv_float_arguments(
         });
     }
     args
+}
+
+/// The registers of `entries` (bit N for XMM N) that may hold a value made for
+/// something else than the call, with no surer argument above them: one that
+/// no instruction reads and some path returns that does not make the call
+/// (`movss xmm0, [one]; test rdi, rdi; je .ret; call [rax+8]`); one past XMM0
+/// that an instruction reads (`cvtss2sd xmm1, xmm0; comisd xmm1, [limit]; ja
+/// callee`); and what paths joined and a lower register holds too, which may
+/// be the source of the copy there (`movaps xmm0, xmm1`).
+fn made_for_more(function: &Function, entries: &[Option<(&Arg, ValueId, FloatLane)>]) -> u32 {
+    let mut mask = 0;
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let Some((arg, ..)) = entry else {
+            continue;
+        };
+        let copied = || {
+            matches!(function.value(arg.value).op, Op::Phi { .. })
+                && (entries[..index].iter().flatten()).any(|(lower, ..)| lower.value == arg.value)
+        };
+        let read = read_by_an_instruction(function, arg.value)
+            || matches!(&function.value(arg.value).op,
+                Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. }
+                    if read_by_another(function, *v, arg.value));
+        // A jump out of the function does not say by `Arg::spare` that
+        // something read the value.
+        let other = if read {
+            index > 0
+        } else {
+            returned_elsewhere(function, arg.value)
+        };
+        if !arg.spare && !other && !copied() {
+            break;
+        }
+        mask |= 1 << index;
+    }
+    mask
+}
+
+/// Whether some return finds `value` in a vector register, alone or joined
+/// with what other paths leave there.
+fn returned_elsewhere(function: &Function, value: ValueId) -> bool {
+    let mut seen = Vec::new();
+    let mut work: Vec<ValueId> = (function.blocks.iter())
+        .filter_map(|block| match &block.term {
+            Terminator::Return { values, .. } => Some(values),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(loc, _)| matches!(loc, RetLoc::Vector(_)))
+        .map(|&(_, id)| id)
+        .collect();
+    while let Some(id) = work.pop() {
+        if id == value {
+            return true;
+        }
+        if !seen.contains(&id) {
+            seen.push(id);
+            if let Op::Phi { inputs, .. } = &function.value(id).op {
+                work.extend(inputs.iter().map(|&(_, input)| input));
+            }
+        }
+    }
+    false
 }
 
 /// Whether the result register `arg` holds what an earlier call left in it.
