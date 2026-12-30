@@ -283,6 +283,9 @@ impl Pass<'_> {
                             match node_of.get(&input) {
                                 Some(&other) => links.push((other, index)),
                                 None if self.constant(input) == Some(0) => {}
+                                None if self.low(input) => {
+                                    ev.refuse("assigned a parameter of 32 bits");
+                                }
                                 None if self.integer(input) => ev.costs += 1,
                                 None => ev.refuse("assigned a value that is no integer"),
                             }

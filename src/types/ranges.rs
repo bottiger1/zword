@@ -1405,20 +1405,28 @@ impl Ranges {
             (least >= 0 && most <= 0x7fff_ffff).then_some((least, most))
         };
         let left = (from, last.at);
+        // `v + 1` of a `uint32_t v` is computed in 32 bits, without a sign.
+        let wraps = || {
+            let (from, end) = trim(term, left.0, left.1);
+            let (name, by) = (&term[from..end], term[last.end()..to].trim());
+            (identifier(name)
+                && bytes(name) == Some(4)
+                && (by.ends_with('u') || !self.signed.contains(name))
+                && by
+                    .trim_end_matches('u')
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'x'))
+            .then_some((0, 0xffff_ffff))
+        };
+        let computed = |by: &dyn Fn(i64) -> Option<i64>| {
+            let (least, most) = of(left.0, left.1, 8)?;
+            kept((by(least)?, by(most)?))
+        };
         match last.text {
             "&" => Some((0, by)),
-            "+" => {
-                let (least, most) = of(left.0, left.1, 8)?;
-                kept((least.checked_add(by)?, most.checked_add(by)?))
-            }
-            "-" => {
-                let (least, most) = of(left.0, left.1, 8)?;
-                kept((least.checked_sub(by)?, most.checked_sub(by)?))
-            }
-            "*" => {
-                let (least, most) = of(left.0, left.1, 8)?;
-                kept((least.checked_mul(by)?, most.checked_mul(by)?))
-            }
+            "+" => computed(&|value| value.checked_add(by)).or_else(wraps),
+            "-" => computed(&|value| value.checked_sub(by)).or_else(wraps),
+            "*" => computed(&|value| value.checked_mul(by)).or_else(wraps),
             ">>" if by < 64 => {
                 let (least, most) = of(left.0, left.1, 8)?;
                 (least >= 0).then_some((least >> by, most >> by))

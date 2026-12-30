@@ -1,15 +1,16 @@
 use super::*;
 
 /// What is known of `term` where `use(` of the text is, whose parameters are
-/// `a`, `b` and the signed `n`.
+/// `a`, `b` and the signed `n`, `w` of 32 bits and the signed `m` of 32.
 fn read(body: &str) -> (Ranges, String, usize) {
-    let text = format!("int f(uint64_t a, uint64_t b, int64_t n) {{\n{body}\n}}");
+    let text =
+        format!("int f(uint64_t a, uint64_t b, int64_t n, uint32_t w, int32_t m) {{\n{body}\n}}");
     let lines: Vec<SourceLine> = text
         .lines()
         .map(|text| crate::types::flow::tests::stored(text, None))
         .collect();
     let line = text.lines().find(|line| line.contains("use")).unwrap();
-    let params = ["a", "b", "n"].map(str::to_owned);
+    let params = ["a", "b", "n", "w", "m"].map(str::to_owned);
     let at = line.find("use").unwrap() + 4;
     (Ranges::read(&lines, &params), line.to_owned(), at)
 }
@@ -188,7 +189,11 @@ fn a_loop_with_one_end_proves_its_values() {
 fn limits_hold_for_every_value() {
     let limits = |body: &str, term: &str| {
         let (ranges, line, at) = read(body);
-        let bytes = |name: &str| ["a", "b", "n"].contains(&name).then_some(8);
+        let bytes = |name: &str| match name {
+            "a" | "b" | "n" => Some(8),
+            "w" | "m" => Some(4),
+            _ => None,
+        };
         ranges.limits((&line, None), at, term, &bytes)
     };
     let guarded = |guard: &str, term: &str| limits(&format!("if ({guard}) use(a);"), term);
@@ -205,6 +210,15 @@ fn limits_hold_for_every_value() {
         ("b == 0", "(uint32_t)a % 10", Some((0, 9))),
         ("b == 0", "a > b", Some((0, 1))),
         ("b == 0", "a != 0 ? 2 : 5", Some((2, 5))),
+        // In 32 bits C has nothing past them, and nothing below 0 of an
+        // unsigned number.
+        ("b == 0", "(w + 1) % 6", Some((0, 5))),
+        ("b == 0", "(w - 1) % 6", Some((0, 5))),
+        ("b == 0", "(m + 1u) % 6", Some((0, 5))),
+        ("b == 0", "(m + 1) % 6", None),
+        ("b == 0", "(w + 1ull) % 6", None),
+        ("b == 0", "((uint64_t)w - 1) % 6", None),
+        ("b == 0", "(a + 1) % 6", None),
         // Below 0 is a large number.
         ("a <= 6", "a - 3", None),
         // One end only, and nothing.

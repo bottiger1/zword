@@ -3101,6 +3101,84 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
     itanium_parameter_shape(mangled).filter(|shape| shape.floats == 0 && shape.by_value == 0)
 }
 
+/// The integer argument registers of the System V x86-64 ABI, by position as
+/// a mask, that hold a pointer or a reference by the Itanium symbol
+/// `mangled`: its declared parameters after the `this` it says there is, or
+/// both with and without one where it does not say. `None` as for
+/// [`itanium_parameter_shape`], and for a structor with arguments of its own
+/// after `this`.
+pub fn itanium_pointer_registers(mangled: &str) -> Option<u8> {
+    let shape = itanium_parameter_shape(mangled)?;
+    if shape.in_charge || shape.vtt != Some(false) {
+        return None;
+    }
+    begin_call();
+    let mut p = Parser::new(mangled.as_bytes());
+    if !p.check(b'_') || !p.check(b'Z') {
+        return None;
+    }
+    let enc = p.encoding(true)?;
+    let Kind::TypedName(name, ft) = &enc.kind else {
+        return None;
+    };
+    let Kind::Function { params, .. } = &ft.kind else {
+        return None;
+    };
+    let tpl = signature_template(name);
+    let args = match tpl.as_ref().map(|tpl| &tpl.kind) {
+        Some(Kind::Template(_, args)) => match &args.kind {
+            Kind::ArgList(list) => Some(list.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Whether each integer register from the first parameter's on holds an
+    // address, up to a parameter whose registers are not known.
+    let mut places: Vec<bool> = Vec::new();
+    for param in params {
+        match pass_of(param, args) {
+            Pass::Integer => places.push(is_address(param, args)),
+            Pass::Float => {}
+            _ => break,
+        }
+    }
+    let known = places.len() == shape.parameters;
+    let at = |register: usize, this: usize| match register.checked_sub(this) {
+        None => Some(true),
+        Some(index) => match places.get(index) {
+            Some(&address) => Some(address),
+            // Past the last parameter there is nothing.
+            None => (!known || shape.by_value != 0).then_some(false),
+        },
+    };
+    let mut mask = 0;
+    for register in 0..6 {
+        let ways: &[usize] = match shape.this {
+            Some(true) => &[1],
+            Some(false) => &[0],
+            None => &[0, 1],
+        };
+        let says: Vec<bool> = ways.iter().filter_map(|&this| at(register, this)).collect();
+        if !says.is_empty() && says.iter().all(|&address| address) {
+            mask |= 1 << register;
+        }
+    }
+    Some(mask)
+}
+
+/// Whether a parameter of one integer register ([`pass_of`]) is a pointer or
+/// a reference.
+fn is_address(n: &N, args: Option<&[N]>) -> bool {
+    match &n.kind {
+        Kind::Pointer(_) | Kind::Ref(_) | Kind::RRef(_) => true,
+        Kind::Cv(_, inner) => is_address(inner, args),
+        Kind::TemplateParam(index) => args
+            .and_then(|args| args.get(*index))
+            .is_some_and(|arg| is_address(arg, None)),
+        _ => false,
+    }
+}
+
 /// As [`itanium_call_shape`], with the floating-point parameters and those
 /// passed by value counted apart; `None` still where the symbol does not
 /// say how many parameters there are.
@@ -4383,6 +4461,37 @@ mod tests {
         }
         // A type is no size.
         assert!(itanium_symbol("_Z4leftIiEvRAT__c").is_none());
+    }
+
+    /// The registers a symbol says hold pointers: with and without a `this`
+    /// where it does not say which, and nothing after a class by value.
+    #[test]
+    fn pointer_registers() {
+        for (mangled, want) in [
+            // f(int, long*): no `this`.
+            ("_Z1fiPl", Some(0b10)),
+            // f(double, long&, unsigned): the number is in XMM0.
+            ("_Z1fdRlj", Some(0b1)),
+            // A::f(long*, int) const: `this` first.
+            ("_ZNK1A1fEPli", Some(0b11)),
+            // A::f(long*): `this` or the pointer, then the pointer or nothing.
+            ("_ZN1A1fEPl", Some(0b11)),
+            // A::f(int): `this` or the number, then the number or nothing.
+            ("_ZN1A1fEi", Some(0)),
+            // A::f(int, long*): the number may be the second.
+            ("_ZN1A1fEiPl", Some(0b100)),
+            // f(B, long*): B may take two registers or none.
+            ("_Z1f1BPl", Some(0)),
+            // f<long*>(long*) and f<int>(int).
+            ("_Z1fIPlEvT_", Some(0b1)),
+            ("_Z1fIiEvT_", Some(0)),
+            // A::A(int*) and its base-object variant, which may take a VTT.
+            ("_ZN1AC1EPi", Some(0b11)),
+            ("_ZN1AC2EPi", None),
+            ("_ZTV1A", None),
+        ] {
+            assert_eq!(itanium_pointer_registers(mangled), want, "{mangled}");
+        }
     }
 
     #[test]

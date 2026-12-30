@@ -114,6 +114,7 @@ pub mod macho_cleanup;
 pub(crate) mod maybe_more;
 pub mod names;
 pub mod narrow_args;
+mod narrow_params;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;

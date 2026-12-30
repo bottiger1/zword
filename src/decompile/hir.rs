@@ -1388,6 +1388,10 @@ pub struct Function {
     /// scalar. Not stored.
     #[serde(skip)]
     pub vector_result_read: bool,
+    /// The registers of whose entry value nothing the text shows needs more
+    /// than the low 32 bits (`narrow_params::find`). Not stored.
+    #[serde(skip)]
+    pub low_params: Vec<VarId>,
     /// Names the text gives the entry values of some variables instead of
     /// their own (`pad_entry`): an x86-64 ELF landing pad's routine shows
     /// what its function's text calls the values those registers hold

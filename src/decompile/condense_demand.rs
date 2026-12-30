@@ -124,6 +124,24 @@ pub(crate) fn demands(
     whole: &[ValueId],
     switched: &[BlockId],
 ) -> Option<Vec<u128>> {
+    demands_where(function, whole, switched, &|_, _| false, &|_, _| false)
+}
+
+/// Adds the operands of one place with the bits of each that matter, or says
+/// false.
+type Observed<'a, Id> = &'a dyn Fn(Id, &mut Vec<(ValueId, u128)>) -> bool;
+
+/// [`demands`], with what some values and exits observe given by the caller:
+/// `reads` and `exit` add to the list what a value that is no copy and the end
+/// of a block read, with the bits of it that matter, and say true, or say
+/// false for what [`demands`] takes.
+pub(crate) fn demands_where(
+    function: &Function,
+    whole: &[ValueId],
+    switched: &[BlockId],
+    reads: Observed<ValueId>,
+    exit: Observed<BlockId>,
+) -> Option<Vec<u128>> {
     let count = function.values.len();
     // Every value, placed or not, takes part: a value nothing reads only
     // adds demand, never removes any.
@@ -153,17 +171,38 @@ pub(crate) fn demands(
             }
             continue;
         }
-        block.term.for_each_operand(|operand| {
+        let mut operands = Vec::new();
+        if !exit(index as BlockId, &mut operands) {
+            operands.clear();
+            block
+                .term
+                .for_each_operand(|operand| operands.push((operand, u128::MAX)));
+        }
+        for (operand, bits) in operands {
             if (operand as usize) < count {
-                add(&mut demand, operand, u128::MAX);
+                add(&mut demand, operand, bits);
             }
-        });
+        }
     }
+    let mut operands = Vec::new();
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
         for &id in all.iter().rev() {
             let value = &function.values[id as usize];
             let wanted = demand[id as usize];
+            operands.clear();
+            let given = !matches!(
+                value.op,
+                Op::Phi { .. } | Op::Insert { .. } | Op::Extract { .. } | Op::Ext { .. }
+            ) && reads(id, &mut operands);
+            if given {
+                for &(operand, bits) in &operands {
+                    if (operand as usize) < count {
+                        changed |= add(&mut demand, operand, bits);
+                    }
+                }
+                continue;
+            }
             match &value.op {
                 Op::Phi { inputs, .. } => {
                     for &(_, input) in inputs.iter() {
@@ -241,13 +280,11 @@ pub(crate) fn demands(
                 }
                 // Everything else reads its operands whole.
                 op => {
-                    let mut operands = Vec::new();
-                    op.for_each_operand(|operand| operands.push(operand));
-                    for operand in operands {
+                    op.for_each_operand(|operand| {
                         if (operand as usize) < count {
                             changed |= add(&mut demand, operand, u128::MAX);
                         }
-                    }
+                    });
                 }
             }
         }

@@ -5791,6 +5791,11 @@ fn native_keeping(
                     && super::return_uses::hardening_zeroes(&ir).is_empty()
                     && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
                 super::x86_atomic::mark(&mut function, &ir);
+                if let Some(convention) = convention.filter(|_| profile.has_readable_declarations())
+                {
+                    function.low_params =
+                        super::narrow_params::find(&function, &table, callees, convention);
+                }
                 let emit = |function: &super::hir::Function, budget: Budget| {
                     emit_text::emit_typed(
                         &ir,

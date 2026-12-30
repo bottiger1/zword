@@ -2112,7 +2112,14 @@ fn apply_under(
             neighbours.keep_stack_types(entry, types);
         }
     }
+    // Planned before the header is shown, with the types it has stored.
+    if kept == Header::Prototype
+        && let Some(header) = function.iter().find(|line| context.is_header(line))
+    {
+        context.stored_params.extend(stored_parameters(header));
+    }
     context.plan_sums(function);
+    context.stored_params.clear();
     let mut places = Vec::with_capacity(lines.len());
     let mut arguments = Vec::with_capacity(lines.len());
     let mut edits = Vec::with_capacity(lines.len());
@@ -4392,6 +4399,27 @@ impl Context<'_> {
             })
     }
 
+    /// Where `line` names the function.
+    fn named_on<'line>(
+        &self,
+        line: &'line SourceLine,
+    ) -> Option<&'line crate::decompile::tokens::Token> {
+        line.tokens.iter().find(|token| {
+            token.kind == TokenKind::Function
+                && token.entity
+                    == Some(EntityRef::Address {
+                        address: self.entry,
+                    })
+        })
+    }
+
+    /// Whether `line` is the stored header.
+    fn is_header(&self, line: &SourceLine) -> bool {
+        !line.text.trim_start().starts_with("//")
+            && (line.text.rfind(") {"))
+                .is_some_and(|end| (self.named_on(line)).is_some_and(|at| at.start as usize <= end))
+    }
+
     /// The prototype in place of the header line, when its parameter count
     /// agrees with the signature's.
     fn header(
@@ -4400,13 +4428,7 @@ impl Context<'_> {
         name: Option<&str>,
         sig: &Signature,
     ) -> Option<LineEdit> {
-        let function = line.tokens.iter().find(|token| {
-            token.kind == TokenKind::Function
-                && token.entity
-                    == Some(EntityRef::Address {
-                        address: self.entry,
-                    })
-        })?;
+        let function = self.named_on(line)?;
         let params = line
             .tokens
             .iter()
@@ -4481,25 +4503,7 @@ impl Context<'_> {
         // Every name in the prototype is printed as code.
         let shown_sig = safe_signature(&shown_sig);
         let start = line.text.len() - line.text.trim_start().len();
-        // The body computes with each parameter as the stored header
-        // declares it (`uint32_t rdi`).
-        for token in line
-            .tokens
-            .iter()
-            .filter(|token| token.kind == TokenKind::Param)
-        {
-            let at = token.start as usize;
-            let Some(name) = line.text.get(at..at + usize::from(token.len)) else {
-                continue;
-            };
-            let before = &line.text[..at];
-            let Some(open) = before.rfind(['(', ',']) else {
-                continue;
-            };
-            let spelled = before[open + 1..].trim();
-            self.stored_params
-                .insert(name.to_owned(), spelled.to_owned());
-        }
+        self.stored_params.extend(stored_parameters(line));
         // A `float` or `double` parameter the stored header does not
         // declare: the text reads its register as the caller left it, all
         // 128 bits.
@@ -4746,7 +4750,10 @@ impl Context<'_> {
                         edits.push(edit);
                         continue;
                     }
-                    if let Some(edit) = self.integer_use(text, start, original, &shown) {
+                    let same = token.reads_low_register()
+                        && !text[..start].ends_with(')')
+                        && self.keeps_low_word(original);
+                    if !same && let Some(edit) = self.integer_use(text, start, original, &shown) {
                         edits.push(edit);
                         continue;
                     }
@@ -8241,6 +8248,23 @@ impl Context<'_> {
             kind: "parameter",
             was: ident.to_owned(),
         })
+    }
+
+    /// Whether the integer the parameter `ident` is shown as converts to one
+    /// with the low 32 bits of its register.
+    fn keeps_low_word(&self, ident: &str) -> bool {
+        self.typed_params.contains(&ident)
+            && self.vars.get(ident).is_some_and(|var| {
+                let ty = self.strip(&var.ty);
+                let integer = match ty {
+                    Ty::Base { encoding, .. } => {
+                        matches!(encoding, Encoding::Signed | Encoding::Unsigned)
+                    }
+                    Ty::Named { kind, .. } => kind == DefKind::Enum,
+                    _ => false,
+                };
+                integer && matches!(self.size_of(&ty), Some(4 | 8))
+            })
     }
 
     /// How the bytes are read when the stored text spells their type
@@ -12893,6 +12917,22 @@ fn unary_star(text: &str) -> bool {
     let rest = rest.trim_end();
     let name = &rest[name_start(rest.as_bytes(), rest.len())..];
     matches!(name, "" | "return" | "else" | "do" | "case")
+}
+
+/// The parameters the header `line` declares, with the type each has there:
+/// the body computes with them as those (`uint32_t rdi`).
+fn stored_parameters(line: &SourceLine) -> Vec<(String, String)> {
+    line.tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Param)
+        .filter_map(|token| {
+            let at = token.start as usize;
+            let name = line.text.get(at..at + usize::from(token.len))?;
+            let before = &line.text[..at];
+            let spelled = before[before.rfind(['(', ','])? + 1..].trim();
+            Some((name.to_owned(), spelled.to_owned()))
+        })
+        .collect()
 }
 
 /// Whether the token at `start..end` of `text` is a name a declaration

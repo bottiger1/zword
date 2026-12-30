@@ -324,7 +324,7 @@ fn conflicting_prototypes_are_marked_and_neither_source_is_dropped() {
     assert_eq!(dog["types"]["signature"]["header_rewritten"], false);
     assert_eq!(
         header(&dog),
-        "uint64_t make_and_use_dog(uint64_t k) {",
+        "uint64_t make_and_use_dog(uint32_t k) {",
         "{dog:#}"
     );
     assert_both_sources(&dog);

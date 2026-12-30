@@ -418,6 +418,7 @@ pub fn infer(
         }
     }
     let mut inferred = Inferred::default();
+    let mut low: Vec<VarId> = Vec::new();
     for (var, values) in &entry {
         if typed_param(*var) {
             continue;
@@ -428,6 +429,12 @@ pub fn infer(
         }
         if let Some(width) = pass.narrow(bits, values, None) {
             inferred.params.insert(*var, Decl::Uint(width));
+        } else if bits == 64
+            && function.low_params.contains(var)
+            && values.iter().all(|&id| pass.reads_low(id))
+        {
+            inferred.params.insert(*var, Decl::Uint(32));
+            low.push(*var);
         }
     }
     // The cast-types layer: more signed 32-bit variables, and parameters.
@@ -445,7 +452,9 @@ pub fn infer(
             }
         }
         for (register, values) in &entry {
-            if inferred.params.get(register) == Some(&Decl::Uint(32)) {
+            // One narrow by its demand alone is read whole: no reader says a
+            // sign, and it takes none from the variables it is copied to.
+            if inferred.params.get(register) == Some(&Decl::Uint(32)) && !low.contains(register) {
                 nodes.push((Owner::Param(*register), values.clone()));
             }
         }
@@ -718,6 +727,50 @@ impl Pass<'_> {
             }
         }
         (widest > 0 && widest < bits).then_some(widest)
+    }
+
+    /// Whether `id` is what a register of `Function::low_params` holds at the
+    /// entry: a variable it is copied to is no pointer.
+    fn low(&self, id: ValueId) -> bool {
+        matches!(self.function.value(id).op,
+            Op::LiveIn(var) if self.function.low_params.contains(&var))
+    }
+
+    /// Whether every place the text prints `id`, an entry value of 64 bits
+    /// of which only the low 32 matter (`Function::low_params`), computes
+    /// the bits that matter from a `uint32_t` too: arithmetic modulo 2^32,
+    /// bit operations, shifts by a constant below 32 (one of 32 or more has
+    /// no value in C), a cut inside the low 32 bits, a copy, an argument.
+    fn reads_low(&self, id: ValueId) -> bool {
+        let count = |by: ValueId| self.constant(by).is_some_and(|by| (0..32).contains(&by));
+        let printed = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+        printed.iter().all(|&user| {
+            let reader = match user {
+                User::Value(reader) => reader,
+                User::Argument => return true,
+                User::Whole(_) => return false,
+            };
+            let value = self.function.value(reader);
+            match value.op {
+                Op::Phi { .. } => value.bits == 64,
+                // An argument: the target needs every bit.
+                Op::Call(_) => true,
+                Op::Extract { lo, .. } => u16::from(lo) + value.bits <= 32,
+                Op::Bin(
+                    BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor,
+                    ..,
+                ) => value.bits == 64,
+                Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, a, b) => {
+                    value.bits == 64 && a == id && b != id && count(b)
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Whether `var` (`width` bits, or cut to them at every read) reads
@@ -1843,6 +1896,7 @@ impl Pass<'_> {
                                         links.push((other, index, Stepped::Bytes(0)));
                                     }
                                     None if self.constant(input) == Some(0) => ev.zero = true,
+                                    None if self.low(input) => ev.refused = true,
                                     // Any other value is given to the
                                     // variable under a cast to its type.
                                     None if self.integer(input) => {

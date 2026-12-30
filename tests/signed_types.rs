@@ -233,6 +233,7 @@ fn a_declared_type_wins_over_one_from_the_reads() {
             let flags = ["--budget-ms", "600000", "--readable"];
             let text = exports::body(&exports::decompile(&store.0, image, function, &flags));
             let header = format!("int {function}(const int c, const int mask, ");
+            let text = text.replace("int __cdecl ", "int ");
             assert!(text.contains(&header), "{image}:\n{text}");
         }
     }

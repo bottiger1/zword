@@ -332,6 +332,16 @@ pub struct RegisterUses {
     /// address: the entry value of the register of bit `.1` in that of
     /// bit `.2` at a call or (`.3`) a jump there.
     pub passed: Vec<(u64, u32, u32, bool)>,
+    /// Those of `passed` of which every bit goes on, not only a part
+    /// (`movzx ecx, cl` before the call), by the address and both bits.
+    pub whole: Vec<(u64, u32, u32)>,
+    /// Those of whose entry value more than the low 32 bits may be used, an
+    /// upper bound ([`wide_registers`]). A register handed on whole to a
+    /// function in `passed` is not one for that alone.
+    pub wide: u32,
+    /// Those of whose entry value the body itself may use one of the bits 16
+    /// to 31.
+    pub word: u32,
     /// What may read them after a call that may have left them alone.
     pub late: Arc<LateUses>,
     /// System V: RDX is in `used` for this alone: it may stand there at a
@@ -1170,7 +1180,10 @@ pub fn register_uses(
         }
     }
     let mut uses = RegisterUses::default();
-    let mut pass = |destination: u64, from: u32, to: u32, jump: bool| {
+    let mut pass = |destination: u64, from: u32, to: u32, jump: bool, whole: bool| {
+        if whole && from != 0 && !uses.whole.contains(&(destination, from, to)) {
+            uses.whole.push((destination, from, to));
+        }
         for bit in (0..registers.len()).map(|index| 1u32 << index) {
             let passed = (destination, bit, to, jump);
             if from & bit != 0 && !uses.passed.contains(&passed) {
@@ -1191,7 +1204,10 @@ pub fn register_uses(
                         unknown: &mut u32| {
         for (var, value) in values {
             match (target, bit_of.get(&var)) {
-                (Some(address), Some(&to)) => pass(address, of(value), to, jump),
+                (Some(address), Some(&to)) => {
+                    let whole = matches!(function.value(value).op, Op::LiveIn(_));
+                    pass(address, of(value), to, jump, whole);
+                }
                 _ => *unknown |= of(value),
             }
         }
@@ -1201,7 +1217,7 @@ pub fn register_uses(
                     continue;
                 }
                 match target {
-                    Some(address) => pass(address, bit, bit, jump),
+                    Some(address) => pass(address, bit, bit, jump, true),
                     None => *unknown |= bit,
                 }
             }
@@ -1338,7 +1354,223 @@ pub fn register_uses(
     uses.read = used;
     uses.left = left;
     uses.passed.sort_unstable();
+    let (wide, word) = wide_registers(function, convention, tail_jumps, &bit_of);
+    uses.wide = placed | left | u32::from(high_result) << 2 | uses.used & wide;
+    // `mov cl, 1` before a call leaves the rest of a register nothing reads.
+    uses.word = used & word;
     Some(uses)
+}
+
+/// The registers (`bit_of`, by variable) of whose entry value the body may
+/// use more than the low 32 bits, or for which that is not settled. The
+/// whole entry value of one as an argument of a direct call under
+/// `convention`, or in place at a jump to a function, does not count: the
+/// function there says what it uses of it ([`RegisterUses::passed`]). Then
+/// those of which it may use one of the bits 16 to 31.
+fn wide_registers(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    bit_of: &HashMap<usize, u32>,
+) -> (u32, u32) {
+    let entry = |id: ValueId| match function.value(id).op {
+        Op::LiveIn(var) => bit_of.get(&usize::from(var)).copied(),
+        _ => None,
+    };
+    let whole = |value: ValueId| (value, u128::MAX);
+    let arguments = |site: &super::hir::CallSite, out: &mut Vec<(ValueId, u128)>| {
+        let followed =
+            site.convention == Some(convention) && matches!(site.target, Target::Direct { .. });
+        if let Target::Indirect { value } = site.target {
+            out.push(whole(value));
+        }
+        out.extend(site.stack.iter().copied().map(whole));
+        out.extend(
+            site.args
+                .iter()
+                .map(|arg| arg.value)
+                .filter(|&value| !followed || entry(value).is_none())
+                .map(whole),
+        );
+    };
+    let reads = |id: ValueId, out: &mut Vec<(ValueId, u128)>| {
+        match &function.value(id).op {
+            Op::Call(site) => arguments(site, out),
+            // `xor ecx, ecx` reads nothing.
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if same_bits(function, *a, *b) => {}
+            Op::Flags { op, a, b, prev, .. }
+                if matches!(op, BinaryOp::Xor | BinaryOp::Subtract)
+                    && same_bits(function, *a, *b)
+                    || fixes_every_bit(function, *op, *a, *b) =>
+            {
+                out.extend(prev.map(whole));
+            }
+            // `and ecx, 7` and `test ecx, 7`.
+            Op::Flags {
+                op: BinaryOp::And,
+                a,
+                b,
+                prev,
+                ..
+            } => {
+                let Op::Const(mask) = function.value(*b).op else {
+                    return false;
+                };
+                out.push((*a, mask.get()));
+                out.extend(prev.map(whole));
+            }
+            _ => return false,
+        }
+        true
+    };
+    let exit = |block: super::hir::BlockId, out: &mut Vec<(ValueId, u128)>| {
+        let Some(term) = function.blocks.get(block as usize).map(|block| &block.term) else {
+            return false;
+        };
+        match term {
+            Terminator::Return { values, target, .. } => {
+                out.extend(target.map(whole));
+                out.extend(
+                    values
+                        .iter()
+                        .filter(|(loc, _)| matches!(loc, RetLoc::Integer(_)))
+                        .map(|&(_, value)| whole(value)),
+                );
+                true
+            }
+            Terminator::TailCall { site, .. } => {
+                arguments(site, out);
+                true
+            }
+            Terminator::Unrecovered {
+                target: Some(_),
+                targets,
+                values,
+            } if targets.is_empty()
+                && super::calls::exit_insn(function, block as usize, tail_jumps)
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
+            {
+                out.extend(
+                    values
+                        .iter()
+                        .map(|&(_, value)| value)
+                        .filter(|&value| entry(value).is_none())
+                        .map(whole),
+                );
+                true
+            }
+            _ => false,
+        }
+    };
+    let every = bit_of.values().fold(0, |all, bit| all | bit);
+    let Some(demand) = super::condense_demand::demands_where(function, &[], &[], &reads, &exit)
+    else {
+        return (every, 0);
+    };
+    let (mut wide, mut word) = (0, 0);
+    for (value, &demand) in function.values.iter().zip(&demand) {
+        if let Op::LiveIn(var) = value.op {
+            let bit = bit_of.get(&usize::from(var)).copied().unwrap_or(0);
+            if demand > u128::from(u32::MAX) {
+                wide |= bit;
+            }
+            if demand & 0xffff_0000 != 0 {
+                word |= bit;
+            }
+        }
+    }
+    (wide, word)
+}
+
+/// The integer argument registers of whose entry value the function at
+/// `entry`, or one it hands them on to, may use more than the low 32 bits:
+/// an upper bound. Every register where a body has no answer, past
+/// [`MAX_RESULT_DEPTH`] functions or [`MAX_BODIES`] bodies, and those read
+/// after a call that is not shown to destroy them (`destroys`, as for
+/// [`resolve_argument_uses`]). Then those of which one of these functions may
+/// use a bit from 16 to 31, as far as they were read.
+pub fn resolve_wide_arguments(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+    mut destroys: impl FnMut(u64, u8) -> bool,
+) -> (u32, u32) {
+    fn visit(
+        entry: u64,
+        wanted: u32,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<RegisterUses>,
+        destroys: &mut dyn FnMut(u64, u8) -> bool,
+    ) -> (u32, u32) {
+        if chain.len() >= MAX_RESULT_DEPTH {
+            return (wanted, 0);
+        }
+        let Some(uses) = body(entry) else {
+            return (wanted, 0);
+        };
+        let mut wide = uses.wide & wanted;
+        let mut word = uses.word & wanted;
+        let mut passed: Vec<(u64, u32, u32, bool)> = uses
+            .passed
+            .iter()
+            .map(|&(destination, from, to, _)| {
+                let whole = uses.whole.contains(&(destination, from, to));
+                (destination, from, to, whole)
+            })
+            .collect();
+        for &(from, what, way) in &uses.late.facts {
+            if from & wanted & !wide == 0
+                || uses
+                    .late
+                    .conditions
+                    .iter()
+                    .enumerate()
+                    .any(|(number, &(callee, register))| {
+                        way & (1 << number) != 0 && destroys(callee, register)
+                    })
+            {
+                continue;
+            }
+            match what {
+                Late::Used | Late::Returned | Late::Through(..) => wide |= from & wanted,
+                Late::Passed(destination, to) => {
+                    // Which bits of it are left there is not told.
+                    passed.push((destination, from, to, false));
+                }
+            }
+        }
+        chain.push(entry);
+        for (destination, from, to, whole) in passed {
+            // Back in its own place it is used as here.
+            if from & wanted & !wide == 0 || destination == entry && from == to {
+                continue;
+            }
+            let (past, within) = if chain.contains(&destination) {
+                (to, 0)
+            } else {
+                visit(destination, to, chain, body, destroys)
+            };
+            if past != 0 {
+                wide |= from & wanted;
+            }
+            if within != 0 && whole {
+                word |= from & wanted;
+            }
+        }
+        chain.pop();
+        (wide, word)
+    }
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)?.uses
+    };
+    visit(
+        entry,
+        u32::MAX,
+        &mut Vec::new(),
+        &mut limited,
+        &mut destroys,
+    )
 }
 
 /// The registers (`bit_of`, by variable) whose entry value each value of
@@ -3914,6 +4146,7 @@ fn analyze_within(
     {
         reads.uses = register_uses(&build.function, convention, &tail_jumps).map(|mut uses| {
             uses.used |= unmodeled;
+            uses.wide |= unmodeled;
             uses.late = Arc::new(late);
             uses
         });
@@ -4621,6 +4854,29 @@ impl StoredReads {
     /// may load past their low bits; see [`resolve_stack_widths`].
     pub fn stack_argument_widths(&self, entry: u64, convention: CallConvention) -> Option<u64> {
         resolve_stack_widths(entry, |address| self.body(address, convention))
+    }
+
+    /// The integer argument registers of `convention` the function at
+    /// `entry` may use past their low 32 bits, and those it may use a bit
+    /// from 16 to 31 of; see [`resolve_wide_arguments`].
+    pub fn wide_arguments(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: &dyn Fn(u64) -> Option<Import>,
+    ) -> (u32, u32) {
+        let mut known: HashMap<u64, Registers> = HashMap::new();
+        resolve_wide_arguments(
+            entry,
+            |address| self.body(address, convention),
+            |address, register| {
+                *known
+                    .entry(address)
+                    .or_insert_with(|| self.overwritten(address, convention, import))
+                    & (1 << register)
+                    != 0
+            },
+        )
     }
 
     /// The argument registers the function at `entry` hands on unchanged

@@ -1839,11 +1839,8 @@ fn copies_and_folded_callees_keep_their_arguments() {
     // takes a pointer.
     let split = plain("use_split");
     assert!(split.contains("split_isra_0(x, y)"), "{split}");
-    // Whole registers go on, which `int x, int y` would not declare.
-    assert!(
-        split.contains("use_split(uint64_t x, uint64_t y) {"),
-        "{split}"
-    );
+    // Whole registers go on, to a copy that uses 32 bits of each.
+    assert!(split.contains("use_split(int x, int y) {"), "{split}");
     assert!(!split.contains("lists every parameter"), "{split}");
     // Counter-case: unfolded, each call names its own enum.
     let both = plain("use_both");
@@ -2562,10 +2559,10 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("of_first", "far_off(*(const struct Point *)held)"),
             ("of_base", "far_off(*(const struct Point *)&s->mark)"),
             ("of_mark", "far_off(*(const struct Point *)mark)"),
-            ("of_picked", "far_off(pick(*a, *b, (int)which))"),
+            ("of_picked", "far_off(pick(*a, *b, which))"),
             (
                 "of_held_pick",
-                "far_off(*(const struct Point *)&pick_held(*a, *b, (int)which))",
+                "far_off(*(const struct Point *)&pick_held(*a, *b, which))",
             ),
             (
                 "of_second",
@@ -2576,7 +2573,7 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("of_smaller", "changes(*(const struct Held *)&s->mark"),
             (
                 "of_picked_as",
-                "changes(*(const struct Held *)&pick(*a, *b, (int)which))",
+                "changes(*(const struct Held *)&pick(*a, *b, which))",
             ),
             ("ref_value", "far_off(*(const struct Point *)&h)"),
             ("ref_whole", "changes(h)"),
@@ -2587,7 +2584,7 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("hidden_ref", "far_off(*(const struct Point *)&n)"),
             (
                 "hidden_picked",
-                "far_off(*(const struct Point *)&pick_named(*a, *b, (int)which))",
+                "far_off(*(const struct Point *)&pick_named(*a, *b, which))",
             ),
             ("first_of_two", "far_off(*(const struct Point *)t)"),
             // `feed(*d)` calls the function for a `Dog`.
@@ -2596,7 +2593,10 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("fed_inside", "feed(*(const struct Animal *)&p->dog)"),
             ("fed_ref", "feed(*(const struct Animal *)&d)"),
         ] {
-            let text = text(name).replace(" /* arguments inferred */", "");
+            // g++ hands on the whole register, which the text says.
+            let text = text(name)
+                .replace(" /* arguments inferred */", "")
+                .replace("(int)which", "which");
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
         }
     }
@@ -3757,6 +3757,82 @@ fn a_constant_over_several_members_is_given_to_each() {
         table.contains("    tables[2].from = tables[2].to = 0;"),
         "{table}"
     );
+}
+
+/// The readable exports of the images of `typed_widened`, by function.
+fn widened(scratch: &Path) -> [TextOf; 3] {
+    let file = |name: &str| fixture(&format!("../typed_widened/{name}"), &scratch.join("in"));
+    [
+        &["widened_o1.dll", "widened_o1.pdb"][..],
+        &["widened_o2.dll", "widened_o2.pdb"][..],
+        &["widened.so"][..],
+    ]
+    .map(|names| {
+        let files: Vec<PathBuf> = names.iter().map(|name| file(name)).collect();
+        let files: Vec<&str> = files.iter().map(|file| file.to_str().unwrap()).collect();
+        let store = scratch.join(names[0]);
+        let loaded = run(&store, &[&["types-load"][..], &files].concat());
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let rows = scratch.join(format!("{}.tsv", names[0]));
+        let rows = rows.to_str().unwrap();
+        run(
+            &store,
+            &["sweep-export", files[0], "--output", rows, "--readable"],
+        );
+        Box::new(move |name: &str| {
+            run(&store, &["decompile", id.as_str(), name, "--readable"])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }) as TextOf
+    })
+}
+
+/// `t->rows[(unsigned)n]` of an `int n`: the code zero-extends the index
+/// (`mov eax, ebx`), and `t->rows[n]` is another row for a negative one. The
+/// product is computed once before both uses. So it is for a held, a compared
+/// and a converted value.
+#[test]
+fn a_widened_parameter_keeps_its_zero_extension() {
+    let scratch = fixtures::Scratch::new("types-widened");
+    let texts = widened(&scratch.0);
+    for text in &texts {
+        for name in ["set_twice", "held_product", "below", "as_double"] {
+            let text = text(name);
+            assert!(text.contains("int n"), "{text}");
+            assert!(text.contains("(uint32_t)n"), "{text}");
+            for signed in [
+                "[n]",
+                "[(uint64_t)n]",
+                "(int64_t)n",
+                "(uint64_t)n",
+                "(double)n",
+            ] {
+                assert!(!text.contains(signed), "{signed}: {text}");
+            }
+        }
+    }
+    for text in &texts[..2] {
+        let text = text("set_twice");
+        assert!(text.contains("t->rows[(uint32_t)n].e = n;"), "{text}");
+    }
+}
+
+/// `bool finish(bool first, bool second)`: `first` goes on to a function that
+/// leaves CL to another, which sets it (`mov cl, 1`) for a third. Nothing uses
+/// more of the register than the byte.
+#[test]
+fn a_byte_handed_on_leaves_the_prototype() {
+    let scratch = fixtures::Scratch::new("types-byte-on");
+    for text in &widened(&scratch.0) {
+        let text = text("finish");
+        let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+        assert!(
+            header.ends_with("finish(bool first, bool second) {"),
+            "{text}"
+        );
+    }
 }
 
 /// `typed_held` and `typed_unions`, the readable view: the store of a constant
@@ -5425,7 +5501,7 @@ fn a_value_kept_in_a_named_slot_has_the_variables_name() {
         // A `volatile` variable has a slot at -O2 too.
         let text = parked_text("gcc_o2.so", "kept", true, more);
         assert!(text.contains("int stay = work("), "{text}");
-        assert!(text.contains("(uint32_t)stay;"), "{text}");
+        assert!(text.contains("stay;"), "{text}");
     }
 }
 
@@ -7258,22 +7334,25 @@ fn a_table_without_the_member_a_call_reads_names_none() {
     }
 }
 
-/// `rcx * 2 + 1` in 64 bits: `int count` would be another number, so the
-/// declaration stays, and the reply of `types-apply` says that and why.
+/// `configure` hands the whole register to an import: `int count` would be
+/// another number, so the declaration stays, and the reply of `types-apply`
+/// says that and why. `sum` uses 32 bits of its own (`rcx * 2 + 1 + rcx`):
+/// the text declares them unsigned, and shows that type alone.
 #[test]
 fn applying_a_type_the_text_does_not_show_says_so() {
     let scratch = fixtures::Scratch::new("types-apply-shown");
     let image = fixture("../scalar_floats/msvc_o2.dll", &scratch.0.join("in"));
     let store = scratch.0.join("store");
     let path = image.to_str().unwrap();
-    let apply = |ty: &str| {
+    let [configure, sum] = ["0x18000238e", "0x180001060"];
+    let apply = |address: &str, ty: &str| {
         run(
             &store,
             &[
                 "types-apply",
                 path,
                 "--address",
-                "0x180001060",
+                address,
                 "--variable",
                 "rcx",
                 "--type",
@@ -7283,26 +7362,34 @@ fn applying_a_type_the_text_does_not_show_says_so() {
             ],
         )
     };
-    for ty in ["int", "double"] {
-        let answer = apply(ty);
-        assert_eq!(answer["status"], "applied", "{answer}");
-        let shown = &answer["shown"];
-        assert_eq!(shown["in_text"], false, "{answer}");
-        assert_eq!(shown["declaration"], "uint64_t count", "{answer}");
-        assert!(shown["instead"].as_str().unwrap().contains("signature"));
-        assert!(text(&store, path, "0x180001060", &[]).contains("(uint64_t count)"));
-        if ty == "int" {
-            let reason = shown["reason"].as_str().unwrap();
-            assert!(
-                reason.contains("8 bytes for rcx, and int has 4"),
-                "{reason}"
-            );
-            assert!(!reason.contains("something else"), "{reason}");
+    for (address, stored, why) in [
+        (configure, "uint64_t", "8 bytes for rcx, and int has 4"),
+        (sum, "uint32_t", "declares rcx by how the code uses it"),
+    ] {
+        for ty in ["int", "double"] {
+            let answer = apply(address, ty);
+            assert_eq!(answer["status"], "applied", "{answer}");
+            let shown = &answer["shown"];
+            assert_eq!(shown["in_text"], false, "{answer}");
+            let declaration = format!("{stored} count");
+            assert_eq!(shown["declaration"], *declaration, "{answer}");
+            assert!(shown["instead"].as_str().unwrap().contains("signature"));
+            assert!(text(&store, path, address, &[]).contains(&format!("({declaration})")));
+            if ty == "int" {
+                let reason = shown["reason"].as_str().unwrap();
+                assert!(reason.contains(why), "{reason}");
+                assert!(!reason.contains("something else"), "{reason}");
+            }
         }
     }
-    let answer = apply("struct Node *");
-    assert_eq!(answer["shown"]["in_text"], true, "{answer}");
-    assert!(text(&store, path, "0x180001060", &[]).contains("(struct Node *count)"));
+    for (address, ty, shown) in [
+        (configure, "struct Node *", "(struct Node *count)"),
+        (sum, "unsigned int", "(uint32_t count)"),
+    ] {
+        let answer = apply(address, ty);
+        assert_eq!(answer["shown"]["in_text"], true, "{answer}");
+        assert!(text(&store, path, address, &[]).contains(shown));
+    }
 }
 
 /// The steps of docs/stating-classes.md. `walk` goes through the shapes from
@@ -7384,8 +7471,8 @@ fn a_class_is_stated_step_by_step() {
             file == "calls.dll"
         );
 
-        // The code uses the low half of the register, and the text all of it.
-        for (ty, shown) in [("int", false), ("unsigned long long", true)] {
+        // The code uses the low half of the register, and so does the text.
+        for (ty, shown) in [("int", false), ("unsigned int", true)] {
             let answer = typed(&[low_half, "--variable", low, "--type", ty]);
             assert_eq!(answer["shown"]["in_text"], shown, "{file}: {answer}");
             let reason = answer["shown"]["reason"].as_str().unwrap_or_default();
@@ -7882,6 +7969,7 @@ fn a_jump_hands_on_parameters_and_no_variable_without_a_value() {
                 let text = &text
                     .replace("/*low 32*/ ", "")
                     .replace("(uint64_t)", "")
+                    .replace("(uint32_t)", "")
                     .replace("(int)", "");
                 let (header, body) = text.split_once(") {").expect(text);
                 let parameters: Vec<&str> = header
@@ -8123,7 +8211,7 @@ fn a_name_outside_ascii_is_one_name_of_the_text() {
             let code: Vec<&str> = (text.lines())
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .collect();
-            let code = code.join("\n");
+            let code = code.join("\n").replace("(uint32_t)", "");
             assert!(code.is_ascii() && !code.contains('\\'), "{image}: {code}");
             for part in wanted {
                 let part = spelled(part);

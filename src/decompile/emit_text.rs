@@ -1163,6 +1163,24 @@ impl Printer<'_> {
         line.text.push_str(text);
     }
 
+    /// Mark the parameter printed alone from `start` for `id`, the whole
+    /// register it came in, where only the low 32 bits of that matter
+    /// (`Function::low_params`) and it is declared `uint32_t`: a value of any
+    /// other type with the same low bits may stand there
+    /// ([`Token::reads_low_register`]).
+    fn whole_register(&self, line: &mut Line, start: usize, id: ValueId) {
+        if let Op::LiveIn(var) = self.function.value(id).op
+            && self.function.low_params.contains(&var)
+            && self.decls.param(var) == Some(super::inferred_types::Decl::Uint(32))
+            && let Some(token) = line.tokens.last_mut()
+            && token.kind == TokenKind::Param
+            && token.start as usize == start
+            && start + usize::from(token.len) == line.text.len()
+        {
+            token.entity = Some(EntityRef::Value { id });
+        }
+    }
+
     fn span(&self, instruction: InsnIx) -> Option<SourceSpan> {
         let source = super::original_instruction(self.ir, self.function, instruction)?;
         Some(SourceSpan {
@@ -4753,6 +4771,7 @@ impl Printer<'_> {
             }
             // A typed pointer is passed as it is (`inferred_types`).
             self.pointer_ok = Some(arg.value);
+            let start = line.text.len();
             let value = function.value(arg.value);
             let converts = self
                 .types
@@ -4814,6 +4833,7 @@ impl Printer<'_> {
                 self.operand(line, arg.value, TERNARY + 1);
             }
             self.pointer_ok = None;
+            self.whole_register(line, start, arg.value);
             self.rival_number(line, call, index);
             if index == 0 && call.show_objc_receiver {
                 line.text.push_str(" /* inferred receiver */");
@@ -6872,7 +6892,9 @@ impl Printer<'_> {
                     Some(bits) if self.floats => self.lane_value(line, *value, bits),
                     _ => {
                         let dest = self.var_dest(*var);
+                        let start = line.text.len();
                         self.give_var(line, *var, *value, dest, true);
+                        self.whole_register(line, start, *value);
                         self.note_typed_write(*var);
                     }
                 }
@@ -6893,7 +6915,9 @@ impl Printer<'_> {
                     Some(bits) if self.floats => self.lane_operand(line, *source, bits, TERNARY),
                     _ => {
                         let dest = self.var_dest(*var);
+                        let start = line.text.len();
                         self.give_var(line, *var, *source, dest, false);
+                        self.whole_register(line, start, *source);
                         self.note_typed_write(*var);
                     }
                 }
