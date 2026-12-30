@@ -8135,7 +8135,7 @@ fn doubt_past_format(
 
 /// The most arguments the conversions of a `printf` or `scanf` format string
 /// `text` take: one each, and one for each `*`.
-fn conversions(text: &str) -> usize {
+pub(crate) fn conversions(text: &str) -> usize {
     let mut rest = text;
     let mut count = 0;
     while let Some(at) = rest.find('%') {

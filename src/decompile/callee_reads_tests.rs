@@ -6,6 +6,7 @@
 //! written from the instructions of each body by hand.
 
 use super::*;
+use crate::decompile::register_flow;
 use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
@@ -1886,11 +1887,10 @@ fn setting_every_bit_of_a_register_is_not_a_read() {
     assert_eq!(of(with(And, "r8", 0xff, 64)), 0b100);
 }
 
-/// Positions from the second on, asked of bodies known by address and of the
-/// numbers of arguments prototypes state.
+/// Positions from the second on, asked of bodies known by address.
 #[test]
 fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
-    let takes = |bodies: &[(u64, BodyReads)], stated: &[(u64, usize)], first: usize| {
+    let takes = |bodies: &[(u64, BodyReads)], first: usize| {
         takes_past(
             0x1000,
             first,
@@ -1899,11 +1899,9 @@ fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
                     .find(|(address, _)| *address == at)
                     .map(|(_, reads)| reads.clone())
             },
-            &|at| {
-                (stated.iter())
-                    .find(|(address, _)| *address == at)
-                    .map(|&(_, count)| count)
-            },
+            |_| None,
+            &|_| None,
+            |_| None,
         )
     };
     let body = BodyReads::default;
@@ -1912,69 +1910,292 @@ fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
         direct: 1,
         ..body()
     };
-    assert!(!takes(&[(0x1000, one.clone())], &[], 1));
-    assert!(takes(&[(0x1000, one)], &[], 0));
+    assert!(!takes(&[(0x1000, one.clone())], 1));
+    assert!(takes(&[(0x1000, one)], 0));
     // Code that is not known.
-    assert!(takes(&[], &[], 1));
+    assert!(takes(&[], 1));
     // A number in XMM2 is the third argument.
     let number = BodyReads {
         direct: 4 << FLOAT_READS_SHIFT,
         ..body()
     };
-    assert!(takes(&[(0x1000, number.clone())], &[], 2));
-    assert!(!takes(&[(0x1000, number)], &[], 3));
+    assert!(takes(&[(0x1000, number.clone())], 2));
+    assert!(!takes(&[(0x1000, number)], 3));
     // `jmp [table]` with R9 as it came.
     let jump = BodyReads {
         handed_unknown: 8,
         unknown_exit: true,
         ..body()
     };
-    assert!(takes(&[(0x1000, jump.clone())], &[], 3));
+    assert!(takes(&[(0x1000, jump.clone())], 3));
+    // The same in a function that is called on the way: as a call would.
+    let through = BodyReads {
+        forwarded: vec![(0x2000, 8)],
+        ..body()
+    };
+    assert!(!takes(&[(0x1000, through), (0x2000, jump.clone())], 3));
     // One with R8 and R9 written before it.
     let written = BodyReads {
         handed_unknown: 3,
         unknown_exit: true,
         ..body()
     };
-    assert!(!takes(&[(0x1000, written)], &[], 2));
+    assert!(!takes(&[(0x1000, written)], 2));
     // It may load the caller's fifth argument.
     let fifth = BodyReads {
         unknown_exit: true,
         ..body()
     };
-    assert!(takes(&[(0x1000, fifth)], &[], 4));
+    assert!(takes(&[(0x1000, fifth)], 4));
     let loads = BodyReads { stack: 2, ..body() };
-    assert!(takes(&[(0x1000, loads.clone())], &[], 5));
-    assert!(!takes(&[(0x1000, loads)], &[], 6));
-    // Handed to a function by address: its code or its prototype says.
+    assert!(takes(&[(0x1000, loads.clone())], 5));
+    assert!(!takes(&[(0x1000, loads)], 6));
+    // Handed to a function by address: its code says, or is not known.
     for forwarded in [8, 8 << FLOAT_READS_SHIFT] {
         let hands = BodyReads {
             forwarded: vec![(0x2000, forwarded)],
             ..body()
         };
         let reads = BodyReads {
-            direct: 8,
+            direct: forwarded,
             ..body()
         };
-        assert!(takes(&[(0x1000, hands.clone())], &[], 3));
-        assert!(!takes(&[(0x1000, hands.clone())], &[(0x2000, 3)], 3));
-        assert!(takes(&[(0x1000, hands.clone())], &[(0x2000, 4)], 3));
-        assert!(takes(&[(0x1000, hands.clone()), (0x2000, reads)], &[], 3));
-        assert!(!takes(&[(0x1000, hands), (0x2000, body())], &[], 3));
+        assert!(takes(&[(0x1000, hands.clone())], 3));
+        assert!(takes(&[(0x1000, hands.clone()), (0x2000, reads)], 3));
+        assert!(!takes(&[(0x1000, hands), (0x2000, body())], 3));
     }
     // R9 handed on as RDX.
     let moved = BodyReads {
         moved: vec![(0x2000, 8, 2)],
         ..body()
     };
-    assert!(takes(&[(0x1000, moved.clone())], &[(0x2000, 2)], 3));
-    assert!(!takes(&[(0x1000, moved)], &[(0x2000, 1)], 3));
+    let second = |direct| BodyReads { direct, ..body() };
+    assert!(takes(&[(0x1000, moved.clone()), (0x2000, second(2))], 3));
+    assert!(!takes(&[(0x1000, moved), (0x2000, second(9))], 3));
+    // XMM3 as it came at a call that sets R9: the callee reads R9 alone.
+    let number = BodyReads {
+        forwarded: vec![(0x2000, 8 << FLOAT_READS_SHIFT)],
+        ..body()
+    };
+    let reads = |direct| BodyReads { direct, ..body() };
+    assert!(!takes(&[(0x1000, number.clone()), (0x2000, reads(8))], 3));
+    let there = reads(8 << FLOAT_READS_SHIFT);
+    assert!(takes(&[(0x1000, number), (0x2000, there)], 3));
     // `...`.
     let variadic = BodyReads {
         variadic_saves: 14,
         ..body()
     };
-    assert!(takes(&[(0x1000, variadic)], &[], 1));
+    assert!(takes(&[(0x1000, variadic)], 1));
+}
+
+/// `test ecx, ecx; je L; call 0x9000; L: jmp 0x3000`: the jump finds in R8
+/// what the caller set where the call was left out.
+#[test]
+fn a_way_without_a_call_hands_a_register_on() {
+    const X64: CallConvention = CallConvention::MicrosoftX64;
+    type Code<'a> = (u64, &'a [&'a str], &'a [u64]);
+    let of = |blocks: &[Code]| {
+        let mut ir = program(vec![ret()]);
+        let model = ir.blocks.remove(0);
+        for &(start, code, successors) in blocks {
+            let mut one = model.clone();
+            one.start = start;
+            one.successors = successors.to_vec();
+            let mut address = start;
+            one.instructions = (code.iter())
+                .map(|bytes| {
+                    let effects = if bytes.starts_with("e8") {
+                        vec![call(X64, None)]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut made = instruction(address, LiftStatus::Exact, effects);
+                    made.bytes = (*bytes).into();
+                    made.size = (bytes.len() / 2) as u32;
+                    address += u64::from(made.size);
+                    made
+                })
+                .collect();
+            ir.blocks.push(one);
+        }
+        ir.entry = blocks[0].0;
+        let found = register_flow::passed_on(&ir, X64);
+        assert!(!found.open && found.lost == 0);
+        found.to
+    };
+    let every: Vec<u32> = (0..4).chain(16..20).map(|bit| 1 << bit).collect();
+    let all = |to: u64| -> Vec<_> {
+        (every.iter())
+            .map(|&bit| (Destination::Function(to), bit, bit))
+            .collect()
+    };
+    let to = |found: &[(Destination, u32, u32)], at: u64| -> Vec<_> {
+        (found.iter().copied())
+            .filter(|one| one.0 == Destination::Function(at))
+            .collect()
+    };
+    let some = of(&[
+        (0x1000, &["85c9", "7405"], &[0x1004, 0x1009]),
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&some, 0x3000), all(0x3000));
+    assert_eq!(to(&some, 0x9000), all(0x9000));
+    // The call on every way.
+    let none = of(&[
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&none, 0x3000), []);
+    // Round a loop: the first time it is still there, in R9 too.
+    let round = of(&[
+        (0x1001, &["4d89c1"], &[0x1004]),
+        (0x1004, &["e8f70f0000"], &[0x1004, 0x1009]),
+        (0x1009, &["c3"], &[]),
+    ]);
+    let there = Destination::Function(0x9000);
+    assert!(round.contains(&(there, 4, 4)) && round.contains(&(there, 4, 8)));
+    assert!(!round.contains(&(there, 8, 8)));
+    // `jmp [rip + 0x100]`, `jmp rax`: a pointer at a
+    // known place, and one anywhere.
+    let slot = of(&[(0x1000, &["ff2500010000"], &[])]);
+    assert!(slot.contains(&(Destination::Slot(0x1106), 4, 4)));
+    let anywhere = of(&[(0x1000, &["ffe0"], &[])]);
+    assert!(anywhere.contains(&(Destination::Unknown, 4, 4)));
+
+    let takes = |to: Destination, bound: Option<Bound>, stated: Option<u32>| {
+        let hands = BodyReads {
+            passed_on: PassedOn {
+                to: vec![(to, 4, 4)],
+                ..PassedOn::default()
+            },
+            ..BodyReads::default()
+        };
+        takes_past(
+            0x1000,
+            2,
+            |at| match at {
+                0x1000 => Some(hands.clone()),
+                0x4000 => Some(BodyReads {
+                    direct: 4,
+                    ..BodyReads::default()
+                }),
+                _ => None,
+            },
+            |_| bound,
+            &|asked| stated.filter(|_| asked == to),
+            |_| None,
+        )
+    };
+    // To a function that reads it, and to one whose code is not known.
+    assert!(takes(Destination::Function(0x4000), None, None));
+    assert!(takes(Destination::Function(0x3000), None, None));
+    // Through a pointer to a function of three, of two, of three whose last is a
+    // number in XMM2, of a type not known.
+    let slot = Destination::Slot(0x7000);
+    assert!(takes(slot, None, Some(7)) && !takes(slot, None, Some(3)));
+    assert!(!takes(slot, None, Some(3 | 4 << FLOAT_READS_SHIFT)));
+    assert!(!takes(slot, None, None) && !takes(Destination::Unknown, None, None));
+    // It points to a function that reads the third register, or to an import
+    // that is declared to take three arguments, or two.
+    assert!(takes(slot, Some(Bound::Function(0x4000)), None));
+    assert!(takes(slot, Some(Bound::Takes(7)), None));
+    assert!(!takes(slot, Some(Bound::Takes(3)), None));
+    assert!(takes(slot, Some(Bound::Any), None));
+}
+
+/// 0x1000 calls 0x2000, which calls the variadic 0x3000 with R8 as it came and
+/// a text in RCX: R8 is taken where the text asks for two more arguments.
+#[test]
+fn a_format_says_what_a_variadic_function_takes_of_a_callee() {
+    const TEXT: u64 = 0x7000;
+    let to = |to: u64, text: Option<u64>| BodyReads {
+        passed_on: PassedOn {
+            to: vec![(Destination::Function(to), 4, 4)],
+            texts: vec![(to, [text, None, None, None])],
+            ..PassedOn::default()
+        },
+        ..BodyReads::default()
+    };
+    let takes = |entry: u64, text: Option<u64>, asked: Option<usize>| {
+        takes_past(
+            entry,
+            2,
+            |at| {
+                Some(match at {
+                    0x1000 => to(0x2000, None),
+                    0x2000 => to(0x3000, text),
+                    _ => BodyReads {
+                        variadic_registers: 14,
+                        variadic_saves: 14,
+                        ..BodyReads::default()
+                    },
+                })
+            },
+            |_| None,
+            &|_| None,
+            |at| asked.filter(|_| at == TEXT),
+        )
+    };
+    assert!(!takes(0x1000, Some(TEXT), Some(0)) && !takes(0x1000, Some(TEXT), Some(1)));
+    assert!(takes(0x1000, Some(TEXT), Some(2)));
+    // No text, and one that cannot be read.
+    assert!(takes(0x1000, None, None) && takes(0x1000, Some(TEXT), None));
+    // The function that is called gives it to the variadic one itself.
+    assert!(takes(0x2000, Some(TEXT), Some(0)));
+}
+
+/// The places a pointer that is called may come from.
+#[test]
+fn a_pointer_loaded_first_is_known_by_its_place() {
+    let through = |blocks: &[(u64, &[&str], &[u64])]| {
+        let mut ir = program(vec![ret()]);
+        let model = ir.blocks.remove(0);
+        for &(start, code, successors) in blocks {
+            let mut one = model.clone();
+            one.start = start;
+            one.successors = successors.to_vec();
+            let mut address = start;
+            one.instructions = (code.iter())
+                .map(|bytes| {
+                    let mut made = instruction(address, LiftStatus::Exact, Vec::new());
+                    made.bytes = (*bytes).into();
+                    made.size = (bytes.len() / 2) as u32;
+                    address += u64::from(made.size);
+                    made
+                })
+                .collect();
+            ir.blocks.push(one);
+        }
+        ir.entry = blocks[0].0;
+        let found = register_flow::passed_on(&ir, CallConvention::MicrosoftX64);
+        assert!(!found.open);
+        (found.to.iter())
+            .filter(|(_, from, _)| *from == 4)
+            .map(|(to, _, _)| *to)
+            .collect::<Vec<_>>()
+    };
+    let slot = Destination::Slot;
+    // mov rax, [rip + 0x100]; test rax, rax; jmp rax
+    let loaded = through(&[(0x1000, &["488b0500010000", "4885c0", "ffe0"], &[])]);
+    assert!(loaded.contains(&slot(0x1107)), "{loaded:?}");
+    // lea rax, [rip + 0x100]; jmp [rax + rcx*8 + 8]: a table, by an index
+    // counted from one before or behind.
+    let table = through(&[(0x1000, &["488d0500010000", "ff64c808"], &[])]);
+    assert!(table.contains(&slot(0x1107)) && table.contains(&slot(0x110f)));
+    // mov rax, [rip + 0x100] or mov rax, [rip + 0x200], then jmp rax.
+    let either = through(&[
+        (0x1000, &["85c9", "7409"], &[0x1004, 0x100d]),
+        (0x1004, &["488b0500010000", "eb07"], &[0x1014]),
+        (0x100d, &["488b0500020000"], &[0x1014]),
+        (0x1014, &["ffe0"], &[]),
+    ]);
+    assert!(either.contains(&slot(0x110b)) && either.contains(&slot(0x1214)));
+    // mov rax, [rip + 0x100]; mov rax, [rax + 8]; jmp rax: a member of what
+    // the pointer there points to, at no known place.
+    let member = through(&[(0x1000, &["488b0500010000", "488b4008", "ffe0"], &[])]);
+    assert_eq!(member, [Destination::Unknown]);
 }
 
 #[test]

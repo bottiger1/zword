@@ -3,6 +3,7 @@
 //! results of functions that return nothing.
 
 use super::*;
+use crate::decompile::callee_reads::{Destination, FLOAT_READS_SHIFT};
 use crate::types::decorated;
 
 /// Starts the note on the registers a call hands on past its prototype's
@@ -10,6 +11,18 @@ use crate::types::decorated;
 /// so in its `// assumes:` line and takes the notes out
 /// (`crate::decompile::guesses`).
 pub(crate) const BEYOND: &str = "/*~ also ";
+
+/// A range of a line left out as values past a prototype
+/// ([`Context::surplus_values`]), with the edits made inside it before.
+pub(super) type Surplus = ((usize, usize), Vec<LineEdit>);
+
+/// The addresses of the direct calls `line` prints.
+fn direct_sites(line: &SourceLine) -> Vec<u64> {
+    (line.call_sites.iter())
+        .filter(|site| !site.indirect)
+        .map(|site| site.source.address)
+        .collect()
+}
 
 /// An argument of a call that its text names as only possible
 /// ([`Context::possible_arguments`]).
@@ -1808,12 +1821,7 @@ impl Context<'_> {
         if !stated {
             return None;
         }
-        let sites: Vec<u64> = line
-            .call_sites
-            .iter()
-            .filter(|site| !site.indirect)
-            .map(|site| site.source.address)
-            .collect();
+        let sites = direct_sites(line);
         let name = self.function_label(callee).unwrap_or_default();
         let callee = (flow::Called::Function(callee), name.as_str());
         self.past(&line.text, &sites, callee, after, signature)
@@ -1825,19 +1833,94 @@ impl Context<'_> {
     /// prototype, or by the one public name. Not a variadic one, nor one in
     /// assembly.
     fn stated_count(&self, callee: u64) -> Option<usize> {
+        let signature = self.stated_signature(callee)?;
+        let hidden = self.hidden_return(&signature).ok()?;
+        (!signature.variadic).then(|| signature.params.len() + usize::from(hidden.is_some()))
+    }
+
+    /// The prototype [`Self::stated_count`] counts in, variadic or not.
+    fn stated_signature(&self, callee: u64) -> Option<Signature> {
         let entry = (self.set).get(store::SIGNATURE, &annotations::address_key(callee));
-        let signature = match entry {
+        match entry {
             Some(entry) => {
                 let value = store::unpack(&entry.value);
                 let alone = value["one_prototype"] == true
                     && value["source"] == store::DEBUG_INFO
                     && value["assembly"] != true;
-                alone.then(|| flow::Stated::signature(self, callee))??
+                alone.then(|| flow::Stated::signature(self, callee))?
             }
-            None => self.public_prototype(callee)?,
+            None => self.public_prototype(callee),
+        }
+    }
+
+    /// The argument registers a call that goes `to` there hands over, bits as in
+    /// `BodyReads::direct`: all to a function whose prototype ends in `...`, of
+    /// any other its code says; through a pointer by the type a PDB gives the
+    /// global there, a table or a structure that holds the pointer included.
+    fn stated_taken(&self, to: Destination) -> Option<u32> {
+        let slot = match to {
+            Destination::Function(callee) => {
+                let variadic = self.stated_signature(callee)?.variadic;
+                return variadic.then_some(u32::MAX);
+            }
+            Destination::Slot(slot) => slot,
+            Destination::Unknown => return None,
         };
-        let hidden = self.hidden_return(&signature).ok()?;
-        (!signature.variadic).then(|| signature.params.len() + usize::from(hidden.is_some()))
+        let (&start, global) = self.globals.range(..=slot).next_back()?;
+        let offset = slot - start;
+        (offset < global.whole).then(|| self.taken_through(&global.ty, offset, 0))?
+    }
+
+    /// See [`Self::stated_taken`]: what any of the pointers `offset` bytes into
+    /// a `ty` takes, which are several in a union.
+    fn taken_through(&self, ty: &Ty, offset: u64, depth: usize) -> Option<u32> {
+        const REGISTERS: usize = 4;
+        const MAX_DEPTH: usize = 16;
+        if depth > MAX_DEPTH {
+            return Some(u32::MAX);
+        }
+        match self.strip(ty) {
+            Ty::Pointer { to, .. } if offset == 0 => {
+                let Ty::Function(signature) = self.strip(&to) else {
+                    return None;
+                };
+                if signature.variadic {
+                    return Some(u32::MAX);
+                }
+                // A result in memory goes by an address in the first register.
+                let hidden = self.hidden_return(&signature).ok()?.map(|_| false);
+                let numbers = signature.params.iter().map(|(_, ty)| self.floating(ty));
+                Some(
+                    (hidden
+                        .into_iter()
+                        .chain(numbers)
+                        .take(REGISTERS)
+                        .enumerate())
+                    .map(|(at, number)| {
+                        1 << at
+                            + if number {
+                                FLOAT_READS_SHIFT as usize
+                            } else {
+                                0
+                            }
+                    })
+                    .fold(0, |all, one: u32| all | one),
+                )
+            }
+            Ty::Array { of, .. } => {
+                let size = self.size_of(&of).filter(|&size| size > 0)?;
+                self.taken_through(&of, offset % size, depth + 1)
+            }
+            ty @ Ty::Named { .. } => (self.aggregate(&ty)?.fields.iter())
+                .filter(|field| field.offset <= offset)
+                .filter(|field| {
+                    let size = self.size_of(&field.ty);
+                    size.is_none_or(|size| offset - field.offset < size)
+                })
+                .filter_map(|field| self.taken_through(&field.ty, offset - field.offset, depth + 1))
+                .reduce(|all, one| all | one),
+            _ => None,
+        }
     }
 
     /// The `?` that ends the list at `after` of `text`, with the comma before
@@ -1864,8 +1947,206 @@ impl Context<'_> {
             .stated_count(callee)
             .filter(|&count| count == listed.len())?;
         self.neighbours?
-            .takes_none_past(callee, self.abi.name, count, &|to| self.stated_count(to))
+            .takes_none_past(callee, self.abi.name, count, &|to| self.stated_taken(to))
             .then(|| (listed.last().map_or(*from, |last| last.1), close))
+    }
+
+    /// The arguments the direct call of `callee` lists past the parameters of
+    /// `signature`, its prototype, with the comma before them: what was in
+    /// their registers, where a PDB states that prototype
+    /// ([`Self::stated_count`]), the callee's code is seen to take no more,
+    /// and the function put none of them there for the call
+    /// (`crate::decompile::call_leftovers`): a source may call it through a
+    /// cast, and the linker may give one name to functions of the same code.
+    /// They stay where one of them is more than a value (a load, a call, an
+    /// assignment), where the text says of one that it is not shown, and with
+    /// a prototype that has a structure by value.
+    pub(super) fn surplus_values(
+        &self,
+        line: &SourceLine,
+        after: usize,
+        callee: u64,
+        signature: &Signature,
+    ) -> Option<(usize, usize)> {
+        let text = line.text.as_str();
+        let count = self.stated_count(callee)?;
+        let (spans, close) = argument_list(text, after)?;
+        let extra = spans.get(count..).filter(|extra| !extra.is_empty())?;
+        let from = match count {
+            0 => spans[0].0,
+            kept => spans[kept - 1].1,
+        };
+        let bare = |&(from, to): &(usize, usize)| text[from..to].trim();
+        let (last, before) = extra.split_last()?;
+        let value = |one: &(usize, usize)| pure_argument(bare(one));
+        if !(value(last) || bare(last) == "?" && !before.is_empty())
+            || !before.iter().all(value)
+            || text[from..close].contains("not shown")
+        {
+            return None;
+        }
+        // The note after the list may name a register of a parameter.
+        let registers = store::argument_registers(&self.abi);
+        let mut end = match bare(last) {
+            "?" => registers.len().max(spans.len()),
+            _ => spans.len(),
+        };
+        let mut floats = 0u8;
+        for (position, &(from, to)) in spans.iter().enumerate().skip(count) {
+            if numeric(&text[from..to]) {
+                floats |= 1u8.checked_shl(u32::try_from(position).ok()?)?;
+            }
+        }
+        let noted = !text[last.1..close].trim().is_empty();
+        let entries = note_entries(text, after);
+        if noted && entries.is_empty() {
+            return None;
+        }
+        for (from, to) in entries {
+            let name = text[from..to].split('=').next()?;
+            let place = match name.strip_prefix("xmm") {
+                Some(number) => {
+                    let place = number.parse().ok()?;
+                    floats |= 1u8.checked_shl(u32::try_from(place).ok()?)?;
+                    place
+                }
+                None => registers.iter().position(|register| *register == name)?,
+            };
+            if place < count {
+                return None;
+            }
+            end = end.max(place + 1);
+        }
+        let by_value = |ty: &Ty| {
+            matches!(
+                self.strip(ty),
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            )
+        };
+        if signature.params.iter().any(|(_, ty)| by_value(ty))
+            || words(&text[from..close]).any(|(_, word)| self.left_alone.contains(word))
+        {
+            return None;
+        }
+        let neighbours = self.neighbours.filter(|_| self.abi.name == "win64")?;
+        (neighbours.takes_none_past(callee, self.abi.name, count, &|to| self.stated_taken(to))
+            && neighbours.left_over(
+                self.entry,
+                &direct_sites(line),
+                flow::Called::Function(callee),
+                count..end,
+                floats,
+            ))
+        .then_some((from, close))
+    }
+
+    /// Which variables of `function`, the whole text, nothing but arguments
+    /// that [`Self::surplus_values`] leaves out read: without them the lines
+    /// that give such a variable its value would stand there for nobody, so
+    /// those arguments stay. The readable view leaves such lines out itself.
+    pub(super) fn plan_left_alone(&mut self, function: &[SourceLine]) {
+        self.left_alone.clear();
+        if self.neighbours.is_none_or(|near| near.readable()) {
+            return;
+        }
+        let mut gone: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for (index, line) in function.iter().enumerate() {
+            for token in &line.tokens {
+                let Some(address) = called(token) else {
+                    continue;
+                };
+                let callee = if flow::Stated::signature(self, address).is_some() {
+                    address
+                } else {
+                    self.bound_callees.get(&address).copied().unwrap_or(address)
+                };
+                let after = token.start as usize + usize::from(token.len);
+                let range = flow::Stated::signature(self, callee)
+                    .and_then(|known| self.surplus_values(line, after, callee, &known));
+                if let Some(range) = range {
+                    gone.entry(index).or_default().push(range);
+                }
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let locals: HashSet<&str> = (function.iter())
+            .flat_map(|line| line.tokens.iter().map(move |token| (line, token)))
+            .filter(|(_, token)| token.kind == TokenKind::Local)
+            .filter_map(|(line, token)| {
+                let start = token.start as usize;
+                line.text.get(start..start + usize::from(token.len))
+            })
+            .collect();
+        let mut left: HashSet<String> = HashSet::new();
+        let mut read: HashSet<&str> = HashSet::new();
+        for (index, line) in function.iter().enumerate() {
+            if line.text.starts_with("//") {
+                continue;
+            }
+            let out = gone.get(&index).map_or(&[][..], Vec::as_slice);
+            let (named, given) = given_names(&line.text);
+            for (at, word) in words(&line.text).filter(|(_, word)| locals.contains(word)) {
+                if out.iter().any(|&(from, to)| from <= at && at < to) {
+                    left.insert(word.to_owned());
+                } else if !named.contains(&at) && given != Some(word) {
+                    read.insert(word);
+                }
+            }
+        }
+        left.retain(|name| !read.contains(name.as_str()));
+        self.left_alone = left;
+    }
+
+    /// Puts those of `surplus`, each with its line, back into the text `lines`
+    /// shows with `edits` that name a variable nothing shown reads: the edits
+    /// of a line may have taken out the reader [`Self::plan_left_alone`]
+    /// counted (an index shown as the element it reaches).
+    pub(super) fn keep_left_alone(
+        &self,
+        lines: &[SourceLine],
+        surplus: &mut Vec<(usize, Surplus)>,
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        if surplus.is_empty() {
+            return;
+        }
+        let given: HashSet<&str> = (lines.iter())
+            .flat_map(|line| {
+                let (named, _) = given_names(&line.text);
+                words(&line.text).filter(move |(at, _)| named.contains(at))
+            })
+            .map(|(_, word)| word)
+            .collect();
+        let texts = shown_texts(lines, edits);
+        let mut read: HashSet<&str> = HashSet::new();
+        for text in texts.iter().filter(|text| !text.starts_with("//")) {
+            let (named, given) = given_names(text);
+            read.extend(
+                words(text)
+                    .filter(|(at, word)| !named.contains(at) && given != Some(word))
+                    .map(|(_, word)| word),
+            );
+        }
+        surplus.retain_mut(|(index, ((from, to), within))| {
+            let alone = words(&lines[*index].text[*from..*to]).any(|(_, word)| {
+                given.contains(word) && !read.contains(self.display(word).as_str())
+            });
+            let edits = &mut edits[*index];
+            let gone =
+                |edit: &LineEdit| (edit.start, edit.end, edit.kind) == (*from, *to, "argument");
+            let Some(at) = edits.iter().position(gone).filter(|_| alone) else {
+                return true;
+            };
+            edits.remove(at);
+            edits.append(within);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+            false
+        });
     }
 
     /// [`Self::beyond`] of a call in `text` whose `callee` is known to have
@@ -2739,6 +3020,46 @@ impl Context<'_> {
                 own::replace(edits, &line.text, end, semi, String::new(), "enumerator");
             }
         }
+    }
+}
+
+/// The identifiers of `text`, notes included, with their places.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.split(move |c: char| !part(c))
+        .filter(|word| word.starts_with(|c: char| !c.is_ascii_digit()))
+        .map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// The places in `line` where it names variables without a read of them, those
+/// it declares (`uint64_t v3, v8;`) or the one it gives a value (`v3 = v4;`,
+/// `uint64_t *v3 = v4;`), and the name of the latter where the value is
+/// computed: what it takes of the variable itself (`v3 = v3 + 1;`) is for
+/// nobody else.
+fn given_names(line: &str) -> (Vec<usize>, Option<&str>) {
+    let Some(code) = line.trim_end().strip_suffix(';') else {
+        return (Vec::new(), None);
+    };
+    let plain = |text: &str| {
+        let kind = |c: char| c.is_ascii_alphanumeric() || " _*:<>,".contains(c);
+        let first = text.split_whitespace().next().unwrap_or_default();
+        text.chars().all(kind)
+            && first.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !matches!(first, "return" | "goto" | "else" | "case" | "do")
+    };
+    match code.split_once(" = ") {
+        Some((target, value)) => {
+            let Some((at, name)) = words(target).last() else {
+                return (Vec::new(), None);
+            };
+            let before = &target[..at];
+            if at + name.len() != target.len() || !before.trim().is_empty() && !plain(before) {
+                return (Vec::new(), None);
+            }
+            (vec![at], pure_argument(value).then_some(name))
+        }
+        None if plain(code) => (words(code).map(|(at, _)| at).collect(), None),
+        None => (Vec::new(), None),
     }
 }
 

@@ -4178,14 +4178,16 @@ pub(crate) trait World {
     }
     /// Whether the code of the function at `entry` is seen to take no
     /// argument from position `first` on
-    /// (`callee_reads::takes_past`; Microsoft x64). `stated`: how many
-    /// arguments a function's prototype says it takes, where one is known.
+    /// (`callee_reads::takes_past`; Microsoft x64). `stated`: the
+    /// registers the type of the pointer at an address has parameters in, bits
+    /// as in `BodyReads::direct`, where one is known; of a function, that its
+    /// prototype ends in `...`.
     fn takes_none_past(
         &self,
         _entry: u64,
         _abi: &str,
         _first: usize,
-        _stated: &dyn Fn(u64) -> Option<usize>,
+        _stated: &dyn Fn(callee_reads::Destination) -> Option<u32>,
     ) -> bool {
         false
     }
@@ -5119,6 +5121,18 @@ impl Stored<'_> {
             code
         })
     }
+
+    /// The function the pointer at `slot` is bound to, or what an import's
+    /// declaration says it takes.
+    fn slot_target(&self, slot: u64, convention: CallConvention) -> Option<callee_reads::Bound> {
+        if let Some(definition) = self.bound(slot) {
+            return Some(callee_reads::Bound::Function(definition));
+        }
+        let Ok(Ok((_, image))) = self.session.image() else {
+            return None;
+        };
+        callee_reads::declared_import(image, slot, convention)
+    }
 }
 
 impl World for Stored<'_> {
@@ -5297,15 +5311,7 @@ impl World for Stored<'_> {
         let registers_after = extra
             .take_while(|&position| position < registers)
             .fold(0u32, |mask, position| mask | 1 << position);
-        let slot = |slot| {
-            if let Some(definition) = self.bound(slot) {
-                return Some(callee_reads::Bound::Function(definition));
-            }
-            let Ok(Ok((_, image))) = self.session.image() else {
-                return None;
-            };
-            callee_reads::declared_import(image, slot, convention)
-        };
+        let slot = |slot| self.slot_target(slot, convention);
         let read = |address| {
             // A call through the image's own import stub reaches the
             // definition it is bound to.
@@ -5354,7 +5360,7 @@ impl World for Stored<'_> {
         entry: u64,
         abi: &str,
         first: usize,
-        stated: &dyn Fn(u64) -> Option<usize>,
+        stated: &dyn Fn(callee_reads::Destination) -> Option<u32>,
     ) -> bool {
         const CONVENTION: CallConvention = CallConvention::MicrosoftX64;
         let read = |address| {
@@ -5364,7 +5370,16 @@ impl World for Stored<'_> {
             };
             Some(read(false).or_else(|| read(true))?.0)
         };
-        abi == "win64" && !callee_reads::takes_past(entry, first, read, stated)
+        let slot = |slot| self.slot_target(slot, CONVENTION);
+        let conversions = |address| {
+            const LONGEST: usize = 4096;
+            let (bytes, _) = self.string_at(address, LONGEST)?;
+            let end = bytes.iter().position(|&byte| byte == 0)?;
+            Some(crate::decompile::calls::conversions(
+                std::str::from_utf8(&bytes[..end]).ok()?,
+            ))
+        };
+        abi == "win64" && !callee_reads::takes_past(entry, first, read, slot, stated, conversions)
     }
 
     fn lost_over_call(&self, entry: u64, abi: &str) -> u32 {

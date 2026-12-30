@@ -23,7 +23,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use super::callee_reads::FLOAT_READS_SHIFT;
+use super::callee_reads::{Destination, FLOAT_READS_SHIFT};
 use super::calls::argument_registers;
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, Location};
 
@@ -1193,6 +1193,377 @@ fn assigned(source: &InstructionIr) -> Registers {
             _ => None,
         })
         .fold(0, |mask, register| mask | 1 << register)
+}
+
+/// Where the values a function received in its argument registers go on some
+/// way through it ([`passed_on`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PassedOn {
+    /// Per call and jump out: where it goes; the registers received whose
+    /// value may stand there;
+    /// and the argument register it stands in. Bits as in
+    /// [`BodyReads::direct`](super::callee_reads::BodyReads::direct).
+    pub to: Vec<(Destination, u32, u32)>,
+    /// Per direct call and jump out: the function, and the address each general
+    /// argument register was given right before it, for a format string.
+    pub texts: Vec<(u64, [Option<u64>; 4])>,
+    /// Registers received that go where this does not follow.
+    pub lost: u32,
+    /// An instruction does not decode, or more addresses than are followed
+    /// stand for the pointers called through: nothing is known.
+    pub open: bool,
+}
+
+/// Addresses of data followed in one function ([`Pointers`]).
+const MAX_ADDRESSES: usize = 128;
+
+/// Where the pointers a function calls through may come from, for
+/// [`passed_on`]: which addresses each general register may hold or be counted
+/// from, and at which it may have been loaded, one bit for each of `known`. A
+/// value is taken to be counted from every address it is computed with.
+struct Pointers {
+    known: Vec<u64>,
+    /// More than [`MAX_ADDRESSES`].
+    many: bool,
+}
+
+/// The state of [`Pointers`] at one place: by register, the addresses it is
+/// counted from and the places it was loaded from.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Sources {
+    addresses: [u128; 16],
+    loaded: [u128; 16],
+}
+
+impl Sources {
+    /// Adds what another way leads here with.
+    fn join(&mut self, other: &Self) {
+        let all = self.addresses.iter_mut().chain(&mut self.loaded);
+        for (into, from) in all.zip(other.addresses.iter().chain(&other.loaded)) {
+            *into |= from;
+        }
+    }
+}
+
+fn general_number(register: Register) -> Option<usize> {
+    let full = register.full_register();
+    full.is_gpr().then(|| full.number())
+}
+
+impl Pointers {
+    fn new() -> Self {
+        Self {
+            known: Vec::new(),
+            many: false,
+        }
+    }
+
+    fn bit(&mut self, address: u64) -> u128 {
+        let at = match self.known.iter().position(|&one| one == address) {
+            Some(at) => at,
+            None if self.known.len() == MAX_ADDRESSES => {
+                self.many = true;
+                return 0;
+            }
+            None => {
+                self.known.push(address);
+                self.known.len() - 1
+            }
+        };
+        1 << at
+    }
+
+    fn listed(&self, bits: u128) -> impl Iterator<Item = u64> {
+        (self.known.iter().enumerate())
+            .filter(move |(at, _)| bits & (1 << at) != 0)
+            .map(|(_, &address)| address)
+    }
+
+    /// The addresses the memory operand of `instruction` may be at. With an
+    /// index that starts at 1 or -1 the constant lies outside the table: its
+    /// start stays among them.
+    fn operand(&mut self, instruction: &Instruction, held: &Sources) -> u128 {
+        if instruction.is_ip_rel_memory_operand() {
+            return self.bit(instruction.ip_rel_memory_address());
+        }
+        let parts = [instruction.memory_base(), instruction.memory_index()];
+        let from = (parts.into_iter().filter_map(general_number))
+            .fold(0, |bits, register| bits | held.addresses[register]);
+        let indexed = instruction.memory_index() != Register::None;
+        let displacement = instruction.memory_displacement64();
+        if instruction.memory_base() == Register::None && displacement != 0 {
+            return from | self.bit(displacement);
+        }
+        if displacement == 0 {
+            return from;
+        }
+        let moved: Vec<u64> = (self.listed(from))
+            .map(|address| address.wrapping_add(displacement))
+            .collect();
+        moved
+            .into_iter()
+            .fold(if indexed { from } else { 0 }, |bits, address| {
+                bits | self.bit(address)
+            })
+    }
+
+    /// The addresses the pointer a call or jump goes through may be read from.
+    fn through(&mut self, instruction: &Instruction, held: &Sources) -> u128 {
+        match instruction.op0_kind() {
+            OpKind::Register => general_number(instruction.op0_register())
+                .map_or(0, |register| held.loaded[register]),
+            OpKind::Memory => self.operand(instruction, held),
+            _ => 0,
+        }
+    }
+
+    /// What `step` leaves in the registers it writes.
+    fn follow(&mut self, step: &Step<'_>, held: &mut Sources) {
+        // Nothing is found through the stack pointer.
+        let writes = step.writes & 0xffff & !(1 << 4);
+        if writes == 0 {
+            return;
+        }
+        let instruction = &step.decoded;
+        let memory = (0..instruction.op_count())
+            .any(|operand| instruction.op_kind(operand) == OpKind::Memory);
+        let (mut addresses, mut loaded) = (0, 0);
+        if instruction.mnemonic() == Mnemonic::Lea {
+            addresses = self.operand(instruction, held);
+            // `lea rbx, [rbx + 8]` steps through one table.
+            let own = general_number(instruction.op0_register());
+            for part in [instruction.memory_base(), instruction.memory_index()] {
+                if let Some(register) = general_number(part) {
+                    if Some(register) == own {
+                        addresses = held.addresses[register];
+                    }
+                    addresses |= held.addresses[register];
+                }
+            }
+        } else {
+            for register in 0..16 {
+                let address = memory
+                    && [instruction.memory_base(), instruction.memory_index()]
+                        .into_iter()
+                        .any(|part| general_number(part) == Some(register));
+                if step.reads & (1 << register) != 0 && !address {
+                    addresses |= held.addresses[register];
+                    loaded |= held.loaded[register];
+                }
+            }
+            if memory && instruction.memory_size().size() == 8 {
+                loaded |= self.operand(instruction, held);
+            }
+            if instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Immediate64
+            {
+                addresses |= self.bit(instruction.immediate(1));
+            }
+        }
+        for register in 0..16 {
+            let mask = 1 << register;
+            if writes & mask == 0 {
+                continue;
+            }
+            if step.maybe & mask != 0 {
+                held.addresses[register] |= addresses;
+                held.loaded[register] |= loaded;
+            } else {
+                held.addresses[register] = addresses;
+                held.loaded[register] = loaded;
+            }
+        }
+    }
+}
+
+/// What the calls and jumps out of `ir` find in the argument registers of the
+/// values the function received there, on any way that leads to them: past a
+/// call on another way, round a loop, through one case of a switch. A call is
+/// taken to leave nothing in the registers `convention` lets it destroy,
+/// so a value counts only where a way without a call before leads to the place
+/// (or it was kept in a register that calls preserve).
+pub fn passed_on(ir: &FunctionIr, convention: CallConvention) -> PassedOn {
+    const COUNT: usize = 24;
+    let mut found = PassedOn::default();
+    let general = argument_registers(convention);
+    // Each argument register: its number here and its bit there.
+    let arguments: Vec<(usize, u32)> = (general.iter().enumerate())
+        .filter_map(|(bit, name)| Some((number(name)?, 1 << bit)))
+        .chain((0..general.len().min(8)).map(|at| (16 + at, 1 << (FLOAT_READS_SHIFT + at as u32))))
+        .collect();
+    let mut entry = [0u32; COUNT];
+    for &(register, bit) in &arguments {
+        entry[register] = bit;
+    }
+    let inside = places(ir);
+    let mut factory = InstructionInfoFactory::new();
+    let mut code = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut steps = Vec::with_capacity(block.instructions.len());
+        for source in &block.instructions {
+            let Some(step) = step(source, &mut factory) else {
+                found.open = true;
+                return found;
+            };
+            steps.push(step);
+        }
+        code.push(steps);
+    }
+    let Some(&first) = inside.get(&ir.entry) else {
+        found.open = true;
+        return found;
+    };
+    let destroyed = volatile(convention);
+    let mut to = BTreeSet::new();
+    let mut texts = BTreeSet::new();
+    let mut held_in: Vec<Option<([u32; COUNT], Sources)>> = vec![None; ir.blocks.len()];
+    held_in[first] = Some((entry, Sources::default()));
+    let mut pointers = Pointers::new();
+    let mut work = vec![first];
+    // Only a call or jump through a register or a computed address asks.
+    let asked = (code.iter().zip(&ir.blocks)).any(|(steps, block)| {
+        steps.iter().any(|step| match &step.call {
+            Some((callee, _)) => matches!(callee, Callee::Unseen),
+            None => leaves(step, &block.successors, &inside) == Some(None),
+        })
+    });
+    // Bits are only ever added to what a block starts with.
+    while let Some(position) = work.pop() {
+        let Some((mut held, mut sources)) = held_in[position] else {
+            continue;
+        };
+        let block = &ir.blocks[position];
+        let mut given = [None; COUNT];
+        for step in &code[position] {
+            let out = match &step.call {
+                Some((Callee::Direct(address), _)) => Some(Destination::Function(*address)),
+                Some((Callee::Slot(slot), _)) => Some(Destination::Slot(*slot)),
+                Some((Callee::Unseen, _)) => Some(Destination::Unknown),
+                None => leaves(step, &block.successors, &inside).map(|to| match to {
+                    Some(address) => Destination::Function(address),
+                    None if step.decoded.is_ip_rel_memory_operand() => {
+                        Destination::Slot(step.decoded.ip_rel_memory_address())
+                    }
+                    None => Destination::Unknown,
+                }),
+            };
+            let mut goes = Vec::from_iter(out);
+            if out == Some(Destination::Unknown) {
+                let from = pointers.through(&step.decoded, &sources);
+                goes.extend(pointers.listed(from).map(Destination::Slot));
+            }
+            for callee in goes {
+                to.extend(
+                    (arguments.iter())
+                        .filter(|(register, _)| held[*register] != 0)
+                        .map(|&(register, bit)| (callee, held[register], bit)),
+                );
+            }
+            if let Some(Destination::Function(callee)) = out {
+                let mut four = [None; 4];
+                for (into, (register, _)) in four.iter_mut().zip(&arguments[..general.len()]) {
+                    *into = given[*register];
+                }
+                texts.insert((callee, four));
+            }
+            for (register, given) in given.iter_mut().enumerate() {
+                if step.call.is_some() || step.writes & (1 << register) != 0 {
+                    *given = None;
+                }
+            }
+            if step.decoded.mnemonic() == Mnemonic::Lea
+                && step.decoded.is_ip_rel_memory_operand()
+                && let Some(register) = general_number(step.decoded.op0_register())
+            {
+                given[register] = Some(step.decoded.ip_rel_memory_address());
+            }
+            if step.call.is_some() {
+                let gone = destroyed & !handed_back(step.source);
+                for (register, held) in held.iter_mut().enumerate() {
+                    if gone & (1 << register) != 0 {
+                        *held = 0;
+                    }
+                }
+                for register in (0..16).filter(|register| gone & (1 << register) != 0) {
+                    sources.addresses[register] = 0;
+                    sources.loaded[register] = 0;
+                }
+                continue;
+            }
+            if asked {
+                pointers.follow(step, &mut sources);
+            }
+            let copy = copied_whole(&step.decoded);
+            let value = match copy {
+                Some((from, into)) => {
+                    let value = from.map_or(0, |from| held[from]);
+                    if into.is_none() {
+                        found.lost |= value;
+                    }
+                    value
+                }
+                None => 0,
+            };
+            for (register, held) in held.iter_mut().enumerate() {
+                if step.writes & !step.maybe & (1 << register) != 0 {
+                    *held = 0;
+                }
+            }
+            if let Some((_, Some(into))) = copy {
+                held[into] = value;
+            }
+        }
+        for &next in (block.successors.iter()).filter_map(|next| inside.get(next)) {
+            let known = held_in[next];
+            let mut joined = known.unwrap_or(([0; COUNT], Sources::default()));
+            for (all, held) in joined.0.iter_mut().zip(held) {
+                *all |= held;
+            }
+            joined.1.join(&sources);
+            if known != Some(joined) {
+                held_in[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    found.open = pointers.many;
+    found.texts = texts.into_iter().collect();
+    found.to = to.into_iter().collect();
+    found
+}
+
+/// The registers a move of a whole register, or of the lower half with the
+/// upper one cleared, names, from and into; `None` for one that [`Registers`]
+/// has no bit for.
+fn copied_whole(instruction: &Instruction) -> Option<(Option<usize>, Option<usize>)> {
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let (into, from) = (instruction.op0_register(), instruction.op1_register());
+    let whole = match instruction.mnemonic() {
+        Mnemonic::Mov => into.is_gpr64() && from.is_gpr64() || into.is_gpr32() && from.is_gpr32(),
+        Mnemonic::Movaps
+        | Mnemonic::Movapd
+        | Mnemonic::Movups
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu
+        | Mnemonic::Vmovaps
+        | Mnemonic::Vmovapd
+        | Mnemonic::Vmovups
+        | Mnemonic::Vmovupd
+        | Mnemonic::Vmovdqa
+        | Mnemonic::Vmovdqu => true,
+        _ => false,
+    };
+    let place = |register| match bit(register) {
+        0 => None,
+        mask => Some(mask.trailing_zeros() as usize),
+    };
+    whole.then(|| (place(from), place(into)))
 }
 
 /// Who takes what an integer argument register holds after a call: the bit's

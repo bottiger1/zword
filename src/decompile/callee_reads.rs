@@ -59,7 +59,7 @@ use super::calls::{
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
-use super::register_flow::{Late, LateUses, Registers, Writes};
+use super::register_flow::{Late, LateUses, PassedOn, Registers, Writes};
 use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -159,6 +159,10 @@ pub struct BodyReads {
     pub variadic_unless: Vec<(u64, u32)>,
     /// What the other fields leave out, for [`unread_may_take`].
     pub handed_on: HandedOn,
+    /// Microsoft x64: where the argument registers go on some way, for
+    /// [`takes_past`]. `forwarded`, `moved` and `handed_unknown` ask for every
+    /// way.
+    pub passed_on: PassedOn,
     /// Registers whose entry value the body reads or hands on after calls
     /// that must leave it alone (`register_flow::late_reads`); see
     /// [`StoredReads::argument_reads`].
@@ -4054,6 +4058,9 @@ fn analyze_within(
             }
         }
     }
+    if convention == CallConvention::MicrosoftX64 {
+        reads.passed_on = super::register_flow::passed_on(&ir, convention);
+    }
     if abi.is_some()
         && let Some(late) = super::register_flow::late_reads(&ir, convention)
     {
@@ -5893,7 +5900,8 @@ pub(crate) fn unread_may_take(
                         Destination::Slot(at) => match slot(at) {
                             Some(Bound::Function(to)) => work.push_back((to, 0, step + 1)),
                             Some(Bound::Takes(_)) => {}
-                            None if stack => return true,
+                            Some(Bound::Any) | None if stack => return true,
+                            Some(Bound::Any) => {}
                             None => {}
                         },
                         Destination::Unknown if stack => return true,
@@ -5929,21 +5937,33 @@ pub(crate) fn unread_may_take(
 /// Whether the function at `entry` may take an argument from position `first`
 /// on, under Microsoft x64: its code, or that of a function it hands one on to,
 /// reads its register or stack slot before anything is written there, or is not
-/// known. A function called or jumped to on the way may be answered for by its
-/// prototype, `stated`: how many arguments it takes. A jump through a pointer
-/// with the register as it came hands it to nobody knows whom. What a call
-/// leaves in an argument register is no argument of the caller's any more.
+/// known. A function called or jumped to on the way is asked the same, not its
+/// prototype: that may leave out what its code hands on. It counts where it
+/// finds the register as it came on whatever way leads there
+/// ([`BodyReads::passed_on`]). One through a pointer counts where the pointer
+/// may have been read from a fixed address or a table there, and `slot`, what
+/// it points to, or `stated`, the registers its type has parameters in, says
+/// that it takes the register: of any other nothing says that it does, and the
+/// function's own prototype says that nobody gave it one. Only a jump of
+/// `entry` itself that finds the register so on every way hands it on whatever
+/// it goes to. At most [`MAX_BODIES`] functions are asked; where there are
+/// more, one may take it. What a call leaves in an argument register is no
+/// argument of the caller's any more.
 ///
 /// [`unread_may_take`] asks more: that nothing can see what is there at all.
 pub(crate) fn takes_past(
     entry: u64,
     first: usize,
     body: impl Fn(u64) -> Option<BodyReads>,
-    stated: &dyn Fn(u64) -> Option<usize>,
+    slot: impl Fn(u64) -> Option<Bound>,
+    stated: &dyn Fn(Destination) -> Option<u32>,
+    conversions: impl Fn(u64) -> Option<usize>,
 ) -> bool {
     const REGISTERS: usize = 4;
     let both = |mask: u32| mask | mask << FLOAT_READS_SHIFT;
-    let registers = (first..REGISTERS).fold(0u32, |mask, at| mask | 1 << at);
+    // The general register and the XMM one of a position are asked about each
+    // for itself: a call that sets one leaves the other as it came.
+    let registers = both((first..REGISTERS).fold(0u32, |mask, at| mask | 1 << at));
     // Slot `k` is the argument at position `4 + k`.
     let slots = u32::MAX
         .checked_shl(first.saturating_sub(REGISTERS) as u32)
@@ -5963,11 +5983,14 @@ pub(crate) fn takes_past(
         let Some(reads) = body(at) else {
             return true;
         };
-        if reads.direct & both(registers) != 0
+        // A variadic function takes its XMM arguments from the general ones.
+        let variadic = reads.variadic_registers | reads.variadic_saves;
+        if reads.direct & registers != 0
             || reads.stack & slots != 0
-            || reads.variadic_registers != 0
-            || reads.variadic_saves != 0
-            || reads.handed_unknown & registers != 0
+            || variadic & registers != 0
+            || variadic != 0 && slots != 0
+            // Further on, a jump through such a pointer is what a call is.
+            || at == entry && reads.handed_unknown & registers != 0
             || reads.stack_handed.iter().any(|&(_, bit, _)| bit & registers != 0)
             // The destination may load a stack argument, where the function
             // has some of its own.
@@ -5975,28 +5998,74 @@ pub(crate) fn takes_past(
         {
             return true;
         }
-        let handed = (reads.forwarded.iter().map(|&(to, bits)| (to, bits, bits)))
-            .chain(reads.moved.iter().copied());
-        for (to, from, bits) in handed {
-            for index in 0..REGISTERS {
-                let bit = 1u32 << index;
-                // The register of the entry value goes in that of `bits`:
-                // where the two are masks, each in its own.
-                let taken = if from == bits {
-                    from & both(bit & registers) != 0
-                } else {
-                    bits & both(bit) != 0 && from & both(registers) != 0
-                };
-                if taken && stated(to).is_none_or(|count| index < count) {
-                    work.push((to, bit, 0));
+        let sometimes = &reads.passed_on;
+        if sometimes.open || sometimes.lost & registers != 0 {
+            return true;
+        }
+        let mut found = Vec::new();
+        for &(to, from, bit) in &sometimes.to {
+            if from & registers == 0 {
+                continue;
+            }
+            match to {
+                Destination::Function(to) => found.push((to, from, bit)),
+                Destination::Slot(at) => {
+                    if stated(to).is_some_and(|taken| taken & bit != 0) {
+                        return true;
+                    }
+                    match slot(at) {
+                        Some(Bound::Function(to)) => found.push((to, from, bit)),
+                        Some(Bound::Takes(taken)) if taken & bit != 0 => return true,
+                        Some(Bound::Any) => return true,
+                        _ => {}
+                    }
                 }
+                Destination::Unknown => {}
+            }
+        }
+        // What a variadic function takes is what its format asks for. A function
+        // that is given one directly may be one that joins strings, for all its
+        // prototype says; that keeps every register here.
+        let most = |to: u64| {
+            let variadic = || {
+                stated(Destination::Function(to)).is_some()
+                    || body(to).is_some_and(|reads| reads.variadic_saves != 0)
+            };
+            if at == entry || !variadic() {
+                return u32::MAX;
+            }
+            (sometimes.texts.iter())
+                .filter(|(callee, _)| *callee == to)
+                .map(|(_, texts)| {
+                    (texts.iter().enumerate())
+                        .filter_map(|(index, text)| Some(index + 1 + conversions((*text)?)?))
+                        .max()
+                        .map_or(u32::MAX, |count| {
+                            both((0..count.min(REGISTERS)).fold(0, |mask, at| mask | 1 << at))
+                        })
+                })
+                .reduce(|all, one| all | one)
+                .unwrap_or(u32::MAX)
+        };
+        let handed = (reads.forwarded.iter().map(|&(to, bits)| (to, bits, bits)))
+            .chain(reads.moved.iter().copied())
+            .chain(found);
+        for (to, from, bits) in handed {
+            // The register of the entry value goes in that of `bits`: where the
+            // two are masks, each in its own.
+            let given = match from == bits {
+                true => from & registers,
+                false if from & registers != 0 => bits,
+                false => 0,
+            };
+            let given = given & most(to);
+            if given != 0 {
+                work.push((to, given, 0));
             }
         }
         // A function that takes stack arguments finds this one's there.
         for &to in &reads.stack_forwarded {
-            if stated(to).is_none_or(|count| count > REGISTERS) {
-                work.push((to, 0, !reads.stack_stored));
-            }
+            work.push((to, 0, !reads.stack_stored));
         }
     }
     false
@@ -6008,36 +6077,41 @@ pub(crate) enum Bound {
     /// A function of the image.
     Function(u64),
     /// Another image's, which by its declaration takes at most these
-    /// argument registers and nothing on the stack.
+    /// argument registers, bits as in [`BodyReads::direct`], and nothing on
+    /// the stack.
     Takes(u32),
+    /// Another image's, declared with `...`.
+    Any,
 }
 
 /// The import the loader binds to `slot`, where its declaration is known: a
 /// row of the library prototype database, for a function proven to be the
 /// system library's own ([`Image::system_import`]), or the parameters its
-/// Itanium C++ symbol encodes. None for a variadic one.
+/// Itanium C++ symbol encodes.
 pub(crate) fn declared_import(
     image: &Image,
     slot: u64,
     convention: CallConvention,
 ) -> Option<Bound> {
-    use super::{callees, protos};
+    use super::{callees, calls, protos};
     let format = image.info.format.as_str();
     let registers = argument_registers(convention).len();
+    let mut numbers = false;
     let known = image.system_import(slot).and_then(|(library, name)| {
         let found = protos::lookup(protos::Family::for_format(format)?, Some(library), name)?;
+        numbers = calls::declared_numbers(convention, found.prototype).is_some();
         (found.name.stack_bytes_agree != Some(false))
             .then(|| callees::convert(found.prototype, format, &image.info.architecture))?
     });
     let parameters = match known {
-        Some(known) if known.variadic => return None,
+        Some(known) if known.variadic => return Some(Bound::Any),
         Some(known) => usize::from(known.parameters),
         None if convention == CallConvention::SysvAmd64 => {
             let name = image.import_slots().get(&slot)?.name.as_ref()?.0.as_str();
             let symbol = name.split_once('@').map_or(name, |(base, _)| base);
             let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
             if shape.variadic {
-                return None;
+                return Some(Bound::Any);
             }
             // Whatever the symbol leaves open may be there.
             shape.parameters
@@ -6048,7 +6122,13 @@ pub(crate) fn declared_import(
         }
         None => return None,
     };
-    (parameters <= registers).then(|| Bound::Takes((1 << parameters) - 1))
+    let taken = (1 << parameters.min(registers)) - 1;
+    let numbers = if numbers {
+        taken << FLOAT_READS_SHIFT
+    } else {
+        0
+    };
+    (parameters <= registers).then_some(Bound::Takes(taken | numbers))
 }
 
 /// The stack parameter slots the function at `entry` reads: those its
