@@ -3468,9 +3468,13 @@ mod callee_log {
         /// when empty.
         rax_ignored: BTreeSet<u64>,
         /// The addresses `CalleeSource::never_resumed` answered yes for.
-        /// Encoded last, only when not empty; the ignored RAX values are
-        /// then written even when empty.
+        /// Encoded after the ignored RAX values, which are then written even
+        /// when empty.
         unresumed: BTreeSet<u64>,
+        /// The addresses `CalleeSource::second_float_read` answered yes for.
+        /// Encoded last, only when not empty; the entries never resumed are
+        /// then written even when empty.
+        second_floats: BTreeSet<u64>,
     }
 
     /// [`DeclaredArguments`] as one number, from the low bit up: the least
@@ -3536,6 +3540,7 @@ mod callee_log {
                 && self.declared_arguments.is_empty()
                 && self.rax_ignored.is_empty()
                 && self.unresumed.is_empty()
+                && self.second_floats.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3558,7 +3563,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let ignored = !self.rax_ignored.is_empty() || !self.unresumed.is_empty();
+            let resumed = !self.unresumed.is_empty() || !self.second_floats.is_empty();
+            let ignored = !self.rax_ignored.is_empty() || resumed;
             let declared = !self.declared_arguments.is_empty() || ignored;
             let left = !self.left_alone.is_empty() || declared;
             let uses = !self.argument_uses.is_empty() || left;
@@ -3734,8 +3740,11 @@ mod callee_log {
             if ignored {
                 push_addresses(out, entry, &self.rax_ignored);
             }
-            if !self.unresumed.is_empty() {
+            if resumed {
                 push_addresses(out, entry, &self.unresumed);
+            }
+            if !self.second_floats.is_empty() {
+                push_addresses(out, entry, &self.second_floats);
             }
         }
 
@@ -4146,11 +4155,22 @@ mod callee_log {
                 BTreeSet::new()
             } else {
                 let unresumed = read_addresses(input, entry, "entry never resumed")?;
+                // Empty only when second numbers read follow: one encoding.
                 ensure!(
-                    !unresumed.is_empty(),
+                    !unresumed.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty section of entries never resumed"
                 );
                 unresumed
+            };
+            let second_floats = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let read = read_addresses(input, entry, "second number read")?;
+                ensure!(
+                    !read.is_empty(),
+                    "callee answers have an empty section of second numbers read"
+                );
+                read
             };
             let extension = Self {
                 defined_names,
@@ -4182,6 +4202,7 @@ mod callee_log {
                 declared_arguments,
                 rax_ignored,
                 unresumed,
+                second_floats,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4667,6 +4688,10 @@ mod callee_log {
             self.extension.unresumed.contains(&entry)
         }
 
+        fn second_float_read(&self, address: u64) -> bool {
+            self.extension.second_floats.contains(&address)
+        }
+
         fn part_owner(&self, entry: u64) -> Option<PartOwner> {
             self.extension.part_owners.get(&entry).copied()
         }
@@ -4835,6 +4860,19 @@ mod callee_log {
         /// unknown return type says, for the readable view's guess.
         fn direct_reads(&self, address: u64) -> crate::decompile::return_uses::DirectReads {
             self.inner.direct_reads(address)
+        }
+
+        /// What this run's image shows of the function's callers.
+        fn second_float_read(&self, address: u64) -> bool {
+            let answer = self.inner.second_float_read(address);
+            if answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .second_floats
+                    .insert(address);
+            }
+            answer
         }
 
         /// Not recorded either: it decides only the text of a constant's
@@ -5516,6 +5554,43 @@ mod callee_log_tests {
         let mut twice = bytes;
         *twice.last_mut().unwrap() = 0;
         assert!(CalleeLog::decode(&twice, 0x1064).is_err());
+        Ok(())
+    }
+
+    /// Functions whose callers read XMM1 replay from the log, after the
+    /// sections before them written empty, and beside a filled one.
+    #[test]
+    fn second_float_answers_round_trip_after_empty_sections() -> Result<()> {
+        struct Entries;
+        impl CalleeSource for Entries {
+            fn never_resumed(&self, _entry: u64, _code: &[(u64, u64)]) -> bool {
+                true
+            }
+            fn second_float_read(&self, address: u64) -> bool {
+                address != 0x1064
+            }
+        }
+        for resumed in [false, true] {
+            let recording = Recording::new(&Entries);
+            if resumed {
+                assert!(recording.never_resumed(0x1070, &[]));
+            }
+            let entries = [0x1064, 0x1087, 0x1080];
+            let answers = entries.map(|entry| recording.second_float_read(entry));
+            assert_eq!(answers, [false, true, true]);
+            let log = recording.into_log();
+            let bytes = log.encode(0x1064)?;
+            let replay = CalleeLog::decode(&bytes, 0x1064)?;
+            assert_eq!(replay, log);
+            assert_eq!(
+                entries.map(|entry| replay.second_float_read(entry)),
+                answers
+            );
+            assert_eq!(replay.never_resumed(0x1070, &[]), resumed);
+            let mut twice = bytes;
+            *twice.last_mut().unwrap() = 0;
+            assert!(CalleeLog::decode(&twice, 0x1064).is_err());
+        }
         Ok(())
     }
 

@@ -1595,6 +1595,24 @@ impl CallerIndex {
         answer
     }
 
+    /// Whether a direct call of `entry` in the image reads XMM1 after it as
+    /// the call left it: the second part of a System V structure of two
+    /// numbers. A caller that hands it on, to a return or a call, or whose
+    /// code could not be followed is none.
+    pub fn second_float_read(&self, entry: u64) -> bool {
+        let through = (targeted(&self.jumps, entry).iter())
+            .take(MAX_JUMPS)
+            .flat_map(|&(_, jump)| targeted(&self.calls, jump));
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = HashMap::new();
+        (targeted(&self.calls, entry).iter().chain(through))
+            .take(MAX_READERS)
+            .any(|&(_, next)| {
+                self.walk(next, XMM1, Mode::Readers, 0, &mut factory, &mut callees)
+                    .is_some_and(|outcome| outcome.read != 0)
+            })
+    }
+
     /// Where the code at `entry` jumps at once, for a function that is only
     /// a jump; `entry` otherwise.
     pub fn jumped_to(&self, entry: u64) -> u64 {

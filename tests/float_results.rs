@@ -587,3 +587,121 @@ fn a_float_of_a_copied_function_leaves_the_text_complete() {
         }
     }
 }
+
+const RUNNING: [&str; 2] = [
+    "float_results/running_results.dll",
+    "float_results/running_results.so",
+];
+
+/// A running value only its own loop reads, a number stored as well as
+/// returned on another path, and one made from stored numbers: each is the
+/// result. Under Microsoft x64 the counter left in RAX is none beside it.
+/// Under System V that counter may be the second part of a structure; only
+/// `edge_sum` computes a last value there that nothing else reads.
+#[test]
+fn a_running_value_is_the_result() {
+    let store = fixtures::Scratch::new("float_results_running");
+    let body = |image, function| exports::body(&exports::decompile(&store.0, image, function, &[]));
+    for (image, function, kind) in [
+        (RUNNING[0], "edge_sum", "float"),
+        (RUNNING[0], "spring_step", "float"),
+        (RUNNING[0], "root_between", "double"),
+        (RUNNING[0], "capped_sum", "float"),
+        (RUNNING[1], "edge_sum", "float"),
+    ] {
+        let text = body(image, function);
+        assert!(
+            text.contains(&format!("\n{kind} {function}(")),
+            "{image}\n{text}"
+        );
+        assert!(!text.contains("// partial"), "{image}\n{text}");
+        assert!(!text.contains("return;"), "{image}\n{text}");
+    }
+    let peak = body(RUNNING[0], "peak");
+    assert!(peak.contains("float peak("), "{peak}");
+    assert!(!peak.contains("// partial"), "{peak}");
+    for function in ["spring_step", "root_between", "capped_sum", "peak"] {
+        let text = body(RUNNING[1], function);
+        assert!(text.contains("// return type: unknown"), "{text}");
+    }
+}
+
+/// `struct { double first, second; }` whose second half is the argument that
+/// lies in XMM1 already: the sum is shown and marked where the function does
+/// not read that argument, and where it does but a caller reads both halves.
+/// A sum made with an argument there is the result alone.
+#[test]
+fn an_argument_left_in_xmm1_may_be_half_of_the_result() {
+    let store = fixtures::Scratch::new("float_results_second");
+    let body = |function| exports::body(&exports::decompile(&store.0, RUNNING[1], function, &[]));
+    for function in ["carried", "handed"] {
+        let text = body(function);
+        assert!(
+            text.contains(&format!("\n/*?*/ double {function}(")),
+            "{text}"
+        );
+        assert!(text.contains("// return type: unknown"), "{text}");
+        assert!(!text.contains("// partial"), "{text}");
+    }
+    let weighed = body("weighed");
+    assert!(weighed.contains("\ndouble weighed("), "{weighed}");
+}
+
+/// The sum beside the count of `struct { double; long long; }` is half of the
+/// result, the count left by a loop or copied from a parameter that other code
+/// reads; three floats fill XMM0 and XMM1, also behind the check of the stack
+/// protector: none is one sure number.
+#[test]
+fn half_of_a_structure_is_no_sure_result() {
+    let store = fixtures::Scratch::new("float_results_half");
+    let image = RUNNING[1];
+    for function in ["mean_of", "middle", "mean", "checked"] {
+        let text = exports::body(&exports::decompile(&store.0, image, function, &[]));
+        assert!(text.contains("// return type: unknown"), "{text}");
+        assert!(!text.contains(&format!("\nfloat {function}(")), "{text}");
+        assert!(!text.contains(&format!("\ndouble {function}(")), "{text}");
+    }
+}
+
+/// `smaller(larger(q, 0), 1)`: what the first call returned stays in XMM0,
+/// below the 1 written to XMM1 for the second.
+#[test]
+fn a_result_handed_to_the_next_call_is_an_argument() {
+    let store = fixtures::Scratch::new("float_results_nested");
+    for image in RUNNING {
+        let text = exports::body(&exports::decompile(&store.0, image, "clamped", &[]));
+        assert!(text.contains("\nfloat clamped("), "{image}\n{text}");
+        assert!(text.contains(" = __result_xmm0();"), "{image}\n{text}");
+        assert!(
+            text.contains("/*xmm0*/ v1, /*float*/ 1.0f"),
+            "{image}\n{text}"
+        );
+    }
+}
+
+/// cl keeps the computation of `x` and `y`, which nothing uses after the
+/// loops: the number it leaves in XMM0 is no sure result beside the int the
+/// call left in RAX.
+#[test]
+fn a_loop_nothing_uses_the_numbers_of_returns_none() {
+    let store = fixtures::Scratch::new("float_results_turned");
+    let text = exports::body(&exports::decompile(&store.0, RUNNING[0], "turned", &[]));
+    assert!(!text.contains("float turned("), "{text}");
+    let call = text.find("uint64_t v7 = sub_").expect("the call");
+    assert_eq!(
+        text[call..].matches("return /*?*/ v7;").count(),
+        2,
+        "{text}"
+    );
+}
+
+/// `tanf(acosf(x))`: the declarations of both say that they take the number,
+/// and nothing writes XMM0 between the calls.
+#[test]
+fn a_result_handed_to_a_library_function_is_its_argument() {
+    let store = fixtures::Scratch::new("float_results_slope");
+    let text = exports::body(&exports::decompile(&store.0, RUNNING[1], "slope", &[]));
+    assert!(text.contains("acosf(/*xmm0*/ xmm0);"), "{text}");
+    assert!(text.contains(" v1 = __result_xmm0();"), "{text}");
+    assert!(text.contains(" = tanf(/*xmm0*/ v1);"), "{text}");
+}

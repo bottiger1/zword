@@ -2541,6 +2541,10 @@ impl CalleeSource for CalleeNames {
         })
     }
 
+    fn second_float_read(&self, address: u64) -> bool {
+        (self.reads.as_ref()).is_some_and(|reads| reads.second_float_read(address))
+    }
+
     fn never_resumed(&self, entry: u64, code: &[(u64, u64)]) -> bool {
         (self.reads.as_ref()).is_some_and(|reads| reads.never_resumed(entry, code))
     }

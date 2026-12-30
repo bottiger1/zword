@@ -4227,6 +4227,13 @@ impl StoredReads {
         found
     }
 
+    /// Whether a direct call of the function at `entry` reads XMM1 after it
+    /// (`CallerIndex::second_float_read`).
+    pub fn second_float_read(&self, entry: u64) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.second_float_read(entry))
+    }
+
     fn caller_index(&self) -> Option<Arc<CallerIndex>> {
         let mut callers = self
             .callers

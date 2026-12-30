@@ -27,7 +27,7 @@ use crate::ssa::{FunctionSsa, SsaStatus, Variable, build_ssa, effect_variables};
 
 use super::calls::{self, CallTable, CalleeSource, NoCallees, Source};
 use super::confidence::{Confidence, ConfidenceSummary};
-use super::emit::{EmitError, Tree};
+use super::emit::{EmitError, SecondFloat, Tree};
 use super::emit_text::{self, EmitStats};
 use super::go_recovery::{self, GoRecoveryDocument};
 use super::hir::{self, Fate, IssueKind, Op, Status, Target, Terminator};
@@ -4427,6 +4427,7 @@ fn mixed_float_returns(function: &mut hir::Function) {
             // the result; another one shown is marked uncertain.
             Some((hir::RetLoc::Vector(var), _)) => {
                 float |= !function.sysv_float_returns
+                    || function.float_result.is_some()
                     || values.iter().any(|&(loc, value)| {
                         loc == hir::RetLoc::Vector(var)
                             && super::emit::sysv_float_result(function, var, value)
@@ -5531,14 +5532,36 @@ fn native_keeping(
                     callees,
                     calls::function_convention(&ir, side.as_ref()),
                 );
-                if renders_xmm_values
-                    && calls::function_convention(&ir, side.as_ref())
-                        == Some(CallConvention::MicrosoftX64)
+                if sysv_float
+                    || renders_xmm_values
+                        && calls::function_convention(&ir, side.as_ref())
+                            == Some(CallConvention::MicrosoftX64)
                 {
+                    let fixed = function
+                        .read_only
+                        .keys()
+                        .flat_map(|&load| {
+                            function.origins.members(function.value(load).origin).iter()
+                        })
+                        .filter_map(|&insn| function.insns.get(insn as usize))
+                        .map(|insn| insn.address)
+                        .collect();
+                    let second = if !sysv_float {
+                        SecondFloat::None
+                    } else if super::xmm_results::written_at_return(&ir, 1) {
+                        SecondFloat::Set
+                    } else if super::emit::takes_second_float(&function, &table)
+                        && !callees.second_float_read(function.entry)
+                    {
+                        SecondFloat::None
+                    } else {
+                        SecondFloat::Possible
+                    };
                     function.float_result = super::emit::float_result(
                         &function,
                         &table,
-                        super::xmm_results::written_for_return(&ir),
+                        super::xmm_results::written_for_return(&ir, float_abi, 0, &fixed),
+                        second,
                         super::xmm_results::rax_spent(&ir),
                     );
                 }
