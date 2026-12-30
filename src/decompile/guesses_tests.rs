@@ -618,15 +618,10 @@ fn a_byte_result_hands_on_calls_and_values_only_written_as_bytes() {
     assert_eq!(
         shown.lines().skip(1).collect::<Vec<_>>().join("\n"),
         "uint8_t /*~*/ f(struct C *this /*~*/) {\n\
-         \x20   uint8_t v2;\n\
          \x20   uint64_t v1 = sub_2000(this);\n\
          \x20   g_1 = v1;\n\
          \x20   if (this->field_8 == 0) return ((*v1)(this));\n\
-         \x20   if (v1 != 0) {\n\
-         \x20       v2 = 1;\n\
-         \x20   } else {\n\
-         \x20       v2 = 0;\n\
-         \x20   }\n\
+         \x20   uint8_t v2 = v1 != 0 ? 1 : 0;\n\
          \x20   return v2;\n\
          }"
     );

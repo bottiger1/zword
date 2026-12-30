@@ -39,6 +39,9 @@ pub mod cancel;
 mod case_values;
 #[cfg(test)]
 mod cast_types_tests;
+mod chosen;
+#[cfg(test)]
+mod chosen_tests;
 mod comment_only;
 #[cfg(test)]
 mod comment_only_tests;

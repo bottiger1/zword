@@ -662,6 +662,7 @@ fn rewrite(
         if let Some(header) = super::truth::header(lines) {
             crate::types::signs::complements(lines, header);
         }
+        super::chosen::apply(lines);
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
         super::quiet::mark_empty_arms(lines);
