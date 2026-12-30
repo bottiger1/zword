@@ -6,7 +6,8 @@
 //! the statement only moves its value, it is shown as a move of that type:
 //!
 //! - `a->x = 1.0f;` for a normal number's or a zero's bits, `a->x = b->x;`
-//!   for a copy between two places of one floating-point type,
+//!   for a copy between two places of one floating-point type (members, and
+//!   in the readable view those of the stack objects it declares),
 //!   `a->x = y;` for the bits of a value that is one already. SSE moves
 //!   copy every bit, and so does an assignment of one type. A NaN's, an
 //!   infinity's or a subnormal number's bits stay an integer: what the
@@ -43,6 +44,14 @@ pub(super) struct EnumArgument {
     /// The function called; None through a pointer.
     pub callee: Option<u64>,
 }
+
+/// How the text loads and stores the bits of a number in the frame, the type
+/// of that number and its bytes; and how it is shown.
+const FRAME_BITS: [(&str, &str, u64); 2] = [
+    ("*(uint32_t*)(", "float", 4),
+    ("*(uint64_t*)(", "double", 8),
+];
+const FRAME_NUMBER: [&str; 2] = ["*(float*)(", "*(double*)("];
 
 /// What a variable is declared as in place of the stored declaration.
 #[derive(Debug, Clone, PartialEq)]
@@ -488,6 +497,78 @@ impl Context<'_> {
         }
     }
 
+    /// The `float` and `double` members of the stack objects of `function`
+    /// that the readable view declares, where the text moves bits of the frame.
+    pub(super) fn frame_numbers(
+        &mut self,
+        function: &[SourceLine],
+        solved: &flow::Solved,
+    ) -> BTreeMap<i64, u64> {
+        let moved = function.iter().any(|line| {
+            (FRAME_BITS.iter()).any(|(bits, _, _)| line.text.contains(&format!("{bits}rsp - ")))
+        });
+        if !moved {
+            return BTreeMap::new();
+        }
+        let objects = self.quietly(|this| this.stack_types(function, solved));
+        let mut numbers = BTreeMap::new();
+        for (start, object) in &objects {
+            for (at, scalar) in &object.scalars {
+                let shared =
+                    (object.shared.iter()).any(|&(from, to)| from < at + scalar.bytes && *at < to);
+                let bytes = match scalar.spelled.as_str() {
+                    "float" => 4,
+                    "double" => 8,
+                    _ => continue,
+                };
+                if !shared && !scalar.qualified && !object.fixed {
+                    numbers.insert(start + at, bytes);
+                }
+            }
+        }
+        numbers
+    }
+
+    /// `places`, and those of the frame in `code` that are a `float` or
+    /// `double` member of a stack object ([`Context::frame_numbers`]).
+    fn with_frame(&self, code: &str, mut places: Vec<Place>) -> Vec<Place> {
+        if self.frame_numbers.is_empty() {
+            return places;
+        }
+        for ((bits, float, size), member) in FRAME_BITS.iter().zip(FRAME_NUMBER) {
+            for (start, _) in code.match_indices(bits) {
+                let open = start + bits.len();
+                let Some(close) = code[open..].find(')').map(|at| open + at) else {
+                    continue;
+                };
+                let end = close + 1;
+                let known = (code[open..close].strip_prefix("rsp - "))
+                    .and_then(|_| stack::stack_address(&code[open..close]))
+                    .is_some_and(|at| self.frame_numbers.get(&at) == Some(size));
+                if !known
+                    || places
+                        .iter()
+                        .any(|place| place.start < end && start < place.end)
+                {
+                    continue;
+                }
+                places.push(Place {
+                    start,
+                    end,
+                    member: format!("{member}{}", &code[open..end]),
+                    ty: Ty::Base {
+                        name: (*float).to_owned(),
+                        encoding: Encoding::Float,
+                        size: *size as u32,
+                    },
+                    read: Read::Integer { signed: false },
+                    bytes: *size,
+                });
+            }
+        }
+        places
+    }
+
     /// The `float` or `double` place the text at `start..end` moves the bits
     /// of.
     fn number_place<'p>(
@@ -501,9 +582,11 @@ impl Context<'_> {
                 && place.end <= end
                 && blank(code, place.end, end)
                 && matches!(place.read, Read::Integer { .. })
-                // A frame slot or a global is declared by the text itself,
-                // as an integer.
-                && place.member.contains("->")
+                // A variable, a frame slot or a global alone is declared by
+                // the text itself, as an integer.
+                && (place.member.contains('.') || place.member.contains("->")
+                    || place.member.starts_with(FRAME_NUMBER[0])
+                    || place.member.starts_with(FRAME_NUMBER[1]))
         })?;
         let size = self.number(&place.ty)?;
         (size == place.bytes).then_some((place, size))
@@ -642,6 +725,7 @@ impl Context<'_> {
                 continue;
             };
             let (places, _) = self.places_of(&function[*line]);
+            let places = self.with_frame(&codes[*line], places);
             let Some(place) = places.iter().find(|place| {
                 place.start == step.value.0
                     && place.end <= step.value.1
@@ -678,6 +762,7 @@ impl Context<'_> {
                         moves(code).iter().find(|step| step.value == (start, end))
                     {
                         let (places, _) = self.places_of(&function[line]);
+                        let places = self.with_frame(code, places);
                         numbers += usize::from(
                             self.number_place(&places, code, step.place)
                                 .is_some_and(|(_, bytes)| bytes == size)
@@ -840,6 +925,7 @@ impl Context<'_> {
         let Some(code) = operand::code(text) else {
             return;
         };
+        let places = self.with_frame(&code, places);
         self.stored_floats(&code, text, edits);
         let named = !self.retyped.is_empty()
             && (values(&code)
@@ -873,6 +959,14 @@ impl Context<'_> {
                 }) => *size,
                 Some(_) => continue,
                 None => match self.number_place(&places, &code, step.place) {
+                    // Other passes show a constant stored in a global or
+                    // the frame.
+                    Some((place, _))
+                        if !place.member.contains("->")
+                            && literal_value(code[step.value.0..step.value.1].trim()).is_some() =>
+                    {
+                        continue;
+                    }
                     Some((_, size)) => size,
                     None => match self.float_element(&code, step.place) {
                         Some((_, size)) => size,
