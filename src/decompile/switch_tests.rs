@@ -303,6 +303,81 @@ fn rounded_switch_checks_each_original_selector_before_rendering_cases() {
     assert!(text(&mismatched).contains("__jump_indirect"));
 }
 
+/// ```text
+/// 0x00: if (rcx <= first) goto 0x05
+/// 0x02: rcx &= 7; if (rcx >= 4) goto 0x100
+/// 0x05: jmp [0x5000 + ((rcx + 1 & ~1) >> 1) * 8]
+/// ```
+fn guarded_ways(first: u64) -> FunctionIr {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[5, 2],
+        vec![compare(read("rcx"), constant(first)), branch(5, Some("be"))],
+    );
+    ir.blocks[1] = block(
+        2,
+        &[0x100, 5],
+        vec![
+            write("rcx", and(read("rcx"), constant(7))),
+            compare(read("rcx"), constant(4)),
+            branch(0x100, Some("ae")),
+        ],
+    );
+    let index = Value::Binary {
+        op: BinaryOp::ShiftRight,
+        left: Box::new(and(add(read("rcx"), constant(1)), constant(!1))),
+        right: Box::new(constant(1)),
+        bits: 64,
+    };
+    ir.blocks.insert(
+        2,
+        block(
+            5,
+            &[0x10, 0x20, 0x30],
+            vec![write("r8", index), dispatch("r8")],
+        ),
+    );
+    ir
+}
+
+/// Each way into the dispatch bounds the value it brings, by 5 and by 3: the
+/// index is 0 to 3 and the switch tests it. With 7 in the first comparison
+/// the index can be 4, for which the table has no row.
+#[test]
+fn a_dispatch_behind_several_guards_is_a_switch_on_its_index() {
+    let mut proof = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    proof.encoding = "x86_64_pe_rounded_rva_u32".into();
+    proof.default_address = None;
+    proof.selector_proof = Some(SelectorProof::JoinedUnsigned {
+        compare_addresses: vec![0, 3],
+        source: "rcx".into(),
+        input_upper_bound: 5,
+        addend: 1,
+        mask: !1,
+        shift: 1,
+        calculation_addresses: vec![5],
+    });
+    let ir = guarded_ways(5);
+    let output = run(&ir, Some(pe_side(6, proof.clone())));
+    let source = text(&output);
+    assert!(source.contains(">> 1) {"), "{source}");
+    for case in ["case 0: case 2:", "case 1:", "case 3:"] {
+        assert!(source.contains(case), "{case}\n{source}");
+    }
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    traces(&ir, &output);
+
+    let wide = run(&guarded_ways(7), Some(pe_side(6, proof.clone())));
+    assert!(text(&wide).contains("__jump_indirect"));
+    let Some(SelectorProof::JoinedUnsigned { addend, .. }) = &mut proof.selector_proof else {
+        unreachable!()
+    };
+    *addend = 0;
+    let mismatched = run(&ir, Some(pe_side(6, proof)));
+    assert!(text(&mismatched).contains("__jump_indirect"));
+}
+
 #[test]
 fn the_tree_of_a_switch_runs_each_case_as_computed_by_hand() {
     let ir = table_dispatch();

@@ -40,6 +40,10 @@
 //! through a pointer the function did not make from the frame address. Compilers emit this for a `switch (p->field)` whose
 //! spills fall between the test and the dispatch.
 //!
+//! A dispatch without a default tests its index instead: a value masked to
+//! the table's size (`masked_selector`), or one rounded up from a value that
+//! a guard on every way into the dispatch bounds (`joined_selector`).
+//!
 //! The case labels are then exactly the values the guard admits, so the
 //! switch needs no default: no other value reaches it. What the switch
 //! takes for granted is what the jump table evidence does: memory at the
@@ -671,6 +675,21 @@ fn masked_selector(function: &Function, target: ValueId, rows: u64) -> Option<Va
         Op::Const(constant) => Some(constant.get() == u128::from(mask)),
         _ => None,
     };
+    found_once(function, target, |id| match function.value(id).op {
+        Op::Bin(BinaryOp::And, a, b) => {
+            (constant(a) == Some(true) || constant(b) == Some(true)).then_some(id)
+        }
+        _ => None,
+    })
+}
+
+/// What `wanted` finds among the values an address is computed from, not
+/// through what it finds. None when it finds two different things.
+fn found_once<T: PartialEq>(
+    function: &Function,
+    target: ValueId,
+    wanted: impl Fn(ValueId) -> Option<T>,
+) -> Option<T> {
     let mut found = None;
     let mut work = vec![target];
     let mut seen = 0;
@@ -679,15 +698,15 @@ fn masked_selector(function: &Function, target: ValueId, rows: u64) -> Option<Va
         if seen > MAX_EXPRESSION_NODES {
             return None;
         }
-        match &function.values.get(id as usize)?.op {
-            Op::Bin(BinaryOp::And, a, b)
-                if constant(*a) == Some(true) || constant(*b) == Some(true) =>
-            {
-                if found.is_some_and(|known| known != id) {
-                    return None;
-                }
-                found = Some(id);
+        let value = function.values.get(id as usize)?;
+        if let Some(this) = wanted(id) {
+            if found.as_ref().is_some_and(|known| *known != this) {
+                return None;
             }
+            found = Some(this);
+            continue;
+        }
+        match &value.op {
             Op::Bin(_, a, b) => work.extend([*a, *b]),
             Op::Not(v) | Op::Neg(v) | Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
             Op::Load { addr, .. } => work.push(*addr),
@@ -697,19 +716,82 @@ fn masked_selector(function: &Function, target: ValueId, rows: u64) -> Option<Va
     found
 }
 
+/// The index `((x + addend) & mask) >> shift` of a dispatch block that
+/// several guards lead to: each block in front of it compares the `x` it
+/// brings and lets in none above the recorded bound.
+fn joined_selector(
+    function: &Function,
+    dispatch: BlockId,
+    target: ValueId,
+    evidence: &JumpTableEvidence,
+) -> Option<ValueId> {
+    let Some(SelectorProof::JoinedUnsigned {
+        input_upper_bound,
+        addend,
+        mask,
+        shift,
+        ..
+    }) = &evidence.selector_proof
+    else {
+        return None;
+    };
+    let last = (input_upper_bound.checked_add(*addend)? & mask).checked_shr((*shift).into())?;
+    if last.checked_add(1)? != evidence.entries.len() as u64 {
+        return None;
+    }
+    let by = |id: ValueId, number: u64| {
+        super::address_constants::number(function, id) == Some(u128::from(number))
+    };
+    let source = |id: ValueId| {
+        let op = |id: ValueId| function.values.get(id as usize).map(|value| &value.op);
+        let Op::Bin(BinaryOp::ShiftRight, rounded, by_shift) = *op(id)? else {
+            return None;
+        };
+        let Op::Bin(BinaryOp::And, sum, by_mask) = *op(rounded)? else {
+            return None;
+        };
+        let Op::Bin(BinaryOp::Add, x, by_addend) = *op(sum)? else {
+            return None;
+        };
+        (function.value(id).bits == 64
+            && by(by_shift, (*shift).into())
+            && by(by_mask, *mask)
+            && by(by_addend, *addend))
+        .then_some(x)
+    };
+    let (index, x) = found_once(function, target, |id| source(id).map(|x| (id, x)))?;
+    let inputs = match &function.value(x).op {
+        Op::Phi { inputs, .. } if function.blocks[dispatch as usize].phis.contains(&x) => {
+            Some(inputs)
+        }
+        _ => None,
+    };
+    let preds = &function.blocks[dispatch as usize].preds;
+    let bounded = preds.iter().all(|&pred| {
+        let brought = match inputs {
+            Some(inputs) => inputs
+                .iter()
+                .find(|(block, _)| *block == pred)
+                .map(|&(_, value)| value),
+            None => Some(x),
+        };
+        pred != dispatch
+            && admitted(function, pred, dispatch)
+                .is_some_and(|(sel, high)| brought == Some(sel) && high <= *input_upper_bound)
+    });
+    (bounded && !preds.is_empty()).then_some(index)
+}
+
 /// The switch of a dispatch whose table index is bounded by a mask
-/// (`switch (x & 7)`): no guard, a case for every value the mask leaves,
-/// each evaluated to its row's destination.
+/// (`switch (x & 7)`), or by a guard on each way in: no default, a case for
+/// every value the index can take, each evaluated to its row's destination.
 fn masked(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
     aliasing: &Aliasing,
 ) -> Result<Switch, Refusal> {
-    if !evidence.encoding.starts_with("x86_64_")
-        || evidence.index_remap.is_some()
-        || evidence.selector_proof.is_some()
-    {
+    if !evidence.encoding.starts_with("x86_64_") || evidence.index_remap.is_some() {
         return Err(Refusal::NoGuard);
     }
     let block = function
@@ -726,7 +808,11 @@ fn masked(
     if rows > MAX_CASES {
         return Err(Refusal::TooManyCases);
     }
-    let sel = masked_selector(function, *target, rows).ok_or(Refusal::NoGuard)?;
+    let sel = match &evidence.selector_proof {
+        None => masked_selector(function, *target, rows),
+        Some(_) => joined_selector(function, dispatch, *target, evidence),
+    }
+    .ok_or(Refusal::NoGuard)?;
     let destination: HashMap<u64, u64> = evidence
         .entries
         .iter()

@@ -95,6 +95,18 @@ pub enum SelectorProof {
         shift: u8,
         calculation_addresses: Vec<u64>,
     },
+    /// As `RoundedUnsigned`, for a block that several comparisons lead to.
+    /// The index is the rounded value, which has a row for each it can take.
+    JoinedUnsigned {
+        compare_addresses: Vec<u64>,
+        source: String,
+        input_upper_bound: u64,
+        addend: u64,
+        #[serde(with = "rounded_mask")]
+        mask: u64,
+        shift: u8,
+        calculation_addresses: Vec<u64>,
+    },
 }
 
 mod rounded_mask {
@@ -255,6 +267,7 @@ pub(crate) fn infer_all(
                 .or_else(|| {
                     if pe_profile == PeSwitchProfile::Bounds {
                         bounds::infer(image, graph, block, &mut bounds_maps)
+                            .or_else(|| bounds::infer_joined(image, graph, block, &mut bounds_maps))
                     } else {
                         None
                     }

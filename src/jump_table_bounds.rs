@@ -1,4 +1,8 @@
 //! Original-byte proof for the bounded selector of a PE x64 vector-tail switch.
+//!
+//! The block that computes the index is entered either from one guard above
+//! it, or by jumps from several places, each behind a comparison of its own
+//! (a copy that skips its loop for few bytes: `cmp r8, 0x80; jbe tail`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,15 +47,89 @@ pub(super) fn infer<'a>(
     )
 }
 
+/// The table of a block entered from several places. Every transfer into
+/// the block follows a comparison of the same register with a constant, and
+/// the largest value any of them lets in bounds the index. The switch has no
+/// destination for other values.
+pub(super) fn infer_joined<'a>(
+    image: &Image,
+    graph: &'a FunctionGraph,
+    block: &'a Block,
+    maps: &mut Option<Option<Maps<'a>>>,
+) -> Option<Dispatch> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return None;
+    }
+    let calculation = calculation(block)?;
+    let maps = maps.get_or_insert_with(|| Maps::new(graph)).as_ref()?;
+    let setup = joined_setup(maps, block, calculation)?;
+    let row = image.pe_x64_unwind_owner_extent(graph.entry);
+    // A function that uses no stack has no unwind row: then no other
+    // function's row may cover what is read as its code.
+    let owner = row.clone().unwrap_or(graph.entry..u64::MAX);
+    let dispatch = finish(
+        graph,
+        maps,
+        &setup,
+        owner,
+        |address, length| image.read_static_dispatch_table(address, length).ok(),
+        |address| image.is_executable_address(address),
+    )?;
+    if row.is_none() {
+        let targets = dispatch.evidence.entries.iter();
+        let last = targets.map(|entry| entry.target_address).max()?;
+        let end = last.max(setup.calculation.jump.ip()).checked_add(1)?;
+        if image.pe_x64_overlaps_unwind_owner(graph.entry..end) {
+            return None;
+        }
+    }
+    Some(dispatch)
+}
+
+/// How control enters the block that computes the index.
+enum Entry {
+    /// From the comparison and guard directly above it.
+    Guard {
+        compare: Instruction,
+        guard: Instruction,
+    },
+    /// By the branches after these comparisons.
+    Joined { compares: Vec<u64> },
+}
+
 struct Setup<'a> {
-    compare: Instruction,
-    guard: Instruction,
-    calculations: [u64; 4],
+    entry: Entry,
+    /// Largest value of the source register, plus one.
+    limit: u64,
     setup: &'a Block,
+    calculation: Calculation,
+}
+
+impl Setup<'_> {
+    /// The instruction the protected range starts behind.
+    fn start(&self) -> u64 {
+        match &self.entry {
+            Entry::Guard { compare, .. } => compare.ip(),
+            Entry::Joined { .. } => self.setup.start,
+        }
+    }
+
+    fn default(&self) -> Option<u64> {
+        match &self.entry {
+            Entry::Guard { guard, .. } => Some(guard.near_branch_target()),
+            Entry::Joined { .. } => None,
+        }
+    }
+}
+
+/// `lea a, [s + 2^k - 1]; and a, -2^k; mov i, a; shr i, k;
+/// mov i32, [base + i*4 + table]; add i, base; jmp i`.
+struct Calculation {
+    source: Register,
+    calculations: [u64; 4],
     jump: Instruction,
     index: Register,
     base: Register,
-    limit: u64,
     addend: u64,
     mask: u64,
     shift: u8,
@@ -88,6 +166,68 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
         .blocks
         .iter()
         .find(|next| next.start == guard.next_ip())?;
+    let calculation = calculation(setup)?;
+    (calculation.source == compare.op0_register()).then_some(Setup {
+        entry: Entry::Guard { compare, guard },
+        limit,
+        setup,
+        calculation,
+    })
+}
+
+/// The bound of a block that only jumps behind comparisons enter.
+fn joined_setup<'a>(
+    maps: &Maps<'_>,
+    setup: &'a Block,
+    calculation: Calculation,
+) -> Option<Setup<'a>> {
+    let mut limit = 0;
+    let mut compares = Vec::new();
+    for branch in maps.incoming.get(&setup.start)? {
+        // The comparison ends where the branch starts, and is the only way
+        // to it. `prove_base` refuses a call into this path.
+        let &[before] = maps.incoming.get(branch)?.as_slice() else {
+            return None;
+        };
+        let record = *maps.records.get(&before)?;
+        let compare = decode(record)?;
+        let jump = decode(maps.records.get(branch)?)?;
+        if !matches!(compare.code(), Code::Cmp_rm64_imm8 | Code::Cmp_rm64_imm32)
+            || compare.op0_kind() != OpKind::Register
+            || compare.op0_register() != calculation.source
+            || compare.next_ip() != jump.ip()
+            || record.successors != [jump.ip()]
+            || !exact_guard_edges(&maps.records.get(branch)?.successors, &jump)
+            || jump.near_branch_target() == jump.next_ip()
+        {
+            return None;
+        }
+        let taken = jump.near_branch_target() == setup.start;
+        let bound = compare.immediate(1);
+        // The number of values, from 0, with which this edge is taken.
+        let below = match (jump.code(), taken) {
+            (Code::Jb_rel8_64 | Code::Jb_rel32_64, true)
+            | (Code::Jae_rel8_64 | Code::Jae_rel32_64, false) => bound,
+            (Code::Jbe_rel8_64 | Code::Jbe_rel32_64, true)
+            | (Code::Ja_rel8_64 | Code::Ja_rel32_64, false) => bound.checked_add(1)?,
+            _ => return None,
+        };
+        if !(1..=MAX_INPUTS).contains(&below) {
+            return None;
+        }
+        limit = limit.max(below);
+        compares.push(compare.ip());
+    }
+    compares.sort_unstable();
+    (limit > 0).then_some(Setup {
+        entry: Entry::Joined { compares },
+        limit,
+        setup,
+        calculation,
+    })
+}
+
+fn calculation(setup: &Block) -> Option<Calculation> {
     let records: &[_; 7] = setup.instructions.as_slice().try_into().ok()?;
     let [
         Some(lea),
@@ -101,7 +241,7 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
     else {
         return None;
     };
-    let mut expected = guard.next_ip();
+    let mut expected = setup.start;
     for (record, instruction) in records.iter().zip([lea, and, copy, shr, load, add, jump]) {
         if instruction.ip() != expected {
             return None;
@@ -117,7 +257,7 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
     let shift = shr.immediate8();
     let addend = (1_u64 << shift) - 1;
     let mask = !addend;
-    let source = compare.op0_register();
+    let source = lea.memory_base();
     let rounded = lea.op0_register();
     let index = copy.op0_register();
     let base = load.memory_base();
@@ -127,7 +267,6 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
         || registers.into_iter().any(|reg| !is_gpr64(reg))
         || lea.code() != Code::Lea_r64_m
         || lea.op1_kind() != OpKind::Memory
-        || lea.memory_base() != source
         || lea.memory_index() != Register::None
         || lea.memory_displacement64() != addend
         || and.code() != Code::And_rm64_imm8
@@ -152,15 +291,12 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
     {
         return None;
     }
-    Some(Setup {
-        compare,
-        guard,
+    Some(Calculation {
+        source,
         calculations: [lea.ip(), and.ip(), copy.ip(), shr.ip()],
-        setup,
         jump,
         index,
         base,
-        limit,
         addend,
         mask,
         shift,
@@ -176,24 +312,25 @@ fn finish(
     read_table: impl Fn(u64, usize) -> Option<(u64, Vec<u8>)>,
     executable: impl Fn(u64) -> bool,
 ) -> Option<Dispatch> {
-    let protected = setup.compare.ip().checked_add(1)?..setup.jump.next_ip();
-    if !owner.contains(&setup.compare.ip())
-        || !owner.contains(&setup.guard.near_branch_target())
+    let calculation = &setup.calculation;
+    let protected = setup.start().checked_add(1)?..calculation.jump.next_ip();
+    if !owner.contains(&setup.start())
+        || setup.default().is_some_and(|default| {
+            !owner.contains(&default) || !maps.block_starts.contains(&default)
+        })
         || protected.end > owner.end
         || protected.contains(&graph.entry)
-        || !maps
-            .block_starts
-            .contains(&setup.guard.near_branch_target())
     {
         return None;
     }
     check_protected(maps, setup, &protected)?;
     let (records, incoming) = (&maps.records, &maps.incoming);
-    let base = prove_base(maps, &owner, graph.entry, setup.compare.ip(), setup.base)?;
-    let table_address = base.checked_add_signed(setup.table_displacement as i64)?;
-    // The fallthrough proves an unsigned value below limit. Addition cannot
+    let base = prove_base(maps, &owner, graph.entry, setup.start(), calculation.base)?;
+    let table_address = base.checked_add_signed(calculation.table_displacement as i64)?;
+    // Every way in proves an unsigned value below limit. Addition cannot
     // wrap, so the rounded and shifted value stays in this exact row range.
-    let last_row = ((setup.limit - 1).checked_add(setup.addend)? & setup.mask) >> setup.shift;
+    let last_row = ((setup.limit - 1).checked_add(calculation.addend)? & calculation.mask)
+        >> calculation.shift;
     let count = last_row.checked_add(1)?;
     let length = count.checked_mul(ROW_BYTES)?;
     let table_end = table_address.checked_add(length)?;
@@ -261,30 +398,51 @@ fn finish(
         return None;
     }
 
+    let input_upper_bound = setup.limit - 1;
+    let source = register_name(calculation.source);
+    let calculation_addresses = calculation.calculations.to_vec();
+    let (guard_address, proof) = match &setup.entry {
+        Entry::Guard { compare, guard } => (
+            guard.ip(),
+            SelectorProof::RoundedUnsigned {
+                compare_address: compare.ip(),
+                source,
+                input_upper_bound,
+                addend: calculation.addend,
+                mask: calculation.mask,
+                shift: calculation.shift,
+                calculation_addresses,
+            },
+        ),
+        Entry::Joined { compares } => (
+            setup.start(),
+            SelectorProof::JoinedUnsigned {
+                compare_addresses: compares.clone(),
+                source,
+                input_upper_bound,
+                addend: calculation.addend,
+                mask: calculation.mask,
+                shift: calculation.shift,
+                calculation_addresses,
+            },
+        ),
+    };
     Some(Dispatch {
-        compare_address: setup.compare.ip(),
+        compare_address: setup.start(),
         protected_start: protected.start,
-        jump_address: setup.jump.ip(),
+        jump_address: calculation.jump.ip(),
         evidence: JumpTableEvidence {
             encoding: "x86_64_pe_rounded_rva_u32".to_owned(),
-            selector: register_name(setup.index),
-            guard_address: setup.guard.ip(),
+            selector: register_name(calculation.index),
+            guard_address,
             alternate_guard_address: None,
             reentry_guards: Vec::new(),
-            default_address: Some(setup.guard.near_branch_target()),
+            default_address: setup.default(),
             table_address,
             table_file_offset: file_offset,
             target_base: Some(base),
             index_remap: None,
-            selector_proof: Some(SelectorProof::RoundedUnsigned {
-                compare_address: setup.compare.ip(),
-                source: register_name(setup.compare.op0_register()),
-                input_upper_bound: setup.limit - 1,
-                addend: setup.addend,
-                mask: setup.mask,
-                shift: setup.shift,
-                calculation_addresses: setup.calculations.to_vec(),
-            }),
+            selector_proof: Some(proof),
             entries: cases,
             assumptions: Vec::new(),
         },
@@ -384,9 +542,12 @@ fn check_protected(maps: &Maps<'_>, setup: &Setup<'_>, protected: &Range<u64>) -
         .instructions
         .iter()
         .map(|r| r.address)
-        .chain([setup.guard.ip()])
+        .chain(match &setup.entry {
+            Entry::Guard { guard, .. } => Some(guard.ip()),
+            Entry::Joined { .. } => None,
+        })
         .collect();
-    let permitted = |address: u64| address == setup.compare.ip() || allowed.contains(&address);
+    let permitted = |address: u64| address == setup.start() || allowed.contains(&address);
     if maps.call_targets.range(protected.clone()).next().is_some()
         || maps
             .block_starts
@@ -405,7 +566,7 @@ fn check_protected(maps: &Maps<'_>, setup: &Setup<'_>, protected: &Range<u64>) -
             let end = Maps::end(maps.records.get(&source)?);
             if !allowed.contains(&target)
                 || !permitted(source)
-                || source == setup.jump.ip()
+                || source == setup.calculation.jump.ip()
                 || end != target
             {
                 return None;
@@ -663,6 +824,117 @@ mod tests {
         let mut modified = fixture();
         modified.blocks[1].instructions[1].bytes = "4981f821000000".to_owned();
         assert_eq!(prove(&modified).unwrap().evidence.entries.len(), 2);
+    }
+
+    const FIRST: u64 = 0x2007;
+    const FIRST_JUMP: u64 = 0x200e;
+    const AGAIN: u64 = 0x2010;
+    const LAST: u64 = 0x2013;
+    const LAST_JUMP: u64 = 0x201a;
+    const JOIN: u64 = 0x201c;
+
+    /// `cmp r8, 0x100; jbe tail; again: nop; cmp r8, 0x100; jae again; tail:`
+    fn joined() -> FunctionGraph {
+        let mut graph = fixture();
+        graph.blocks[0].instructions.extend([
+            next(FIRST, &[0x49, 0x81, 0xf8, 0, 1, 0, 0]),
+            record(FIRST_JUMP, &[0x76, 0x0c], &[JOIN, AGAIN]),
+        ]);
+        graph.blocks[0].successors = vec![JOIN, AGAIN];
+        graph.blocks[1] = block(vec![
+            next(AGAIN, &[0x0f, 0x1f, 0x00]),
+            next(LAST, &[0x49, 0x81, 0xf8, 0, 1, 0, 0]),
+            record(LAST_JUMP, &[0x73, 0xf4], &[AGAIN, JOIN]),
+        ]);
+        let tail = &mut graph.blocks[2];
+        for instruction in &mut tail.instructions {
+            instruction.address = instruction.address - SETUP + JOIN;
+            for next in &mut instruction.successors {
+                *next = *next - SETUP + JOIN;
+            }
+        }
+        tail.start = JOIN;
+        graph
+    }
+
+    fn prove_joined(graph: &FunctionGraph) -> Option<Dispatch> {
+        let maps = Maps::new(graph)?;
+        let block = &graph.blocks[2];
+        let setup = joined_setup(&maps, block, calculation(block)?)?;
+        finish(
+            graph,
+            &maps,
+            &setup,
+            ENTRY..0x2100,
+            |address, length| {
+                (address == TABLE).then(|| {
+                    (
+                        0x100,
+                        ((CASE - BASE) as u32).to_le_bytes().repeat(length / 4),
+                    )
+                })
+            },
+            |address| address == CASE,
+        )
+    }
+
+    /// The first way in brings 0 to 256, the second 0 to 255: 256 rounds to
+    /// row 8, so the table has nine rows and no other destination.
+    #[test]
+    fn every_way_into_the_block_bounds_the_index() {
+        let mut graph = joined();
+        let first = prove_joined(&graph).unwrap();
+        assert_eq!(first.evidence.entries.len(), 9);
+        assert_eq!(first.evidence.default_address, None);
+        assert_eq!(first.protected_start, JOIN + 1);
+        assert!(matches!(
+            &first.evidence.selector_proof,
+            Some(SelectorProof::JoinedUnsigned {
+                compare_addresses,
+                input_upper_bound: 256,
+                ..
+            }) if *compare_addresses == [FIRST, LAST]
+        ));
+        let tail = &mut graph.blocks[2];
+        tail.instructions.last_mut().unwrap().successors = vec![CASE];
+        tail.successors = vec![CASE];
+        assert!(prove_joined(&graph).is_some());
+
+        // 0x101 in the first comparison lets 257 in, which has row 9.
+        let mut wider = joined();
+        wider.blocks[0].instructions[1].bytes = "4981f801010000".to_owned();
+        assert_eq!(prove_joined(&wider).unwrap().evidence.entries.len(), 10);
+    }
+
+    #[test]
+    fn a_way_into_the_block_without_a_bound_refuses_the_table() {
+        for (block, instruction, bytes) in [
+            (0, 1, "4981f901010000"), // compares r9
+            (0, 1, "4181f800010000"), // compares the low half
+            (0, 2, "7e0c"),           // signed JLE
+            (0, 2, "770c"),           // JA enters with the values above
+            (0, 2, "750c"),           // JNE
+            (1, 2, "76f4"),           // the way on holds the values above
+            (1, 0, "4d31d2"),         // XOR clears the base in the loop
+        ] {
+            let mut graph = joined();
+            graph.blocks[block].instructions[instruction].bytes = bytes.to_owned();
+            assert!(
+                prove_joined(&graph).is_none(),
+                "{block}/{instruction}: {bytes}"
+            );
+        }
+        for target in [FIRST_JUMP, LAST_JUMP, JOIN, JOIN + 1, JOIN + 4] {
+            let mut graph = joined();
+            graph.call_targets.push(target);
+            assert!(prove_joined(&graph).is_none(), "{target:#x}");
+        }
+        // Another block jumps to the calculation, into it, or to a branch.
+        for target in [JOIN, JOIN + 4, FIRST_JUMP, LAST_JUMP] {
+            let mut graph = joined();
+            graph.blocks[3] = block(vec![record(CASE, &[0xeb, 0x00], &[target])]);
+            assert!(prove_joined(&graph).is_none(), "{target:#x}");
+        }
     }
 
     #[test]
