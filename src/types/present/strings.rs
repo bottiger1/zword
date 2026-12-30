@@ -26,7 +26,7 @@ use crate::decompile::guesses::{code_ranges, in_code};
 use crate::decompile::literals::{self, StringWindow, string_literal};
 
 /// The address `&g_5000`, or `(uint64_t)&g_5000`, is.
-fn placeholder(text: &str) -> Option<u64> {
+pub(super) fn placeholder(text: &str) -> Option<u64> {
     let text = text.strip_prefix("(uint64_t)").unwrap_or(text);
     let digits = text.strip_prefix("&g_")?;
     let hexadecimal = digits.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -128,7 +128,7 @@ fn conversions(text: &str) -> Option<Vec<bool>> {
 }
 
 /// The length of the string literal `text` starts with.
-fn literal_length(text: &str) -> Option<usize> {
+pub(in crate::types) fn literal_length(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 1;
     while *bytes.get(at)? != b'"' {
@@ -568,7 +568,7 @@ impl Context<'_> {
 
     /// The literal of one character or none at `address`, where its symbol
     /// says that one of that size and of `char` is there, and what ends there.
-    fn short_literal(&self, address: u64) -> Option<(String, Before)> {
+    pub(super) fn short_literal(&self, address: u64) -> Option<(String, Before)> {
         let (size, before) = globals::short_literal(self.set, address)?;
         let (bytes, _) = self.neighbours?.string_at(address, 2)?;
         let length = bytes.iter().position(|&byte| byte == 0)? as u64 + 1;
@@ -860,6 +860,10 @@ impl Context<'_> {
                         returned && text.trim_start().starts_with("return ") || char_variable(value)
                     }
                     ValuePlace::Given { target } => char_variable(target),
+                    // Every value of it is text.
+                    ValuePlace::Value { target } => {
+                        char_variable(target) && self.number_pointers.contains(target)
+                    }
                     ValuePlace::Returned => returned,
                     ValuePlace::Other => false,
                 };
@@ -918,7 +922,11 @@ enum ValuePlace<'t> {
         target: &'t str,
     },
     Returned,
-    /// An argument, or a value of a variable.
+    /// To a variable, otherwise.
+    Value {
+        target: &'t str,
+    },
+    /// An argument.
     Other,
 }
 
@@ -998,7 +1006,7 @@ fn value_place<'t>(
         return Some(if guarded {
             ValuePlace::Given { target }
         } else {
-            ValuePlace::Other
+            ValuePlace::Value { target }
         });
     }
     if before.ends_with("return ") {

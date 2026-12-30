@@ -121,6 +121,9 @@ fn divisor(a: i64, b: i64) -> i64 {
     a
 }
 
+/// The step in the chain of a variable that is given a literal.
+pub(super) const OF_LITERAL: &str = "the text of a literal";
+
 /// How the stored text declares a variable.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Decl {
@@ -170,6 +173,8 @@ pub(crate) enum Write {
     /// `v = w != 0 ? w : (uint64_t)&g_5000;`: `w`, or a constant's address
     /// for its null.
     Chosen(String),
+    /// `v = (uint64_t)"text";`
+    Literal,
     /// Any other value.
     Value,
     /// `v++`, `v += n`, `&v`: changed in place or through its address.
@@ -1466,6 +1471,9 @@ impl Body {
         if let Some(found) = line.lone(&range).filter(|&found| line.variable(found)) {
             return Write::Copy(text[line.span(found)].to_owned());
         }
+        if value.starts_with('"') && super::present::literal_length(value) == Some(value.len()) {
+            return Write::Literal;
+        }
         // A global, or its address.
         if let Some(at) = line.address(&range) {
             return Write::Global { at, address: true };
@@ -1812,6 +1820,27 @@ pub(crate) trait Facts {
     /// Whether `ty` points to a number whose type, as it is spelled, the
     /// signs of the text are read by: not `u8 *` of a typedef.
     fn to_plain_number(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// Whether `ty` is a pointer to plain `char`, `const` or not.
+    fn to_char(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// `const char *`.
+    fn text(&self) -> Option<Ty> {
+        None
+    }
+    /// Whether a place of type `ty` takes a `const char *` as it is.
+    fn takes_text(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// Whether argument `index` of `callee` may be a `const char *` as it is:
+    /// the prototype takes one there, or there is none.
+    fn text_param(&self, _callee: u64, _index: usize) -> bool {
+        true
+    }
+    /// Whether a symbol says that a literal of `char` is at `address`.
+    fn literal(&self, _address: u64) -> bool {
         false
     }
     /// Whether two types are the same type.
@@ -2576,7 +2605,7 @@ impl Solver<'_, '_> {
                 })
             }
             Write::Null => Evaluated::Null,
-            Write::Value => Evaluated::Unknown,
+            Write::Value | Write::Literal => Evaluated::Unknown,
             Write::Times(_) => Evaluated::Unknown,
             Write::Step(_) | Write::Modified => Evaluated::Modified,
         }
@@ -3110,11 +3139,23 @@ impl Solver<'_, '_> {
                     continue;
                 }
                 let mut one: Option<Fact> = None;
+                // Text the image holds, which the source has as a literal.
+                let literal = |solver: &Self, write: &Write| match write {
+                    Write::Literal => true,
+                    Write::Global { at, address: true } => solver.facts.literal(*at),
+                    _ => false,
+                };
+                let text = var.writes.iter().any(|write| literal(self, write));
                 let every = var
                     .writes
                     .iter()
                     .all(|write| match self.evaluate(write, found, 0) {
+                        _ if literal(self, write) => true,
                         Evaluated::Null => true,
+                        Evaluated::Typed(fact) if text => {
+                            one.get_or_insert(fact.clone());
+                            self.facts.to_char(&fact.ty)
+                        }
                         Evaluated::Typed(fact) if self.facts.to_number(&fact.ty) => match &one {
                             Some(known) => self.facts.same(&known.ty, &fact.ty),
                             None => {
@@ -3124,7 +3165,20 @@ impl Solver<'_, '_> {
                         },
                         _ => false,
                     });
-                if every && one.is_some() {
+                // A copy of such a variable is one too.
+                let copied = |fact: &Fact| fact.chain.iter().any(|step| step == OF_LITERAL);
+                let text = text || one.as_ref().is_some_and(copied);
+                let ty = (every && text).then(|| self.facts.text()).flatten();
+                if let Some(ty) = ty {
+                    if self.no_text(var, found) {
+                        continue;
+                    }
+                    // First: a long chain takes no more steps.
+                    let mut chain = vec![OF_LITERAL.to_owned()];
+                    chain.extend(one.into_iter().flat_map(|fact| fact.chain));
+                    chain.truncate(MAX_CHAIN);
+                    added.push(((*name).clone(), Fact { ty, chain }));
+                } else if every && one.is_some() {
                     added.extend(one.map(|fact| ((*name).clone(), fact)));
                 } else if let Some(fact) = self.kept_as(name, var, found) {
                     added.push(((*name).clone(), fact));
@@ -3235,31 +3289,50 @@ impl Solver<'_, '_> {
     fn otherwise(&mut self, var: &Evidence, ty: &Ty, found: &Found) -> bool {
         self.facts.to_const(ty)
             || var.sinks.iter().any(|sink| {
-                let place = match sink {
-                    Sink::Argument { call, index } => {
-                        let site = &self.body.calls[*call];
-                        let Callee::At(callee) = site.callee else {
-                            return false;
-                        };
-                        let count = (!site.open).then_some(site.args.len());
-                        (self.facts)
-                            .callee_param(callee, *index, count, !site.doubtful)
-                            .map(|fact| fact.ty)
-                    }
-                    Sink::Returned => self.facts.stated_return(),
-                    Sink::Global(at) => self.facts.global(*at),
-                    Sink::Store { base, offset } => {
-                        let Some(holder) = self.known(base, found, 0) else {
-                            return false;
-                        };
-                        (self.facts)
-                            .member(&holder.ty, *offset, self.pointer_bytes)
-                            .map(|(ty, _)| ty)
-                    }
-                    Sink::Begins(_) => None,
-                };
+                let place = self.place(sink, found).flatten();
                 place.is_some_and(|place| !self.facts.stored_as(ty, &place))
             })
+    }
+
+    /// Whether a place other than an argument of a function nothing is known
+    /// of may need a conversion to take `var` as a `const char *`.
+    fn no_text(&mut self, var: &Evidence, found: &Found) -> bool {
+        var.sinks.iter().any(|sink| {
+            let place = match sink {
+                Sink::Argument { call, index } => match self.body.calls[*call].callee {
+                    Callee::At(callee) => return !self.facts.text_param(callee, *index),
+                    _ => (self.argument(*call, *index, found, 0)).map(|fact| Some(fact.ty)),
+                },
+                _ => self.place(sink, found),
+            };
+            place.is_some_and(|place| place.is_none_or(|ty| !self.facts.takes_text(&ty)))
+        })
+    }
+
+    /// What `sink` is stated to be: `None` for an argument nothing states and
+    /// for what is no place of a value, `Some(None)` for another place nothing
+    /// states.
+    fn place(&mut self, sink: &Sink, found: &Found) -> Option<Option<Ty>> {
+        Some(match sink {
+            Sink::Argument { call, index } => {
+                let site = &self.body.calls[*call];
+                let Callee::At(callee) = site.callee else {
+                    return None;
+                };
+                let count = (!site.open).then_some(site.args.len());
+                let fact = (self.facts).callee_param(callee, *index, count, !site.doubtful);
+                return fact.map(|fact| Some(fact.ty));
+            }
+            Sink::Returned => self.facts.stated_return(),
+            Sink::Global(at) => self.facts.global(*at),
+            Sink::Store { base, offset } => {
+                let holder = self.known(base, found, 0);
+                holder
+                    .and_then(|holder| (self.facts).member(&holder.ty, *offset, self.pointer_bytes))
+                    .map(|(ty, _)| ty)
+            }
+            Sink::Begins(_) => return None,
+        })
     }
 
     /// The pointer to a number `var` is of by the members it is stored to:
@@ -4011,6 +4084,26 @@ pub(crate) trait Stated {
     fn to_plain_number(&self, _ty: &Ty) -> bool {
         false
     }
+    /// See [`Facts::to_char`].
+    fn to_char(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// See [`Facts::text`].
+    fn text(&self) -> Option<Ty> {
+        None
+    }
+    /// See [`Facts::takes_text`].
+    fn takes_text(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// See [`Facts::text_param`].
+    fn text_param(&self, _signature: &super::model::Signature, _index: usize) -> bool {
+        true
+    }
+    /// See [`Facts::literal`].
+    fn literal(&self, _address: u64) -> bool {
+        false
+    }
     fn same(&self, a: &Ty, b: &Ty) -> bool;
     /// See [`Facts::begins`].
     fn begins(&self, _outer: &Ty, _inner: &Ty) -> bool {
@@ -4487,6 +4580,27 @@ impl Facts for Function<'_, '_> {
 
     fn to_plain_number(&self, ty: &Ty) -> bool {
         self.propagator.stated.to_plain_number(ty)
+    }
+
+    fn to_char(&self, ty: &Ty) -> bool {
+        self.propagator.stated.to_char(ty)
+    }
+
+    fn text(&self) -> Option<Ty> {
+        self.propagator.stated.text()
+    }
+
+    fn takes_text(&self, ty: &Ty) -> bool {
+        self.propagator.stated.takes_text(ty)
+    }
+
+    fn text_param(&self, callee: u64, index: usize) -> bool {
+        let stated = &self.propagator.stated;
+        (stated.signature(callee)).is_none_or(|signature| stated.text_param(&signature, index))
+    }
+
+    fn literal(&self, address: u64) -> bool {
+        self.propagator.stated.literal(address)
     }
 
     fn same(&self, a: &Ty, b: &Ty) -> bool {
