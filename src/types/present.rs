@@ -1868,7 +1868,12 @@ fn apply_under(
     }
     // The types the set states, carried to the variables that hold the
     // same values ([`flow`]).
-    let body = Arc::new(flow::Body::read(function, entry, pointer_size));
+    let body = Arc::new(flow::Body::read_apart(
+        function,
+        entry,
+        pointer_size,
+        context.abi.name == "sysv-x86_64",
+    ));
     context.decls = body.decls.clone();
     context.global_names = global_names(function.iter().chain(lines));
     context.header_params = body.params.clone();
@@ -2814,6 +2819,25 @@ pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usi
     argument_list(text, after).map(|(spans, _)| spans)
 }
 
+/// [`call_arguments`] of a stored text for System V, in the order of the
+/// registers: the integer ones, the floating-point ones, and the `?` of a list
+/// that may go on. The text has them so unless the callee's symbol says where
+/// among the others the floating-point ones go.
+pub(crate) fn register_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
+    let mut spans = call_arguments(text, after)?;
+    spans.sort_by_key(|&(from, to)| register_class(&text[from..to]));
+    Some(spans)
+}
+
+/// The place of the argument `text` in [`register_arguments`].
+pub(crate) fn register_class(text: &str) -> u8 {
+    let text = text.trim();
+    match text {
+        "?" => 2,
+        _ => u8::from(calls::in_number_register(text)),
+    }
+}
+
 /// [`call_arguments`], and where the parenthesis that closes the list is.
 pub(crate) fn argument_list(text: &str, after: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     if !text[after..].starts_with('(') {
@@ -3095,8 +3119,7 @@ pub(crate) fn propagation_report(
 ) -> Value {
     use flow::World;
     use std::collections::{BTreeSet, VecDeque};
-    let pointer_bytes = store::config_of(after).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-    let stored = flow::Stored::new(session, pointer_bytes);
+    let stored = flow::Stored::new(session, after);
     // Without a finished sweep only the function itself is looked at.
     let pin = |function: u64| {
         (function == entry || fields::sweep_texts(session).is_some())
@@ -5079,7 +5102,7 @@ impl Context<'_> {
         if bools.is_empty() {
             return;
         }
-        let Some(spans) = call_arguments(text, after) else {
+        let Some(spans) = self.listed_arguments(text, after) else {
             return;
         };
         // System V: the integer arguments come first; one after a
@@ -11043,7 +11066,7 @@ impl Context<'_> {
                 .as_deref()
                 .and_then(Block::named)
                 .or_else(|| Block::named(name));
-            let arguments = call_arguments(code, open);
+            let mut arguments = call_arguments(code, open);
             if let Some(block) = block {
                 out.extend(self.covered_by_block(code, block, arguments.as_deref()));
                 continue;
@@ -11080,7 +11103,13 @@ impl Context<'_> {
                 }
                 continue;
             }
-            let signature = callee.and_then(|address| self.callee_signature(address));
+            let mut signature = callee.and_then(|address| self.callee_signature(address));
+            if let (Some(callee), Some(shown)) = (callee, &arguments) {
+                match self.as_listed(line, callee, shown) {
+                    Some(listed) => arguments = Some(listed),
+                    None => signature = None,
+                }
+            }
             let unnamed = known.is_none() && name.starts_with("sub_");
             out.extend(self.covered_by_callee(
                 line,
@@ -11092,6 +11121,43 @@ impl Context<'_> {
             ));
         }
         out
+    }
+
+    /// The arguments of a call in the stored `text`, each where
+    /// [`Self::printed_position`] says.
+    fn listed_arguments(&self, text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
+        if self.abi.name == "sysv-x86_64" {
+            register_arguments(text, after)
+        } else {
+            call_arguments(text, after)
+        }
+    }
+
+    /// `shown`, the arguments of a call of `callee` in a text that shows the
+    /// stored `line`, in the order of [`Self::listed_arguments`]. None where
+    /// the line's calls of it do not agree on that.
+    fn as_listed<T: Copy>(&self, line: &SourceLine, callee: u64, shown: &[T]) -> Option<Vec<T>> {
+        let mut orders = (line.tokens.iter())
+            .filter(|token| called(token) == Some(callee))
+            .filter_map(|token| {
+                let after = token.start as usize + usize::from(token.len);
+                let stored = call_arguments(&line.text, after)?;
+                let listed = self.listed_arguments(&line.text, after)?;
+                (listed.iter())
+                    .map(|span| stored.iter().position(|other| other == span))
+                    .collect::<Option<Vec<usize>>>()
+            });
+        let Some(first) = orders.next() else {
+            return Some(shown.to_vec());
+        };
+        let sorted = first.is_sorted();
+        if orders.any(|other| other != first && !(sorted && other.is_sorted())) {
+            return None;
+        }
+        if sorted {
+            return Some(shown.to_vec());
+        }
+        (first.len() == shown.len()).then(|| first.iter().map(|&at| shown[at]).collect())
     }
 
     /// The `_Bool`s a callee may leave another byte in through one of

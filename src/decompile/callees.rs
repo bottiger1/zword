@@ -536,6 +536,9 @@ pub struct CalleeNames {
     /// The argument counts the C++ symbols of the functions the image
     /// defines or imports allow ([`symbol_bounds`]), by address.
     symbol_bounds: HashMap<u64, calls::DeclaredArguments>,
+    /// Where those of them that take a floating-point parameter before another
+    /// have it ([`symbol_places`]), by address.
+    symbol_places: HashMap<u64, u32>,
     /// The integer argument registers the C++ symbols of a function the
     /// image defines say hold pointers ([`symbol_pointers`]), by address.
     symbol_pointers: HashMap<u64, u8>,
@@ -2473,6 +2476,20 @@ impl CalleeSource for CalleeNames {
         }
         let address = bound.unwrap_or(address);
         (self.reads.as_ref()).is_some_and(|reads| reads.ignores_rax(address, convention))
+    }
+
+    /// As for `declared_arguments`: the symbol of an import, or of the
+    /// function an entry is bound to.
+    fn declared_places(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
+        let address = self
+            .bound_functions
+            .get(&address)
+            .copied()
+            .unwrap_or(address);
+        (convention == crate::ir::CallConvention::SysvAmd64)
+            .then(|| self.symbol_places.get(&address).copied())
+            .flatten()
+            .unwrap_or(0)
     }
 
     fn declared_arguments(
@@ -4848,8 +4865,8 @@ impl Builder {
         let structor_twins = self.structor_twins();
         let itanium = self.format == "elf" && image.info.architecture == "x86_64";
         // The loader binds an import stub or slot by its name.
-        let symbol_bounds = if itanium {
-            symbol_bounds(
+        let (symbol_bounds, symbol_places) = if itanium {
+            let names = || {
                 self.candidates
                     .iter()
                     .filter(|(_, source, ..)| source.defines() || *source == NameSource::ImportStub)
@@ -4858,11 +4875,14 @@ impl Builder {
                         self.slots
                             .iter()
                             .map(|(address, raw, _)| (*address, raw.as_str())),
-                    ),
-                &structor_twins,
+                    )
+            };
+            (
+                symbol_bounds(names(), &structor_twins),
+                symbol_places(names()),
             )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
         let symbol_pointers = if itanium {
             symbol_pointers(
@@ -4997,6 +5017,7 @@ impl Builder {
             bound_functions,
             structor_twins,
             symbol_bounds,
+            symbol_places,
             symbol_pointers,
             decorated_twice,
             no_result,
@@ -5144,6 +5165,31 @@ fn symbol_bounds<'a>(
                     fixed: a.fixed && b.fixed,
                 });
             })
+            .or_insert(says);
+    }
+    found
+        .into_iter()
+        .filter_map(|(address, says)| Some((address, says?)))
+        .collect()
+}
+
+/// Where the declared parameters of each function the image defines or
+/// imports are floating-point ones ([`calls::DeclaredPlaces`]), as every C++
+/// symbol of it says (`(address, raw symbol)`, any order). None of a function
+/// whose integer parameters all come first, of a variadic one, or of one with
+/// a parameter passed by value, which may take registers of both kinds.
+fn symbol_places<'a>(names: impl Iterator<Item = (u64, &'a str)>) -> HashMap<u64, u32> {
+    let mut found: HashMap<u64, Option<u32>> = HashMap::new();
+    for (address, raw) in names {
+        let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
+        let says = crate::classes::demangle::itanium_parameter_shape(symbol)
+            .filter(|shape| !shape.variadic && !shape.inherits && shape.by_value == 0)
+            .and_then(|shape| {
+                calls::DeclaredPlaces::word(shape.float_places?, shape.parameters + shape.floats)
+            });
+        found
+            .entry(address)
+            .and_modify(|known| *known = known.filter(|_| *known == says))
             .or_insert(says);
     }
     found

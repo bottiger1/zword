@@ -461,7 +461,7 @@ impl Context<'_> {
             after, signature, ..
         } in calls
         {
-            let Some(spans) = call_arguments(&line.text, *after) else {
+            let Some(spans) = self.listed_arguments(&line.text, *after) else {
                 continue;
             };
             for (index, (_, ty)) in signature.params.iter().enumerate() {

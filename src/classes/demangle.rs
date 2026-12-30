@@ -2965,6 +2965,9 @@ fn special_label(k: SpecialKind) -> String {
 // Itanium: how a function's arguments are passed (System V x86-64)
 // ---------------------------------------------------------------------------
 
+/// The most declared parameters [`CallShape::float_places`] places.
+pub const MAX_FLOAT_PLACES: usize = 24;
+
 /// What an Itanium function symbol says about the integer argument
 /// registers a call to it uses under the System V x86-64 ABI (see
 /// [`itanium_call_shape`]).
@@ -2981,6 +2984,9 @@ pub struct CallShape {
     /// two integer and two SSE registers, or lies on the stack. 0 from
     /// [`itanium_call_shape`].
     pub by_value: usize,
+    /// Which of the declared parameters are `float` or `double`, bit N the
+    /// N-th from the left. `None` past [`MAX_FLOAT_PLACES`] parameters.
+    pub float_places: Option<u32>,
     /// The parameter list ends with `...`.
     pub variadic: bool,
     /// Whether the function takes `this`. `Some(true)`: a constructor, a
@@ -3211,10 +3217,14 @@ pub fn itanium_parameter_shape(mangled: &str) -> Option<CallShape> {
     };
     let (mut parameters, mut floats, mut by_value) = (0, 0, 0);
     let mut variadic = false;
+    let mut float_places = (params.len() <= MAX_FLOAT_PLACES).then_some(0);
     for (index, param) in params.iter().enumerate() {
         match pass_of(param, args) {
             Pass::Integer => parameters += 1,
-            Pass::Float => floats += 1,
+            Pass::Float => {
+                floats += 1;
+                float_places = float_places.map(|places| places | 1 << index);
+            }
             Pass::Other => by_value += 1,
             // `(void)` is the empty list.
             Pass::Void if params.len() == 1 => {}
@@ -3308,6 +3318,7 @@ pub fn itanium_parameter_shape(mangled: &str) -> Option<CallShape> {
         parameters,
         floats,
         by_value,
+        float_places,
         variadic,
         this,
         hidden_result,
@@ -4561,6 +4572,28 @@ mod tests {
             "plain",
         ] {
             assert_eq!(shape(mangled), None, "{mangled}");
+        }
+    }
+
+    /// Which parameters are floating-point ones, as the source declares them:
+    /// `blend(int *, int, float, short, int)`.
+    #[test]
+    fn itanium_parameter_shape_places_floating_point_parameters() {
+        for (mangled, floats, places) in [
+            ("_Z5blendPiifsi", 1, Some(0b100)),
+            ("_ZN4Dial4turnEfid", 2, Some(0b101)),
+            // Pointers to them are none; a template's own is its argument's.
+            ("_Z4sumsPKfRdi", 0, Some(0)),
+            ("_Z4pickIdET_iS0_", 1, Some(0b10)),
+            ("_Z1fv", 0, Some(0)),
+            ("_Z1fffffffffffffffffffffffffi", 24, None),
+        ] {
+            let shape = itanium_parameter_shape(mangled).unwrap();
+            assert_eq!(
+                (shape.floats, shape.float_places),
+                (floats, places),
+                "{mangled}"
+            );
         }
     }
 }

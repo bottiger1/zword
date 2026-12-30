@@ -370,6 +370,8 @@ pub(crate) enum Returned {
 pub(crate) struct Body {
     /// The declaration's parameters, in order.
     pub params: Vec<String>,
+    /// See [`Body::read_apart`].
+    apart: bool,
     /// Whether the declaration was read: `params` are all it lists.
     pub declared: bool,
     pub decls: HashMap<String, Decl>,
@@ -808,8 +810,23 @@ fn numbered(name: &str) -> bool {
 impl Body {
     /// The evidence in `lines`, the stored lines of the function at
     /// `entry`. `pointer_bytes` is the ABI's pointer size.
+    #[cfg(test)]
     pub(crate) fn read(lines: &[SourceLine], entry: u64, pointer_bytes: u64) -> Body {
+        Body::read_apart(lines, entry, pointer_bytes, false)
+    }
+
+    /// The evidence in `lines`, the stored lines of the function at `entry`.
+    /// `pointer_bytes` is the ABI's pointer size; `apart`: it is System V's,
+    /// where a declaration lists the integer registers first whatever the
+    /// order of a call's arguments (`present::register_arguments`).
+    pub(crate) fn read_apart(
+        lines: &[SourceLine],
+        entry: u64,
+        pointer_bytes: u64,
+        apart: bool,
+    ) -> Body {
         let mut body = Body {
+            apart,
             structs: fields::local_structs(lines.iter().map(|line| line.text.as_str())),
             ..Body::default()
         };
@@ -1051,9 +1068,12 @@ impl Body {
             if !text[range.end..].starts_with('(') {
                 continue;
             }
-            let Some((close, parts)) = group(text, range.end, b',') else {
+            let Some((close, mut parts)) = group(text, range.end, b',') else {
                 continue;
             };
+            if self.apart {
+                parts.sort_by_key(|part| super::present::register_class(&text[part.clone()]));
+            }
             let empty = parts.len() == 1 && text[parts[0].clone()].trim().is_empty();
             let mut doubtful = false;
             let mut open = false;
@@ -4966,6 +4986,8 @@ pub(crate) struct Stored<'s> {
     session: &'s crate::onecall::Session<'s>,
     sweep: Option<Swept>,
     pointer_bytes: u64,
+    /// See [`Body::read_apart`].
+    apart: bool,
 }
 
 struct Swept {
@@ -4975,7 +4997,14 @@ struct Swept {
 }
 
 impl<'s> Stored<'s> {
-    pub(crate) fn new(session: &'s crate::onecall::Session<'s>, pointer_bytes: u64) -> Self {
+    /// The texts of `session` under the ABI the set's types are laid out for.
+    pub(crate) fn new(
+        session: &'s crate::onecall::Session<'s>,
+        set: &crate::annotations::AnnotationSet,
+    ) -> Self {
+        let (pointer_bytes, apart) = super::store::config_of(set).map_or((8, false), |(abi, _)| {
+            (u64::from(abi.pointer_size), abi.name == "sysv-x86_64")
+        });
         let sweep = fields::sweep_texts(session).and_then(|texts| {
             Some(Swept {
                 texts,
@@ -4990,6 +5019,7 @@ impl<'s> Stored<'s> {
             session,
             sweep,
             pointer_bytes,
+            apart,
         }
     }
 
@@ -4997,7 +5027,7 @@ impl<'s> Stored<'s> {
     fn body(&self, entry: u64, artifact: &str, graph: &str) -> Option<Arc<Body>> {
         // A text never changes under its artifact ID, so its evidence is
         // read once per process for every answer that reaches it.
-        type Key = (String, u64, String, u64);
+        type Key = (String, u64, String, u64, bool);
         type Bodies = std::sync::Mutex<HashMap<Key, Option<Arc<Body>>>>;
         static BODIES: std::sync::OnceLock<Bodies> = std::sync::OnceLock::new();
         let key = (
@@ -5005,6 +5035,7 @@ impl<'s> Stored<'s> {
             entry,
             artifact.to_owned(),
             self.pointer_bytes,
+            self.apart,
         );
         let bodies = BODIES.get_or_init(Default::default);
         let known = bodies
@@ -5022,7 +5053,7 @@ impl<'s> Stored<'s> {
                 let lines = plain.as_deref().unwrap_or(&lines);
                 Arc::new(Body {
                     complete: status == crate::decompile::DecompilationStatus::Complete,
-                    ..Body::read(lines, entry, self.pointer_bytes)
+                    ..Body::read_apart(lines, entry, self.pointer_bytes, self.apart)
                 })
             });
         let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());

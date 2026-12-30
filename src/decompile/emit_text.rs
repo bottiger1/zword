@@ -4681,7 +4681,12 @@ impl Printer<'_> {
         let noted = self.noted_arguments(call, integer_args);
         let shown = |index: usize| !noted.contains(&index);
         let mut listed = false;
-        for (index, arg) in args.iter().enumerate() {
+        // The callee's symbol says where among the others they go.
+        let order = call
+            .declared_order()
+            .unwrap_or_else(|| (0..args.len()).collect());
+        for index in order {
+            let arg = &args[index];
             if (index == integer_args && unknown_arguments || shown(index))
                 && std::mem::replace(&mut listed, true)
             {
@@ -8819,16 +8824,18 @@ impl Printer<'_> {
                 call.convention == Some(crate::ir::CallConvention::SysvAmd64)
                     // A declaration gives the order.
                     && !call.prototyped
+                    && call.declared_order().is_none()
                     && call
                         .displayed_arguments()
                         .iter()
                         .any(|arg| arg.float.is_some())
             }))
         {
-            parts.push(
-                "floating-point arguments are listed after integer arguments; their positions are not known"
-                    .to_owned(),
-            );
+            let mut clause = "floating-point arguments are listed after integer arguments; their positions are not known".to_owned();
+            if (self.calls.calls.iter()).any(|call| call.declared_order().is_some()) {
+                clause.push_str(" but where a callee's symbol gives them");
+            }
+            parts.push(clause);
         }
         if self.inferred() && self.decls.layout_sized {
             frame_parts.push((parts.len(), FrameAssumption::Sized));

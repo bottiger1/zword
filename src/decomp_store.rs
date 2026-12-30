@@ -3548,9 +3548,13 @@ mod callee_log {
         /// when empty.
         unresumed: BTreeSet<u64>,
         /// `CalleeSource::low_arguments` answers that name a register, by
-        /// address. Encoded last, only when not empty; the entries never
-        /// resumed are then written even when empty.
+        /// address. Encoded after the entries never resumed, which are then
+        /// written even when empty.
         low_arguments: BTreeMap<u64, u32>,
+        /// `CalleeSource::declared_places` answers that say something, by
+        /// address. Encoded last, only when not empty; the low arguments are
+        /// then written even when empty.
+        declared_places: BTreeMap<u64, u32>,
     }
 
     /// [`DeclaredArguments`] as one number, from the low bit up: the least
@@ -3617,6 +3621,7 @@ mod callee_log {
                 && self.rax_ignored.is_empty()
                 && self.unresumed.is_empty()
                 && self.low_arguments.is_empty()
+                && self.declared_places.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3639,7 +3644,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let resumed = !self.unresumed.is_empty() || !self.low_arguments.is_empty();
+            let low = !self.low_arguments.is_empty() || !self.declared_places.is_empty();
+            let resumed = !self.unresumed.is_empty() || low;
             let ignored = !self.rax_ignored.is_empty() || resumed;
             let declared = !self.declared_arguments.is_empty() || ignored;
             let left = !self.left_alone.is_empty() || declared;
@@ -3819,8 +3825,11 @@ mod callee_log {
             if resumed {
                 push_addresses(out, entry, &self.unresumed);
             }
-            if !self.low_arguments.is_empty() {
+            if low {
                 push_masks(out, entry, &self.low_arguments);
+            }
+            if !self.declared_places.is_empty() {
+                push_masks(out, entry, &self.declared_places);
             }
         }
 
@@ -4242,11 +4251,22 @@ mod callee_log {
                 BTreeMap::new()
             } else {
                 let low: BTreeMap<u64, u32> = read_masks(input, entry, "low argument")?;
+                // Empty only when declared places follow: one encoding.
                 ensure!(
-                    !low.is_empty(),
+                    !low.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty low argument section"
                 );
                 low
+            };
+            let declared_places = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let places: BTreeMap<u64, u32> = read_masks(input, entry, "declared place")?;
+                ensure!(
+                    !places.is_empty(),
+                    "callee answers have an empty section of declared places"
+                );
+                places
             };
             let extension = Self {
                 defined_names,
@@ -4279,6 +4299,7 @@ mod callee_log {
                 rax_ignored,
                 unresumed,
                 low_arguments,
+                declared_places,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4764,6 +4785,14 @@ mod callee_log {
             self.extension.unresumed.contains(&entry)
         }
 
+        fn declared_places(&self, address: u64, _convention: CallConvention) -> u32 {
+            self.extension
+                .declared_places
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+
         fn low_arguments(&self, address: u64, _convention: CallConvention) -> u32 {
             self.extension
                 .low_arguments
@@ -4948,6 +4977,7 @@ mod callee_log {
             fn part_owner(entry: u64) -> Option<PartOwner>;
             fn never_resumed(entry: u64, code: &[(u64, u64)]) -> bool;
             fn low_arguments(address: u64, convention: CallConvention) -> u32;
+            fn declared_places(address: u64, convention: CallConvention) -> u32;
         }
 
         answered! { image:
@@ -5288,6 +5318,18 @@ mod callee_log {
                     .extension
                     .unread_results
                     .insert(address, json);
+            }
+            answer
+        }
+
+        fn declared_places(&self, address: u64, convention: CallConvention) -> u32 {
+            let answer = self.inner.declared_places(address, convention);
+            if answer != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .declared_places
+                    .insert(address, answer);
             }
             answer
         }
@@ -6274,6 +6316,37 @@ mod callee_log_tests {
         let replay = CalleeLog::decode(&bytes, 0x1000)?;
         assert_eq!(replay, log);
         assert_eq!(ask(&replay), [0b110, 0]);
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// The places of floating-point parameters replay from the log, after the
+    /// sections before them written empty; a trailing empty section is refused.
+    #[test]
+    fn declared_place_answers_round_trip_after_empty_sections() -> Result<()> {
+        const CONVENTION: crate::ir::CallConvention = crate::ir::CallConvention::SysvAmd64;
+        struct Places;
+        impl CalleeSource for Places {
+            fn declared_places(&self, address: u64, _: crate::ir::CallConvention) -> u32 {
+                if address == 0x6000 {
+                    6 << 24 | 0b100
+                } else {
+                    0
+                }
+            }
+        }
+        let recording = Recording::new(&Places);
+        let ask = |source: &dyn CalleeSource| {
+            [0x6000, 0x1000].map(|address| source.declared_places(address, CONVENTION))
+        };
+        assert_eq!(ask(&recording), [0x600_0004, 0]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(ask(&replay), [0x600_0004, 0]);
         let mut invalid = bytes;
         invalid.push(0);
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());

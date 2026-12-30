@@ -12,8 +12,8 @@
 
 use super::references::{Shown, shown};
 use super::{
-    Context, DefKind, Encoding, INTEGER_CAST, LineEdit, Signature, SourceLine, Ty, TypeDef,
-    call_arguments, called, globals, in_name, name_end, name_start, stack, unary_star,
+    Context, DefKind, Encoding, INTEGER_CAST, LineEdit, Signature, SourceLine, Ty, TypeDef, called,
+    globals, in_name, name_end, name_start, stack, unary_star,
 };
 use crate::classes::fields;
 use crate::types::c::{self, Resolver};
@@ -227,7 +227,7 @@ impl Context<'_> {
                 open,
                 ret: signature.ret.clone(),
             });
-            let Some(spans) = call_arguments(&line.text, after) else {
+            let Some(spans) = self.listed_arguments(&line.text, after) else {
                 continue;
             };
             let namesakes = self.namesakes(callee, signature.params.len());

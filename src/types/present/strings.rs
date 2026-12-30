@@ -780,7 +780,7 @@ impl Context<'_> {
             return;
         }
         let positional = self.abi.name == "win64";
-        let Some(spans) = call_arguments(text, after) else {
+        let Some(spans) = self.listed_arguments(text, after) else {
             return;
         };
         let mut integers = 0usize;

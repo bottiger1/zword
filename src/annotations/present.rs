@@ -1453,11 +1453,7 @@ pub(super) fn rewrite_decompilation(
     };
     // Other functions' texts and callers, when the answer has a session.
     let stored = (typed && !function.is_empty())
-        .then(|| {
-            let pointer_bytes = crate::types::store::config_of(set)
-                .map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-            session.map(|session| crate::types::flow::Stored::new(session, pointer_bytes))
-        })
+        .then(|| session.map(|session| crate::types::flow::Stored::new(session, set)))
         .flatten();
     // The class layer's `this` keeps its class: a type carried to it
     // from elsewhere is weaker evidence.
@@ -1644,11 +1640,7 @@ fn unproven_under_types(
     }
     // Longer texts are shown without what travels between functions.
     let session = session.filter(|_| line_count <= crate::types::flow::MAX_LINES);
-    let stored = session.map(|session| {
-        let pointer_bytes =
-            crate::types::store::config_of(set).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-        crate::types::flow::Stored::new(session, pointer_bytes)
-    });
+    let stored = session.map(|session| crate::types::flow::Stored::new(session, set));
     let held =
         session.and_then(|session| crate::classes::fields::class_register(session, entry, all));
     crate::types::present::apply(

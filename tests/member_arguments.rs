@@ -48,12 +48,18 @@ fn the_member_given_is_the_one_the_callee_takes() {
     }
 }
 
-/// System V passes a `float` in no integer register and a pair in two, so the
-/// place of an argument in the text is not that of its parameter.
+/// System V passes a `float` in no integer register and a pair in two. The
+/// callee's symbol says where the number goes among the others; where the parts
+/// of a pair go it does not say, and the place of an argument in the text is
+/// then not that of its parameter.
 #[test]
 fn a_member_is_not_named_after_another_parameter() {
     let [scaled, paired] = texts("calls.so", ["scale_items", "pair_items"]);
-    assert!(scaled.contains("&shop->spare, &shop->items,"), "{scaled}");
+    let (number, members) = scaled.split_once("scaled(/*float*/ 1.5f").unwrap();
+    assert!(
+        members.contains(", &shop->spare, &shop->items)"),
+        "{number}{members}"
+    );
     assert!(paired.contains("&shop->spare, &shop->items,"), "{paired}");
 }
 

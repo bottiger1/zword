@@ -4238,3 +4238,23 @@ fn a_callee_that_ignores_the_return_register_receives_nothing_in_it() {
     let shown = text(&row_81(ir(), &VtableSlot));
     assert!(shown.contains("rax=*(uint64_t*)("), "{shown}");
 }
+
+/// `blend(int *, int, float, short, int)` lists its integers and then its
+/// number in the registers' order; `this` or a result's address comes first.
+#[test]
+fn declared_places_order_the_registers_arguments() {
+    let places = |floats, count| DeclaredPlaces::word(floats, count).and_then(DeclaredPlaces::of);
+    let blend = places(0b100, 5).unwrap();
+    assert_eq!(blend.order(4, 1), Some(vec![0, 1, 4, 2, 3]));
+    assert_eq!(blend.order(5, 1), Some(vec![0, 1, 2, 5, 3, 4]));
+    // Fewer or more than it declares.
+    assert_eq!(blend.order(3, 1), None);
+    assert_eq!(blend.order(4, 2), None);
+    let turn = places(0b101, 3).unwrap();
+    assert_eq!(turn.order(1, 2), Some(vec![1, 0, 2]));
+    // Every integer parameter comes first already, or there is none.
+    assert_eq!(places(0b100, 3), None);
+    assert_eq!(places(0b11, 2), None);
+    assert_eq!(places(0, 2), None);
+    assert_eq!(places(1, 25), None);
+}

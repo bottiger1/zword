@@ -533,7 +533,7 @@ impl Context<'_> {
         given: &mut BTreeMap<i64, Vec<Given>>,
         reached: &mut Vec<Reached>,
     ) {
-        let Some(spans) = call_arguments(text, after) else {
+        let Some(spans) = self.listed_arguments(text, after) else {
             return;
         };
         let hidden = self.hidden_return(signature).ok().flatten();

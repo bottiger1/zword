@@ -2100,3 +2100,27 @@ fn text_and_its_copies_go_together() {
     let unread = ["    uint64_t v1;", "    v1 = (uint64_t)\"low\";"];
     assert!(holds_text(&unread, &mut Types::default()).is_empty());
 }
+
+/// System V: `scale(int *, float, int *)` has its number in the middle of the
+/// list, and its integers in RDI and RSI, which the declaration of its own text
+/// lists first.
+#[test]
+fn arguments_in_the_callee_s_order_are_read_by_their_registers() {
+    let lines = [
+        ("void sub_1000(int32_t* rdi, int32_t* rsi) {", None),
+        ("    sub_2000(rdi, /*float*/ 1.5f, rsi);", Some(0x1010)),
+        ("}", None),
+    ];
+    let lines: Vec<SourceLine> = (lines.iter())
+        .map(|(text, site)| stored(text, *site))
+        .collect();
+    let args = |apart: bool| {
+        Body::read_apart(&lines, 0x1000, 8, apart).calls[0]
+            .args
+            .clone()
+    };
+    let (first, second) = (Some("rdi".to_owned()), Some("rsi".to_owned()));
+    assert_eq!(args(true), [first.clone(), second.clone(), None]);
+    // Microsoft x64: every parameter has its place.
+    assert_eq!(args(false), [first, None, second]);
+}

@@ -142,3 +142,89 @@ fn a_stack_argument_whose_slot_is_popped_later_is_shown() {
         assert!(!text.contains("// partial"), "{text}");
     }
 }
+
+/// The arguments of the call of `callee` in `text`; none of them holds a
+/// comma of its own here.
+fn passed<'a>(text: &'a str, callee: &str) -> Vec<&'a str> {
+    let call = text
+        .lines()
+        .skip_while(|line| !line.ends_with(") {"))
+        .skip(1)
+        .find_map(|line| line.split_once(callee))
+        .unwrap_or_else(|| panic!("{callee}: {text}"))
+        .1;
+    let list = call.strip_prefix('(').unwrap_or_else(|| panic!("{text}"));
+    let mut depth = 0;
+    let end = list.find(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth < 0
+    });
+    list[..end.unwrap()].split(", ").collect()
+}
+
+/// System V passes numbers and integers in registers of their own; the
+/// callee's C++ symbol says in which order it declares them (`order.cpp`,
+/// whose calls the lists are).
+#[test]
+fn arguments_go_in_the_order_the_callee_s_symbol_declares() {
+    let clause = "floating-point arguments are listed after integer arguments";
+    let gcc = Fixture::of("order_gcc.so");
+    for flags in [&[][..], &["--readable"]] {
+        // `F` for the number, digits for a constant, `_` for another value.
+        for (function, callee, list) in [
+            ("calls_blend", "blend", &["_", "_", "F", "7", "_", "9"][..]),
+            // `this` and the address of the result come first.
+            ("calls_turn", "Dial::turn", &["_", "F", "_"]),
+            ("calls_large", "large", &["_", "F", "_"]),
+            (
+                "calls_eight",
+                "eight",
+                &["F", "_", "0xc", "0xd", "0xe", "0xf", "0x10", "0x11", "0x12"],
+            ),
+            ("calls_unread", "unread", &["0x15", "F", "_"]),
+            // Of the import nothing but its name is known.
+            ("calls_built", "Far::Far", &["_", "_", "F", "\"far\""]),
+        ] {
+            let text = gcc.shown(function, flags);
+            let passed = passed(&text, callee);
+            assert_eq!(passed.len(), list.len(), "{text}");
+            for (argument, expected) in passed.iter().zip(list) {
+                let number = argument.contains("/*float*/") || argument.contains("/*double*/");
+                assert_eq!(number, *expected == "F", "{argument}: {text}");
+                if !["F", "_"].contains(expected) {
+                    assert!(argument.contains(expected), "{expected}: {text}");
+                }
+            }
+            assert!(!text.contains(clause), "{text}");
+        }
+    }
+}
+
+/// What a symbol leaves open stays as the registers have it, and the text says
+/// so: whether a member function is static, how many arguments follow `...`,
+/// where the parts of an object go, which number is on the stack, and whether
+/// another library's function takes the address of its result.
+#[test]
+fn an_order_the_symbol_leaves_open_is_not_made_up() {
+    let clause = "floating-point arguments are listed after integer arguments; their positions are not known";
+    let gcc = Fixture::of("order_gcc.so");
+    for (function, callee) in [
+        ("calls_fixed", "Dial::fixed"),
+        // `lazy` never reads its last parameter: a leftover would look so.
+        ("calls_lazy", "Dial::lazy"),
+        ("calls_many", "many"),
+        ("calls_held", "held"),
+        ("calls_nine", "nine"),
+        ("calls_distant", "distant"),
+        ("calls_after", "after"),
+    ] {
+        let text = gcc.text(function);
+        // `?` stands for arguments that are not known.
+        let mut passed = passed(&text, callee);
+        passed.retain(|argument| *argument != "?");
+        let number = |argument: &&str| argument.contains("/*float*/");
+        assert!(passed.iter().any(number), "{text}");
+        assert!(passed.iter().is_sorted_by_key(number), "{text}");
+        assert!(text.contains(clause), "{text}");
+    }
+}

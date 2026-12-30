@@ -1411,9 +1411,9 @@ impl Context<'_> {
                     });
             let passed = after.starts_with([',', ')'])
                 && line.tokens.iter().any(|token| {
-                    let Some(signature) = called(token)
+                    let Some((callee, signature)) = called(token)
                         .filter(|&callee| !self.folded(callee))
-                        .and_then(|callee| self.callee_signature(callee))
+                        .and_then(|callee| Some((callee, self.callee_signature(callee)?)))
                     else {
                         return false;
                     };
@@ -1421,7 +1421,9 @@ impl Context<'_> {
                     let Some(open) = text.place(after, line) else {
                         return false;
                     };
-                    call_arguments(&code, open).is_some_and(|spans| {
+                    let spans = call_arguments(&code, open)
+                        .and_then(|spans| self.as_listed(line, callee, &spans));
+                    spans.is_some_and(|spans| {
                         signature.params.iter().enumerate().any(|(index, (_, ty))| {
                             self.printed_position(&signature, index)
                                 .and_then(|position| spans.get(position))

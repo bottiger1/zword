@@ -151,6 +151,58 @@ pub struct DeclaredArguments {
     pub fixed: bool,
 }
 
+/// Where the declared parameters of a function are floating-point ones: bit N
+/// of `floats` the N-th from the left, of `count`. As one number
+/// (`CalleeSource::declared_places`): the bits below the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DeclaredPlaces {
+    floats: u32,
+    count: usize,
+}
+
+impl DeclaredPlaces {
+    const BITS: u32 = crate::classes::demangle::MAX_FLOAT_PLACES as u32;
+
+    /// The number that says where `count` parameters have those of `floats`;
+    /// `None` where no other one follows a floating-point one.
+    pub(super) fn word(floats: u32, count: usize) -> Option<u32> {
+        let integers = u32::try_from(count)
+            .ok()
+            .filter(|&count| count <= Self::BITS)?
+            .checked_sub(floats.count_ones())?;
+        let last = floats >> integers;
+        (last.count_ones() != floats.count_ones()).then_some(floats | (count as u32) << Self::BITS)
+    }
+
+    fn of(word: u32) -> Option<Self> {
+        (word != 0).then_some(Self {
+            floats: word & ((1 << Self::BITS) - 1),
+            count: (word >> Self::BITS) as usize,
+        })
+    }
+
+    /// The order the function declares its arguments in, as positions in a
+    /// list of `integers` integer ones and the `floats` floating-point ones
+    /// after them. The integer ones the symbol does not list (`this`, a hidden
+    /// result pointer, a VTT) come first.
+    fn order(self, integers: usize, floats: usize) -> Option<Vec<usize>> {
+        let numbers = self.floats.count_ones() as usize;
+        let lead = integers.checked_sub(self.count.checked_sub(numbers)?)?;
+        if floats != numbers {
+            return None;
+        }
+        let (mut integer, mut float) = (lead..integers, integers..integers + floats);
+        let declared = (0..self.count).map(|index| {
+            if self.floats >> index & 1 != 0 {
+                float.next()
+            } else {
+                integer.next()
+            }
+        });
+        (0..lead).map(Some).chain(declared).collect()
+    }
+}
+
 impl DeclaredArguments {
     /// Whether code that reads the registers `reads`
     /// ([`CalleeSource::argument_reads`]) reads one past the most the
@@ -609,6 +661,13 @@ pub trait CalleeSource {
     /// [`WORD_ARGUMENTS_SHIFT`] on, those of the first it is shown to use
     /// one of the bits 16 to 31 of.
     fn low_arguments(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
+    }
+
+    /// Where the function at `address` takes a floating-point parameter before
+    /// another, by its own C++ symbols ([`DeclaredPlaces`], System V); 0 when
+    /// they do not say, or it takes its integer ones first.
+    fn declared_places(&self, _address: u64, _convention: CallConvention) -> u32 {
         0
     }
 
@@ -3186,6 +3245,11 @@ pub struct RecoveredCall {
     /// evidence of a parameter of this function.
     #[serde(skip)]
     pub(crate) possible: [u8; 2],
+    /// Where the callee's symbol has its floating-point parameters among the
+    /// others, and how many integer arguments the symbol allows at most: a call
+    /// that shows as many has them in that order ([`Self::declared_order`]).
+    #[serde(skip)]
+    pub(super) places: Option<(DeclaredPlaces, u8)>,
     /// How many of those hold what this function keeps over the call
     /// ([`kept_for_later`]): `unread` and `bases` count without them.
     #[serde(skip)]
@@ -3294,6 +3358,32 @@ impl RecoveredCall {
     /// How many arguments hold what this function keeps over the call.
     pub(crate) fn kept(&self) -> usize {
         self.kept.iter().map(|&count| usize::from(count)).sum()
+    }
+
+    /// The order the callee declares the arguments in, as positions in
+    /// `args`: System V passes the floating-point ones apart from the others,
+    /// which `args` lists first. `None` where the callee's symbol does not say
+    /// more, or where the list is not all the symbol allows: which one it then
+    /// lacks (`this` among them) is not known.
+    pub(super) fn declared_order(&self) -> Option<Vec<usize>> {
+        let (places, most) = self.places?;
+        let args = self.displayed_arguments();
+        let integers = args.iter().take_while(|arg| arg.float.is_none()).count();
+        if args.len() != self.args.len()
+            || integers != usize::from(most)
+            || args[integers..].iter().any(|arg| arg.float.is_none())
+            || args.iter().any(|arg| arg.confidence == Confidence::Low)
+            || matches!(self.arity, Source::Unknown | Source::AbiDefault)
+            || self.possible != [0, 0]
+            || self.maybe_more.is_some()
+            || self.incomplete_arguments
+            || self.stale_stack
+            || self.unshown_stack
+            || self.unshown_floats != 0
+        {
+            return None;
+        }
+        places.order(integers, args.len() - integers)
     }
 
     pub(super) fn displayed_arguments(&self) -> &[RecoveredArg] {
@@ -9472,6 +9562,7 @@ fn describe(
         low_stack,
         low_in_doubt,
         possible,
+        places: declared_places(function, site, prototype, callees),
         kept: waiting,
         takes_nothing,
         handed_on,
@@ -9492,6 +9583,38 @@ fn describe(
         arg_symbols,
         cfg_dispatch: dispatched.is_some(),
     }
+}
+
+/// [`RecoveredCall::places`] of the call `site`: what the symbols of its
+/// callee say, where its code does not read past them ([`told_arguments`]) and
+/// they leave the numbers of both kinds no choice but whether the callee takes
+/// what comes before its parameters.
+fn declared_places(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    callees: &dyn CalleeSource,
+) -> Option<(DeclaredPlaces, u8)> {
+    if site.convention != Some(CallConvention::SysvAmd64) {
+        return None;
+    }
+    let address = reads_address(function, site, CallConvention::SysvAmd64)?;
+    let places = DeclaredPlaces::of(callees.declared_places(address, CallConvention::SysvAmd64))?;
+    let told = told_arguments(function, site, prototype, callees);
+    let settled = told.saved == 0
+        && !told.by_value
+        && told.floats_most == Some(told.floats)
+        && usize::from(told.floats) == places.floats.count_ones() as usize;
+    let most = told.most?;
+    // An argument the symbols leave open may be a leftover the caller's code
+    // alone shows: the callee's has to read the last one.
+    let taken = || {
+        let reads = callees.argument_reads(address, CallConvention::SysvAmd64);
+        let last = u32::from(most).checked_sub(1).filter(|&last| last < 6);
+        last.zip(reads)
+            .is_some_and(|(last, reads)| reads >> last & 1 != 0)
+    };
+    (settled && (told.least == most || taken())).then_some((places, most))
 }
 
 /// The address table row a call or jump finds in its convention's return
