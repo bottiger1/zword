@@ -4317,7 +4317,9 @@ impl Printer<'_> {
     /// a prototype declares the callee to return it
     /// (`RecoveredCall::scalar_result`), or a direct callee's own code leaves
     /// its value in XMM0 and no caller reads more than that lane
-    /// (`Function::scalar_results`).
+    /// (`Function::scalar_results`). That code does not say how wide the value
+    /// is, and a caller may take the low half of a `double`: where the callee
+    /// is stated to return the other type, the lane is not its value.
     fn scalar_result(
         &self,
         site: &super::hir::CallSite,
@@ -4345,7 +4347,8 @@ impl Printer<'_> {
                 .is_some_and(|bits| {
                     call.scalar_result == Some(bits)
                         || matches!(site.target, Target::Direct { address }
-                            if self.function.scalar_results.contains(&(address, bits)))
+                            if self.function.scalar_results.contains(&(address, bits))
+                                && call.stated_scalar().is_none_or(|stated| stated == bits))
                 })
     }
 

@@ -1,0 +1,134 @@
+//! The low half of the `double` a call returns, taken as a `float`, on
+//! `tests/fixtures/typed_call_halves` (see its README): the call is not that
+//! number, in either view, and a call read whole still is.
+
+use std::path::Path;
+use std::process::Command;
+
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+fn zword(store: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(args)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .expect("running zword");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{args:?}: {stdout}");
+    stdout
+}
+
+/// The default and the readable text of `functions` in `image`, with the debug
+/// information loaded where `typed`.
+fn texts(image: &str, typed: bool, functions: &[&str]) -> Vec<(String, String)> {
+    let stem = image.replace('.', "-");
+    let scratch = fixtures::Scratch::new(&format!("typed-call-halves-{stem}-{typed}"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_call_halves");
+    let place = |name: &str| {
+        let target = scratch.0.join(name);
+        std::fs::copy(source.join(name), &target).unwrap();
+        target.to_str().unwrap().to_owned()
+    };
+    let (path, pdb) = (place(image), place("halves.pdb"));
+    let store = scratch.0.join("store");
+    if typed && image.ends_with(".dll") {
+        zword(&store, &["types-load", &path, &pdb]);
+    } else if typed {
+        zword(&store, &["types-load", &path]);
+    }
+    let shown = |function: &str, view: &[&str]| {
+        let mut args = vec!["decompile", &path, function, "--text"];
+        args.extend(view);
+        zword(&store, &args)
+    };
+    functions
+        .iter()
+        .flat_map(|&function| [(function, &[][..]), (function, &["--readable"][..])])
+        .map(|(function, view)| (function.to_owned(), shown(function, view)))
+        .collect()
+}
+
+/// The variable types `text` gives the result of a call of `callee` to
+/// (`v1 = broad(..)` with `float v1;` above is a `float` too).
+fn given(text: &str, callee: &str) -> Vec<String> {
+    let call = format!(" = {callee}(");
+    text.lines()
+        .filter_map(|line| line.trim().split_once(&call))
+        .map(|(place, _)| match place.split_once(' ') {
+            Some((ty, _)) => ty.to_owned(),
+            None => (text.lines())
+                .find_map(|line| {
+                    let (ty, name) = line.trim().strip_suffix(';')?.split_once(' ')?;
+                    (name == place).then(|| ty.to_owned())
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The callee is called as a statement, and XMM0 is read after it.
+fn assert_apart(function: &str, text: &str, callee: &str) {
+    assert_eq!(given(text, callee), Vec::<String>::new(), "{text}");
+    let at = (text.find(&format!("    {callee}("))).unwrap_or_else(|| panic!("{function}: {text}"));
+    let read = text[at..].find("__result_xmm0()");
+    assert!(read.is_some_and(|read| read < 160), "{function}: {text}");
+}
+
+/// `memcpy` of 4 of the 8 bytes: compilers store or multiply XMM0's low lane.
+#[test]
+fn the_low_half_of_a_stated_double_is_read_after_the_call() {
+    for image in ["halves.dll", "halves.so"] {
+        let functions = ["half_broad", "scaled_broad", "half_cos", "scaled_cos"];
+        for (function, text) in texts(image, true, &functions) {
+            let (_, callee) = function.split_once('_').unwrap();
+            assert_apart(&function, &text, callee);
+        }
+    }
+}
+
+/// `value = k > 3 ? low(broad(..)) : narrow(..)`: the other call is a `float`.
+#[test]
+fn one_variable_takes_a_half_and_a_float() {
+    for (function, text) in texts("halves.dll", true, &["either"]) {
+        assert_apart(&function, &text, "broad");
+        assert_eq!(given(&text, "narrow"), ["float"], "{text}");
+        assert!(
+            text.contains("v1 = _mm_cvtss_f32((__m128)__result_xmm0());"),
+            "{text}"
+        );
+    }
+}
+
+/// The C library's name a symbol gives the callee states its result where
+/// nothing else does.
+#[test]
+fn a_library_name_states_the_width_without_types() {
+    for (function, text) in texts("halves.so", false, &["scaled_cos"]) {
+        assert_apart(&function, &text, "cos");
+    }
+}
+
+/// Calls read as wide as the callee's result are that result.
+#[test]
+fn a_result_read_whole_stays_with_its_call() {
+    for image in ["halves.dll", "halves.so"] {
+        let functions = ["whole_wide", "whole_sin", "whole_narrow", "whole_sinf"];
+        for (function, text) in texts(image, true, &functions) {
+            let (_, callee) = function.split_once('_').unwrap();
+            let number = if callee == "narrow" || callee == "sinf" {
+                "float v1"
+            } else {
+                "double v1"
+            };
+            // The readable view may leave the variable out.
+            let places = [number, "body->part", "body->mass"];
+            assert!(
+                (places.iter()).any(|place| text.contains(&format!("    {place} = {callee}("))),
+                "{function}: {text}"
+            );
+            assert!(!text.contains("__result_xmm0"), "{function}: {text}");
+        }
+    }
+}

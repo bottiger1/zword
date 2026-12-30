@@ -170,6 +170,26 @@ impl DeclaredArguments {
     }
 }
 
+/// The width of the `float` or `double` the function a database row declares
+/// returns.
+fn scalar_width(row: super::protos::Prototype) -> Option<u16> {
+    use super::protos::{FloatKind, TypeKind};
+    match row.return_type().resolved().kind() {
+        TypeKind::Float(FloatKind::Float) => Some(32),
+        TypeKind::Float(FloatKind::Double) => Some(64),
+        _ => None,
+    }
+}
+
+/// The width of the `float` or `double` the C library declares its function
+/// `name` to return.
+pub(super) fn library_scalar(name: &str) -> Option<u16> {
+    use super::protos::{Family, lookup_exact};
+    Family::ALL
+        .into_iter()
+        .find_map(|family| scalar_width(lookup_exact(family, name)?))
+}
+
 impl Prototype {
     /// Whether the database row declares a floating-point result, which
     /// the callee leaves in the first vector register.
@@ -185,15 +205,10 @@ impl Prototype {
     /// The width of the `float` or `double` the callee is declared to
     /// return; `None` where it is not shown to be the declared function.
     fn scalar_result(self) -> Option<u16> {
-        use super::protos::{FloatKind, RowId, TypeKind, by_row_id};
         if self.only_named() {
             return None;
         }
-        match by_row_id(RowId(self.row))?.return_type().resolved().kind() {
-            TypeKind::Float(FloatKind::Float) => Some(32),
-            TypeKind::Float(FloatKind::Double) => Some(64),
-            _ => None,
-        }
+        scalar_width(super::protos::by_row_id(super::protos::RowId(self.row))?)
     }
 
     /// The registers of the parameters where the row declares one of them a
@@ -3261,6 +3276,19 @@ pub struct RecoveredCall {
     /// call through it, `name` naming the dispatcher in a note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cfg_dispatch: bool,
+}
+
+impl RecoveredCall {
+    /// The width of the `float` or `double` the callee returns by its
+    /// prototype, or by the C library's declaration of the name a symbol
+    /// gives it.
+    pub(super) fn stated_scalar(&self) -> Option<u16> {
+        self.scalar_result.or_else(|| {
+            (self.name.as_deref())
+                .filter(|_| self.kind == CalleeKind::Symbol)
+                .and_then(library_scalar)
+        })
+    }
 }
 
 impl RecoveredCall {

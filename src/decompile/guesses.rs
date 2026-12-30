@@ -1579,7 +1579,8 @@ fn no_integer_arguments(lines: &mut [String]) -> usize {
 /// callers show it returns that scalar; what is left are calls through a
 /// pointer, whose callee might return a vector. A call of a `sub_X` the
 /// default text did not join stays, and so does one before a line with
-/// [`OTHER_RESULT`].
+/// [`OTHER_RESULT`], and one of a C library function that is declared to
+/// return the other type.
 fn float_results(lines: &mut Vec<String>) -> usize {
     let mut count = 0;
     let mut at = 0;
@@ -1606,6 +1607,17 @@ fn float_results(lines: &mut Vec<String>) -> usize {
             || call.starts_with("return")
             || !call.ends_with(");")
             || call.ends_with("*/")
+        {
+            continue;
+        }
+        let bits = if read.contains("_mm_cvtss_f32") {
+            32
+        } else {
+            64
+        };
+        if (call.split('(').next())
+            .and_then(super::calls::library_scalar)
+            .is_some_and(|stated| stated != bits)
         {
             continue;
         }

@@ -2499,6 +2499,50 @@ impl Context<'_> {
         refused
     }
 
+    /// `float v1 = f(s);` of a callee stated to return something else, a
+    /// `double` whose low half the code takes: the call, and the number read
+    /// out of XMM0 after it, on one line. The stored text has the two as one
+    /// where the callee's code leaves its value in XMM0, which does not say how
+    /// wide that value is.
+    pub(super) fn split_other_numbers(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+        for at in 0..lines.len() {
+            let text = lines[at].text.as_str();
+            let Some((from, size)) = number_given(&lines[..=at]) else {
+                continue;
+            };
+            let start = call_start(text);
+            let Some(open) = callee_end(text, start) else {
+                continue;
+            };
+            let after = argument_list(text, open).map(|(_, close)| close + 1);
+            // The one call is the whole value.
+            let whole = after.is_some_and(|after| {
+                let rest = text[after..].trim();
+                rest == ";" || rest.starts_with("/*") && rest.ends_with("*/;")
+            });
+            if !whole || self.call_gives(&lines[..=at], size, &edits[at]) != Gives::Other {
+                continue;
+            }
+            // The variable, under the name and the type the edits give it.
+            let before: Vec<LineEdit> = (edits[at].iter())
+                .filter(|edit| edit.end < start)
+                .cloned()
+                .collect();
+            let shown = edited_line(&lines[at], &before);
+            let given = &shown[from..shown.len() - (text.len() - start)];
+            let lane = if size == 4 {
+                "_mm_cvtss_f32((__m128)"
+            } else {
+                "_mm_cvtsd_f64((__m128d)"
+            };
+            let read = format!(" {given}{lane}{});", own::XMM0);
+            let end = text.len();
+            if own::replace(&mut edits[at], text, from, start, String::new(), "return") {
+                own::replace(&mut edits[at], text, end, end, read, "return");
+            }
+        }
+    }
+
     /// `float v2` and 4 of `uint128_t v2 = __result_xmm0();`, where the
     /// variable is shown as that number.
     fn number_from_xmm0(&self, text: &str) -> Option<(String, u64)> {
@@ -2879,6 +2923,32 @@ fn unnamed(callee: &str) -> bool {
                 || name.starts_with("field_")
                 || *arrow == "." && callee.contains(&format!("__vftable.{name}"))
         })
+    })
+}
+
+/// Where the statement of the last of `lines` starts, and the bytes of the
+/// number, where it gives a `float` or a `double` variable a value: `float v2 =
+/// ..;`, or `v2 = ..;` of a variable declared above.
+fn number_given(lines: &[SourceLine]) -> Option<(usize, u64)> {
+    let (line, above) = lines.split_last()?;
+    let text = line.text.as_str();
+    let from = text.len() - text.trim_start().len();
+    let (place, _) = text[from..].split_once(" = ")?;
+    let sizes = [("float ", 4), ("double ", 8)];
+    let declared = |text: &str| {
+        sizes
+            .iter()
+            .find_map(|&(ty, size)| Some((text.strip_prefix(ty)?.to_owned(), size)))
+    };
+    if let Some((name, size)) = declared(place) {
+        return own::is_value(&name).then_some((from, size));
+    }
+    if !own::is_value(place) {
+        return None;
+    }
+    above.iter().find_map(|line| {
+        let (name, size) = declared(line.text.trim())?;
+        (name.strip_suffix(';') == Some(place)).then_some((from, size))
     })
 }
 
