@@ -716,9 +716,7 @@ impl Context<'_> {
     /// ([`Context::pointed_results`]).
     pub(super) fn register_call(&self, text: &str, after: usize, signature: &Signature) {
         (self.pointed_results.borrow_mut())
-            .entry(text.as_ptr() as usize)
-            .or_default()
-            .push(signature.clone());
+            .insert((text.as_ptr() as usize, after), signature.clone());
         let hidden = match self.hidden_return(signature) {
             Ok(hidden) => usize::from(hidden.is_some()),
             Err(_) => return,

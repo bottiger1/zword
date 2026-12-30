@@ -982,7 +982,9 @@ impl Context<'_> {
                 && step.declares
                 && codes[*line][step.value.0..step.value.1].trim() == XMM0
             {
-                if let Some(ty) = self.result_number(function, &codes, uses) {
+                if !self.whole_results.contains(name)
+                    && let Some(ty) = self.result_number(function, &codes, uses)
+                {
                     let size = self.number(&ty).unwrap_or_default();
                     plan.insert(
                         name.clone(),

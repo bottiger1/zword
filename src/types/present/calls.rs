@@ -2306,99 +2306,197 @@ impl Context<'_> {
         }
     }
 
-    /// The bytes of the `float` or `double` the line `text` reads out of XMM0.
-    fn number_read(&self, text: &str) -> Option<u64> {
-        read_from_xmm0(text)
-            .map(|(_, size)| size)
-            .or_else(|| self.number_from_xmm0(text).map(|(_, size)| size))
+    /// What `signature` says a call returns, where `size` bytes of XMM0 are
+    /// read after it.
+    fn stated(&self, signature: &Signature, size: u64) -> Gives {
+        match signature.ret {
+            // The PDB calls routines in assembly `void`.
+            None | Some(Ty::Void) => Gives::Unknown,
+            _ if self.float_result(signature) == Some(size) => Gives::Number,
+            _ => Gives::Other,
+        }
     }
 
-    /// Whether the prototype `signature` gives a result that is not the
-    /// `float` or `double` of `size` bytes read after the call: an `__m128`, a
-    /// structure of two `float`s, or a `double` of which the low half is read.
-    /// C would convert the last to a `float`. The PDB calls routines in
-    /// assembly `void`.
-    fn other_number(&self, signature: &Signature, size: u64) -> bool {
-        !matches!(signature.ret, None | Some(Ty::Void))
-            && self.float_result(signature) != Some(size)
-    }
-
-    /// The names of the functions `lines` call whose prototype gives another
-    /// result than the number the next line reads out of XMM0
-    /// ([`Self::other_number`]): the call is not that number.
-    pub(super) fn other_results(&self, lines: &[SourceLine]) -> Vec<String> {
-        let mut names = Vec::new();
-        for pair in lines.windows(2) {
-            let Some(size) = self.number_read(&pair[1].text) else {
-                continue;
-            };
-            for (token, callee) in (pair[0].tokens.iter())
-                .filter_map(|token| called(token).map(|callee| (token, callee)))
+    /// What the call in the last of `lines`, which `edits` show, is known to
+    /// return, where the next line reads a `float` or `double` of `size` bytes
+    /// out of XMM0: every place that writes the two as one asks this.
+    fn call_gives(&self, lines: &[SourceLine], size: u64, edits: &[LineEdit]) -> Gives {
+        let Some((line, above)) = lines.split_last() else {
+            return Gives::Unknown;
+        };
+        let text = line.text.as_str();
+        let start = call_start(text);
+        let Some(end) = callee_end(text, start) else {
+            return Gives::Unknown;
+        };
+        let inside = |token: &&crate::decompile::tokens::Token| {
+            (start..end).contains(&(token.start as usize))
+        };
+        // `f(s)`, and `(*f /* inferred function start */)(s)` of a jump.
+        let addresses =
+            (line.tokens.iter().filter(inside)).filter_map(|token| match token.entity {
+                Some(EntityRef::Address { address }) => Some((token, address)),
+                _ => None,
+            });
+        let mut global = None;
+        for (token, address) in addresses {
+            if let Some(gives) = self.function_gives(address, size) {
+                return gives;
+            }
+            let name = &text[token.start as usize..][..usize::from(token.len)];
+            if token.kind == TokenKind::Import
+                && let Some(number) = self.imported_number(name)
             {
-                let other = (self.callee_signature(callee))
-                    .is_some_and(|signature| self.other_number(&signature, size));
-                if !other {
-                    continue;
-                }
-                let start = token.start as usize;
-                let stored = pair[0].text.get(start..start + usize::from(token.len));
-                names.extend(stored.map(str::to_owned));
-                names.extend(self.function_label(callee));
+                return if number == size {
+                    Gives::Number
+                } else {
+                    Gives::Other
+                };
+            }
+            if called(token).is_some() || !made_up(name) {
+                return Gives::Unknown;
+            }
+            global = Some(name);
+        }
+        let place = (text.as_ptr() as usize, end);
+        if let Some(signature) = self.pointed_results.borrow().get(&place) {
+            return self.stated(signature, size);
+        }
+        if let Some(name) = text[start..end]
+            .strip_prefix("(*")
+            .and_then(|name| name.strip_suffix(')'))
+            .filter(|name| name.chars().all(is_word))
+        {
+            if self.holds_another(above, name, size) {
+                return Gives::Other;
+            }
+            let signature =
+                (self.vars.get(name)).and_then(|var| self.function_pointed(&var.ty, ""));
+            if let Some(signature) = signature {
+                return self.stated(&signature, size);
             }
         }
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    /// The prototype of the function the last of `lines` calls through a
-    /// variable, `(*v2)(s)`, where a line above compares it with a function:
-    /// GCC writes the code of the virtual function they expect in place
-    /// of its call, behind such a check, and any other overrides it.
-    fn expected_prototype(&self, lines: &[SourceLine]) -> Option<Signature> {
-        let (call, above) = lines.split_last()?;
-        let (_, callee) = call.text.split_once("(*")?;
-        let (name, _) = callee.split_once(")(")?;
-        if !own::is_value(name) {
-            return None;
+        // `f(s)` without the address of `f`.
+        if !text[start..end].starts_with('(') {
+            return Gives::Unknown;
         }
-        let checks = ["!=", "=="].map(|compared| format!("({name} {compared} "));
-        let check = (above.iter().rev()).find(|line| {
-            checks
-                .iter()
-                .any(|check| line.text.contains(check.as_str()))
-        })?;
-        let expected = check.tokens.iter().find_map(|token| match token.entity {
-            Some(EntityRef::Address { address }) => Some(address),
-            _ => None,
-        })?;
-        // Also where it is a compiler's copy, whose parameters may differ.
-        let entry = (self.set).get(store::SIGNATURE, &annotations::address_key(expected))?;
-        store::in_text::signature_from_json(self.set, &store::unpack(&entry.value)).ok()
+        let shown = edited_line(line, edits);
+        let start = call_start(&shown);
+        let Some(callee) = callee_end(&shown, start).map(|end| &shown[start..end]) else {
+            return Gives::Unknown;
+        };
+        // `(*table[2])` of a global that has a name.
+        let named = !callee.contains("->") && global.is_some_and(|global| !callee.contains(global));
+        if named || !unnamed(callee) {
+            return Gives::Unknown;
+        }
+        Gives::Unnamed
     }
 
-    /// Marks for the readable view ([`OTHER_RESULT`]) the reads of a number
-    /// out of XMM0 after a call through a pointer or a table whose prototype
-    /// gives another result ([`Self::other_number`]).
+    /// [`Self::call_gives`] of the function at `address`; None where nothing
+    /// says what it returns.
+    fn function_gives(&self, address: u64, size: u64) -> Option<Gives> {
+        if let Some(signature) = self.callee_signature(address)
+            && let gives @ (Gives::Number | Gives::Other) = self.stated(&signature, size)
+        {
+            return Some(gives);
+        }
+        let number = self.runtime_number(address)?;
+        Some(if number == size {
+            Gives::Number
+        } else {
+            Gives::Other
+        })
+    }
+
+    /// The bytes of the `float` or `double` the imported C function `name`
+    /// returns by its documented declaration.
+    fn imported_number(&self, name: &str) -> Option<u64> {
+        use crate::decompile::protos::Family;
+        let family = match self.abi.name {
+            "win64" => Family::Windows,
+            "sysv-x86_64" => Family::Posix,
+            _ => return None,
+        };
+        declared_number(family, name)
+    }
+
+    /// Whether a line of `above` gives the variable `name` a function that is
+    /// stated to return something else than a number of `size` bytes, or
+    /// compares it with one: `if (v2 != f) (*v2)(s);` is how GCC writes a
+    /// virtual call where it has the code of the function it expects in place
+    /// of the call.
+    fn holds_another(&self, above: &[SourceLine], name: &str, size: u64) -> bool {
+        let forms = [
+            format!("{name} = "),
+            format!("({name} != "),
+            format!("({name} == "),
+        ];
+        above
+            .iter()
+            .filter(|line| {
+                line.text.contains(&forms[1])
+                    || line.text.contains(&forms[2])
+                    || (line.text.split_once(&forms[0]))
+                        .is_some_and(|(before, _)| !before.ends_with(is_word))
+            })
+            .flat_map(|line| line.tokens.iter().map(move |token| (line, token)))
+            .filter_map(|(line, token)| match token.entity {
+                // Not what `v2 = f(s)` calls: another function's address.
+                Some(EntityRef::Address { address }) => {
+                    let after = token.start as usize + usize::from(token.len);
+                    (!line.text[after..].starts_with('(')).then_some(address)
+                }
+                _ => None,
+            })
+            .any(|address| {
+                // Also of a compiler's copy, whose parameters may differ.
+                (self.set)
+                    .get(store::SIGNATURE, &annotations::address_key(address))
+                    .and_then(|entry| {
+                        let value = store::unpack(&entry.value);
+                        store::in_text::signature_from_json(self.set, &value).ok()
+                    })
+                    .is_some_and(|signature| self.stated(&signature, size) == Gives::Other)
+            })
+    }
+
+    /// Where the readable view would write a call and the number read out of
+    /// XMM0 after it as one, though the call is not known to return that
+    /// number: marks the read ([`OTHER_RESULT`]) if the stored text has it as
+    /// a number and the call returns something else, and gives the variables
+    /// that are numbers only by the types of what reads them
+    /// ([`Self::result_number`]).
     ///
     /// [`OTHER_RESULT`]: crate::decompile::guesses::OTHER_RESULT
-    pub(super) fn mark_other_results(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
-        let results = self.pointed_results.borrow();
-        for (at, edits) in edits.iter_mut().enumerate().skip(1) {
-            let text = lines[at].text.as_str();
-            let Some(size) = self.number_read(text) else {
+    pub(super) fn keep_results_apart(
+        &self,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+    ) -> Vec<String> {
+        let mut refused = Vec::new();
+        for at in 1..lines.len() {
+            if self.float_calls.contains_key(&(at - 1)) {
                 continue;
-            };
-            let call = lines[at - 1].text.as_ptr() as usize;
-            let other = (results.get(&call).into_iter().flatten())
-                .chain(&self.expected_prototype(&lines[..at]))
-                .any(|signature| self.other_number(signature, size));
-            if other {
-                let end = text.len();
-                let mark = crate::decompile::guesses::OTHER_RESULT.to_owned();
-                own::replace(edits, text, end, end, mark, "return");
+            }
+            let text = lines[at].text.as_str();
+            if let Some((_, size)) = read_from_xmm0(text) {
+                if self.call_gives(&lines[..at], size, &edits[at - 1]) == Gives::Other {
+                    let end = text.len();
+                    let mark = crate::decompile::guesses::OTHER_RESULT.to_owned();
+                    own::replace(&mut edits[at], text, end, end, mark, "return");
+                }
+            } else if let Some((place, size)) = self.number_from_xmm0(text)
+                && let Some((_, name)) = place.rsplit_once(' ')
+                && !matches!(
+                    self.call_gives(&lines[..at], size, &edits[at - 1]),
+                    Gives::Number | Gives::Unnamed
+                )
+            {
+                refused.push(name.to_owned());
             }
         }
+        refused
     }
 
     /// `float v2` and 4 of `uint128_t v2 = __result_xmm0();`, where the
@@ -2431,12 +2529,8 @@ impl Context<'_> {
                 .iter()
                 .find(|token| token.start as usize == at)
                 .and_then(called)
-                .and_then(|address| {
-                    self.callee_signature(address)
-                        .and_then(|signature| self.float_result(&signature))
-                        .or_else(|| self.runtime_number(address))
-                })
-                == Some(size)
+                .and_then(|address| self.function_gives(address, size))
+                == Some(Gives::Number)
     }
 
     /// The bytes of the `float` or `double` the C runtime's routine at
@@ -2445,7 +2539,7 @@ impl Context<'_> {
     /// assembly, `void fmod(void)`. A function of the program would have a
     /// record of its own, or a decorated name.
     fn runtime_number(&self, callee: u64) -> Option<u64> {
-        use crate::decompile::protos::{self, FloatKind, TypeKind};
+        use crate::decompile::protos;
         if self.abi.name != "win64" {
             return None;
         }
@@ -2472,12 +2566,7 @@ impl Context<'_> {
         {
             return None;
         }
-        let known = protos::lookup_exact(protos::Family::Windows, name)?;
-        match known.return_type().resolved().kind() {
-            TypeKind::Float(FloatKind::Float) => Some(4),
-            TypeKind::Float(FloatKind::Double) => Some(8),
-            _ => None,
-        }
+        declared_number(protos::Family::Windows, name)
     }
 
     /// The edits of [`Self::plan_float_results`] on line `index`: the call
@@ -2702,6 +2791,95 @@ fn xmm0_number(text: &str) -> Option<(u64, usize)> {
     .into_iter()
     .find(|(read, _)| text.starts_with(read))
     .map(|(read, size)| (size, read.len()))
+}
+
+/// What a call is known to return, where a `float` or `double` is read out of
+/// XMM0 after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gives {
+    /// A number of that size: the call is the number.
+    Number,
+    /// Something else: C would convert it, or has no such conversion.
+    Other,
+    /// Nothing says it, of a callee the text names, or of a line that is no
+    /// call.
+    Unknown,
+    /// Nothing says it, and the callee is an address without a name or a type:
+    /// the readable view writes it as the number, marked as a guess.
+    Unnamed,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Where the value of the statement `text` starts: after `uint64_t v1 = `,
+/// which goes where nothing reads the variable, else at its first word.
+fn call_start(text: &str) -> usize {
+    let indent = text.len() - text.trim_start().len();
+    let given = text[indent..].split_once(" = ").filter(|(place, _)| {
+        let name = place.rsplit(' ').next().unwrap_or_default();
+        own::is_value(name) && !place.contains(['(', '*', '"'])
+    });
+    given.map_or(indent, |(place, _)| indent + place.len() + " = ".len())
+}
+
+/// Where the arguments open of the statement at `start` of `text` that is one
+/// call: `f(`, or `(*v1)(`.
+fn callee_end(text: &str, start: usize) -> Option<usize> {
+    let callee = &text[start..];
+    if callee.starts_with('(') {
+        let (_, close) = (operand::enclosing(text, start + 1, start + 1).ok()?)
+            .filter(|(open, _)| *open == start)?;
+        let end = close + 1;
+        return text[end..].starts_with('(').then_some(end);
+    }
+    let open = callee.find('(')?;
+    (open > 0 && !callee[..open].contains([' ', '='])).then_some(start + open)
+}
+
+/// The bytes of the `float` or `double` the C function `name` returns by its
+/// documented declaration.
+fn declared_number(family: crate::decompile::protos::Family, name: &str) -> Option<u64> {
+    use crate::decompile::protos::{self, FloatKind, TypeKind};
+    let known = protos::lookup_exact(family, name)?;
+    match known.return_type().resolved().kind() {
+        TypeKind::Float(FloatKind::Float) => Some(4),
+        TypeKind::Float(FloatKind::Double) => Some(8),
+        _ => None,
+    }
+}
+
+/// Whether the text gave `name` to what has none: `v1`, `g_180012340`, `rcx`.
+fn made_up(name: &str) -> bool {
+    let digits = |prefix, radix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_digit(radix)))
+    };
+    let register = name.len() == 3
+        && name.starts_with('r')
+        && ["ax", "bx", "cx", "dx", "si", "di", "bp", "sp"].contains(&&name[1..]);
+    digits("v", 10) || digits("g_", 16) || digits("r", 10) || register
+}
+
+/// Whether the shown callee `(*v1)` or `(*v1->field_18)` is an address the
+/// text has no name for: no member but those it makes up for an offset or a
+/// slot of a class's table, and no variable that has a name.
+fn unnamed(callee: &str) -> bool {
+    let callee = callee.replace("->_vptr.", "->__vftable.");
+    // A parameter that has a name, `(*callback)(s)`.
+    let whole = callee.trim_start_matches(['(', '*']).trim_end_matches(')');
+    if whole.chars().all(is_word) && !made_up(whole) {
+        return false;
+    }
+    ["->", "."].iter().all(|arrow| {
+        callee.split(arrow).skip(1).all(|member| {
+            let name = member.split(|c| !is_word(c)).next().unwrap_or_default();
+            name == "__vftable"
+                || name.starts_with("field_")
+                || *arrow == "." && callee.contains(&format!("__vftable.{name}"))
+        })
+    })
 }
 
 /// `float v2` and 4 of `float v2 = _mm_cvtss_f32((__m128)__result_xmm0());`,

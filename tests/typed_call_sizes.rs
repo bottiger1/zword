@@ -48,7 +48,7 @@ fn texts<const N: usize>(name: &str, functions: [&str; N]) -> [[String; N]; 2] {
 
 /// The callees of the fixture, and what the text calls through where g++
 /// compares the virtual function with the one it expects.
-const CALLEES: [&str; 13] = [
+const CALLEES: [&str; 20] = [
     "one(",
     "wide(",
     "two(",
@@ -61,7 +61,14 @@ const CALLEES: [&str; 13] = [
     "sell_one(",
     "sell_long(",
     "sell_two(",
+    "(*v1)(",
     "(*v2)(",
+    "spare_one(",
+    "sin(",
+    "sinf(",
+    "raw)(",
+    "(*one /* inferred function start */)(",
+    "(*wide /* inferred function start */)(",
 ];
 
 /// The statements of `text` that give a variable or a member what a call
@@ -71,12 +78,11 @@ fn joined(text: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|line| {
             line.split_once(" = ").is_some_and(|(_, value)| {
-                let callee = value.split_inclusive('(').next().unwrap_or_default();
-                let callee = if value.starts_with("(*v2)(") {
-                    "(*v2)("
-                } else {
-                    callee
+                let end = match value.strip_prefix("(*") {
+                    Some(callee) => callee.find(")(").map(|at| at + 4),
+                    None => value.find('(').map(|at| at + 1),
                 };
+                let callee = &value[..end.unwrap_or_default()];
                 CALLEES.iter().any(|name| callee.ends_with(name))
             })
         })
@@ -154,5 +160,62 @@ fn two_floats_are_not_one_number() {
         assert_eq!(joined(&text), [""; 0], "{text}");
         assert!(text.contains("__result_xmm0()"), "{text}");
         assert!(!text.contains("of another type"), "{text}");
+    }
+}
+
+/// `(k & 8 ? body->spare_one : one)(body, k)`: a variable that holds either,
+/// or, where MSVC makes two calls of it, `(*one)(body, k)`. What the function
+/// is stated to return counts there as well.
+#[test]
+fn a_named_callee_is_asked_wherever_the_text_names_it() {
+    let names = [
+        "chosen_float_4",
+        "named_float_4",
+        "chosen_double_4",
+        "named_double_4",
+    ];
+    for texts in texts("chosen", names) {
+        let [floats @ .., half, other] = texts;
+        for text in floats {
+            assert!(!joined(&text).is_empty(), "{text}");
+            assert!(!text.contains("__result_xmm0()"), "{text}");
+        }
+        for text in [half, other] {
+            assert_eq!(joined(&text), [""; 0], "{text}");
+            assert!(text.contains("__result_xmm0()"), "{text}");
+            assert!(text.contains("wide"), "{text}");
+        }
+    }
+}
+
+/// C declares `double sin(double)`, though the file says nothing of it.
+#[test]
+fn a_library_function_returns_what_c_declares() {
+    let names = ["library_float_4", "library_double_4", "library_double_8"];
+    for texts in texts("library", names) {
+        let [float, half, double] = texts;
+        assert!(float.contains("sinf("), "{float}");
+        assert!(!float.contains("__result_xmm0()"), "{float}");
+        assert!(half.contains("sin("), "{half}");
+        for call in joined(&half) {
+            assert!(call.starts_with("double "), "{half}");
+        }
+        assert!(double.contains("sin("), "{double}");
+        assert!(!double.contains("__result_xmm0()"), "{double}");
+    }
+}
+
+/// `void *raw` is a name and says nothing of a result; `table[3]` has none, so
+/// that the call gives the number read after it is a guess the text marks.
+#[test]
+fn only_an_address_without_a_name_is_guessed() {
+    for texts in texts("address", ["raw_double_4", "address_float_4"]) {
+        let [raw, address] = texts;
+        for call in joined(&raw) {
+            assert!(call.starts_with("double "), "{raw}");
+        }
+        assert!(raw.contains("__result_xmm0()"), "{raw}");
+        assert!(address.contains("/*~*/"), "{address}");
+        assert!(!address.contains("__result_xmm0()"), "{address}");
     }
 }

@@ -727,9 +727,11 @@ struct Context<'a> {
     /// registers: where the text of the line lies, and which call of it it is
     /// ([`noted::nth`]).
     register_calls: std::cell::RefCell<BTreeSet<(usize, usize)>>,
-    /// The prototypes of the functions a line, by the address of its text,
-    /// calls through a pointer or a table.
-    pointed_results: std::cell::RefCell<HashMap<usize, Vec<Signature>>>,
+    /// The prototypes of the functions the text calls through a pointer or a
+    /// table, by the address of the line's text and where the callee ends.
+    pointed_results: std::cell::RefCell<HashMap<(usize, usize), Signature>>,
+    /// See [`Passes::whole_results`].
+    whole_results: BTreeSet<String>,
     /// The calls judged for [`Applied::settled`].
     widths_declared: std::cell::RefCell<declared_widths::Judged>,
     /// See [`Applied::counted`].
@@ -1421,9 +1423,10 @@ pub(crate) fn apply_read(
     }
     let without = noted::cut(function);
     let function = without.as_deref().unwrap_or(function);
-    let shown = |no_texts: bool| {
+    let shown = |no_texts: bool, whole_results: BTreeSet<String>| {
         let passes = std::cell::RefCell::new(Passes {
             no_texts,
+            whole_results,
             ..Passes::default()
         });
         let applied = apply_passes(
@@ -1443,11 +1446,18 @@ pub(crate) fn apply_read(
     };
     // Where a variable was to be one of text and is not, the text is the one
     // without any.
-    let (applied, passes) = shown(false);
-    if passes.texts_refused || passes.texts && !passes.texts_shown {
-        return shown(true).0;
+    let mut no_texts = false;
+    let mut whole_results = BTreeSet::new();
+    loop {
+        let (applied, passes) = shown(no_texts, whole_results.clone());
+        let known = (no_texts, whole_results.len());
+        no_texts |= passes.texts_refused || passes.texts && !passes.texts_shown;
+        whole_results.extend(passes.numbers_refused);
+        // What is refused only grows, and only by variables of the text.
+        if (no_texts, whole_results.len()) == known {
+            return applied;
+        }
     }
-    applied
 }
 
 /// [`apply_read`] of the lines as they are.
@@ -1773,6 +1783,7 @@ fn apply_under(
         frame_enums: BTreeMap::new(),
         number_pointers: HashSet::new(),
         no_texts: passes.borrow().no_texts,
+        whole_results: passes.borrow().whole_results.clone(),
         placed: std::collections::BTreeSet::new(),
         by_line: std::collections::BTreeSet::new(),
         held: HashMap::new(),
@@ -2356,7 +2367,8 @@ fn apply_under(
         context.byte_conversions(line, edits);
     }
     if readable {
-        context.mark_other_results(lines, &mut edits);
+        let refused = context.keep_results_apart(lines, &mut edits);
+        passes.borrow_mut().numbers_refused.extend(refused);
     }
     if !wide_stores.is_empty() {
         let taken = context.taken_names(lines);
@@ -2642,10 +2654,6 @@ fn apply_under(
     }
     if !names.is_empty() {
         summary[crate::decompile::guesses::REFERENCES] = json!(names);
-    }
-    let others = context.other_results(lines);
-    if !others.is_empty() {
-        summary[crate::decompile::guesses::OTHER_RESULTS] = json!(others);
     }
     if whole_text && neighbours.is_some_and(|neighbours| neighbours.readable()) {
         let known = context.shown_bools(lines, &edits, &bools);
@@ -3274,6 +3282,12 @@ struct Passes {
     /// One was to be declared as such and is not, or the text rests on one
     /// that is not: what a refused one changed elsewhere may be left.
     texts_refused: bool,
+    /// The variables that hold the whole XMM0 a call left, though all that
+    /// reads them takes a number: the call is not known to return it
+    /// ([`calls::Gives`]).
+    whole_results: BTreeSet<String>,
+    /// Those found in this pass over the text.
+    numbers_refused: BTreeSet<String>,
 }
 
 /// What [`flow`] found for the function shown.

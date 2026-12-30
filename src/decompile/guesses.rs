@@ -125,16 +125,10 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 /// the objects they refer to.
 pub const REFERENCES: &str = "references";
 
-/// The key of the type layer's object that lists the callees that return
-/// something else by their prototype than the `float` or `double` the line
-/// after the call reads out of XMM0.
-pub const OTHER_RESULTS: &str = "other_results";
-
 /// What the readable view's type layer writes behind a line that reads a
-/// `float` or `double` out of XMM0 after a call whose callee, reached through
-/// a pointer or a table, returns something else by its prototype: the two are
-/// not one. [`float_results`] knows a callee called by its name from
-/// [`OTHER_RESULTS`]; no text is shown with this.
+/// `float` or `double` out of XMM0 after a call that is stated to return
+/// something else: [`float_results`] leaves the two apart. No text is shown
+/// with this.
 pub(crate) const OTHER_RESULT: &str = " // of another type";
 
 /// The field that says a function has a signature the text does not follow.
@@ -331,8 +325,6 @@ pub struct Guesses {
     /// The parameters that are references by their type
     /// ([`Self::with_references`]).
     references: Vec<String>,
-    /// The callees of [`OTHER_RESULTS`] ([`Self::with_references`]).
-    other_results: Vec<String>,
     /// What the text calls the `bool`s of the loaded types
     /// ([`Self::with_references`]).
     bools: super::truth::Bools,
@@ -407,9 +399,6 @@ impl Guesses {
     #[must_use]
     pub fn with_references(mut self, types: &Value) -> Self {
         self.references = references(types);
-        self.other_results = (types[OTHER_RESULTS].as_array().into_iter().flatten())
-            .filter_map(|name| Some(name.as_str()?.to_owned()))
-            .collect();
         self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
         self.signed = types["signature"].is_object() || types[SIGNATURE_NOT_APPLIED] == true;
         self.used_types = (types["types_used"].as_array().into_iter().flatten())
@@ -578,10 +567,7 @@ fn rewrite(
         );
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
-        guesses.add(
-            Candidate::FloatResult,
-            float_results(lines, &prior.other_results),
-        );
+        guesses.add(Candidate::FloatResult, float_results(lines));
         drop_other_result(lines);
         let (count, callees) = past_prototypes(lines);
         guesses.add(Candidate::PrototypeArguments, count);
@@ -1586,10 +1572,9 @@ fn no_integer_arguments(lines: &mut [String]) -> usize {
 /// /*~*/;`. The default text joins the two where the callee's code and
 /// callers show it returns that scalar; what is left are calls through a
 /// pointer, whose callee might return a vector. A call of a `sub_X` the
-/// default text did not join stays, and so does one of `others`, whose
-/// prototype says it returns something else (an `__m128`, or a `double` where
-/// 4 bytes are read), and one before a line with [`OTHER_RESULT`].
-fn float_results(lines: &mut Vec<String>, others: &[String]) -> usize {
+/// default text did not join stays, and so does one before a line with
+/// [`OTHER_RESULT`].
+fn float_results(lines: &mut Vec<String>) -> usize {
     let mut count = 0;
     let mut at = 0;
     while at + 1 < lines.len() {
@@ -1615,10 +1600,6 @@ fn float_results(lines: &mut Vec<String>, others: &[String]) -> usize {
             || call.starts_with("return")
             || !call.ends_with(");")
             || call.ends_with("*/")
-            || (others.iter()).any(|name| {
-                call.strip_prefix(name.as_str())
-                    .is_some_and(|rest| rest.starts_with('('))
-            })
         {
             continue;
         }

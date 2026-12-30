@@ -13,6 +13,7 @@ extern "C" int _fltused;
 int _fltused;
 
 struct Pair { float x, y; };
+union Halves { double whole; float low[2]; };
 struct Body;
 struct Maker {
     virtual float make_one(int k); virtual double make_long(int k); virtual Pair make_two(int k);
@@ -21,8 +22,15 @@ struct Maker {
 struct Shop { virtual float sell_one(int k); virtual double sell_long(int k); virtual Pair sell_two(int k); };
 struct Stall : Shop { float sell_one(int k); double sell_long(int k); Pair sell_two(int k); };
 struct Calls { float (*call_one)(Body *, int); double (*call_long)(Body *, int); Pair (*call_two)(Body *, int); };
-struct Body { float part; float rest; double mass; Pair pair; Maker *maker; Calls *calls; Shop *shop; };
+struct Body { float part; float rest; double mass; Pair pair; Maker *maker; Calls *calls; Shop *shop; void *raw;
+    float (*spare_one)(Body *, int); double (*spare_long)(Body *, int); };
 volatile int g_calls;
+// The C runtime's, which has no types: in runtime.cpp for the DLL, in no
+// library the shared object names.
+extern "C" double sin(double); extern "C" float sinf(float);
+#ifdef _MSC_VER
+#pragma function(sin, sinf)
+#endif
 
 NI float one(Body *body, int k) { g_calls = g_calls + k; return body->rest; }
 NI double wide(Body *body, int k) { g_calls = g_calls + k; return body->mass; }
@@ -61,3 +69,14 @@ EX int table_double_4(Body *body, int k) { double value = body->shop->sell_long(
 EX int table_double_8(Body *body, int k) { double value = body->shop->sell_long(k); ALL(value); return k; }
 EX int table_pair_4(Body *body, int k) { Pair value = body->shop->sell_two(k); LOW(value); return k; }
 EX int table_pair_8(Body *body, int k) { Pair value = body->shop->sell_two(k); ALL(value); return k; }
+// Of two callees, one has a name: `(*v1)(body, k)`, or `(*wide)(body, k)`.
+EX int chosen_float_4(Body *body, int k) { float value = (k & 8 ? body->calls->call_one : one)(body, k); LOW(value); return k; }
+EX int chosen_double_4(Body *body, int k) { double value = (k & 8 ? body->calls->call_long : wide)(body, k); LOW(value); return k; }
+EX int named_float_4(Body *body, int k) { float value = (k & 8 ? body->spare_one : one)(body, k); LOW(value); return k; }
+EX int named_double_4(Body *body, int k) { Halves value; value.whole = (k & 8 ? body->spare_long : wide)(body, k); body->part = value.low[0]; return k; }
+EX int library_float_4(Body *body, int k) { float value = sinf(body->rest); LOW(value); return k; }
+EX int library_double_4(Body *body, int k) { double value = sin(body->mass); LOW(value); return k; }
+EX int library_double_8(Body *body, int k) { double value = sin(body->mass); ALL(value); return k; }
+// A pointer to nothing in particular, once with a name.
+EX int raw_double_4(Body *body, int k) { double value = ((double (*)(Body *, int))body->raw)(body, k); LOW(value); return k; }
+EX int address_float_4(Body *body, long long *table) { float value = ((float (*)(Body *, int))table[3])(body, 1); LOW(value); return 0; }
