@@ -5303,6 +5303,125 @@ pub(super) fn reads_address(
     }
 }
 
+/// The functions a pointer is chosen from, each named in this function
+/// (`(k > 0 ? &C::up : &C::down)`): the constants behind selects and joins,
+/// or the slots the loader puts their addresses in. Empty where anything else may be in the pointer.
+fn picked_functions(function: &Function, target: ValueId) -> Vec<u64> {
+    let mut seen = vec![target];
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(&id) = seen.get(at) {
+        at += 1;
+        let next = match &function.value(id).op {
+            Op::Const(address) => {
+                match u64::try_from(address.get()) {
+                    // A call through a null pointer goes nowhere.
+                    Ok(0) => {}
+                    Ok(address) => found.push(address),
+                    Err(_) => return Vec::new(),
+                }
+                continue;
+            }
+            &Op::Select { t, f, .. } => vec![t, f],
+            Op::Phi { inputs, .. } => inputs.iter().map(|&(_, input)| input).collect(),
+            Op::Load { .. } => {
+                let Some(slot) = loaded_slot(function, id) else {
+                    return Vec::new();
+                };
+                found.push(slot);
+                continue;
+            }
+            _ => return Vec::new(),
+        };
+        for input in next {
+            if !seen.contains(&input) {
+                seen.push(input);
+            }
+        }
+        if seen.len() > 16 {
+            return Vec::new();
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The integer argument registers that the callee of a call reads. For a call
+/// through a pointer chosen from known functions ([`picked_functions`]), what
+/// any of them reads: one pointer has one type, so a parameter of one is a
+/// parameter of all. `None` where nothing is known of the callee, and for a
+/// pointer unless all is known of each function and none takes a number or
+/// anything on the stack: which argument is where is not settled then.
+fn integer_reads(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> Option<u32> {
+    if let Some(address) = reads_address(function, site, convention) {
+        return callees.argument_reads(address, convention);
+    }
+    let Target::Indirect { value } = site.target else {
+        return None;
+    };
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    ) {
+        return None;
+    }
+    (picked_functions(function, value).into_iter())
+        .map(|address| {
+            let reads = callees.argument_reads(address, convention)?;
+            let uses = callees.argument_uses(address, convention);
+            (reads >> super::callee_reads::FLOAT_READS_SHIFT == 0
+                && uses.listed >> 8 == 0
+                && !uses.unfollowed
+                && callees.handed_unknown(address, convention) == 0
+                && callees.stack_argument_reads(address, convention) == Some(0)
+                && !callees.hands_on_stack(address, convention))
+            .then_some(reads)
+        })
+        .reduce(|left, right| Some(left? | right?))?
+}
+
+/// Whether one of the known functions a call's pointer is chosen from loads a
+/// stack parameter that `args` does not show.
+fn picked_drops_stack(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> bool {
+    let (Some(convention), Target::Indirect { value }) = (site.convention, site.target) else {
+        return false;
+    };
+    if args.is_empty()
+        || !matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        )
+        || reads_address(function, site, convention).is_some()
+    {
+        return false;
+    }
+    let Some(base) = outgoing_stack_base(convention) else {
+        return false;
+    };
+    let shown = |slot: u32| {
+        let offset = base + stack_argument_slot_bytes(convention) * i64::from(slot);
+        args.iter().any(|arg| {
+            matches!(arg.place, ArgPlace::Stack { offset: shown } if i64::from(shown) == offset)
+        })
+    };
+    picked_functions(function, value)
+        .into_iter()
+        .filter_map(|address| callees.stack_argument_reads(address, convention))
+        .map(|reads| reads & STACK_ARGUMENT_SLOTS)
+        .any(|reads| (0..u32::BITS).any(|slot| reads & (1 << slot) != 0 && !shown(slot)))
+}
+
 /// The argument count a callee's own reads give a call that shows no
 /// argument otherwise: up to the last argument register the callee reads,
 /// when the caller hands every register up to it in a known state. The
@@ -5316,11 +5435,10 @@ fn read_arguments(
     callees: &dyn CalleeSource,
     calls_at: &BTreeSet<InsnIx>,
 ) -> Option<Vec<RecoveredArg>> {
-    let address = reads_address(function, site, convention)?;
     if !reads_are_asked(convention) {
         return None;
     }
-    let mask = callees.argument_reads(address, convention)?
+    let mask = integer_reads(function, site, convention, callees)?
         & ((1 << super::callee_reads::FLOAT_READS_SHIFT) - 1);
     let count = (32 - mask.leading_zeros()) as usize;
     if count == 0 || count > state.len() {
@@ -6164,8 +6282,7 @@ fn ordered_arguments(
                     convention,
                     CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
                 ) {
-                reads_address(function, site, convention)
-                    .and_then(|address| callees.argument_reads(address, convention))
+                integer_reads(function, site, convention, callees)
                     .map_or(0, |reads| reads & ((1 << registers.len()) - 1))
             } else {
                 0
@@ -6196,9 +6313,7 @@ fn ordered_arguments(
     let mut in_local = 0u32;
     // The positions past those the function set that the callee reads.
     let mut register_reads = if count > read_count && source == Source::Heuristic {
-        reads_address(function, site, convention)
-            .and_then(|address| callees.argument_reads(address, convention))
-            .unwrap_or(0)
+        integer_reads(function, site, convention, callees).unwrap_or(0)
     } else {
         u32::MAX
     };
@@ -7514,7 +7629,11 @@ fn leftovers(
                 numbers,
             )
         }
-        _ => (0, 0, 0, u32::MAX),
+        // What the functions a pointer is chosen from read is no leftover.
+        _ => {
+            let reads = integer_reads(function, site, convention, callees);
+            (0, reads.unwrap_or(0) & 0xffff, 0, u32::MAX)
+        }
     };
     // Whether one path leaves in the register what the function received
     // there, and another does not.
@@ -8968,6 +9087,10 @@ fn describe(
     let (narrow, low_stack, low_in_doubt) =
         narrow_stack_argument(function, site, &mut args, prototype, callees);
     let incomplete_arguments = incomplete_arguments || low_in_doubt && explicit_call_arguments;
+    let further = further
+        || prototype.is_none()
+            && !hide_arguments
+            && picked_drops_stack(function, site, &args, callees);
     let narrow_stack = further || placed || narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);
