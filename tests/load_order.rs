@@ -17,18 +17,27 @@ fn whole(store: &std::path::Path, function: &str, more: &[&str]) -> String {
         .to_owned()
 }
 
-/// gcc reads `state` (offset 4) and then `first` (offset 0) in one block of
-/// `asked`, `waited` and `plain`; `counted` has one load.
+/// gcc reads the state and then the value in one block of the first group of
+/// functions, and of `plain` and `pointers_plain`; `counted` and
+/// `floats_counted` have one load. The value is printed first.
 #[test]
 fn another_order_of_loads_is_said_where_threads_show() {
     let store = fixtures::Scratch::new("load_order");
     for more in [&[][..], &["--readable"][..]] {
-        for (function, atomic) in [("asked", true), ("waited", false)] {
+        for (function, atomic) in [
+            ("asked", true),
+            ("waited", false),
+            ("pointers", true),
+            ("indexed", true),
+            ("doubles", true),
+            ("floats", true),
+            ("waited_floats", false),
+        ] {
             let text = whole(&store.0, function, more);
             assert_eq!(text.matches(CLAUSE).count(), 1, "{function}:\n{text}");
             assert_eq!(text.contains("__atomic_"), atomic, "{function}:\n{text}");
         }
-        for function in ["plain", "counted"] {
+        for function in ["plain", "counted", "pointers_plain", "floats_counted"] {
             let text = whole(&store.0, function, more);
             assert!(!text.contains(CLAUSE), "{function}:\n{text}");
         }

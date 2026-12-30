@@ -358,6 +358,8 @@ struct Line {
     call_sites: Vec<CallSiteEvidence>,
     /// What the line's one store is, when only the compiler reads it back.
     frame_store: Option<FrameStore>,
+    /// The origins of the accesses of memory it prints ([`Printer::dereference`]).
+    accesses: Vec<OriginId>,
     /// What the line runs, kept only when the printer records.
     pieces: Vec<Piece>,
 }
@@ -468,6 +470,7 @@ impl Line {
             tokens: Vec::new(),
             call_sites: Vec::new(),
             frame_store: None,
+            accesses: Vec::new(),
             pieces: Vec::new(),
         }
     }
@@ -902,6 +905,9 @@ struct Printer<'a> {
     escaped: Vec<bool>,
     cited: Vec<bool>,
     unknown_seen: Vec<bool>,
+    /// The last line that prints an access of memory of each origin, by the
+    /// number of lines before it when it was printed.
+    accessed: std::collections::HashMap<OriginId, usize>,
     /// A variable printed as the value a dropped statement put into it.
     substitute: Option<Returned>,
     stats: EmitStats,
@@ -1248,6 +1254,9 @@ impl Printer<'_> {
             let mut pieces = std::mem::take(&mut self.hidden);
             pieces.extend(line.pieces);
             self.runs.push(pieces);
+        }
+        for &origin in &line.accesses {
+            self.accessed.insert(origin, self.lines.len());
         }
         let source = lowest.and_then(|(_, instruction)| self.span(instruction));
         self.lines.push(SourceLine {
@@ -3570,11 +3579,13 @@ impl Printer<'_> {
                 if bits > 8 && is_standard(bits) && emit::big_endian_memory(self.summary.convention)
                 {
                     let name = format!("__load_le{bits}");
+                    line.accesses.push(function.value(id).origin);
                     self.call_like(line, id, &name, &[*addr]);
                 } else if is_standard(bits) || bits == 128 {
                     self.dereference(line, id, bits, *addr);
                 } else {
                     let name = format!("__load{bits}");
+                    line.accesses.push(function.value(id).origin);
                     self.call_like(line, id, &name, &[*addr]);
                 }
             }
@@ -3789,6 +3800,7 @@ impl Printer<'_> {
             }
             return;
         }
+        line.accesses.push(value.origin);
         // A lane read or written through a named object is that object's
         // bits read as the lane type (`*(float*)&local_18`); a lane
         // through any other address is a `float *` dereference.
@@ -7709,6 +7721,8 @@ impl Printer<'_> {
                 for site in body.call_sites {
                     line.add_call_site(site);
                 }
+                // The accesses of `body` keep the place it was printed at,
+                // which this line takes.
                 self.push(line);
             } else {
                 // The output limit: whatever was printed stays braced.
@@ -9558,7 +9572,7 @@ impl Printer<'_> {
         {
             clauses.push(READ_ONLY_DATA.to_owned());
         }
-        if super::load_order::matters(self.function, self.summary.convention, &self.lines) {
+        if super::load_order::matters(self.function, self.summary.convention, &self.accessed) {
             clauses.push(super::load_order::CLAUSE.to_owned());
         }
         let read = (!clauses.is_empty()).then(|| clauses.join("; "));
@@ -10788,6 +10802,7 @@ fn emit_tree(
             escaped: vec![false; tree.vars.len()],
             cited: vec![false; function.insns.len()],
             unknown_seen: vec![false; function.values.len()],
+            accessed: std::collections::HashMap::new(),
             substitute: None,
             stats: EmitStats {
                 tree: tree.stats,

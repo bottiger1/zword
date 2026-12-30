@@ -9,20 +9,19 @@
 //! instruction, or waits in a loop for what another thread writes; the
 //! documentation says it of every function.
 //!
-//! A pair counts when both loads stand in one block and the text shows them
-//! in different lines, the later one first. In one expression C leaves the
-//! order open. A load in the part of the frame whose address the function
+//! A pair counts only when both loads stand in one block and the text shows
+//! them in different lines, the later one first. Loads of two blocks that run
+//! one after the other do not count, although the text may show them in the
+//! other order as well. In one expression C leaves the order open. A load in the part of the frame whose address the function
 //! keeps to itself is no other thread's. The readable view moves loads as
 //! well (`fold_loads`); what it moves counts by the text alone.
 
 use std::collections::HashMap;
 
-use super::SourceLine;
 use super::condense_alias::Aliasing;
 use super::emit::writes_memory;
 use super::hir::{BlockId, Function, IntrinsicDef, Op};
 use super::origin::{InsnIx, OriginId};
-use super::tokens::{Token, TokenKind};
 use crate::ir::{CallConvention, Effect, X86SystemOp};
 
 /// The most blocks of a loop that is looked at as one that waits.
@@ -32,13 +31,14 @@ const MAX_WAIT_BLOCKS: usize = 8;
 pub(super) const CLAUSE: &str =
     "no other thread writes what plain loads read: they may stand in another order than they run";
 
-/// Whether the text `lines` of `function` needs [`CLAUSE`].
+/// Whether the text of `function` needs [`CLAUSE`], with the last line that
+/// prints an access of memory of each origin.
 pub(super) fn matters(
     function: &Function,
     convention: Option<CallConvention>,
-    lines: &[SourceLine],
+    shown: &HashMap<OriginId, usize>,
 ) -> bool {
-    (has_atomic(function) || waits(function)) && reordered(function, convention, lines)
+    (has_atomic(function) || waits(function)) && reordered(function, convention, shown)
 }
 
 /// Whether an instruction of `function` is there for other threads: a
@@ -119,15 +119,8 @@ fn dominates(function: &Function, by: BlockId, mut block: BlockId) -> bool {
 fn reordered(
     function: &Function,
     convention: Option<CallConvention>,
-    lines: &[SourceLine],
+    shown: &HashMap<OriginId, usize>,
 ) -> bool {
-    // The last line that reads by each origin.
-    let mut shown: HashMap<OriginId, usize> = HashMap::new();
-    for (at, line) in lines.iter().enumerate() {
-        for token in line.tokens.iter().filter(|token| reads(line, token)) {
-            shown.insert(token.origin, at);
-        }
-    }
     let aliasing = Aliasing::new(function, convention);
     function.blocks.iter().any(|block| {
         let mut loads: Vec<(InsnIx, usize)> = (block.body.iter())
@@ -147,15 +140,6 @@ fn reordered(
             before
         })
     })
-}
-
-/// Whether `token` is where its line reads or writes memory: `*(T*)`, a
-/// member, an index or a global.
-fn reads(line: &SourceLine, token: &Token) -> bool {
-    let start = token.start as usize;
-    matches!(token.kind, TokenKind::Field | TokenKind::Global)
-        || (line.text.get(start..start + usize::from(token.len)))
-            .is_some_and(|text| text.starts_with("*(") || text == "[")
 }
 
 /// Whether the text says by a name that `function` has an atomic operation,
