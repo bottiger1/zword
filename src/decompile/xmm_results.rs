@@ -368,7 +368,7 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     }
     // The function returns a value in XMM0 on every path, whatever the
     // register holds there.
-    if abi == Abi::Microsoft && written_for_return(ir).is_some() {
+    if abi == Abi::Microsoft && written_for_return(ir, abi, 0, &BTreeSet::new()).is_some() {
         sites.returns.extend(
             ir.blocks
                 .iter()
@@ -2759,89 +2759,165 @@ pub(crate) fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
     returns
 }
 
-/// Whether an instruction writes a value to XMM0 that reaches a return and
-/// that no instruction and no call reads on any path: the function returns
-/// it, since a compiler makes no value nothing uses. The answer is whether
-/// such a value is more than a load, which a volatile read makes as
-/// well.
-pub(crate) fn written_for_return(ir: &FunctionIr) -> Option<bool> {
+/// A value written for a return alone ([`written_for_return`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// It is more than a load, which a volatile read makes as well.
+    pub computed: bool,
+    /// The function returns it. Not where only its own loop reads it, under
+    /// Microsoft x64: cl.exe keeps such a loop also for a variable nothing
+    /// uses after it (`for (...) { float w = x; g(s); x = y * 0.5f; y = w; }`).
+    pub sure: bool,
+}
+
+/// Whether an instruction writes a value to the XMM register `register`
+/// that reaches a return and that nothing else needs on any path: the
+/// function returns it, since a compiler makes no value nothing uses. An
+/// instruction that computes only such a value needs nothing itself (a
+/// loop's running sum reads itself). `fixed` names the instructions that
+/// load what the image holds in a read-only section, a number of the source.
+pub(crate) fn written_for_return(
+    ir: &FunctionIr,
+    abi: Abi,
+    register: u8,
+    fixed: &BTreeSet<u64>,
+) -> Option<Written> {
+    let unread = || written_unread(ir, register, fixed, true);
+    if abi == Abi::Microsoft
+        && let Some(computed) = unread()
+    {
+        return Some(Written {
+            computed,
+            sure: true,
+        });
+    }
+    written_unread(ir, register, fixed, false).map(|computed| Written {
+        computed,
+        sure: abi == Abi::SystemV,
+    })
+}
+
+/// [`written_for_return`]: whether the value is computed. With `every`, each
+/// read counts, that of an instruction whose own result nothing needs too.
+fn written_unread(
+    ir: &FunctionIr,
+    register: u8,
+    fixed: &BTreeSet<u64>,
+    every: bool,
+) -> Option<bool> {
+    let own = 1u16 << register;
     let index: BTreeMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()
         .map(|(position, block)| (block.start, position))
         .collect();
-    let mut reaching: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); ir.blocks.len()];
-    // By the writing instruction.
-    let mut computed: BTreeMap<u64, bool> = BTreeMap::new();
-    let (mut read, mut returned) = (BTreeSet::new(), BTreeSet::new());
-    for _ in 0..MAX_PASSES {
+    // Before `instruction`, the registers something other than a return's
+    // `register` needs, given those after it.
+    let before = |instruction: &InstructionIr, after: u16| {
+        // An instruction lifted in part may read what it does not say.
+        let partly = instruction
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
+        match step(instruction, ir.schema_version, &Sites::NONE) {
+            plain @ Step::Plain { reads, .. } if !partly => {
+                live_before(plain, after, Abi::SystemV) | if every { reads } else { 0 }
+            }
+            _ => u16::MAX,
+        }
+    };
+    let after_block = |block: &crate::ir::IrBlock, needed: &[u16]| {
+        let last = block
+            .instructions
+            .last()
+            .map_or(&[][..], |last| &last.effects);
+        if last
+            .iter()
+            .any(|effect| matches!(effect, Effect::Return { .. }))
+        {
+            return !own;
+        }
+        let leaves = block.successors.is_empty()
+            || last.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Branch { target: ControlTarget::Direct { address }, .. }
+                        if !index.contains_key(address)
+                )
+            });
+        // Code that is not here may read the register.
+        block
+            .successors
+            .iter()
+            .map(|start| index.get(start).map_or(u16::MAX, |&next| needed[next]))
+            .fold(if leaves { u16::MAX } else { 0 }, |all, one| all | one)
+    };
+    let mut needed = vec![0u16; ir.blocks.len()];
+    settle(|| {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate().rev() {
+            let entry = block
+                .instructions
+                .iter()
+                .rev()
+                .fold(after_block(block, &needed), |after, instruction| {
+                    before(instruction, after)
+                });
+            changed |= needed[position] != entry;
+            needed[position] = entry;
+        }
+        changed
+    })?;
+    // Whether the block starts with a value written for a return alone, by
+    // whether it is computed.
+    let mut held_at = vec![[false; 2]; ir.blocks.len()];
+    let mut returned = [false; 2];
+    settle(|| {
         let mut changed = false;
         for (position, block) in ir.blocks.iter().enumerate() {
-            let mut held = reaching[position].clone();
-            for instruction in &block.instructions {
-                // An instruction lifted in part may read what it does not say.
-                let partly = instruction
-                    .effects
-                    .iter()
-                    .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
+            let mut after = vec![after_block(block, &needed)];
+            for instruction in block.instructions.iter().rev() {
+                after.push(before(instruction, after[after.len() - 1]));
+            }
+            after.pop();
+            let mut held = held_at[position];
+            for (instruction, after) in block.instructions.iter().zip(after.into_iter().rev()) {
                 match step(instruction, ir.schema_version, &Sites::NONE) {
-                    Step::Plain { reads, writes, .. } if !partly => {
-                        if reads & 1 != 0 {
-                            read.extend(held.iter().copied());
-                        }
-                        if writes & 1 != 0 {
-                            held = BTreeSet::from([instruction.address]);
-                            computed
-                                .entry(instruction.address)
-                                .or_insert_with(|| computes(instruction, ir.schema_version));
+                    Step::Plain { writes, .. } if writes & own != 0 => {
+                        held = [false; 2];
+                        if after & own == 0 {
+                            let made = fixed.contains(&instruction.address)
+                                || computes(instruction, ir.schema_version);
+                            held[usize::from(made)] = true;
                         }
                     }
-                    _ => {
-                        read.extend(held.iter().copied());
-                        held.clear();
-                    }
+                    Step::Plain { .. } => {}
+                    _ => held = [false; 2],
                 }
             }
-            let last = block
-                .instructions
-                .last()
-                .map_or(&[][..], |last| &last.effects);
-            if last
-                .iter()
-                .any(|effect| matches!(effect, Effect::Return { .. }))
-            {
-                returned.extend(held.iter().copied());
-            } else if block.successors.is_empty()
-                || last.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Branch { target: ControlTarget::Direct { address }, .. }
-                            if !index.contains_key(address)
-                    )
-                })
-            {
-                // Code that is not here may read the register.
-                read.extend(held.iter().copied());
+            if (block.instructions.last()).is_some_and(|last| {
+                (last.effects.iter()).any(|effect| matches!(effect, Effect::Return { .. }))
+            }) {
+                returned = [returned[0] | held[0], returned[1] | held[1]];
+                continue;
             }
-            for start in &block.successors {
-                let Some(&next) = index.get(start) else {
-                    read.extend(held.iter().copied());
-                    continue;
-                };
-                for &from in &held {
-                    changed |= reaching[next].insert(from);
+            for next in (block.successors.iter()).filter_map(|start| index.get(start).copied()) {
+                for (into, from) in held_at[next].iter_mut().zip(held) {
+                    changed |= from && !*into;
+                    *into |= from;
                 }
             }
         }
-        if !changed {
-            return returned
-                .difference(&read)
-                .map(|address| computed[address])
-                .reduce(|one, other| one || other);
-        }
-    }
-    None
+        changed
+    })?;
+    (returned != [false; 2]).then_some(returned[1])
+}
+
+/// Run `pass` until it changes nothing; `None` where [`MAX_PASSES`] are too
+/// few.
+fn settle(mut pass: impl FnMut() -> bool) -> Option<()> {
+    (0..MAX_PASSES).any(|_| !pass()).then_some(())
 }
 
 /// Whether no path leaves in RAX, at a return, a value made for it: every
@@ -3449,11 +3525,61 @@ mod tests {
             (vec![ret], None),
         ] {
             assert_eq!(
-                written_for_return(&lifted(&instructions)),
-                expected,
+                written_for_return(&lifted(&instructions), Abi::Microsoft, 0, &BTreeSet::new()),
+                expected.map(|computed| Written {
+                    computed,
+                    sure: true
+                }),
                 "{instructions:02x?}"
             );
         }
+    }
+
+    /// A sum only its own loop reads is made for the return; one the loop
+    /// also stores may be left over. A number loaded from the image's
+    /// constants is one of the source.
+    #[test]
+    fn a_running_sum_is_made_for_the_return() {
+        let clear: &[u8] = &[0x0f, 0x57, 0xc0]; // xorps xmm0, xmm0
+        let add: &[u8] = &[0xf3, 0x0f, 0x58, 0x01]; // addss xmm0, [rcx]
+        let store: &[u8] = &[0xf3, 0x0f, 0x11, 0x02]; // movss [rdx], xmm0
+        let count: &[u8] = &[0xff, 0xc8]; // dec eax
+        let ret: &[u8] = &[0xc3];
+        for (body, expected) in [
+            (vec![add, count], Some(true)),
+            (vec![add, store, count], None),
+        ] {
+            // The body runs once or more: its block leads to itself.
+            let mut ir = lifted(&[&[clear], body.as_slice(), &[ret]].concat());
+            let mut first = ir.blocks.remove(0);
+            let mut last = first.clone();
+            last.instructions = first.instructions.split_off(1 + body.len());
+            let mut round = first.clone();
+            round.instructions = first.instructions.split_off(1);
+            for block in [&mut round, &mut last] {
+                block.start = block.instructions[0].address;
+            }
+            first.successors = vec![round.start];
+            round.successors = vec![round.start, last.start];
+            ir.blocks = vec![first, round, last];
+            for (abi, sure) in [(Abi::SystemV, true), (Abi::Microsoft, false)] {
+                assert_eq!(
+                    written_for_return(&ir, abi, 0, &BTreeSet::new()),
+                    expected.map(|computed| Written { computed, sure }),
+                    "{body:02x?}"
+                );
+            }
+        }
+        let load: &[u8] = &[0xf3, 0x0f, 0x10, 0x01]; // movss xmm0, [rcx]
+        let ir = lifted(&[load, ret]);
+        let first = BTreeSet::from([ir.entry]);
+        assert_eq!(
+            written_for_return(&ir, Abi::Microsoft, 0, &first),
+            Some(Written {
+                computed: true,
+                sure: true
+            })
+        );
     }
 
     /// What an instruction reads, or whose flags one reads, was not made

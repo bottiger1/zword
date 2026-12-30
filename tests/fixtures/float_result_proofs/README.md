@@ -191,7 +191,7 @@ partial. `k_pop2` is the same with a `sub rsp` frame.
 
 | Function | What reaches the return |
 | --- | --- |
-| `mix_entry`, `mix_made` | one exit hands on `ia`, which keeps XMM0 (so XMM0 holds the function's own double there), the other tail-calls `db`, a double: no forwarding, partial |
+| `mix_entry`, `mix_made` | one exit hands on `ia`, which keeps XMM0 (so XMM0 holds the function's own double there), the other tail-calls `db`, a double: no forwarding; `mix_made` passes its double to `ia` too, and stays partial |
 | `after_call`, `after_call2` | a constant double written after the call: `/*double*/` |
 | `ld_after` | an x87 result after the call: partial |
 

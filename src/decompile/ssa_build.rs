@@ -5056,6 +5056,39 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether the register `var` holds what a call left in another one.
+    fn moved_result(&self, var: VarId) -> bool {
+        matches!(self.stacks[usize::from(var)].last(),
+            Some(Reach::Lazy { var: source, .. }) if *source != var)
+    }
+
+    /// Whether the System V argument register XMM `index` is below one the
+    /// function wrote for the call at hand, one not in `spare`. The
+    /// convention assigns the registers in order, so what an earlier call
+    /// left in XMM0 or XMM1 is an argument there (`fminf(fmaxf(t, 0.0f),
+    /// 1.0f)`).
+    fn handed_below(&self, index: usize, spare: u8) -> bool {
+        index < 2
+            && (index + 1..SYSV_FLOAT_ARGUMENTS.len()).any(|above| {
+                spare & (1 << above) == 0
+                    && self
+                        .vars
+                        .lookup_register(SYSV_FLOAT_ARGUMENTS[above])
+                        .is_some_and(|above| self.written_here(above))
+            })
+    }
+
+    /// Whether an instruction of the function wrote what `var` holds.
+    fn written_here(&self, var: VarId) -> bool {
+        match self.stacks[usize::from(var)].last() {
+            Some(Reach::Value(id)) => !matches!(
+                self.function.values[*id as usize].op,
+                Op::Phi { .. } | Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. }
+            ),
+            _ => self.moved_result(var),
+        }
+    }
+
     fn observed(&mut self, block: usize) -> Result<Vec<(RetLoc, ValueId)>, Stop> {
         let mut values = Vec::new();
         for (loc, var) in self.exit_observations(block) {
@@ -5075,15 +5108,26 @@ impl<'a> Builder<'a> {
                     matches!(&self.vars.list[usize::from(var)].variable,
                         Variable::Register { root } if root == proof.pair.registers()[1])
                 });
-            // At a Microsoft x64 jump out of the function, what an earlier
-            // call left in another register, moved into an XMM argument
-            // register, was put there for the function jumped to.
-            let moved = !self.float_sites.sysv
+            // At a jump out of the function, what an earlier call left in
+            // another register, moved into an XMM argument register, was put
+            // there for the function jumped to.
+            let sysv = self.float_sites.sysv;
+            let registers: &[&str] = if sysv {
+                &SYSV_FLOAT_ARGUMENTS
+            } else {
+                &MICROSOFT_X64_FLOAT_ARGUMENTS
+            };
+            let moved = lazy
                 && !matches!(self.cfg.nodes[block].exit, NodeExit::Return)
-                && matches!(self.stacks[usize::from(var)].last(),
-                    Some(Reach::Lazy { var: source, .. }) if *source != var)
                 && matches!(&self.vars.list[usize::from(var)].variable,
-                    Variable::Register { root } if MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()));
+                Variable::Register { root } if registers.iter().position(|name| name == root)
+                    .is_some_and(|index| {
+                        let spare = (self.insns.get(self.current as usize))
+                            .and_then(|insn| self.float_sites.spare.get(&insn.address))
+                            .copied()
+                            .unwrap_or(0);
+                        self.moved_result(var) || sysv && self.handed_below(index, spare)
+                    }));
             if lazy
                 && matches!(loc, RetLoc::Live(_))
                 && !paired
@@ -6310,11 +6354,11 @@ impl Sink for Builder<'_> {
             // What an earlier call left in another register, moved into
             // this one (a call's XMM0 kept in XMM6, then moved to XMM1): the
             // function put it there for the call.
-            let moved = convention == CallConvention::MicrosoftX64
-                && position.is_some()
-                && matches!(self.stacks[usize::from(var)].last(),
-                    Some(Reach::Lazy { var: source, .. }) if *source != var);
+            let moved = position.is_some() && self.moved_result(var);
+            let below = convention == CallConvention::SysvAmd64
+                && position.is_some_and(|index| self.handed_below(index, float_spare));
             let value = if moved
+                || below
                 || self.options.list_unknown_arguments
                 || position.is_some_and(|index| handed & (1 << index) != 0)
             {

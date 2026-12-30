@@ -258,6 +258,32 @@ fn number_beside_rax(function: &Function, xmm0: VarId) -> bool {
     })
 }
 
+/// Whether RAX holds at every return a value the function made, and at one
+/// of them more than what is left of other work ([`super::calls::leftover`]).
+fn counts_beside(function: &Function) -> bool {
+    let mut counts = false;
+    for block in &function.blocks {
+        let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let Some(&(_, value)) =
+            (values.iter()).find(|&&(loc, _)| matches!(loc, RetLoc::Integer(_)))
+        else {
+            return false;
+        };
+        if !super::emit::computed_on_every_path(function, value) {
+            return false;
+        }
+        counts |= !super::calls::leftover(function, value, true);
+    }
+    counts
+}
+
 /// Whether some path may give `value` bits above its low 32 that are not
 /// known to be zero or left over.
 fn fills_64_bits(function: &Function, value: ValueId) -> bool {
@@ -616,7 +642,12 @@ pub(crate) fn classify(
                     integer |= super::summary::returned_value(function, var, value);
                 }
                 RetLoc::Vector(var) if Some(var) == xmm0 => {
-                    if function.sysv_float_returns {
+                    if function
+                        .float_result
+                        .is_some_and(|settled| settled.computed)
+                    {
+                        certain = !function.float_result.is_some_and(|settled| settled.unsure);
+                    } else if function.sysv_float_returns {
                         match super::emit::sysv_float_result(function, var, value) {
                             // A load is made for a volatile read nothing
                             // uses as well.
@@ -641,11 +672,6 @@ pub(crate) fn classify(
                                 }
                             }
                         }
-                    } else if function
-                        .float_result
-                        .is_some_and(|settled| settled.computed)
-                    {
-                        certain = true;
                     } else if super::summary::returned_value(function, var, value) {
                         // What XMM0 holds is classified as under System V
                         // (the classification names no convention): a value
@@ -931,9 +957,26 @@ pub(crate) fn classify(
     if beside && !unrendered && matches!(double, Double::No | Double::Argument) {
         double = Double::Value;
     }
+    // The same where XMM0 is settled to hold the result and RAX, at every
+    // return, a value the function made that another instruction reads (a
+    // loop's counter).
+    let half = function.sysv_float_returns
+        && function.float_result.is_some()
+        && shows_float
+        && !unrendered
+        && xmm0.is_some_and(|xmm0| number_beside_rax(function, xmm0))
+        && counts_beside(function);
+    if half {
+        double = Double::CallLeft("XMM0, or XMM0 and RAX as two parts of a structure".to_owned());
+    }
+    let unsure = shows_float && function.float_result.is_some_and(|settled| settled.unsure);
+    if unsure && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
     if !unrendered
         && !shared
         && pair.is_none()
+        && !half
         && ((integer_proof && !shows_float && !beside) || (certain && !shows_integer && !contended))
     {
         return Some(Claim::proven());
@@ -1139,7 +1182,7 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
-        floats: pair.is_some() || contended_float,
+        floats: pair.is_some() || contended_float || half || unsure,
     })
 }
 
