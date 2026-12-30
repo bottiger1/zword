@@ -2504,7 +2504,15 @@ impl Context<'_> {
     /// out of XMM0 after it, on one line. The stored text has the two as one
     /// where the callee's code leaves its value in XMM0, which does not say how
     /// wide that value is.
-    pub(super) fn split_other_numbers(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+    /// `readable`: with [`OTHER_RESULT`], by which that view finds the line.
+    ///
+    /// [`OTHER_RESULT`]: crate::decompile::guesses::OTHER_RESULT
+    pub(super) fn split_other_numbers(
+        &self,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+        readable: bool,
+    ) {
         for at in 0..lines.len() {
             let text = lines[at].text.as_str();
             let Some((from, size)) = number_given(&lines[..=at]) else {
@@ -2535,7 +2543,12 @@ impl Context<'_> {
             } else {
                 "_mm_cvtsd_f64((__m128d)"
             };
-            let read = format!(" {given}{lane}{});", own::XMM0);
+            let mark = if readable {
+                crate::decompile::guesses::OTHER_RESULT
+            } else {
+                ""
+            };
+            let read = format!(" {given}{lane}{});{mark}", own::XMM0);
             let end = text.len();
             if own::replace(&mut edits[at], text, from, start, String::new(), "return") {
                 own::replace(&mut edits[at], text, end, end, read, "return");
@@ -2946,9 +2959,12 @@ fn number_given(lines: &[SourceLine]) -> Option<(usize, u64)> {
     if !own::is_value(place) {
         return None;
     }
+    // Alone, or with the first value.
     above.iter().find_map(|line| {
-        let (name, size) = declared(line.text.trim())?;
-        (name.strip_suffix(';') == Some(place)).then_some((from, size))
+        let (rest, size) = declared(line.text.trim())?;
+        let name = &rest[..rest.find(|c| !is_word(c))?];
+        let after = &rest[name.len()..];
+        (name == place && (after == ";" || after.starts_with(" = "))).then_some((from, size))
     })
 }
 

@@ -2381,7 +2381,7 @@ fn apply_under(
         context.enum_conversions(line, labels, edits);
         context.byte_conversions(line, edits);
     }
-    context.split_other_numbers(lines, &mut edits);
+    context.split_other_numbers(lines, &mut edits, readable);
     if readable {
         let refused = context.keep_results_apart(lines, &mut edits);
         passes.borrow_mut().numbers_refused.extend(refused);

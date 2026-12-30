@@ -514,6 +514,7 @@ fn rewrite(
     let mut variables = (Vec::new(), 0);
     if whole {
         crate::types::present::wide::own_lines(lines);
+        split_results(lines);
         tidy_declarations(lines);
         own_types(lines);
         super::low_lane::numbers(lines);
@@ -1590,7 +1591,7 @@ fn float_results(lines: &mut Vec<String>) -> usize {
         let Some((target, _)) = read
             .split_once(" = _mm_cvtss_f32((__m128)__result_xmm0());")
             .or_else(|| read.split_once(" = _mm_cvtsd_f64((__m128d)__result_xmm0());"))
-            .filter(|(_, rest)| rest.trim().is_empty())
+            .filter(|(target, rest)| rest.trim().is_empty() && !target.contains(';'))
         else {
             continue;
         };
@@ -1619,6 +1620,11 @@ fn float_results(lines: &mut Vec<String>) -> usize {
             .and_then(super::calls::library_scalar)
             .is_some_and(|stated| stated != bits)
         {
+            continue;
+        }
+        // `if (c) f(x);`
+        let head = call.split('(').next().unwrap_or_default();
+        if head.contains(' ') || matches!(head, "if" | "while" | "for" | "switch") {
             continue;
         }
         // One statement that is one call: no assignment outside its lists.
@@ -1652,6 +1658,25 @@ fn float_results(lines: &mut Vec<String>) -> usize {
         count += 1;
     }
     count
+}
+
+/// Puts a call and the read of its result that the type layer wrote behind it
+/// ([`OTHER_RESULT`]) on lines of their own: a line with a read is nothing else
+/// then.
+fn split_results(lines: &mut Vec<String>) {
+    let mut at = 0;
+    while at < lines.len() {
+        let line = &lines[at];
+        // The read has no `; ` in it, whatever strings the call has.
+        if let Some(end) = (line.strip_suffix(OTHER_RESULT)).and_then(|text| text.rfind("; ")) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let read = format!("{indent}{}", &line[end + 2..]);
+            lines[at].truncate(end + 1);
+            lines.insert(at + 1, read);
+            at += 1;
+        }
+        at += 1;
+    }
 }
 
 /// Takes [`OTHER_RESULT`] off the lines.

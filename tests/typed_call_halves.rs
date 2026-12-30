@@ -31,10 +31,13 @@ fn texts(image: &str, typed: bool, functions: &[&str]) -> Vec<(String, String)> 
         std::fs::copy(source.join(name), &target).unwrap();
         target.to_str().unwrap().to_owned()
     };
-    let (path, pdb) = (place(image), place("halves.pdb"));
+    let path = place(image);
     let store = scratch.0.join("store");
-    if typed && image.ends_with(".dll") {
-        zword(&store, &["types-load", &path, &pdb]);
+    if let Some(name) = image.strip_suffix(".dll").filter(|_| typed) {
+        zword(
+            &store,
+            &["types-load", &path, &place(&format!("{name}.pdb"))],
+        );
     } else if typed {
         zword(&store, &["types-load", &path]);
     }
@@ -129,6 +132,52 @@ fn a_result_read_whole_stays_with_its_call() {
                 "{function}: {text}"
             );
             assert!(!text.contains("__result_xmm0"), "{function}: {text}");
+        }
+    }
+}
+
+/// Each half is read after the call that leaves it, whatever call stands before
+/// that one (`tick(1); value = low(chosen(..));`), and also where the variable
+/// has a value already (a loop's second call).
+#[test]
+fn each_half_belongs_to_the_call_it_follows() {
+    let functions = [
+        ("in_switch", "chosen("),
+        ("in_arm", "either("),
+        ("in_loop", "again("),
+    ];
+    for image in ["order_c1.dll", "order_c2.dll", "order_g1.so", "order_g2.so"] {
+        for (at, (function, text)) in texts(image, true, &functions.map(|(name, _)| name))
+            .iter()
+            .enumerate()
+        {
+            let (_, callee) = functions[at / 2];
+            let what = format!("{image} {function}: {text}");
+            assert!(!text.contains(" = tick("), "{what}");
+            assert!(!text.contains("= if"), "{what}");
+            let body: Vec<&str> = (text.lines())
+                .skip_while(|line| !line.ends_with(") {") || !line.contains(function))
+                .skip(1)
+                .collect();
+            let mut calls = 0;
+            for (index, line) in body.iter().enumerate() {
+                let Some(from) = line.find(callee) else {
+                    continue;
+                };
+                calls += 1;
+                // The call is a statement of its own, and what follows it is
+                // the read: on the next line, in the default view also on the
+                // same one.
+                assert!(line[..from].trim().is_empty(), "{what}");
+                let readable = at % 2 == 1;
+                let same = line[from..].contains("__result_xmm0()");
+                assert!(!(readable && same), "{what}");
+                assert!(
+                    same || body[index + 1].contains("__result_xmm0()"),
+                    "{what}"
+                );
+            }
+            assert!(calls > 0, "{what}");
         }
     }
 }
