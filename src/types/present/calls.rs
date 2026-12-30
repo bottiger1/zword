@@ -2263,7 +2263,9 @@ impl Context<'_> {
     pub(super) fn other_results(&self, lines: &[SourceLine]) -> Vec<String> {
         let mut names = Vec::new();
         for pair in lines.windows(2) {
-            if read_from_xmm0(&pair[1].text).is_none() {
+            if read_from_xmm0(&pair[1].text).is_none()
+                && self.number_from_xmm0(&pair[1].text).is_none()
+            {
                 continue;
             }
             for (token, callee) in (pair[0].tokens.iter())
