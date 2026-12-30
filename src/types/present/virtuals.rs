@@ -233,7 +233,7 @@ impl Context<'_> {
                 } else {
                     self.noted_arguments(text, end, &signature, edits);
                     self.fewer_arguments(text, end, &signature, true, edits);
-                    self.zero_arguments(text, end, &signature, edits);
+                    self.number_arguments(text, end, &signature, edits);
                 }
             }
         }

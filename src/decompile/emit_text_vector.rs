@@ -977,6 +977,16 @@ impl Printer<'_> {
         })
     }
 
+    /// Whether a call hands the register parameter `id`, which nothing here
+    /// wrote, to a parameter its callee's declaration makes a number of `bits`.
+    fn declared_number(&self, id: ValueId, bits: u16) -> bool {
+        self.calls
+            .calls
+            .iter()
+            .flat_map(|call| &call.args)
+            .any(|arg| arg.value == id && arg.float.is_some_and(|lane| lane.bits() == bits))
+    }
+
     /// The register parameter `var` declared `float` or `double`, of these
     /// bits.
     pub(super) fn scalar_param(&self, var: VarId) -> Option<u16> {
@@ -1085,9 +1095,10 @@ impl Printer<'_> {
             }
         }
         // A register parameter read only for its low lane, by an operation
-        // on numbers of that width, is the `float` or `double` the
-        // convention passes there, as compilers declare it. One that is only
-        // copied may be anything of an SSE class (a struct of two floats).
+        // on numbers of that width or as an argument declared one, is the
+        // `float` or `double` the convention passes there, as compilers
+        // declare it. One that is only copied may be anything of an SSE
+        // class (a struct of two floats).
         for (&var, reads) in &self.reads.params {
             let Reads::Lane(bits) = *reads else {
                 continue;
@@ -1100,7 +1111,9 @@ impl Printer<'_> {
                         && self
                             .param_domain(id)
                             .is_none_or(|domain| Domain::of_float(bits) == Some(domain))
-                        && (computed_with(self.function, id, bits) || self.kept_in_lane(id, bits))
+                        && (computed_with(self.function, id, bits)
+                            || self.kept_in_lane(id, bits)
+                            || self.declared_number(id, bits))
                 })
             {
                 vectors.params.remove(&var);

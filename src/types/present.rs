@@ -4661,7 +4661,7 @@ impl Context<'_> {
         for call in &members {
             self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
             self.string_arguments(text, call.end, &call.signature, &mut prototyped);
-            self.zero_arguments(text, call.end, &call.signature, &mut prototyped);
+            self.number_arguments(text, call.end, &call.signature, &mut prototyped);
             self.float_arguments(text, call.end, &call.signature, &mut forwarded);
             // An argument no parameter takes stays: what is called is not
             // known.
@@ -4926,7 +4926,7 @@ impl Context<'_> {
                                 &signature,
                                 &mut prototyped,
                             );
-                            self.zero_arguments(
+                            self.number_arguments(
                                 text,
                                 start + original.len(),
                                 &signature,
@@ -6199,12 +6199,15 @@ impl Context<'_> {
         }
     }
 
-    /// Shows the zeroed XMM register a call passes to a `float` or `double`
-    /// parameter, `/*xmm2*/ 0`, as the number it is, `/*float*/ 0.0f`, in the
-    /// readable view. The other arguments of a floating-point register have to
-    /// stand where the convention has them: then the note names the register of
-    /// the argument's place and nothing else.
-    fn zero_arguments(
+    /// Shows the XMM register a call passes to a `float` or `double` parameter
+    /// as the number the parameter is, in the readable view: a zeroed one,
+    /// `/*xmm2*/ 0`, as `/*float*/ 0.0f`, and a variable that holds the whole
+    /// register, `/*xmm2*/ v1`, by its low lane,
+    /// `/*float*/ _mm_cvtss_f32((__m128)v1)`. The other arguments of a
+    /// floating-point register have to stand where the convention has them:
+    /// then the note names the register of the argument's place and nothing
+    /// else.
+    fn number_arguments(
         &self,
         text: &str,
         after: usize,
@@ -6214,7 +6217,7 @@ impl Context<'_> {
         let win64 = self.abi.name == "win64";
         if !win64 && self.abi.name != "sysv-x86_64"
             || !self.neighbours.is_some_and(|world| world.readable())
-            || !text[after..].contains("*/ 0")
+            || !text[after..].contains("/*xmm")
         {
             return;
         }
@@ -6236,9 +6239,21 @@ impl Context<'_> {
                 }
             }
             let register = format!("xmm{place}");
-            if argument != format!("/*{register}*/ 0") {
+            let Some(value) = argument
+                .strip_prefix(format!("/*{register}*/ ").as_str())
+                .filter(|&value| {
+                    // A parameter has its own type under the whole header.
+                    value == "0"
+                        || !(self.whole_header && value.starts_with("xmm"))
+                            // One shown as a number itself is the argument.
+                            && !self.retyped.contains_key(value)
+                            && self.spellings.get(value).is_some_and(|spelling| {
+                                matches!(spelling.as_str(), "uint128_t" | "__m128" | "__m128d")
+                            })
+                })
+            else {
                 continue;
-            }
+            };
             let number = received
                 .iter()
                 .find(|(name, _)| *name == register)
@@ -6248,18 +6263,33 @@ impl Context<'_> {
                         encoding: Encoding::Float,
                         size: 4,
                         ..
-                    } => Some("/*float*/ 0.0f"),
+                    } => Some(("/*float*/ 0.0f", "/*float*/ _mm_cvtss_f32((__m128)")),
                     Ty::Base {
                         encoding: Encoding::Float,
                         size: 8,
                         ..
-                    } => Some("/*double*/ 0.0"),
+                    } => Some(("/*double*/ 0.0", "/*double*/ _mm_cvtsd_f64((__m128d)")),
                     _ => None,
                 });
-            if let Some(number) = number {
-                let start = from + text[from..to].len() - text[from..to].trim_start().len();
-                let end = start + argument.len();
-                own::replace(out, text, start, end, number.to_owned(), "argument");
+            let Some((zero, lane)) = number else {
+                continue;
+            };
+            let start = from + text[from..to].len() - text[from..to].trim_start().len();
+            let end = start + argument.len();
+            if value == "0" {
+                own::replace(out, text, start, end, zero.to_owned(), "argument");
+                continue;
+            }
+            // The variable itself may get another name.
+            let at = end - value.len();
+            if own::replace(out, text, start, at, lane.to_owned(), "argument") {
+                out.push(LineEdit {
+                    start: end,
+                    end,
+                    text: ")".to_owned(),
+                    kind: "argument",
+                    was: String::new(),
+                });
             }
         }
     }

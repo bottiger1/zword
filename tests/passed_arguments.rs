@@ -377,11 +377,11 @@ fn a_library_function_takes_what_its_declaration_says() {
         Fixture::of("passed_arguments", file).check(function, wanted, wanted);
     }
     for (file, function, wanted) in [
-        ("numbers_gcc.so", "scaled", "ldexpf(/*xmm0*/ xmm0, rdi)"),
+        ("numbers_gcc.so", "scaled", "ldexpf(/*float*/ xmm0, rdi)"),
         (
             "numbers_gcc.so",
             "turn",
-            "atan2(/*xmm0*/ xmm0, /*xmm1*/ xmm1)",
+            "atan2(/*double*/ xmm0, /*double*/ xmm1)",
         ),
         // `ldexpf` is inline there: `(float)ldexp((double)a, n)`.
         (
@@ -389,11 +389,15 @@ fn a_library_function_takes_what_its_declaration_says() {
             "scaled",
             "ldexp(/*double*/ (double)xmm0, rdx)",
         ),
-        ("numbers.dll", "turn", "atan2(/*xmm0*/ xmm0, /*xmm1*/ xmm1)"),
+        (
+            "numbers.dll",
+            "turn",
+            "atan2(/*double*/ xmm0, /*double*/ xmm1)",
+        ),
         (
             "numbers.dll",
             "swapped",
-            "fmod(/*xmm0*/ xmm1, /*xmm1*/ xmm0)",
+            "fmod(/*double*/ xmm1, /*double*/ xmm0)",
         ),
         (
             "numbers_o0.so",

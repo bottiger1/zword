@@ -770,9 +770,8 @@ fn a_loop_nothing_uses_the_numbers_of_returns_none() {
 fn a_result_handed_to_a_library_function_is_its_argument() {
     let store = fixtures::Scratch::new("float_results_slope");
     let text = exports::body(&exports::decompile(&store.0, RUNNING[1], "slope", &[]));
-    assert!(text.contains("acosf(/*xmm0*/ xmm0);"), "{text}");
-    assert!(text.contains(" v1 = __result_xmm0();"), "{text}");
-    assert!(text.contains(" = tanf(/*xmm0*/ v1);"), "{text}");
+    assert!(text.contains("acosf(/*float*/ xmm0);"), "{text}");
+    assert!(text.contains(" = tanf(/*float*/ v1);"), "{text}");
 }
 
 const STRAY: &str = "float_results/stray_numbers.so";

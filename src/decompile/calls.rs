@@ -5882,14 +5882,15 @@ fn declared_arguments(
             if float_held(function, arg) == Held::Unknown && !left_by_a_call(function, arg) {
                 return None;
             }
-            let (value, lane) = float_lane(function, arg.value)
+            // The parameter is the low lane of the register, whatever wrote it.
+            let value = float_lane(function, arg.value)
                 .filter(|(_, lane)| *lane == declared)
-                .unwrap_or((arg.value, FloatLane::Register));
+                .map_or(arg.value, |(value, _)| value);
             Some(RecoveredArg {
                 place: ArgPlace::Register(var),
                 value,
                 confidence: Confidence::High,
-                float: Some(lane),
+                float: Some(declared),
             })
         })
         .collect()
