@@ -376,6 +376,15 @@ impl Aliasing {
         split(function, addr).is_none_or(|(base, at)| self.may_be_stack(base, at))
     }
 
+    /// Whether `addr` is computed from the stack pointer with an index that
+    /// only reaches upward, which [`Self::may_reach_frame`] does not count.
+    pub(crate) fn indexes_frame(&self, function: &Function, addr: ValueId) -> bool {
+        split(function, addr).is_some_and(|(base, _)| {
+            matches!(base, Base::Value(id)
+                if self.derived.get(id as usize) == Some(&Derivation::Indexed))
+        })
+    }
+
     fn is_rmw(&self, id: ValueId) -> bool {
         self.rmw.get(id as usize).copied().unwrap_or(true)
     }

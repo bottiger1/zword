@@ -16,8 +16,8 @@
 //!
 //! * a store through a known frame address, where the bytes overlap;
 //! * a store through a computed address that may be one of the stack
-//!   (`condense_alias`), when the slot is not below every frame address the
-//!   function uses as a value;
+//!   (`condense_alias`); one that only reaches upward from a frame address
+//!   used as a value, where the slot does not end below every such address;
 //! * a call, once any frame address below the return address was used as a
 //!   value: the callee may step down from the member of an object it is given
 //!   to the object (`static_cast` to a derived class), so a slot below the
@@ -50,7 +50,11 @@
 //! When a frame address is used as a value, code that holds it may read any
 //! slot: the loads are replaced, and the stores below the return address stay
 //! in the text (`Function::parked_stores`). The readable view leaves them out
-//! and says so (`private_stores`).
+//! and says so (`private_stores`). That is for slots below the lowest such
+//! address. A slot above it may be a part of an object of the source: a load
+//! that nothing between can have written is replaced there too, and its store
+//! is one like any other. Not in a function that uses a frame address as more
+//! than an address or an argument in a register (`frame_addresses_in_sight`).
 //!
 //! Functions left as they are: one whose exception tables show code that runs
 //! in the frame (a landing pad, a filter, a `__finally` or `catch`; for the
@@ -118,6 +122,9 @@ enum Step {
     Past(ValueId),
     /// A store through a computed address that may be one of the frame.
     MayWrite(ValueId),
+    /// A store through a frame address used as a value and an index that is
+    /// never negative.
+    Above(ValueId),
     /// A call: the state before it, the call, and the stack pointer it is
     /// made with.
     Call(ValueId, ValueId, Option<i64>),
@@ -190,6 +197,12 @@ struct Search<'a> {
     kept: HashSet<ValueId>,
     passed: HashSet<ValueId>,
     popped: HashSet<ValueId>,
+    /// What the addresses of loads and stores are sums of.
+    addresses: HashSet<ValueId>,
+    /// The loads calls may take in an XMM register.
+    in_xmm: HashSet<ValueId>,
+    /// [`frame_addresses_in_sight`].
+    in_sight: bool,
 }
 
 /// The loads whose being loads tells other rules something: what a function
@@ -647,6 +660,7 @@ impl Search<'_> {
                     None if self.aliasing.may_reach_frame(function, *addr) => {
                         Step::MayWrite(*mem_in)
                     }
+                    None if self.aliasing.indexes_frame(function, *addr) => Step::Above(*mem_in),
                     None => Step::Past(*mem_in),
                 }
             }
@@ -693,6 +707,10 @@ impl Search<'_> {
                     *crossed |= !home;
                     before
                 }
+                Step::Above(before) => {
+                    *crossed |= !home && self.lowest.is_none_or(|lowest| slot.end > lowest);
+                    before
+                }
                 Step::Call(before, call, sp) => {
                     self.called = true;
                     let callee_owned = match self.convention {
@@ -713,10 +731,18 @@ impl Search<'_> {
         }
     }
 
+    /// Whether the slot may be a part of an object whose address is used as a
+    /// value, not one below all of them.
+    fn apart(&self, slot: &Slot) -> bool {
+        slot.at < 0 && self.lowest.is_some_and(|lowest| slot.end > lowest)
+    }
+
     /// Whether the slot may be the compiler's own.
     fn eligible(&self, slot: &Slot) -> bool {
         if slot.at < 0 {
-            slot.end <= 0 && self.lowest.is_none_or(|lowest| slot.end <= lowest)
+            // Above an address used as a value too: a call and a store that
+            // may reach the frame then end what is known (`decided`).
+            slot.end <= 0 && (self.in_sight || !self.apart(slot))
         } else {
             self.convention == CallConvention::MicrosoftX64
                 && slot.at >= 8
@@ -1252,6 +1278,11 @@ fn find(search: &mut Search, slots: &[Slot], numbers: &HashSet<ValueId>) -> Foun
         } else {
             HashMap::new()
         };
+        // What a part of an object holds that is an address stays read from
+        // there: other rules ask the object about a frame address, and the
+        // type of a pointer is found where it is read. So do the cookie and
+        // what a call may take in an XMM register (`handed_in_xmm`).
+        let apart = search.apart(slot);
         // The value of each load, and the loads that share a store.
         let values: Vec<Option<ValueId>> = web
             .reached
@@ -1274,7 +1305,11 @@ fn find(search: &mut Search, slots: &[Slot], numbers: &HashSet<ValueId>) -> Foun
                     && !function.value(load.id).for_effect
                     && !search.popped.contains(&load.id)
                     && !search.kept.contains(&load.id)
-                    && !(search.passed.contains(&load.id) && of_entry(function, v)))
+                    && !(search.passed.contains(&load.id) && of_entry(function, v))
+                    && !(apart
+                        && (search.addresses.contains(&load.id)
+                            || search.in_xmm.contains(&load.id)
+                            || entry_stack_offset(function, v, search.sp).is_some())))
                 .then(|| {
                     part(
                         function,
@@ -1387,6 +1422,143 @@ fn mark_arguments(search: &Search, slots: &mut [Slot], callees: &dyn CalleeSourc
             slot.argument_of.push((id as ValueId, taken));
         }
     }
+}
+
+/// The values the addresses of loads and stores are, or are sums of, through
+/// joins and moves, and those mixed with a frame address by exclusive or: the
+/// check of a stack cookie is known by its load.
+fn address_parts(function: &Function, sp: VarId) -> HashSet<ValueId> {
+    let mut work: Vec<ValueId> = (function.values.iter())
+        .filter_map(|value| match value.op {
+            Op::Load { addr, .. } | Op::Store { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    let mut parts = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !parts.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => work.extend([*a, *b]),
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Select { t, f, .. } => work.extend([*t, *f]),
+            _ => {}
+        }
+    }
+    let of_frame = |id: ValueId| entry_stack_offset(function, id, sp).is_some();
+    for value in &function.values {
+        match value.op {
+            Op::Bin(BinaryOp::Xor, a, b) if of_frame(b) => parts.insert(a),
+            Op::Bin(BinaryOp::Xor, a, b) if of_frame(a) => parts.insert(b),
+            _ => false,
+        };
+    }
+    parts
+}
+
+/// The loads calls may take in an XMM register: a value the function uses
+/// elsewhere too may be left there from that, and is no argument then.
+fn handed_in_xmm(function: &Function) -> HashSet<ValueId> {
+    let given = (function.values.iter())
+        .filter_map(|value| match &value.op {
+            Op::Call(site) => Some(&site.args),
+            _ => None,
+        })
+        .flatten()
+        .filter(|arg| {
+            matches!(arg.loc, ArgLoc::Register(var) if function.var_name(var).starts_with("xmm"))
+        })
+        .map(|arg| arg.value)
+        .collect();
+    loads_in(function, given)
+}
+
+/// Whether the function uses every address it makes from the stack pointer, a
+/// constant one or one with an index, only as the address of loads and stores,
+/// to compare it, or, a constant one, to give it to a call in a register. One
+/// stored in memory (an argument on the stack, a stack cookie), copied by a
+/// vector move or a string instruction, joined with another or computed with
+/// in any other way is not followed: a store through a pointer read back may
+/// be to a slot above every address the code names.
+fn frame_addresses_in_sight(function: &Function, sp: VarId) -> bool {
+    let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
+    let fixed = |id: ValueId| entry_stack_offset(function, id, sp).is_some();
+    // To a fixed point: a value may stand before what it is made from.
+    let mut made = vec![false; function.values.len()];
+    loop {
+        let mut changed = false;
+        for (id, value) in function.values.iter().enumerate() {
+            let is = |id: ValueId| made.get(id as usize).copied().unwrap_or(false);
+            let new = match &value.op {
+                Op::LiveIn(var) => *var == sp,
+                Op::SlotAddr(_) => return false,
+                // What memory or a callee gives back is asked by `Aliasing`.
+                Op::Load { .. } => false,
+                Op::Store { v, .. } if is(*v) => return false,
+                Op::Store { .. } => false,
+                Op::Call(site) => {
+                    if !given_in_registers(site, sp, &is, &fixed) {
+                        return false;
+                    }
+                    false
+                }
+                Op::CallResult { .. }
+                | Op::Cmp { .. }
+                | Op::Flags { .. }
+                | Op::FlagBit { .. }
+                | Op::Cond { .. } => false,
+                Op::Bin(BinaryOp::Add, a, b) => {
+                    if is(*a) && is(*b) {
+                        return false;
+                    }
+                    is(*a) || is(*b)
+                }
+                Op::Bin(BinaryOp::Subtract, a, b) if constant(*b) => is(*a),
+                op => {
+                    let mut any = false;
+                    op.for_each_operand(|operand| any |= is(operand));
+                    if any {
+                        return false;
+                    }
+                    false
+                }
+            };
+            if new && !made[id] {
+                made[id] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let is = |id: ValueId| made.get(id as usize).copied().unwrap_or(false);
+    function.blocks.iter().all(|block| match &block.term {
+        Terminator::TailCall { site, .. } => given_in_registers(site, sp, &is, &fixed),
+        // What the registers hold for the caller is no address it may use.
+        Terminator::Return { .. } => true,
+        term => {
+            let mut any = false;
+            term.for_each_operand(|operand| any |= is(operand));
+            !any
+        }
+    })
+}
+
+/// Whether the call is given addresses made from the stack pointer (`is`)
+/// only in registers, and only constant ones (`fixed`).
+fn given_in_registers(
+    site: &CallSite,
+    sp: VarId,
+    is: &dyn Fn(ValueId) -> bool,
+    fixed: &dyn Fn(ValueId) -> bool,
+) -> bool {
+    site.args
+        .iter()
+        .all(|arg| arg.loc == ArgLoc::Register(sp) || !is(arg.value) || fixed(arg.value))
+        && !site.stack.iter().any(|&value| is(value))
+        && !matches!(site.target, Target::Indirect { value } if is(value))
 }
 
 /// The loads of the instructions that pop them.
@@ -1574,6 +1746,9 @@ pub(crate) fn run(
         kept,
         passed,
         popped: popped(function, ir),
+        addresses: address_parts(function, sp),
+        in_xmm: handed_in_xmm(function),
+        in_sight: frame_addresses_in_sight(function, sp),
     };
     // With an address of the frame handed on, the slots may be read there.
     let handed = lowest.is_some();
@@ -1591,6 +1766,17 @@ pub(crate) fn run(
     if found.loads.is_empty() {
         return false;
     }
+    // A slot that ends above the lowest frame address used as a value may be
+    // a part of the object there: its stores are the object's, whatever loads
+    // were replaced.
+    found.stores.retain(|&store, _| {
+        let Op::Store { addr, v, .. } = function.value(store).op else {
+            return true;
+        };
+        let bytes = i64::from(function.value(v).bits.div_ceil(8));
+        entry_stack_offset(function, addr, sp)
+            .is_none_or(|at| at >= 0 || lowest.is_none_or(|lowest| at + bytes <= lowest))
+    });
     // A callee handed an address of the frame may still read a slot below the
     // return address: the store stays, and the text says what it is.
     let removed: HashMap<ValueId, ValueId> = found

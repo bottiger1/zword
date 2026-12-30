@@ -291,3 +291,52 @@ fn a_store_below_a_pointer_kept_unseen_writes_the_element_there() {
         }
     }
 }
+
+/// `above.c`: a variable above an array handed to a call may be a part of the
+/// object there. Between its store and its load nothing writes in `mixed`; in
+/// `called` a call and in `stepped` a store through an index may. In `seventh`
+/// and `halved` a store through a pointer does, whose way back into the
+/// function the code does not show.
+#[test]
+fn a_variable_above_an_object_handed_on_is_its_value() {
+    let store = fixtures::Scratch::new("parked_above");
+    for more in [&[][..], &["--readable"][..]] {
+        // What the function returns, and whether that reads `slot`.
+        let returned = |function: &str, slot: &str| {
+            let text = text(&store.0, "above.so", function, more);
+            let body = statements(&text);
+            let stored = |line: &&&str| {
+                let place = line.split(" = ").next().unwrap();
+                line.contains(" = ") && place.trim_end_matches(')').ends_with(slot)
+            };
+            // The object is the callee's: the store stays.
+            assert!(body.iter().any(|line| stored(&line)), "{function}:\n{text}");
+            let line = *body.last().unwrap();
+            assert!(line.contains("return "), "{function}:\n{text}");
+            (line.to_owned(), line.contains(slot))
+        };
+        for slot in ["10", "18", "20", "28"] {
+            let (line, read) = returned("mixed", slot);
+            assert!(!read && line.contains('^'), "{slot}: {line}");
+        }
+        assert!(returned("called", "10").1);
+        assert!(returned("stepped", "18").1);
+        for (function, reads) in [("seventh", 2), ("halved", 1)] {
+            let text = text(&store.0, "above.so", function, more);
+            let line = *statements(&text).last().unwrap();
+            assert!(line.contains("return "), "{function}:\n{text}");
+            let slots = ["local_", "slot_", "f_0", "rsp"];
+            let read: usize = slots.iter().map(|name| line.matches(name).count()).sum();
+            assert_eq!(read, reads, "{function}:\n{text}");
+        }
+    }
+    // A load a call may take in an XMM register stays: `v1` alone would be
+    // a value the store used, which may be left over in the register.
+    let text = text(&store.0, "above.so", "handed", &[]);
+    for line in [
+        "float v2 = *(float*)(rsp - 0xc);",
+        "take(rsp - 0xc, /*?*/ /*float*/ v1, /*float*/ v2)",
+    ] {
+        assert!(text.contains(line), "no `{line}` in\n{text}");
+    }
+}
