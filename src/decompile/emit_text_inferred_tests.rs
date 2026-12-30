@@ -481,7 +481,7 @@ fn around_a_frame_call(before: &[&[u8]], after: &[&[u8]]) -> String {
 }
 
 #[test]
-fn a_slot_live_across_a_call_given_a_frame_address_stays_memory() {
+fn a_slot_in_use_when_a_frame_address_is_given_away_stays_memory() {
     // mov dword [rsp+0x20], edx before the call, mov eax, [rsp+0x20]
     // after: the callee may reach entry RSP - 0x18 from the address it is
     // given and change it.
@@ -493,8 +493,54 @@ fn a_slot_live_across_a_call_given_a_frame_address_stays_memory() {
     // Stored before the call and never read: the callee may read it.
     let after = around_a_frame_call(&[&[0x89, 0x54, 0x24, 0x20]], &[]);
     assert!(!after.contains("local_18"), "{after}");
-    // Stored and read after the call only: no call sees its value.
+    // Stored and read after the call only: the callee may have given the
+    // address to a thread, which writes the slot between the two.
     let after = around_a_frame_call(&[], &[&[0x89, 0x54, 0x24, 0x20], &[0x8b, 0x44, 0x24, 0x20]]);
+    assert!(!after.contains("local_18"), "{after}");
+    assert!(after.contains("rsp - 0x18"), "{after}");
+}
+
+#[test]
+fn a_slot_used_only_where_no_frame_address_was_given_away_has_a_name() {
+    // sub rsp, 0x38; test r8b, 1; je other; lea rcx, [rsp+0x28]; call;
+    // jmp end; other: mov [rsp+0x20], edx; mov eax, [rsp+0x20];
+    // end: add rsp, 0x38; ret. No path to a use of the slot has given
+    // the address, and none gives it after that.
+    let mut graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x41, 0xf6, 0xc0, 0x01],
+        &[0x74, 0x0c],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x28],
+        CALL,
+        &[0xeb, 0x08],
+        &[0x89, 0x54, 0x24, 0x20],
+        &[0x8b, 0x44, 0x24, 0x20],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let mut code = std::mem::take(&mut graph.blocks[0].instructions);
+    let (given, other, end) = (code[3].address, code[6].address, code[8].address);
+    code[2].flow = "conditional_branch".to_owned();
+    code[2].successors = vec![given, other];
+    code[5].flow = "branch".to_owned();
+    code[5].successors = vec![end];
+    let last = code.split_off(8);
+    let slot = code.split_off(6);
+    let call = code.split_off(3);
+    graph.blocks = [
+        (code, vec![given, other]),
+        (call, vec![end]),
+        (slot, vec![end]),
+        (last, Vec::new()),
+    ]
+    .into_iter()
+    .map(|(instructions, successors)| Block {
+        start: instructions[0].address,
+        instructions,
+        successors,
+    })
+    .collect();
+    let after = run_with(&graph, profile::current()).decompilation.text();
     has(&after, "uint32_t local_18;");
 }
 
@@ -1024,9 +1070,11 @@ fn a_frame_address_kept_in_a_global_and_read_back_leaves_the_whole_frame_memory(
         &[0xc7, 0x04, 0x90, 0x00, 0x00, 0x00, 0x00],
     ]);
     assert!(!after.contains("local_20"), "{after}");
-    // Never read back: the slot below stays named.
+    // Never read back here: another thread may read the global and write
+    // below the address, so the slot in use then stays memory too.
     let after = frame_address_in_a_global(&[]);
-    has(&after, "local_20 = rcx;");
+    assert!(!after.contains("local_20"), "{after}");
+    has(&after, "*(uint64_t*)(rsp - 0x20) = rcx;");
 }
 
 #[test]

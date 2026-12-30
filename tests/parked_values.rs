@@ -291,3 +291,94 @@ fn a_store_below_a_pointer_kept_unseen_writes_the_element_there() {
         }
     }
 }
+
+/// A thread that was given the address of a member goes back to the object and
+/// writes it while the function waits, in a loop or by one look at the state
+/// (`waits.cpp`). No call is between the member's store and its load, and the
+/// text loads the member all the same, after the store that lets the thread
+/// write. The wait reads `state` in the frame too, but for `flagged`, which
+/// waits for a global.
+#[test]
+fn a_member_another_thread_may_write_is_read_after_the_wait() {
+    let store = fixtures::Scratch::new("parked_waits");
+    for image in ["waits_gcc.so", "waits_msvc.dll"] {
+        for (function, ready, reads) in [
+            ("queued", " = 3;", 1 + 2),
+            ("rounds", " = 1;", 1 + 1),
+            ("flagged", " = 1;", 2),
+            ("asked", " = 1;", 1 + 1),
+        ] {
+            for more in [&[][..], &["--readable"][..]] {
+                let text = text(&store.0, image, function, more);
+                let body = statements(&text);
+                let at = body
+                    .iter()
+                    .rposition(|line| line.ends_with(ready))
+                    .unwrap_or_else(|| panic!("{image} {function}: no {ready}\n{text}"));
+                let after = body[at + 1..].join("\n");
+                let found: usize = ["frame.", "rsp - "]
+                    .iter()
+                    .map(|name| after.matches(name).count())
+                    .sum();
+                assert!(
+                    found >= reads,
+                    "{image} {function}: {found} of {reads}\n{text}"
+                );
+                // As a variable of its own the member is not what the thread
+                // writes.
+                assert!(!text.contains("local_"), "{image} {function}:\n{text}");
+            }
+        }
+        // No address of the frame is given away: the values stay values.
+        let text = text(&store.0, image, "crowded", &[]);
+        assert!(
+            !statements(&text).iter().any(|line| names_stack(line)),
+            "{image}:\n{text}"
+        );
+    }
+}
+
+/// The address is chosen by a branch, a conditional move or an index, has a
+/// constant added after the choice, or is half of a vector: given away like a
+/// constant one. The source reads `first`, `second` and `last` of each object
+/// after the wait.
+#[test]
+fn a_member_of_a_chosen_object_is_read_after_the_wait() {
+    let store = fixtures::Scratch::new("parked_chosen");
+    for image in [
+        "chosen_o1.so",
+        "chosen_o2.so",
+        "chosen_o3.so",
+        "chosen_os.so",
+        "chosen_msvc_o1.dll",
+        "chosen_msvc_o2.dll",
+    ] {
+        for (function, reads) in [
+            ("joined", 6),
+            ("offered", 3),
+            ("picked", 6),
+            ("stepped", 6),
+            ("indexed", 6),
+            ("halves", 6),
+        ] {
+            for more in [&[][..], &["--readable"][..]] {
+                let text = text(&store.0, image, function, more);
+                let body = statements(&text);
+                let wait = body
+                    .iter()
+                    .rposition(|line| line.contains("while"))
+                    .unwrap_or_else(|| panic!("{image} {function}: no wait\n{text}"));
+                let after = body[wait + 1..].join("\n");
+                let found: usize = ["frame.", "rsp - "]
+                    .iter()
+                    .map(|name| after.matches(name).count())
+                    .sum();
+                assert!(
+                    found >= reads,
+                    "{image} {function}: {found} of {reads}\n{text}"
+                );
+                assert!(!text.contains("local_"), "{image} {function}:\n{text}");
+            }
+        }
+    }
+}

@@ -48,6 +48,7 @@ use std::collections::HashMap;
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
 use super::emit_text;
+use super::frame_values::FrameValues;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use propagated::{PropagateInputs, STRING_TYPE, is_string_constant, string_choice};
@@ -1497,7 +1498,8 @@ impl Pass<'_> {
         // What is not followed: a frame address stored at an address that
         // is neither a frame slot nor a loaded frame address.
         let followed = |id: ValueId| offset(id).is_some() || known.contains_key(&id);
-        let frame_related = |id: ValueId| self.frame_related(id, sp, &known);
+        let related = FrameValues::new(function, sp, &known);
+        let frame_related = |id: ValueId| related.contains(id);
         // The constant addresses frame addresses were stored at (None for
         // another address).
         let mut escaped: Vec<Option<u128>> = Vec::new();
@@ -1536,60 +1538,28 @@ impl Pass<'_> {
                 return None;
             }
         }
-        // A callee may be given a frame address: one passed to a call (a
+        // Other code may be given a frame address: one passed to a call (a
         // stack argument is one of its arguments) other than a bounded
         // copy, or stored anywhere but the frame.
-        let handed = !escaped.is_empty()
-            || function.values.iter().enumerate().any(|(id, value)| {
-                matches!(value.op, Op::Call(_))
-                    && self.given_frame(calls, id as ValueId, sp, &known)
-            })
-            || function.blocks.iter().enumerate().any(|(index, block)| {
-                matches!(block.term, Terminator::TailCall { .. })
-                    && calls
-                        .of_block(index as u32)
-                        .is_none_or(|call| call.args.iter().any(|arg| frame_related(arg.value)))
-            });
+        let handed = function.values.iter().enumerate().any(|(id, value)| {
+            let id = id as ValueId;
+            match value.op {
+                Op::Call(_) => self.given_frame(calls, id, sp, &related),
+                Op::Store { .. } => related.gives(function, sp, id),
+                _ => false,
+            }
+        }) || function.blocks.iter().enumerate().any(|(index, block)| {
+            matches!(block.term, Terminator::TailCall { .. })
+                && calls
+                    .of_block(index as u32)
+                    .is_none_or(|call| call.args.iter().any(|arg| frame_related(arg.value)))
+        });
         Some(Reloaded {
             reached,
             indexed,
             handed,
-            loaded: known,
+            related,
         })
-    }
-
-    /// Whether `id` is computed from the stack pointer or from a loaded
-    /// frame address: a frame address, a sum, step or join of one. True too
-    /// where the computation is too large to follow.
-    fn frame_related(
-        &self,
-        id: ValueId,
-        sp: VarId,
-        known: &HashMap<ValueId, Vec<(i64, i64)>>,
-    ) -> bool {
-        const MAX_VALUES: usize = 64;
-        let mut seen: Vec<ValueId> = Vec::new();
-        let mut work = vec![id];
-        while let Some(id) = work.pop() {
-            if seen.contains(&id) {
-                continue;
-            }
-            if seen.len() >= MAX_VALUES {
-                return true;
-            }
-            seen.push(id);
-            if known.contains_key(&id) {
-                return true;
-            }
-            match &self.function.value(id).op {
-                Op::LiveIn(var) if *var == sp => return true,
-                Op::Bin(_, a, b) => work.extend([*a, *b]),
-                Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
-                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-                _ => {}
-            }
-        }
-        false
     }
 
     /// Whether `id` is an integer operation the text prints as one: given to
@@ -1623,7 +1593,7 @@ impl Pass<'_> {
         calls: &CallTable,
         call: ValueId,
         sp: VarId,
-        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+        related: &FrameValues,
     ) -> Option<Vec<(ValueId, i64, i64)>> {
         const MAX_COPY: u128 = 1 << 20;
         let function = self.function;
@@ -1655,27 +1625,31 @@ impl Pass<'_> {
         }
         let mut reached = Vec::new();
         for (index, arg) in recovered.args.iter().enumerate() {
-            if !self.frame_related(arg.value, sp, loaded) {
+            if !related.contains(arg.value) {
                 continue;
             }
             let offset = super::calls::entry_stack_offset(function, arg.value, sp)
                 .filter(|_| pointers.contains(&index))?;
+            // The copy may put a frame address kept there anywhere.
+            if index == 1 && related.keeps(offset, size as i64) {
+                return None;
+            }
             reached.push((arg.value, offset, offset + size as i64));
         }
         Some(reached)
     }
 
     /// Whether a call may be given a frame address: one of its arguments is
-    /// computed from the stack pointer or a loaded frame address (the stack
-    /// pointer it is made with aside), and it is no [`Self::bounded_copy`].
+    /// may hold a frame address (the stack pointer it is made with
+    /// aside), and it is no [`Self::bounded_copy`].
     fn given_frame(
         &self,
         calls: &CallTable,
         call: ValueId,
         sp: VarId,
-        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+        related: &FrameValues,
     ) -> bool {
-        if self.bounded_copy(calls, call, sp, loaded).is_some() {
+        if self.bounded_copy(calls, call, sp, related).is_some() {
             return false;
         }
         let Op::Call(site) = &self.function.value(call).op else {
@@ -1695,39 +1669,7 @@ impl Pass<'_> {
                 .map(|arg| arg.value)
                 .collect()
         });
-        args.into_iter()
-            .any(|arg| self.frame_related(arg, sp, loaded))
-    }
-
-    /// Whether an address may hold a pointer the function got from memory
-    /// or a call (neither a constant nor computed from entry values alone):
-    /// once a callee was given a frame address, such a pointer may point
-    /// into the frame. True too where the computation is too large to
-    /// follow.
-    fn foreign(&self, id: ValueId) -> bool {
-        const MAX_VALUES: usize = 64;
-        let mut seen: Vec<ValueId> = Vec::new();
-        let mut work = vec![id];
-        while let Some(id) = work.pop() {
-            if seen.contains(&id) {
-                continue;
-            }
-            if seen.len() >= MAX_VALUES {
-                return true;
-            }
-            seen.push(id);
-            match &self.function.value(id).op {
-                Op::Const(_) | Op::LiveIn(_) => {}
-                Op::Bin(_, a, b) => work.extend([*a, *b]),
-                Op::Ext { v, .. } | Op::Extract { v, .. } | Op::Not(v) | Op::Neg(v) => {
-                    work.push(*v)
-                }
-                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-                Op::Select { t, f, .. } => work.extend([*t, *f]),
-                _ => return true,
-            }
-        }
-        false
+        args.into_iter().any(|arg| related.contains(arg))
     }
 
     /// The entry offset of the lowest byte above the outgoing arguments of
@@ -2394,9 +2336,8 @@ struct Reloaded {
     indexed: Vec<(i64, i64)>,
     /// A callee may be given a frame address.
     handed: bool,
-    /// The loaded values that are frame addresses, with the (offset
-    /// stored, step) each may be.
-    loaded: HashMap<ValueId, Vec<(i64, i64)>>,
+    /// The values that may hold a frame address.
+    related: FrameValues,
 }
 
 /// Recursion depth of [`value_bound`].
@@ -2613,8 +2554,8 @@ impl Pass<'_> {
         let mut handed = false;
         // The bytes bounded copies reach: memory.
         let mut copied: Vec<(i64, i64)> = Vec::new();
-        // The loaded values that are frame addresses.
-        let mut loaded: HashMap<ValueId, Vec<(i64, i64)>> = HashMap::new();
+        // The values that may hold a frame address.
+        let mut related = FrameValues::default();
         let mut seen: HashMap<ValueId, ()> = HashMap::new();
         for block in &function.blocks {
             for &id in block.phis.iter().chain(&block.body) {
@@ -2653,7 +2594,7 @@ impl Pass<'_> {
                     reloads = found.reached;
                     arith.extend(found.indexed);
                     handed = found.handed;
-                    loaded = found.loaded;
+                    related = found.related;
                 }
                 None => frame_ok = false,
             }
@@ -2668,7 +2609,7 @@ impl Pass<'_> {
                 let Some(recovered) = calls.of_value(id) else {
                     continue;
                 };
-                let bounded = self.bounded_copy(calls, id, sp, &loaded);
+                let bounded = self.bounded_copy(calls, id, sp, &related);
                 for arg in &recovered.args {
                     let size = bounded.as_ref().and_then(|reached| {
                         reached
@@ -2807,8 +2748,8 @@ impl Pass<'_> {
         // `uint8_t local_N[size]` (the size is bounded only by the frame
         // layout, which the text's assumptions say). Where a callee may be
         // given a frame address, nothing bounds what it reads and writes:
-        // every object let go of stays memory, and so does every slot whose
-        // value may live across such a call (`read_across_call`).
+        // every object let go of stays memory, and so does every slot in use
+        // from then on (`reached_by_others`).
         let mut refused: Vec<(i128, i128)> = copied
             .iter()
             .map(|&(low, high)| (i128::from(low), i128::from(high)))
@@ -3171,15 +3112,15 @@ impl Pass<'_> {
             self.read_before_written(&named, sp)
         };
         named.retain(|candidate| candidate.taken || !uninitialised.contains(&candidate.place));
-        // A callee given a frame address may read and write any byte of the
-        // frame: a slot whose value may live across such a call stays
+        // Code given a frame address may read and write any byte of the frame,
+        // in a call or in another thread: a slot in use from then on stays
         // memory.
         if handed {
-            let clobbered = self.read_across_call(calls, &named, sp, &loaded);
+            let reached = self.reached_by_others(calls, &named, sp, &related);
             named.retain(|candidate| {
                 candidate.taken
                     || candidate.structure.is_some()
-                    || !clobbered.contains(&candidate.place)
+                    || !reached.contains(&candidate.place)
             });
         }
         // The structure objects kept: their definitions and field accesses.
@@ -3344,22 +3285,19 @@ impl Pass<'_> {
 
     /// The frame slots among `named` some load reads on a path that has
     /// not stored them.
-    /// The frame slots of `named` a call that may reach the frame may read
-    /// or write: a slot a store may reach such a call with, or a load may
-    /// read after one with no store to the whole slot since. A call may
-    /// reach the frame when it is given a frame address (other than a
-    /// bounded copy, [`Self::bounded_copy`]), or once a frame address was
-    /// passed to a call or stored outside the frame on a path to it. From
-    /// then on an access through a pointer the function got from memory or
-    /// a call ([`Self::foreign`]) may be one into the frame a callee handed
-    /// back: a load counts as a call reading every slot, a store as one
-    /// writing every slot.
-    fn read_across_call(
+    /// The frame slots of `named` other code may read or write: those loaded
+    /// or stored once a frame address was given away on a path to there, and
+    /// those stored on a path to where one is. One is given away when it is
+    /// passed to a call (other than a bounded copy, [`Self::bounded_copy`]) or
+    /// stored outside the frame. No call has to follow: a thread that was
+    /// given the address may write while the function waits, and on x86-64
+    /// the acquire load of such a wait is a plain load.
+    fn reached_by_others(
         &self,
         calls: &CallTable,
         named: &[Named],
         sp: Option<VarId>,
-        loaded: &HashMap<ValueId, Vec<(i64, i64)>>,
+        related: &FrameValues,
     ) -> Vec<Place> {
         let Some(sp) = sp else {
             return Vec::new();
@@ -3375,118 +3313,69 @@ impl Pass<'_> {
         if slots.is_empty() {
             return Vec::new();
         }
-        let frame_address = |id: ValueId| self.frame_related(id, sp, loaded);
-        let overlaps = |address: ValueId, bits: u16| {
+        let touched = |address: ValueId, bits: u16| {
             let at = super::calls::entry_stack_offset(function, address, sp);
             slots.iter().map(move |&(low, high)| {
-                at.map(|at| {
-                    let last = at + i64::from(bits / 8);
-                    (at < high && last > low, at <= low && last >= high)
-                })
-                .unwrap_or((false, false))
+                at.is_some_and(|at| at < high && at + i64::from(bits / 8) > low)
             })
         };
-        // Per slot: a store since the last call that may reach the frame
-        // (`stored`), and such a call since the last store to the whole
-        // slot (`called`).
+        // A frame address is given away, and the slots stored.
         #[derive(Clone, PartialEq)]
         struct State {
             gone: bool,
             stored: Vec<bool>,
-            called: Vec<bool>,
         }
+        let mark = |into: &mut Vec<bool>, from: &mut dyn Iterator<Item = bool>| {
+            for (into, from) in into.iter_mut().zip(from) {
+                *into |= from;
+            }
+        };
         let blocks = &function.blocks;
         let mut out: Vec<Option<State>> = vec![None; blocks.len()];
         let mut bad = vec![false; slots.len()];
         for _ in 0..=blocks.len() + 1 {
             let mut changed = false;
             for (index, block) in blocks.iter().enumerate() {
-                let mut state = if index == 0 {
-                    State {
-                        gone: false,
-                        stored: vec![false; slots.len()],
-                        called: vec![false; slots.len()],
-                    }
-                } else {
-                    let mut meet: Option<State> = None;
+                let mut state = State {
+                    gone: false,
+                    stored: vec![false; slots.len()],
+                };
+                if index != 0 {
+                    let mut reached = false;
                     for &pred in &block.preds {
-                        if let Some(Some(set)) = out.get(pred as usize) {
-                            meet = Some(match meet {
-                                None => set.clone(),
-                                Some(known) => State {
-                                    gone: known.gone || set.gone,
-                                    stored: known
-                                        .stored
-                                        .iter()
-                                        .zip(&set.stored)
-                                        .map(|(a, b)| *a || *b)
-                                        .collect(),
-                                    called: known
-                                        .called
-                                        .iter()
-                                        .zip(&set.called)
-                                        .map(|(a, b)| *a || *b)
-                                        .collect(),
-                                },
-                            });
+                        if let Some(Some(known)) = out.get(pred as usize) {
+                            reached = true;
+                            state.gone |= known.gone;
+                            mark(&mut state.stored, &mut known.stored.iter().copied());
                         }
                     }
-                    match meet {
-                        Some(meet) => meet,
-                        None => continue,
+                    if !reached {
+                        continue;
                     }
-                };
+                }
                 for &id in &block.body {
                     let value = function.value(id);
-                    match &value.op {
+                    let given = match &value.op {
                         Op::Store { addr, v, .. } => {
-                            for (slot, (touches, covers)) in
-                                overlaps(*addr, function.value(*v).bits).enumerate()
-                            {
-                                state.stored[slot] |= touches;
-                                if covers {
-                                    state.called[slot] = false;
-                                }
+                            let bits = function.value(*v).bits;
+                            mark(&mut state.stored, &mut touched(*addr, bits));
+                            if state.gone {
+                                mark(&mut bad, &mut touched(*addr, bits));
                             }
-                            // Kept in the frame, a frame address reaches a
-                            // callee only when the function passes it on.
-                            let in_frame = super::calls::entry_stack_offset(function, *addr, sp)
-                                .is_some()
-                                || frame_address(*addr);
-                            state.gone |= frame_address(*v) && !in_frame;
-                            // A write through a pointer a callee may have
-                            // handed back may change any slot.
-                            if state.gone && !in_frame && self.foreign(*addr) {
-                                state.called.fill(true);
-                            }
+                            related.gives(function, sp, id)
                         }
                         Op::Load { addr, .. } => {
-                            for (slot, (touches, _)) in overlaps(*addr, value.bits).enumerate() {
-                                bad[slot] |= touches && state.called[slot];
-                            }
-                            // A read through such a pointer may read any.
-                            let in_frame = super::calls::entry_stack_offset(function, *addr, sp)
-                                .is_some()
-                                || frame_address(*addr);
-                            if state.gone && !in_frame && self.foreign(*addr) {
-                                for (bad, &stored) in bad.iter_mut().zip(&state.stored) {
-                                    *bad |= stored;
-                                }
-                            }
-                        }
-                        Op::Call(_) => {
-                            if self.bounded_copy(calls, id, sp, loaded).is_some() {
-                                continue;
-                            }
-                            state.gone |= self.given_frame(calls, id, sp, loaded);
                             if state.gone {
-                                for (bad, stored) in bad.iter_mut().zip(&mut state.stored) {
-                                    *bad |= std::mem::take(stored);
-                                }
-                                state.called.fill(true);
+                                mark(&mut bad, &mut touched(*addr, value.bits));
                             }
+                            false
                         }
-                        _ => {}
+                        Op::Call(_) => self.given_frame(calls, id, sp, related),
+                        _ => false,
+                    };
+                    if given {
+                        state.gone = true;
+                        mark(&mut bad, &mut state.stored.iter().copied());
                     }
                 }
                 let state = Some(state);

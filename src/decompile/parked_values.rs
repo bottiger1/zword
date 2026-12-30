@@ -12,17 +12,21 @@
 //! store one value, or the values one register joins at the same place. The
 //! stores of the slot that only replaced loads read are left out.
 //!
-//! What can write a slot below the return address:
+//! Below the return address no slot is followed once the function uses any
+//! frame address below it as a value. Code that holds the address may step
+//! down from the member of an object to the object (`static_cast` to a
+//! derived class), so a slot below the address is no safer than one above.
+//! That code need not run in a call between the store and the load: a thread
+//! that was given the address writes while the function waits for it, and on
+//! x86-64 the acquire load of such a wait is a plain `mov`.
+//!
+//! What can write a slot otherwise:
 //!
 //! * a store through a known frame address, where the bytes overlap;
 //! * a store through a computed address that may be one of the stack
-//!   (`condense_alias`), when the slot is not below every frame address the
-//!   function uses as a value;
-//! * a call, once any frame address below the return address was used as a
-//!   value: the callee may step down from the member of an object it is given
-//!   to the object (`static_cast` to a derived class), so a slot below the
-//!   address is no safer than one above. The bytes below the stack pointer of
-//!   the call, and the home space above it, belong to the callee.
+//!   (`condense_alias`);
+//! * a call: the bytes below its stack pointer, and the home space above it,
+//!   belong to the callee.
 //!
 //! A home slot of this function may hold an object too: MSVC keeps a structure
 //! of up to eight bytes there and indexes it (`[rsp + reg*4 + 48h]`). So a home
@@ -47,10 +51,10 @@
 //! otherwise, so those of one read only before the call stay
 //! (`mark_arguments`); so do loads that other rules go by (`told_by_loads`).
 //!
-//! When a frame address is used as a value, code that holds it may read any
-//! slot: the loads are replaced, and the stores below the return address stay
-//! in the text (`Function::parked_stores`). The readable view leaves them out
-//! and says so (`private_stores`).
+//! A store of such a constant that is not proven overwritten stays in the text
+//! though no load reads it: code that steps down from an object above it could
+//! (`Function::parked_stores`). The readable view leaves it out and says so
+//! (`private_stores`).
 //!
 //! Functions left as they are: one whose exception tables show code that runs
 //! in the frame (a landing pad, a filter, a `__finally` or `catch`; for the
@@ -69,6 +73,7 @@ use super::calls::{
     entry_stack_offset_through as entry_stack_offset,
 };
 use super::condense_alias::Aliasing;
+use super::frame_values::FrameValues;
 use super::hir::{
     ArgLoc, CallSite, Class, Function, Insn, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId,
     ValueOp, VarId,
@@ -170,8 +175,9 @@ struct Search<'a> {
     function: &'a Function,
     sp: VarId,
     convention: CallConvention,
-    /// The lowest frame address below the return address used as a value.
-    lowest: Option<i64>,
+    /// Whether other code may hold a frame address below the return address,
+    /// or a load may read any byte of the frame.
+    shared: bool,
     /// The bytes from the entry stack pointer up that more than the loads and
     /// stores at constant offsets may reach.
     reached: Vec<Span>,
@@ -273,52 +279,68 @@ fn loads_in(function: &Function, mut work: Vec<ValueId>) -> HashSet<ValueId> {
     loads
 }
 
-/// The lowest frame address below the return address that `function` uses as
-/// a value: as anything but the address of a load or store, or a part of
-/// another constant frame address.
-fn lowest_used_address(function: &Function, sp: VarId) -> Option<i64> {
-    lowest_used(function, sp, i64::MIN..0)
-}
-
-/// The lowest frame address in `among` that `function` uses as a value.
+/// The lowest frame address in `among` that `function` uses as a value: as
+/// anything but the address of a load or store, or a part of another constant
+/// frame address.
 fn lowest_used(function: &Function, sp: VarId, among: std::ops::Range<i64>) -> Option<i64> {
     let mut lowest: Option<i64> = None;
-    let mut escape = |id: ValueId| {
+    for_each_used(function, sp, |id| {
         if let Some(offset) = entry_stack_offset(function, id, sp).filter(|at| among.contains(at)) {
             lowest = Some(lowest.map_or(offset, |low| low.min(offset)));
         }
-    };
-    let site_uses = |site: &CallSite, escape: &mut dyn FnMut(ValueId)| {
+    });
+    lowest
+}
+
+/// Whether `function` uses an address below the return address as a value,
+/// or one it computed from the stack pointer that is no constant offset from
+/// it: other code may be given it then.
+fn frame_address_used(function: &Function, sp: VarId) -> bool {
+    if lowest_used(function, sp, i64::MIN..0).is_some() {
+        return true;
+    }
+    // What a frame slot gives back was used as a value when it was stored.
+    let related = FrameValues::new(function, sp, &HashMap::new());
+    let mut used = false;
+    for_each_used(function, sp, |id| {
+        used |= related.contains(id) && entry_stack_offset(function, id, sp).is_none();
+    });
+    used
+}
+
+/// Visits every value `function` uses as anything but the address of a load
+/// or store or a term of a sum with a constant.
+fn for_each_used(function: &Function, sp: VarId, mut visit: impl FnMut(ValueId)) {
+    let site_uses = |site: &CallSite, visit: &mut dyn FnMut(ValueId)| {
         for arg in &site.args {
             if arg.loc != ArgLoc::Register(sp) {
-                escape(arg.value);
+                visit(arg.value);
             }
         }
-        site.stack.iter().for_each(|&value| escape(value));
+        site.stack.iter().for_each(|&value| visit(value));
         if let Target::Indirect { value } = site.target {
-            escape(value);
+            visit(value);
         }
     };
     for value in &function.values {
         match &value.op {
             Op::Load { .. } => {}
-            Op::Store { v, .. } => escape(*v),
-            Op::Call(site) => site_uses(site, &mut escape),
+            Op::Store { v, .. } => visit(*v),
+            Op::Call(site) => site_uses(site, &mut visit),
             Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                 if matches!(function.value(*b).op, Op::Const(_))
                     || matches!(function.value(*a).op, Op::Const(_)) => {}
-            op => op.for_each_operand(&mut escape),
+            op => op.for_each_operand(&mut visit),
         }
     }
     for block in &function.blocks {
         match &block.term {
-            Terminator::TailCall { site, .. } => site_uses(site, &mut escape),
+            Terminator::TailCall { site, .. } => site_uses(site, &mut visit),
             // The registers an exit observes hold what the caller finds.
             Terminator::Return { .. } => {}
-            term => term.for_each_operand(&mut escape),
+            term => term.for_each_operand(&mut visit),
         }
     }
-    lowest
 }
 
 /// Bytes from the entry stack pointer an address may be at, both ends
@@ -700,7 +722,6 @@ impl Search<'_> {
                         _ => 0,
                     };
                     *crossed |= sp.is_none_or(|sp| slot.at < sp + callee_owned)
-                        || (!home && self.lowest.is_some())
                         || slot.argument_of.contains(&(call, Taken::Read));
                     before
                 }
@@ -716,7 +737,7 @@ impl Search<'_> {
     /// Whether the slot may be the compiler's own.
     fn eligible(&self, slot: &Slot) -> bool {
         if slot.at < 0 {
-            slot.end <= 0 && self.lowest.is_none_or(|lowest| slot.end <= lowest)
+            slot.end <= 0 && !self.shared
         } else {
             self.convention == CallConvention::MicrosoftX64
                 && slot.at >= 8
@@ -1542,17 +1563,11 @@ pub(crate) fn run(
     if twice {
         return false;
     }
-    let lowest = lowest_used_address(function, sp);
     let aliasing = Aliasing::new(function, Some(convention));
-    // A load that may read any byte of the frame may read the slots.
-    let lowest = if unplaced
-        .iter()
-        .any(|&addr| aliasing.may_reach_frame(function, addr))
-    {
-        Some(i64::MIN)
-    } else {
-        lowest
-    };
+    let shared = frame_address_used(function, sp)
+        || unplaced
+            .iter()
+            .any(|&addr| aliasing.may_reach_frame(function, addr));
     let reached =
         if convention == CallConvention::MicrosoftX64 && slots.iter().any(|slot| slot.at >= 0) {
             reached_above(function, sp)
@@ -1564,7 +1579,7 @@ pub(crate) fn run(
         function,
         sp,
         convention,
-        lowest,
+        shared,
         reached,
         aliasing,
         steps: HashMap::new(),
@@ -1575,8 +1590,6 @@ pub(crate) fn run(
         passed,
         popped: popped(function, ir),
     };
-    // With an address of the frame handed on, the slots may be read there.
-    let handed = lowest.is_some();
     mark_arguments(&search, &mut slots, callees);
     let mut found = find(&mut search, &slots, &numbers);
     let mut unread = Vec::new();
@@ -1591,26 +1604,8 @@ pub(crate) fn run(
     if found.loads.is_empty() {
         return false;
     }
-    // A callee handed an address of the frame may still read a slot below the
-    // return address: the store stays, and the text says what it is.
-    let removed: HashMap<ValueId, ValueId> = found
-        .stores
-        .iter()
-        .filter(|&(&store, _)| {
-            !handed
-                || matches!(function.value(store).op, Op::Store { addr, .. }
-                    if entry_stack_offset(function, addr, sp).is_some_and(|at| at >= 0))
-        })
-        .map(|(&store, &before)| (store, before))
-        .collect();
-    let mut stays: Vec<ValueId> = found
-        .stores
-        .keys()
-        .copied()
-        .filter(|store| !removed.contains_key(store))
-        .collect();
-    stays.append(&mut unread);
-    stays.sort_unstable();
+    let removed = &found.stores;
+    unread.sort_unstable();
     let target = |mut id: ValueId| {
         while let Some(&value) = found.loads.get(&id).or_else(|| removed.get(&id)) {
             id = value;
@@ -1658,7 +1653,7 @@ pub(crate) fn run(
     held.sort_unstable();
     function.parked_in.extend(held);
     function.forwarded_slots.extend(slots);
-    function.parked_stores.extend(stays);
+    function.parked_stores.extend(unread);
     function.recount();
     true
 }

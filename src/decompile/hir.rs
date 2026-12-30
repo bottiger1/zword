@@ -1326,9 +1326,9 @@ pub struct Function {
     /// does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_reads: Vec<ValueId>,
-    /// Stores of a value into a frame slot whose every load was replaced by
-    /// the value, where a callee handed another address of the frame might
-    /// still read the slot (`parked_values`).
+    /// Stores of a constant into a slot of the Microsoft x64 home space whose
+    /// every load was replaced by it, not proven overwritten
+    /// (`parked_values`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_stores: Vec<ValueId>,
     /// The frame bytes whose stores were left out with every load of them
