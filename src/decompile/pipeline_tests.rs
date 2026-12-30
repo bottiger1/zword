@@ -1054,13 +1054,14 @@ fn a_part_keeps_its_own_text_and_status_under_a_line_naming_the_owner() {
     let graph = terminal_fail_graph();
     let context = Context::current();
     let own = run_with(&graph, &context, &NoCallees);
-    // The owner's text shows the code too, but its status is the owner's:
-    // the part's row keeps its own text and the status of that text.
+    // The owner's graph holds the first instruction. That does not show that
+    // the owner's text has the part's code, so the line only names the owner,
+    // and the part's row keeps its own text and the status of that text.
     let covered = run_with(&graph, &context, &Parts { covered: true });
     let lines = &covered.decompilation.lines;
     assert_eq!(
         lines[0].text,
-        "// part of parse_name: chained unwind record (observed); its text shows this code too"
+        "// part of parse_name: chained unwind record (observed)"
     );
     // As a landing pad's routine's does, a line says what the registers it
     // reads before writing hold.

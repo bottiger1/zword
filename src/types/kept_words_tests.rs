@@ -117,7 +117,7 @@ fn a_home_of_an_argument_is_not_reached_from_the_frame() {
 #[test]
 fn a_part_and_a_function_with_a_handler_share_their_frame() {
     for line in [
-        "// part of sub_1000: chained unwind record (observed); its text shows this code too",
+        "// part of sub_1000: chained unwind record (observed)",
         "// inferred: registers it reads before writing hold what the code before it left, shown",
         "    // try region 1 begins: exceptions from its calls go to the catch funclets sub_3000",
         "    try { // catch-all region 1",
