@@ -139,11 +139,58 @@ fn names_an_object(tree: &[Item], own: &[String]) -> bool {
         match line.trim_start().strip_prefix("extern ") {
             Some(object) => objects.extend(declared(object)),
             // (`for (int32_t v1 = 0; ...`)
-            None => made.extend(declared(&line)),
+            None => {
+                made.extend(declared(&line));
+                made.extend(numbered_last(line.trim_start()).map(str::to_owned));
+            }
         }
     }
     let made: BTreeSet<String> = made.into_iter().collect();
     (read.iter()).any(|name| !made.contains(name) || objects.contains(name))
+}
+
+/// The `v1` and `v2` of `T *v1, *v2;` or `T v1 = e;` whatever the type `T`
+/// is: `struct node<map<int, bool (__cdecl*)(int const &)> > *v1`. Also the
+/// `v1` of a pointer to a function.
+fn numbered_last(line: &str) -> impl Iterator<Item = &str> {
+    const STATEMENTS: [&str; 6] = ["return", "goto", "delete", "throw", "else", "case"];
+    let end = line.find(" = ").or_else(|| line.find(';')).unwrap_or(0);
+    let head = &line[..end];
+    let first = head.split(' ').next().unwrap_or_default();
+    let mut names = Vec::new();
+    let mut typed = false;
+    // `char *(__cdecl *v1)(long)`
+    let pointer = head.split_once(")(").and_then(|(before, _)| {
+        let (before, name) = before.rsplit_once('*')?;
+        let (kind, convention) = before.rsplit_once('(')?;
+        let plain = convention
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b' '));
+        (numbered(name) && plain && kind.ends_with([' ', '*']) && !kind.contains('='))
+            .then_some(name)
+    });
+    if let Some(name) = pointer {
+        names.push(name);
+        typed = true;
+    }
+    for part in head.rsplit(", ").filter(|_| pointer.is_none()) {
+        let at = part.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        let (before, name) = part.split_at(at.map_or(0, |at| at + 1));
+        if !numbered(name) {
+            break;
+        }
+        names.push(name);
+        let before = before.trim_end_matches(['*', ' ', '&']);
+        if !before.is_empty() {
+            // (`v1 += v2;` has no type there.)
+            typed = before.ends_with(|c: char| c == '>' || c == '_' || c.is_ascii_alphanumeric());
+            break;
+        }
+    }
+    if !typed || STATEMENTS.contains(&first) || first.starts_with(['(', '*']) {
+        names.clear();
+    }
+    names.into_iter()
 }
 
 /// Join equal arms and ends of `tree`. False: there are none.

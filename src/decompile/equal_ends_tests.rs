@@ -1501,13 +1501,29 @@ fn an_object_named_as_a_variable_is_read_where_it_was() {
     };
     let header = "uint32_t f(uint32_t a, uint32_t b) {";
     for test in ["v3 == v1", "v3 < v1", "v1 == (uint32_t)v3"] {
-        for declared in ["extern short v3;", "g(a);"] {
+        for declared in [
+            "extern short v3;",
+            "g(a);",
+            "a += v3;",
+            "return v3;",
+            "return (*v3)(a);",
+            "a += b * (*v3)(a);",
+            "(*v3)(a);",
+        ] {
             let before = text(header, declared, "a", test);
             assert_eq!(becomes(&before), before, "{declared} {test}");
         }
         // The function's own: one condition, whichever is read first.
         let given = "uint32_t f(uint32_t a, uint32_t b, uint32_t v3) {";
-        for (header, line) in [(header, "uint32_t v3 = g(a);"), (given, "g(a);")] {
+        for (header, line) in [
+            (header, "uint32_t v3 = g(a);"),
+            (
+                header,
+                "node<char const *,bool (__cdecl*)(int const &)> *v3 = g(a);",
+            ),
+            (header, "char *(__cdecl *v3)(long) = g(a);"),
+            (given, "g(a);"),
+        ] {
             let own = becomes(&text(header, line, "a", test));
             let tests: Vec<&String> = own.iter().filter(|line| line.contains("if (")).collect();
             let [one] = tests[..] else {
