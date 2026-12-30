@@ -27,7 +27,7 @@
 //! A loop whose test stands twice, or in it as its first statement, has it in
 //! its head ([`early_tests`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::register_locals::all_writes;
 
@@ -42,7 +42,7 @@ use super::tail_copies::{
 };
 use super::tests_again;
 use super::truth::Bools;
-use super::unread_text::parameters;
+use super::unread_text::parameter_names;
 
 /// Copies taken out of one function.
 const MAX_ROUNDS: usize = 256;
@@ -81,7 +81,11 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
     let Some(mut tree) = tree_of(&held[0], &held[1..]) else {
         return none;
     };
-    let own = parameters(&held[0]);
+    let own = parameter_names(&held[0]);
+    if names_an_object(&tree, &own) {
+        return none;
+    }
+    let first = super::jump_tests::joined_late(&mut tree, &own, bools);
     let before = tree.clone();
     let blocks = super::once_blocks::apply(&mut tree, &own, bools);
     let mut changed = joined(&mut tree, &own, bools);
@@ -95,6 +99,11 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
             changed = true;
         }
     }
+    let last = super::jump_tests::joined_late(&mut tree, &own, bools);
+    if last {
+        chain(&mut tree);
+    }
+    changed |= first || last;
     if !changed {
         return none;
     }
@@ -112,6 +121,29 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         }
     }
     writes
+}
+
+/// Whether `tree` names an object of the program as the printer names a
+/// variable, `v3`: it declares none of that name, but for an `extern` line,
+/// and it is no parameter of `own`. A call may change such an object, where
+/// the rules here take a `v3` for a variable of the function.
+fn names_an_object(tree: &[Item], own: &[String]) -> bool {
+    let (mut read, mut made) = (Vec::new(), Vec::new());
+    mentions(tree, &mut read, &mut made);
+    read.retain(|name| numbered(name) && !own.contains(name));
+    if read.is_empty() {
+        return false;
+    }
+    let mut objects = Vec::new();
+    for line in printed(tree) {
+        match line.trim_start().strip_prefix("extern ") {
+            Some(object) => objects.extend(declared(object)),
+            // (`for (int32_t v1 = 0; ...`)
+            None => made.extend(declared(&line)),
+        }
+    }
+    let made: BTreeSet<String> = made.into_iter().collect();
+    (read.iter()).any(|name| !made.contains(name) || objects.contains(name))
 }
 
 /// Join equal arms and ends of `tree`. False: there are none.
@@ -529,6 +561,7 @@ fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Opt
                     note: notes(&[first_note, note, test_note]),
                     room: CONDITION + CONDITION_PER_LINE * printed(copy).len().min(CONDITION_LINES),
                     bools: Some(bools),
+                    late: None,
                 },
             );
             if next.is_some() {

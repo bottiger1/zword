@@ -86,7 +86,7 @@ struct Parts<'t> {
 
 /// The tree with the `if` at `index` of the list at `path` in the second form,
 /// and how many items came to its front.
-/// `own` are the words of the function's parameters.
+/// `own` are the names of the function's parameters.
 pub(super) fn split(
     tree: &Vec<Item>,
     path: &Path,

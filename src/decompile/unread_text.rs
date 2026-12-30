@@ -1572,6 +1572,51 @@ pub(super) fn parameters(header: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names of the parameters the declaration `header` lists, but of those
+/// that are references. (`struct item *p` has `p` alone: `item` may be an
+/// object of the program.)
+pub(super) fn parameter_names(header: &str) -> Vec<String> {
+    let header = without_notes(header);
+    let list = header.split_once('(').map_or("", |(_, list)| list);
+    let mut depth = 0_i32;
+    let end = list.find(|c: char| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        depth < 0
+    });
+    let list = &list[..end.unwrap_or(list.len())];
+    let mut depth = 0_i32;
+    let mut names = Vec::new();
+    for parameter in list.split(|c: char| {
+        depth += match c {
+            '(' | '<' => 1,
+            ')' | '>' => -1,
+            _ => 0,
+        };
+        c == ',' && depth == 0
+    }) {
+        if parameter.contains('&') {
+            continue;
+        }
+        // `void (*hook)(int)`, `int a[4]`.
+        let (kind, name) = match parameter.split_once("(*") {
+            Some((kind, name)) => (Some(kind), name.split([')', '[']).next()),
+            None => (None, parameter.split('[').next()),
+        };
+        let found: Vec<&str> = words(name.unwrap_or_default())
+            .map(|(_, word)| word)
+            .collect();
+        // (`void` and `int` name none.)
+        if let Some(name) = found.last().filter(|_| kind.is_some() || found.len() > 1) {
+            names.push((*name).to_owned());
+        }
+    }
+    names
+}
+
 /// Whether an `operator` of `value` may stand before its one operand, as a
 /// dereference does: one not between two operands with a space on each side,
 /// nor the end of a cast's type, `(void *)`.

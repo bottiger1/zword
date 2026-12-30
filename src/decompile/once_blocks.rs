@@ -47,7 +47,7 @@ const MAX_ROUNDS: usize = 64;
 /// What the head of an `if` starts with whose arms changed.
 const TOUCHED: char = '\u{2}';
 
-/// Write the blocks of `tree` that need none as `if`s. `own` are the words of
+/// Write the blocks of `tree` that need none as `if`s. `own` are the names of
 /// the function's parameters. Whether any was.
 pub(super) fn apply(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
     let mut changed = false;

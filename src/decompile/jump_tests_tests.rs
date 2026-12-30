@@ -1,7 +1,9 @@
 //! Expected texts are written by hand from what C runs: the same tests and
 //! statements on every path, in the same order.
 
-use super::super::tail_copies::apply;
+use super::super::tail_copies::{apply, printed, tree_of};
+use super::super::truth::Bools;
+use super::{Test, joined_late};
 
 const HEADER: &str = "uint32_t f(uint32_t a, uint32_t b) {";
 
@@ -528,4 +530,234 @@ fn many_joins_take_no_time() {
         assert!(!lines.iter().any(|line| line.contains("goto")));
         assert!(start.elapsed().as_secs() < 5);
     }
+}
+
+/// What [`joined_late`] makes of `body`.
+fn late(body: &str) -> String {
+    let lines: Vec<String> = (body.lines().skip(1).chain(["}"]))
+        .map(str::to_owned)
+        .collect();
+    let header = "void f(uint64_t rcx, uint32_t rdx) {";
+    let mut tree = tree_of(header, &lines).expect("a tree");
+    let own = ["rcx".to_owned(), "rdx".to_owned()];
+    joined_late(&mut tree, &own, &Bools::default());
+    format!("\n{}", printed(&tree).join("\n"))
+}
+
+#[track_caller]
+fn late_stays(body: &str) {
+    assert_eq!(late(body), body);
+}
+
+/// The opposite of `a > b` of floats is `!(a > b)`, and back.
+#[test]
+fn a_test_of_floats_is_turned() {
+    let body = "
+    float v1 = g(rcx);
+    if (!(v1 > 10.0f)) {
+        if (!(v1 > 3.0f) || rdx == 0) goto L_10;
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }";
+    let now = "
+    float v1 = g(rcx);
+    if (v1 > 10.0f || !(v1 > 3.0f) || rdx == 0) {
+        t(1);
+        t(2);
+    }";
+    assert_eq!(late(body), now);
+    let body = "
+    float v1 = g(rcx);
+    if (!(v1 > 10.0f)) {
+        if (rdx == 0) goto L_10;
+        r(1);
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }";
+    let now = "
+    float v1 = g(rcx);
+    if (!(v1 > 10.0f) && rdx != 0) {
+        r(1);
+    } else {
+        t(1);
+        t(2);
+    }";
+    assert_eq!(late(body), now);
+}
+
+#[test]
+fn a_value_is_compared_with_a_variable_in_its_place() {
+    let body = "
+    if (rcx != 0) {
+        uint32_t v1 = g(rcx);
+        if (v1 != rdx) goto L_10;
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }";
+    let now = "
+    if (rcx == 0 || (uint32_t)g(rcx) != rdx) {
+        t(1);
+        t(2);
+    }";
+    assert_eq!(late(body), now);
+}
+
+/// C may call `h` before `g`, and read `v1` before it has its value.
+#[test]
+fn a_test_that_does_more_has_the_value_in_front() {
+    for (test, other) in [
+        ("v1 != h(rdx)", "v1 == h(rdx)"),
+        ("(uint8_t)(**v1)(v1) == 0", "(uint8_t)(**v1)(v1) != 0"),
+        ("v1[0] < v1[1]", "!(v1[0] < v1[1])"),
+    ] {
+        let body = format!(
+            "
+    if (rcx != 0) {{
+        uint64_t *v1 = g(rcx);
+        if ({test}) goto L_10;
+        r(1);
+    }} else {{
+    L_10:
+        t(1);
+        t(2);
+    }}"
+        );
+        let now = format!(
+            "
+    uint64_t *v1;
+    if (rcx != 0 && (v1 = g(rcx), {other})) {{
+        r(1);
+    }} else {{
+        t(1);
+        t(2);
+    }}"
+        );
+        assert_eq!(late(&body), now);
+    }
+}
+
+/// `g` may change what it has the address of, and a global.
+#[test]
+fn a_variable_the_value_may_change_is_read_behind_it() {
+    for (front, other) in [("q(&v2);", "v2"), ("q(1);", "g_10")] {
+        let body = format!(
+            "
+    uint32_t v2 = 0;
+    {front}
+    if (rcx != 0) {{
+        uint32_t v1 = g(rcx);
+        if (v1 != {other}) goto L_10;
+    }} else {{
+    L_10:
+        t(1);
+        t(2);
+    }}"
+        );
+        let now = format!(
+            "
+    uint32_t v2 = 0;
+    {front}
+    uint32_t v1;
+    if (rcx == 0 || (v1 = g(rcx), v1 != {other})) {{
+        t(1);
+        t(2);
+    }}"
+        );
+        assert_eq!(late(&body), now);
+    }
+}
+
+#[test]
+fn jumps_in_a_row_are_one_test() {
+    let body = "
+    if (rcx != 0) {
+        if (g(rcx) == 0) goto L_10;
+        uint64_t *v1 = h(rcx);
+        if (*v1 == v1[1]) goto L_10;
+        r(*v1);
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }";
+    let now = "
+    uint64_t *v1;
+    if (rcx != 0 && g(rcx) != 0 && (v1 = h(rcx), *v1 != v1[1])) {
+        r(*v1);
+    } else {
+        t(1);
+        t(2);
+    }";
+    assert_eq!(late(body), now);
+}
+
+/// The opposite of `(v = e, test)` runs the assignment too.
+#[test]
+fn a_test_behind_a_comma_is_turned() {
+    let body = "
+    if (rcx != 0) {
+        uint64_t *v1 = h(rcx);
+        if (v1[0] == v1[1]) goto L_10;
+        if (rdx == 2) goto L_10;
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }";
+    let now = "
+    uint64_t *v1;
+    if (rcx == 0 || (v1 = h(rcx), v1[0] == v1[1]) || rdx == 2) {
+        t(1);
+        t(2);
+    }";
+    assert_eq!(late(body), now);
+    let test = Test::One("(v1 = h(rcx), v1[0] != v1[1] || rdx == 0)".to_owned());
+    let other = Test::One("(v1 = h(rcx), v1[0] == v1[1] && rdx != 0)".to_owned());
+    let negated = |test: &Test| test.clone().negated().map(|test| test.text(0));
+    assert_eq!(negated(&test), Some(other.text(0)));
+    assert_eq!(negated(&other), Some(test.text(0)));
+}
+
+/// A statement that is no value of a variable, two of them, and a variable
+/// another list has too.
+#[test]
+fn other_code_in_front_of_the_jump_keeps_it() {
+    for front in [
+        "q(1);",
+        "*(uint32_t*)rcx = 1;",
+        "uint32_t v1 = g(1);\n        uint32_t v2 = g(2);",
+    ] {
+        late_stays(&format!(
+            "
+    if (rcx != 0) {{
+        {front}
+        if (rdx == 3) goto L_10;
+        r(1);
+    }} else {{
+    L_10:
+        t(1);
+        t(2);
+    }}"
+        ));
+    }
+    late_stays(
+        "
+    if (rcx != 0) {
+        uint32_t v1 = g(rcx);
+        if (v1 == h(v1)) goto L_10;
+        r(1);
+    } else {
+    L_10:
+        t(1);
+        t(2);
+    }
+    uint32_t v1 = g(3);
+    r(v1);",
+    );
 }

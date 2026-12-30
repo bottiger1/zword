@@ -1471,3 +1471,104 @@ fn a_byte_and_its_copy_are_one_name() {
             ),
     );
 }
+
+/// A program may call an object `v3`. `f3` changes it, so the text has to
+/// read it behind the call; a `v3` of the function's own no call changes.
+#[test]
+fn an_object_named_as_a_variable_is_read_where_it_was() {
+    let text = |header: &str, declared: &str, other: &str, test: &str| {
+        let body = format!(
+            "
+    {declared}
+    if (a > 3) {{
+        uint32_t v1 = f3(b);
+        if ({test}) goto L_10;
+        c1(7);
+        c1(b + 2);
+    }} else {{
+    L_10:
+        c1(1);
+        c1(55);
+    }}
+    return {other};"
+        );
+        function(header, &body)
+    };
+    let becomes = |before: &[String]| {
+        let mut lines = before.to_vec();
+        apply(&mut lines, &Bools::default());
+        lines
+    };
+    let header = "uint32_t f(uint32_t a, uint32_t b) {";
+    for test in ["v3 == v1", "v3 < v1", "v1 == (uint32_t)v3"] {
+        for declared in ["extern short v3;", "g(a);"] {
+            let before = text(header, declared, "a", test);
+            assert_eq!(becomes(&before), before, "{declared} {test}");
+        }
+        // The function's own: one condition, whichever is read first.
+        let given = "uint32_t f(uint32_t a, uint32_t b, uint32_t v3) {";
+        for (header, line) in [(header, "uint32_t v3 = g(a);"), (given, "g(a);")] {
+            let own = becomes(&text(header, line, "a", test));
+            let tests: Vec<&String> = own.iter().filter(|line| line.contains("if (")).collect();
+            let [one] = tests[..] else {
+                panic!("{own:?}");
+            };
+            assert!(
+                one.contains("v3") && one.contains("(uint32_t)f3(b)"),
+                "{one}"
+            );
+            assert!(!one.contains("v1"), "{one}");
+        }
+    }
+    // `item` is the type's name, and an object's: no variable. The comma
+    // runs the call first.
+    let before = text(
+        "uint32_t f(uint32_t a, uint32_t b, struct item *p) {",
+        "extern uint32_t item;",
+        "p->n",
+        "item == v1",
+    );
+    let after = becomes(&before).join("\n");
+    assert!(!after.contains("item == f3(b)"), "{after}");
+    assert!(after.contains("(v1 = f3(b), item "), "{after}");
+    // A call in both arms may change the `item` a test reads twice.
+    let before = function(
+        "uint32_t f(uint32_t a, struct item *p) {",
+        "
+    extern uint32_t item;
+    if (item != 0) {
+        c1(1);
+    } else {
+        c1(2);
+    }
+    c1(55);
+    c1(a);
+    if (item != 0) {
+        c1(3);
+    } else {
+        c1(4);
+    }
+    return p->n;",
+    );
+    assert_eq!(becomes(&before), before);
+}
+
+#[test]
+fn the_parameters_of_a_header_have_their_names() {
+    use super::super::unread_text::parameter_names;
+    for (header, names) in [
+        ("void f(void) {", &[][..]),
+        ("int f(int) {", &[]),
+        ("int f(struct item *p, int a[4], int &r) {", &["p", "a"]),
+        (
+            "int f(int (*hook)(int, int), int k) const {",
+            &["hook", "k"],
+        ),
+        (
+            "int f(pair<int, int> *q /* rdi */, char c, ...) {",
+            &["q", "c"],
+        ),
+    ] {
+        assert_eq!(parameter_names(header), names, "{header}");
+    }
+}

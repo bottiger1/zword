@@ -295,11 +295,36 @@ fn a_test_that_may_change_is_not_made_twice() {
 /// Another way comes to `T`, `A` or `C`, or none falls into `T`.
 #[test]
 fn other_ways_in_keep_the_jump() {
-    stays(&format!("\n    if (b == 9) goto L_1;{PLAIN}"));
-    stays(&format!(
-        "\n    if (b == 9) goto L_2;{}",
-        PLAIN.replace("        g(1);\n", "    L_2:\n        g(1);\n")
-    ));
+    // (The one way that tests nothing in front is a part of the test.)
+    becomes(
+        &format!("\n    if (b == 9) goto L_1;{PLAIN}"),
+        "
+    if (b == 9 || a == 0) {
+    L_1:
+        k(1);
+        k(2);
+    } else {
+        g(1);
+        if (h(b) == 0) goto L_1;
+    }
+    k(3);",
+    );
+    becomes(
+        &format!(
+            "\n    if (b == 9) goto L_2;{}",
+            PLAIN.replace("        g(1);\n", "    L_2:\n        g(1);\n")
+        ),
+        "
+    if (b == 9 || a != 0) {
+        g(1);
+        if (h(b) == 0) goto L_1;
+    } else {
+    L_1:
+        k(1);
+        k(2);
+    }
+    k(3);",
+    );
     stays(&format!(
         "\n    if (b == 9) goto L_2;{}",
         PLAIN.replace(
