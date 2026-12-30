@@ -883,13 +883,14 @@ fn is_argument(text: &str, span: (usize, usize)) -> bool {
     text[..span.0].match_indices('(').any(|(open, _)| {
         let name = |c: char| c.is_ascii_alphanumeric() || "_:.->~".contains(c);
         let callee = &text[text[..open].trim_end_matches(name).len()..open];
-        // `__rol(p, 3)` computes with it.
+        // `__rol(p, 3)` computes with it, `_InterlockedExchange64(&g, p)` stores it.
         let call = callee.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             && !matches!(
                 callee,
                 "if" | "while" | "for" | "switch" | "return" | "sizeof"
             )
-            && !callee.starts_with("__");
+            && !callee.starts_with("__")
+            && !callee.starts_with("_Interlocked");
         call && in_code(&code, open)
             && call_arguments(text, open).is_some_and(|spans| {
                 let around = spans
@@ -1082,6 +1083,10 @@ mod tests {
             ("    f(v2 = v1 != 0 ? v1 : (uint64_t)&g_5000);", false),
             (
                 "    v2 = __rol((v1 != 0 ? v1 : (uint64_t)&g_5000), 3);",
+                false,
+            ),
+            (
+                "    _InterlockedExchange64(&g_6000, (v1 != 0 ? v1 : (uint64_t)&g_5000));",
                 false,
             ),
             (
