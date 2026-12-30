@@ -2213,7 +2213,9 @@ impl Context<'_> {
         self.float_calls.clear();
         let mut codes: Vec<Option<String>> = Vec::new();
         for (index, pair) in function.windows(2).enumerate() {
-            let Some((place, size)) = read_from_xmm0(&pair[1].text) else {
+            let whole = self.number_from_xmm0(&pair[1].text);
+            let read = whole.as_ref().map(|(place, size)| (place.as_str(), *size));
+            let Some((place, size)) = read.or_else(|| read_from_xmm0(&pair[1].text)) else {
                 continue;
             };
             let text = pair[0].text.as_str();
@@ -2253,6 +2255,22 @@ impl Context<'_> {
             let given = format!("{declared}{space}{} = ", self.display(name));
             self.float_calls.insert(index, (from, to, given));
         }
+    }
+
+    /// `float v2` and 4 of `uint128_t v2 = __result_xmm0();`, where the
+    /// variable is shown as that number.
+    fn number_from_xmm0(&self, text: &str) -> Option<(String, u64)> {
+        let (place, read) = text.trim().split_once(" = ")?;
+        let name = place.strip_prefix("uint128_t ")?;
+        let own::Retyped {
+            own: own::Own::Float(size),
+            ..
+        } = self.retyped.get(name)?
+        else {
+            return None;
+        };
+        let ty = if *size == 4 { "float" } else { "double" };
+        (read.strip_suffix(';')? == own::XMM0).then(|| (format!("{ty} {name}"), *size))
     }
 
     /// Whether the statement `at..` of `line` is one call of a function
