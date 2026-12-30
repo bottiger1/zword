@@ -129,6 +129,42 @@ fn printed_names_keep_operators_and_template_arguments_apart() {
 }
 
 #[test]
+fn a_copy_of_a_function_keeps_what_the_compiler_added_to_its_symbol() {
+    for (symbol, name) in [
+        ("_ZL4takeP4Pooli", "take"),
+        ("_ZL4takeP4Pooli.constprop.0", "take_constprop_0"),
+        ("_ZL4takeP4Pooli.isra.0", "take_isra_0"),
+        ("_ZL4takeP4Pooli.part.0", "take_part_0"),
+        ("_ZL4takeP4Pooli.cold", "take_cold"),
+        (
+            "_ZL4takeP4Pooli.constprop.0.isra.0",
+            "take_constprop_0_isra_0",
+        ),
+        ("_ZL4takeP4Pooli.part.0.cold", "take_part_0_cold"),
+        (
+            "_ZL4takeP4Pooli.part.0.lto_priv.0",
+            "take_part_0_lto_priv_0",
+        ),
+        (
+            "_ZN1n5stepsIiEET_S1_ii.constprop.1",
+            "n::steps_int_constprop_1",
+        ),
+        ("_ZN1CclEi.part.0", "C::operator_cl_part_0"),
+        // Renamed at link time, but the function itself.
+        ("_ZL4takeP4Pooli.lto_priv.0", "take"),
+        ("take.constprop.0", "take_constprop_0"),
+    ] {
+        assert_eq!(display_name(symbol, "elf"), name, "{symbol}");
+    }
+    // A name that is cut still says it.
+    let long = format!("_ZL3runI{}EvT_.constprop.0.isra.0", "4Pool".repeat(60));
+    let shown = c_identifier(&display_name(&long, "elf"));
+    assert!(shown.starts_with("run_Pool_Pool"), "{shown}");
+    assert!(shown.ends_with("_constprop_0_isra_0"), "{shown}");
+    assert!(shown.len() <= MAX_NAME_BYTES, "{shown}");
+}
+
+#[test]
 fn go_names_map_each_character_to_one_identifier_character() {
     // Spelled by hand, one `_` per character outside [A-Za-z0-9_].
     assert_eq!(

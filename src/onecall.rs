@@ -2248,9 +2248,11 @@ fn name_json(index: &FunctionIndex, name: &Name<'_>) -> Value {
 /// the Mach-O symbol `_main.gofmtMain` as `main_gofmtMain`), so a name
 /// copied from pseudocode differs from the name the tables hold. Only text
 /// that is itself such an identifier is looked up; the scan reads every
-/// name once and is used when no name matches as written.
-fn names_spelled(index: &FunctionIndex, text: &str) -> Vec<usize> {
-    use crate::decompile::callees::{c_identifier, go_identifier};
+/// name once and is used when no name matches as written. A copy the compiler
+/// made of a C++ function prints demangled (`C::sum_constprop_0` for
+/// `_ZN1C3sumEi.constprop.0`).
+pub(crate) fn names_spelled(index: &FunctionIndex, text: &str) -> Vec<usize> {
+    use crate::decompile::callees::{c_identifier, display_name, go_identifier, original_symbol};
     if !text
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'~'))
@@ -2263,6 +2265,8 @@ fn names_spelled(index: &FunctionIndex, text: &str) -> Vec<usize> {
             let name = index.name(ordinal).name;
             let spelled = |name: &str| c_identifier(name) == text || go_identifier(name) == text;
             spelled(name)
+                || original_symbol(name).is_some()
+                    && display_name(name, &index.header.format) == text
                 || (macho
                     && name
                         .strip_prefix('_')

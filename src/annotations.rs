@@ -563,7 +563,9 @@ impl AnnotationSet {
 
     /// The annotated function names `show` prints as `text` though they
     /// are written otherwise (an imported mangled name, a name told apart
-    /// by address): address and stored name, by address.
+    /// by address): address and stored name, by address. A copy the compiler
+    /// made of a C++ function (`_ZL3reci.constprop.0`) is found by its own
+    /// printed name and by the function's.
     pub fn function_names_shown_as(
         &self,
         text: &str,
@@ -574,7 +576,11 @@ impl AnnotationSet {
             .by_name
             .iter()
             .filter(|(name, (_, function))| *function && name.as_str() != text)
-            .filter(|(name, _)| show(name) == text)
+            .filter(|(name, _)| {
+                show(name) == text
+                    || crate::decompile::callees::original_symbol(name)
+                        .is_some_and(|original| show(original) == text)
+            })
             .map(|(name, &(address, _))| (address, name.clone()))
             .collect();
         found.sort_unstable();

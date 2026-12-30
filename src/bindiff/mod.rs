@@ -2770,6 +2770,18 @@ impl<'a> Context<'a> {
             .collect();
         functions.sort_unstable_by_key(|(ordinal, _)| *ordinal);
         functions.dedup_by_key(|(ordinal, _)| *ordinal);
+        if functions.is_empty() {
+            // The name pseudocode prints for a function of the image.
+            functions = crate::onecall::names_spelled(index, text)
+                .into_iter()
+                .filter_map(|ordinal| {
+                    let name = index.name(ordinal);
+                    Some((name.function? as u32, name.name.to_owned()))
+                })
+                .collect();
+            functions.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+            functions.dedup_by_key(|(ordinal, _)| *ordinal);
+        }
         match functions.len() {
             0 => Located::Missing,
             1 => Located::Found(functions[0].0),
