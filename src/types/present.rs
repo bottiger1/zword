@@ -691,6 +691,9 @@ struct Context<'a> {
     /// The variables whose type in `vars` is one shown for the line only
     /// ([`flow::Solved::lines`]), not what the text declares.
     placed: std::collections::BTreeSet<String>,
+    /// The variables declared with the one type shown for single lines of
+    /// them ([`Context::settle_by_line`]).
+    by_line: std::collections::BTreeSet<String>,
     /// The variables that hold a sum of others ([`Context::plan_sums`]).
     held: HashMap<String, sums::Held>,
     /// What the text reads and writes through the variables that hold an
@@ -1768,6 +1771,7 @@ fn apply_under(
         number_pointers: HashSet::new(),
         no_texts: passes.borrow().no_texts,
         placed: std::collections::BTreeSet::new(),
+        by_line: std::collections::BTreeSet::new(),
         held: HashMap::new(),
         touched: HashMap::new(),
         planning: false,
@@ -2046,6 +2050,13 @@ fn apply_under(
         };
         context.vars.insert((*name).clone(), var);
     }
+    // Asked for the types alone, the variables are still to be split by the
+    // values they hold.
+    let by_line = if !types && function.len() == lines.len() {
+        context.one_by_line(&travelled.solved, held)
+    } else {
+        Vec::new()
+    };
     if function.len() == lines.len() && neighbours.is_some_and(|world| world.readable()) {
         context.read_frame(function, &travelled.solved);
     }
@@ -2068,6 +2079,7 @@ fn apply_under(
         passes.texts |= shown;
         passes.texts_shown = shown && !types;
     }
+    context.settle_by_line(function, by_line, &travelled.solved);
     if types {
         return Some(Applied {
             edits: Vec::new(),
@@ -4131,7 +4143,25 @@ impl Context<'_> {
                 source: PROPAGATED.to_owned(),
             };
             before.push((name.clone(), self.vars.insert(name.clone(), var)));
-            self.placed.insert(name.clone());
+            if !self.by_line.contains(name) {
+                self.placed.insert(name.clone());
+            }
+        }
+        // A pointer, but nothing says to what: the text converts it back to
+        // what it reads through.
+        for name in &self.by_line {
+            if !self.vars.contains_key(name) {
+                let var = Var {
+                    name: None,
+                    ty: Ty::Pointer {
+                        to: Box::new(Ty::Void),
+                        size: self.abi.pointer_size,
+                        reference: false,
+                    },
+                    source: PROPAGATED.to_owned(),
+                };
+                before.push((name.clone(), self.vars.insert(name.clone(), var)));
+            }
         }
         before
     }

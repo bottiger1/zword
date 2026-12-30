@@ -53,6 +53,9 @@ const FRAME_BITS: [(&str, &str, u64); 2] = [
 ];
 const FRAME_NUMBER: [&str; 2] = ["*(float*)(", "*(double*)("];
 
+/// How many conversions of a variable to one class are written as its type.
+const CASTS: usize = 3;
+
 /// What a variable is declared as in place of the stored declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Own {
@@ -436,6 +439,148 @@ fn before_name(rendered: &str) -> bool {
 }
 
 impl Context<'_> {
+    /// The variables `solved` types on single lines only, where all of these
+    /// are one class: typed with it for [`Self::plan_locals`], and undone by
+    /// [`Self::settle_by_line`].
+    pub(super) fn one_by_line(&mut self, solved: &flow::Solved, held: Option<&str>) -> Vec<String> {
+        let mut found = Vec::new();
+        for (name, lines) in &solved.lines {
+            if held == Some(name)
+                || self.vars.contains_key(name)
+                || solved.replaced.contains_key(name)
+            {
+                continue;
+            }
+            let mut types = lines.values().map(|fact| &fact.ty);
+            let Some(ty) = types.next() else {
+                continue;
+            };
+            let class = matches!(self.strip(ty), Ty::Pointer { to, .. }
+                if self.aggregate(&to).is_some());
+            if !class || !types.all(|other| flow::Stated::same(self, other, ty)) {
+                continue;
+            }
+            let var = Var {
+                name: None,
+                ty: ty.clone(),
+                source: PROPAGATED.to_owned(),
+            };
+            self.vars.insert(name.clone(), var);
+            found.push(name.clone());
+        }
+        found
+    }
+
+    /// Declares those of `names` ([`Self::one_by_line`]) with their class that
+    /// are read through at least [`CASTS`] times on the lines it is shown for,
+    /// and there more often than on the others, which convert them back; not
+    /// one that is also given a number, or what a register held.
+    /// No line says more than before of what the variable holds.
+    pub(super) fn settle_by_line(
+        &mut self,
+        function: &[SourceLine],
+        names: Vec<String>,
+        solved: &flow::Solved,
+    ) {
+        for name in &names {
+            self.vars.remove(name);
+        }
+        if !names.iter().any(|name| self.retyped.contains_key(name)) {
+            return;
+        }
+        let read = uses(function, store::argument_registers(&self.abi));
+        for name in names {
+            if !self.retyped.contains_key(&name) {
+                continue;
+            }
+            let (mut shown, mut others) = (0, 0);
+            if let (Some((codes, uses)), Some(lines)) = (&read, solved.lines.get(&name))
+                && let Some(uses) = uses.get(&name)
+            {
+                for &(line, start, end) in &uses.others {
+                    if pointer_use(&codes[line], start, end).is_some() {
+                        match lines.contains_key(&line) {
+                            true => shown += 1,
+                            false => others += 1,
+                        }
+                    }
+                }
+            }
+            // A number among its values (a call's, a constant), or what a
+            // register held, says that the variable is more than one of the
+            // source's.
+            let stored = (self.decls.get(&name))
+                .and_then(|decl| decl.declared.as_ref())
+                .map(|declared| format!("({})", declared.spelled()));
+            let foreign = read.as_ref().is_some_and(|(codes, uses)| {
+                let Some(uses) = uses.get(&name) else {
+                    return false;
+                };
+                uses.moves.iter().any(|&(line, step)| {
+                    let value = codes[line][step.value.0..step.value.1].trim();
+                    let value = (stored.as_deref())
+                        .and_then(|cast| value.strip_prefix(cast))
+                        .unwrap_or(value);
+                    let inner = (value.strip_prefix('('))
+                        .and_then(|inner| inner.strip_suffix(')'))
+                        .unwrap_or(value);
+                    // A sum has a base that is an address, a product or a
+                    // shift is an offset or an index.
+                    let number = [value, inner].iter().any(|value| {
+                        operand::operators(value, 0, value.len())
+                            .iter()
+                            .any(|operator| !matches!(operator.text, "+" | "-" | "?" | ":"))
+                    });
+                    // Fewer bytes than an address has.
+                    let narrow = ["*(uint8_t*)", "*(uint16_t*)", "*(uint32_t*)", "*(int32_t*)"]
+                        .iter()
+                        .any(|load| value.starts_with(load))
+                        || self
+                            .integer_widths
+                            .get(value)
+                            .is_some_and(|width| *width < 8)
+                        || (value.split_once("->"))
+                            .and_then(|(base, field)| self.inferred(base, field))
+                            .is_some_and(|(bytes, _)| bytes < 8);
+                    if number || narrow || uses.moves.len() == 1 {
+                        return number || narrow;
+                    }
+                    if is_identifier(value) {
+                        return !is_value(value)
+                            && !self.decls.contains_key(value)
+                            && !self.vars.contains_key(value);
+                    }
+                    literal_value(value).is_some_and(|value| value != 0)
+                        || ["(uint8_t)", "(uint16_t)", "(uint32_t)", "(int32_t)"]
+                            .iter()
+                            .any(|cast| value.starts_with(cast))
+                        || value.ends_with(')') && !self.gives_pointer(&function[line], step.value)
+                })
+            });
+            if !foreign && shown >= CASTS && shown > others {
+                self.by_line.insert(name);
+            } else {
+                self.retyped.remove(&name);
+            }
+        }
+    }
+
+    /// Whether the one direct call in `from..to` of `line` is of a function
+    /// that returns a pointer.
+    fn gives_pointer(&self, line: &SourceLine, (from, to): (usize, usize)) -> bool {
+        let mut calls = (line.tokens.iter())
+            .filter(|token| (from..to).contains(&(token.start as usize)))
+            .filter_map(called);
+        let Some(address) = calls.next() else {
+            return false;
+        };
+        calls.next().is_none()
+            && self
+                .callee_signature(address)
+                .and_then(|signature| signature.ret)
+                .is_some_and(|ret| matches!(self.strip(&ret), Ty::Pointer { .. }))
+    }
+
     /// Whether the text declares `ident` with its own type now: a parameter
     /// of the prototype, or a variable declared anew.
     pub(super) fn own_declaration(&self, ident: &str) -> bool {

@@ -784,6 +784,14 @@ impl Context<'_> {
     /// The type of the variable `text` begins with, and what follows it.
     fn variable<'t>(&self, text: &'t str) -> Option<(Ty, &'t str)> {
         let (name, rest) = text.split_at(name_end(text.as_bytes(), 0));
+        // On some lines `vars` has less than the declaration says.
+        let by_line = self
+            .by_line
+            .iter()
+            .find(|ident| self.display(ident) == name);
+        if let Some(declared) = by_line.and_then(|ident| self.retyped.get(ident)) {
+            return Some((declared.ty.clone(), rest));
+        }
         let mut found = self
             .vars
             .iter()
