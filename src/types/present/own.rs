@@ -2601,7 +2601,12 @@ impl Context<'_> {
         // The parentheses around a call through a pointer.
         let wrapped = value.starts_with('(')
             && operand::enclosing(&code, start + 1, start + 1)
-                == Ok(Some((start, start + value.len() - 1)));
+                == Ok(Some((start, start + value.len() - 1)))
+            // They stay where an edit has one of them.
+            && !edits.iter().any(|edit| {
+                let has = |at: usize| edit.start <= at && at < edit.end;
+                has(start) || has(start + value.len() - 1)
+            });
         let start = start + usize::from(wrapped);
         if wrapped {
             edits.push(LineEdit {

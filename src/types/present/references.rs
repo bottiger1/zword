@@ -26,7 +26,7 @@ pub(super) fn shown(line: &SourceLine, edits: &[LineEdit]) -> Shown {
         parts: Vec::new(),
     };
     let mut last = 0;
-    for (index, edit) in edits.iter().enumerate() {
+    for (index, edit) in overlaps::apart(&line.text, edits) {
         out.parts.push((out.text.len(), None, last));
         out.text.push_str(&line.text[last..edit.start]);
         out.parts.push((out.text.len(), Some(index), 0));
@@ -386,6 +386,11 @@ impl Context<'_> {
             }
             one
         });
+        // Of two that overlap, the second would be made where the first has
+        // moved the text.
+        if changes.windows(2).any(|two| two[1].0 < two[0].1) {
+            return names.is_empty() && result.is_none();
+        }
         if names.is_empty()
             && result.is_none()
             && changes

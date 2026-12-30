@@ -50,7 +50,13 @@ impl Context<'_> {
         }
         // The last first, so those before keep their places.
         changes.sort();
+        let mut next = usize::MAX;
         for (from, to, element) in changes.into_iter().rev() {
+            // A copy in an argument of another: the text of it has moved.
+            if to > next {
+                continue;
+            }
+            next = from;
             let from = from + code[from..to].len() - code[from..to].trim_start().len();
             shown.respell(line, edits, (from, to), &element);
         }

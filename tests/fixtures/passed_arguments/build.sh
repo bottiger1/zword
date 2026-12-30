@@ -12,6 +12,7 @@
 # - bytes_o1.dll (/O1) and bytes_o2.dll (/O2) from bytes.cpp, with their PDBs;
 # - received_o1.dll (/O1) and received_o2.dll (/O2) from received.cpp, with their PDBs;
 # - format_o1.dll (/O1) and format_o2.dll (/O2) from format.cpp, with their PDBs;
+# - chosen_o1.dll (/O1) from chosen.cpp, with its PDB;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -89,6 +90,11 @@ msvc)
             /INCREMENTAL:NO /OPT:NOICF /OPT:REF
     done
     rm -f format.obj format_types.pdb format_o*.lib format_o*.exp
+    cl /nologo /O1 /Zi /LD /GS- /GR- /Brepro chosen.cpp /Fe:chosen_o1.dll \
+        /Fd:chosen_types.pdb /link /DEBUG /PDB:chosen_o1.pdb \
+        /PDBALTPATH:chosen_o1.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+        /INCREMENTAL:NO /OPT:NOICF /OPT:REF
+    rm -f chosen.obj chosen_types.pdb chosen_o1.lib chosen_o1.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp

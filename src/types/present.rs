@@ -112,6 +112,7 @@ mod members;
 mod mirrors;
 pub(crate) mod noted;
 mod once;
+mod overlaps;
 mod own;
 mod parked;
 mod references;
@@ -2168,6 +2169,7 @@ fn apply_under(
             context.returned_members(&line.text, &members, &mut line_edits);
             context.system_v_arguments(&line.text, &members, &mut line_edits);
         }
+        context.apart(&line.text, &mut line_edits);
         places.push(context.places.take());
         arguments.push(context.enum_arguments.take());
         edits.push(line_edits);
@@ -2483,6 +2485,7 @@ fn apply_under(
     // The other edits of a list are made now.
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.recount_shown(&line.text, edits);
+        context.apart(&line.text, edits);
     }
     let mut substitutions = Vec::new();
     let mut count = 0;
@@ -2653,17 +2656,7 @@ fn own_header(line: &SourceLine, entry: u64) -> bool {
 
 /// `line` with `edits` made.
 fn edited_line(line: &SourceLine, edits: &[LineEdit]) -> String {
-    let mut sorted: Vec<&LineEdit> = edits.iter().collect();
-    sorted.sort_by_key(|edit| (edit.start, edit.end));
-    let mut out = String::new();
-    let mut last = 0;
-    for edit in sorted {
-        out.push_str(line.text.get(last..edit.start).unwrap_or_default());
-        out.push_str(&edit.text);
-        last = edit.end.max(last);
-    }
-    out.push_str(line.text.get(last..).unwrap_or_default());
-    out
+    references::shown(line, edits).text
 }
 
 /// The names `code` has, but for members.
@@ -5623,6 +5616,9 @@ impl Context<'_> {
                 line_edits.sort_by_key(|edit| (edit.start, edit.end));
             }
             for (at, text) in notes {
+                if (edits[index].iter()).any(|edit| edit.start < at && at < edit.end) {
+                    continue;
+                }
                 edits[index].push(LineEdit {
                     start: at,
                     end: at,
@@ -8193,6 +8189,14 @@ impl Context<'_> {
         c::render(&self.canonical(to, 0), "").trim().to_owned()
     }
 
+    /// Leaves one of two `edits` of the line `text` that overlap. A pass
+    /// that makes such edits is at fault: the text is not proven then.
+    fn apart(&self, text: &str, edits: &mut Vec<LineEdit>) {
+        if !overlaps::settle(text, edits) && self.unproven.get().is_none() {
+            self.unproven.set(Some(overlaps::LOST));
+        }
+    }
+
     /// Convert the pointers of the line `text` that step by one byte where
     /// C has no sum or difference for them ([`value::unfit`]):
     /// `field_8 - s->cur` for an integer `field_8` is
@@ -8229,26 +8233,31 @@ impl Context<'_> {
             let Some(converted) = pointer.converted.clone() else {
                 continue;
             };
+            // A call's conversion stands before it.
+            let (start, end) = if converted == INTEGER_CAST {
+                (pointer.start, pointer.start)
+            } else {
+                (pointer.start, pointer.end)
+            };
+            // An edit around this place shows no pointer here, as where a
+            // callee's prototype leaves the argument out.
+            if edits.iter().any(|edit| {
+                edit.start < end && start < edit.end && (edit.start, edit.end) != (start, end)
+            }) {
+                continue;
+            }
             match edits
                 .iter_mut()
-                .find(|edit| (edit.start, edit.end) == (pointer.start, pointer.end))
+                .find(|edit| start < end && (edit.start, edit.end) == (start, end))
             {
                 Some(edit) => edit.text = converted,
-                None => {
-                    // A call's conversion stands before it.
-                    let end = if converted == INTEGER_CAST {
-                        pointer.start
-                    } else {
-                        pointer.end
-                    };
-                    edits.push(LineEdit {
-                        start: pointer.start,
-                        end,
-                        text: converted,
-                        kind: "parameter",
-                        was: text[pointer.start..end].to_owned(),
-                    });
-                }
+                None => edits.push(LineEdit {
+                    start,
+                    end,
+                    text: converted,
+                    kind: "parameter",
+                    was: text[start..end].to_owned(),
+                }),
             }
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
@@ -17344,6 +17353,26 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// C has no difference of a number and a pointer: the call has its
+    /// conversion before it also where its argument is shown by its name.
+    #[test]
+    fn a_pointer_a_call_returns_is_converted_beside_its_edited_argument() {
+        let prototypes = [
+            ("0x1000", "unsigned long run(struct rec *s)"),
+            ("0x2300", "unsigned char *place(struct rec *s)"),
+        ];
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    return *(uint64_t*)(rdi + 0x18) - sub_2300(rdi);",
+            "}",
+        ];
+        let text = rec_texts(&prototypes, &texts).0.join("\n");
+        assert!(
+            text.contains("return s->ul - (uint64_t)place(s);"),
+            "{text}"
+        );
     }
 
     /// C++ converts no pointer to another by itself: what a variable gets that

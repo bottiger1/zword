@@ -811,3 +811,25 @@ fn a_format_string_says_which_arguments_its_call_has() {
         assert!(stars.contains("/*?*/ b, "), "{file}: {stars}");
     }
 }
+
+/// `one` has one parameter. What the second register has left over is a
+/// negated pointer: two passes had an edit of it, and the text was not made.
+#[test]
+fn a_left_over_register_with_a_pointer_is_left_out_whole() {
+    let line = |function: &str, call: &str| {
+        let text = Fixture::of("passed_arguments", "chosen_o1.dll").typed_text(function);
+        assert!(text.contains("s->text = "), "{text}");
+        assert!(text.contains("return s->name;"), "{text}");
+        let mut lines = text.lines().filter(|line| line.contains(call));
+        let line = lines.next().unwrap_or_else(|| panic!("{text}")).to_owned();
+        assert!(lines.next().is_none(), "{text}");
+        line
+    };
+    let left = line("left", " one(");
+    assert!(!left.contains(','), "{left}");
+    assert!(!left.contains(" - "), "{left}");
+    assert!(left.ends_with(");"), "{left}");
+    // A callee that takes it gets it, converted: C negates no pointer.
+    let passed = line("passed", " both(");
+    assert!(passed.contains(", 0 - (uint64_t)v"), "{passed}");
+}
