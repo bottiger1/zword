@@ -1050,3 +1050,70 @@ fn what_a_callee_without_a_number_leaves_is_marked() {
         }
     }
 }
+
+/// A sweep of a store that was swept under other declarations gives what one
+/// of a new store gives.
+#[test]
+fn a_sweep_follows_a_changed_result() {
+    const IMAGE: &str = "float_results/stated_results.dll";
+    const DAMAGE: &str = "0x1800010a0";
+    const SCALED: &str = "0x1800010b0";
+    type Declared = [(&'static str, Option<&'static str>); 2];
+    let steps: [Declared; 5] = [
+        [(DAMAGE, None), (SCALED, None)],
+        [(DAMAGE, Some("float gun_damage(void *p)")), (SCALED, None)],
+        [
+            (DAMAGE, Some("int gun_damage(void *p)")),
+            (SCALED, Some("double keep_scaled(double *p, double x)")),
+        ],
+        [
+            (DAMAGE, None),
+            (SCALED, Some("float keep_scaled(double *p, double x)")),
+        ],
+        [(DAMAGE, Some("float gun_damage(void *p)")), (SCALED, None)],
+    ];
+    let sweep = |store: &std::path::Path| {
+        let output = store.with_extension("tsv");
+        let path = output.to_str().expect("a path");
+        types(
+            store,
+            "sweep-export",
+            IMAGE,
+            &["--output", path, "--readable"],
+        );
+        let rows = std::fs::read_to_string(&output).expect("the export");
+        std::fs::remove_file(&output).expect("removing the export");
+        // The address, the status and the text: the rest names artifacts.
+        (rows.lines())
+            .map(|row| row.split('\t').take(3).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let declare = |store: &std::path::Path, address, signature| {
+        let arguments = ["--address", address, "--signature", signature];
+        types(store, "types-apply", IMAGE, &arguments);
+    };
+    let kept = fixtures::Scratch::new("float_results_swept");
+    let mut before: Declared = steps[0];
+    let mut earlier: Vec<Vec<String>> = Vec::new();
+    for (index, step) in steps.into_iter().enumerate() {
+        let new = fixtures::Scratch::new(&format!("float_results_swept_new_{index}"));
+        for ((address, signature), (_, old)) in step.into_iter().zip(before) {
+            match signature {
+                Some(signature) => {
+                    declare(&new.0, address, signature);
+                    declare(&kept.0, address, signature);
+                }
+                None if old.is_some() => {
+                    let arguments = ["--kind", "signature", "--address", address];
+                    types(&kept.0, "types-remove", IMAGE, &arguments);
+                }
+                None => {}
+            }
+        }
+        let rows = sweep(&kept.0);
+        assert_eq!(rows, sweep(&new.0), "step {index}");
+        assert_ne!(Some(&rows), earlier.last(), "step {index}");
+        earlier.push(rows);
+        before = step;
+    }
+}

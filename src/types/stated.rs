@@ -6,6 +6,8 @@
 
 use std::{collections::HashMap, path::Path};
 
+use sha2::{Digest as _, Sha256};
+
 use super::{
     c::Resolver,
     model::{DefKind, Encoding, Signature, Ty},
@@ -52,6 +54,26 @@ pub fn float_result(root: &Path, binary_id: &str, address: u64) -> Option<FloatR
     set.memo("types.stated_floats", || float_results(&set))
         .get(&address)
         .copied()
+}
+
+/// A digest of every result [`float_result`] states in a binary, `None`
+/// where there is none: what a plan to decompile all its functions rests on.
+pub fn digest(root: &Path, binary_id: &str) -> Option<String> {
+    let set = annotations::load(root, binary_id).ok()?;
+    let results = set.memo("types.stated_floats", || float_results(&set));
+    let digest = set.memo("types.stated_floats_digest", || {
+        let mut rows: Vec<_> = results.iter().collect();
+        rows.sort_unstable_by_key(|(address, _)| **address);
+        (!rows.is_empty()).then(|| {
+            let mut hasher = Sha256::new();
+            for (address, stated) in rows {
+                hasher.update(address.to_le_bytes());
+                hasher.update(stated.key());
+            }
+            format!("{:x}", hasher.finalize())
+        })
+    });
+    (*digest).clone()
 }
 
 fn float_results(set: &AnnotationSet) -> HashMap<u64, FloatResult> {

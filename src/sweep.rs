@@ -338,6 +338,11 @@ struct ProfileKey {
     /// a binary whose signatures name starts gets its own sweep id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     library_signatures: Option<String>,
+    /// The digest of the `float` and `double` results the binary's prototypes
+    /// state (`crate::types::stated`): a plan made under others has its own
+    /// sweep id, and its functions with another result are derived again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stated_results: Option<String>,
 }
 
 /// The discovery marker of the ELF x86-64 and PE32+ x64 keys.
@@ -423,6 +428,7 @@ fn profile(name: &str) -> ProfileKey {
         discovery: matches!(name, ELF_X86_64_SWEEP_PROFILE | PE_X64_SWEEP_PROFILE)
             .then(|| STUB_PADDING_DISCOVERY.to_owned()),
         library_signatures: None,
+        stated_results: None,
     };
     layer(&mut key, profiles::with_explicit_call_arguments);
     if matches!(
@@ -1053,10 +1059,11 @@ impl SweepPlanImage<'_> {
 }
 
 /// The key for one stored binary: with the digest of the binary's applied
-/// library signatures, which name and type call targets. A binary without
-/// them keeps the key.
+/// library signatures, which name and type call targets, and of the results
+/// its prototypes state. A binary without them keeps the key.
 fn with_library_signatures(root: &Path, binary_id: &str, mut key: ProfileKey) -> ProfileKey {
     key.library_signatures = crate::decompile::callees::library_signature_digest(root, binary_id);
+    key.stated_results = crate::types::stated::digest(root, binary_id);
     key
 }
 
@@ -1565,6 +1572,8 @@ pub struct SweepRunner {
     /// The digest of the library signatures the plan was made under: it
     /// runs only while they are applied.
     planned_signatures: Option<String>,
+    /// The digest of the stated results of its key.
+    planned_results: Option<String>,
     /// Publish packs in one container per result batch instead of files per
     /// function. See [`SweepRunner::use_function_files`].
     containers: bool,
@@ -2050,6 +2059,7 @@ impl SweepRunner {
         let planned_signatures = manifest.profile.library_signatures.clone();
         let mut planned = manifest.profile.clone();
         planned.library_signatures = None;
+        let planned_results = planned.stated_results.take();
         let writable = planned == profile(&planned.name);
         let early_stack_failure = manifest.profile.name == MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE;
         let semantic_profile = semantic_profile_of(&manifest.profile);
@@ -2095,6 +2105,7 @@ impl SweepRunner {
             summary,
             writable,
             planned_signatures,
+            planned_results,
             containers: std::env::var_os("ZWORD_SWEEP_LAYOUT")
                 .is_none_or(|layout| layout != "files"),
         })
@@ -2145,6 +2156,12 @@ impl SweepRunner {
                 ),
             "the binary's library signatures changed after this sweep was planned; \
              prepare a new sweep"
+        );
+        ensure!(
+            self.planned_results
+                == crate::types::stated::digest(&self.root, &self.summary.binary_id),
+            "a function's float or double result was declared, changed or removed after this \
+             sweep was planned; prepare a new sweep"
         );
         Ok(())
     }
@@ -3320,11 +3337,18 @@ fn profile_id_for(limits: DiscoveryLimits, profile: &ProfileKey) -> Result<Strin
         ),
     };
     let id = format!("{:x}", Sha256::digest(bytes));
-    Ok(match &profile.library_signatures {
+    let id = match &profile.library_signatures {
         None => id,
         Some(signatures) => format!(
             "{:x}",
             Sha256::digest(format!("{id}\0library-signatures/{signatures}"))
+        ),
+    };
+    Ok(match &profile.stated_results {
+        None => id,
+        Some(results) => format!(
+            "{:x}",
+            Sha256::digest(format!("{id}\0stated-results/{results}"))
         ),
     })
 }
