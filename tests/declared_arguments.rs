@@ -203,7 +203,8 @@ fn arguments_go_in_the_order_the_callee_s_symbol_declares() {
 /// What a symbol leaves open stays as the registers have it, and the text says
 /// so: whether a member function is static, how many arguments follow `...`,
 /// where the parts of an object go, which number is on the stack, and whether
-/// another library's function takes the address of its result.
+/// another library's function, or one that only saves the register of a
+/// further argument, takes the address of its result.
 #[test]
 fn an_order_the_symbol_leaves_open_is_not_made_up() {
     let clause = "floating-point arguments are listed after integer arguments; their positions are not known";
@@ -216,6 +217,8 @@ fn an_order_the_symbol_leaves_open_is_not_made_up() {
         ("calls_held", "held"),
         ("calls_nine", "nine"),
         ("calls_distant", "distant"),
+        // `fill` pushes RDX, which holds none of its parameters.
+        ("calls_fill", "fill"),
         ("calls_after", "after"),
     ] {
         let text = gcc.text(function);

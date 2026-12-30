@@ -4256,5 +4256,13 @@ fn declared_places_order_the_registers_arguments() {
     assert_eq!(places(0b100, 3), None);
     assert_eq!(places(0b11, 2), None);
     assert_eq!(places(0, 2), None);
-    assert_eq!(places(1, 25), None);
+    assert_eq!(places(1, 21), None);
+    // What the code computes with is beside the places, not among them.
+    let word = DeclaredPlaces::word(1, 20).unwrap();
+    let both = DeclaredPlaces::of(DeclaredPlaces::with_computed(word, 0b10_0100)).unwrap();
+    assert_eq!((both.floats, both.count), (1, 20));
+    assert_eq!(
+        [2, 3, 5, 6].map(|index| both.computes(index)),
+        [true, false, true, false]
+    );
 }

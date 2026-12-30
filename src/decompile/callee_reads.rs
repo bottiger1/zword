@@ -186,6 +186,9 @@ pub struct BodyReads {
     pub every_path: bool,
     /// The function has no hidden result pointer ([`no_result_pointer`]).
     pub no_result_pointer: bool,
+    /// The argument registers whose entry value the body computes with
+    /// ([`computed_registers`]).
+    pub computed: u32,
     /// System V and Microsoft x64: what may read the registers, an upper
     /// bound beside the lower one above; `None` when the body does not
     /// give one.
@@ -730,6 +733,7 @@ pub fn body_reads(
             .fold(0, |mask, bit| mask | 1 << bit);
     }
     result.no_result_pointer = no_result_pointer(function, convention);
+    result.computed = computed_registers(function, &bit_of);
     // A return hands RAX back to the caller: an argument register's entry
     // value returned there (`mov rax, rdi; ret`) is read, as the result
     // depends on it. Other observed registers at a return are not.
@@ -3688,6 +3692,53 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
     a == b || (bits(a) == bits(b) && slice(a) == slice(b))
 }
 
+/// The argument registers whose entry value `function` uses as an address or
+/// computes with: those its compiler gave a parameter. A register it only
+/// moves, stores, hands on or returns may hold what the caller left there: GCC
+/// makes room on the stack with `push rdx`, takes it back with `pop rax`, and
+/// a register set for no one is still in place at the next call. The use is
+/// followed back through moves, widening and joins, not through memory, nor
+/// into what a partial write leaves of a register.
+fn computed_registers(function: &Function, bit_of: &HashMap<usize, u32>) -> u32 {
+    let mut work: Vec<ValueId> = Vec::new();
+    for value in &function.values {
+        match &value.op {
+            Op::Load { addr, .. } | Op::Store { addr, .. } => work.push(*addr),
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if same_bits(function, *a, *b) => {}
+            Op::Bin(op, a, b) if fixes_every_bit(function, *op, *a, *b) => {}
+            Op::Flags {
+                op: BinaryOp::Xor | BinaryOp::Subtract,
+                a,
+                b,
+                ..
+            } if same_bits(function, *a, *b) => {}
+            Op::Flags { op, a, b, .. } if fixes_every_bit(function, *op, *a, *b) => {}
+            Op::Bin(_, a, b) | Op::Cmp { a, b, .. } | Op::Flags { a, b, .. } => {
+                work.extend([*a, *b]);
+            }
+            Op::Not(v) | Op::Neg(v) => work.push(*v),
+            Op::Intrinsic { args, .. } => work.extend(args.iter()),
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; function.values.len()];
+    let mut found = 0;
+    while let Some(id) = work.pop() {
+        match seen.get_mut(id as usize) {
+            Some(seen) if !*seen => *seen = true,
+            _ => continue,
+        }
+        match &function.value(id).op {
+            Op::LiveIn(var) => found |= bit_of.get(&usize::from(*var)).copied().unwrap_or(0),
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Extract { v, .. } | Op::Ext { v, .. } | Op::Insert { v, .. } => work.push(*v),
+            Op::Select { t, f, .. } => work.extend([*t, *f]),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Whether `a op b` is the same number whatever `a` is: `a | -1` and
 /// `a & 0`, at the width of `a`.
 fn fixes_every_bit(function: &Function, op: BinaryOp, a: ValueId, b: ValueId) -> bool {
@@ -5208,6 +5259,12 @@ impl StoredReads {
     /// `None` when its body is not known.
     pub fn variadic_saves(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         self.body(entry, convention).map(|body| body.variadic_saves)
+    }
+
+    /// [`BodyReads::computed`] of the function at `entry`; none where its
+    /// body is not known.
+    pub fn computed_arguments(&self, entry: u64, convention: CallConvention) -> u32 {
+        self.body(entry, convention).map_or(0, |body| body.computed)
     }
 
     /// [`BodyReads::no_result_pointer`] of the function at `entry`.

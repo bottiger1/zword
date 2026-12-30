@@ -26,7 +26,7 @@ EX int calls_lazy(Dial *dial, int a) { return dial->lazy(11.5f, a + 12, 8) + 1; 
 EX int calls_fixed(int a) { return Dial::fixed(0.5f, a + 4, 6) + 1; }
 
 struct Big { long word[4]; };
-NI Big large(double by, int limit) { return {{(long)by, limit, 3, 4}}; }
+NI Big large(double by, int limit) { return {{(long)by, limit * 2, 3, 4}}; }
 EX long calls_large(int a) { return large(4.5, a + 5).word[1] + 1; }
 
 // Eight integers: the last two are on the stack.
@@ -73,6 +73,19 @@ EX long calls_built(int a) {
 }
 int distant(int level, float by, const char *text);
 EX int calls_distant(int a) { return distant(a + 11, 10.5f, "off") + 1; }
+
+// Optimised for size: `push rdx` only makes room on the stack, and `pop rax`
+// takes it back. The caller's own third parameter is still in RDX.
+extern "C" int note(int);
+NI __attribute__((cold)) void fill(float scale, int low, int high) {
+    state[low / 4] = high + (int)scale;
+    for (int i = low; i < high; i++) note(i);
+}
+EX int calls_fill(int a, int b, int c) {
+    state[a] = c;
+    fill(3.5f, 5, 9);
+    return b;
+}
 
 // Integer parameters first: nothing to say.
 NI int after(int a, float by) { return state[7] = a + (int)by; }

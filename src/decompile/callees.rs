@@ -2486,10 +2486,17 @@ impl CalleeSource for CalleeNames {
             .get(&address)
             .copied()
             .unwrap_or(address);
-        (convention == crate::ir::CallConvention::SysvAmd64)
+        let places = (convention == crate::ir::CallConvention::SysvAmd64)
             .then(|| self.symbol_places.get(&address).copied())
-            .flatten()
-            .unwrap_or(0)
+            .flatten();
+        let computed = || {
+            self.reads
+                .as_ref()
+                .map_or(0, |reads| reads.computed_arguments(address, convention))
+        };
+        places.map_or(0, |places| {
+            calls::DeclaredPlaces::with_computed(places, computed())
+        })
     }
 
     fn declared_arguments(

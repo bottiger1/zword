@@ -2966,7 +2966,7 @@ fn special_label(k: SpecialKind) -> String {
 // ---------------------------------------------------------------------------
 
 /// The most declared parameters [`CallShape::float_places`] places.
-pub const MAX_FLOAT_PLACES: usize = 24;
+pub const MAX_FLOAT_PLACES: usize = 20;
 
 /// What an Itanium function symbol says about the integer argument
 /// registers a call to it uses under the System V x86-64 ABI (see

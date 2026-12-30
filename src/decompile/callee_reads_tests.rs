@@ -2079,3 +2079,26 @@ fn the_bits_a_body_uses_of_its_arguments() {
     assert_eq!(stored(cut(1 << 40)), (0b111, 0b111));
     assert_eq!(stored(sum()), (0b111, 0b111));
 }
+
+/// A register pushed for room and popped into another, one still in place at a
+/// call and one only stored may hold what the caller left there. One the body
+/// computes with, moved or not, is a parameter.
+#[test]
+fn registers_only_passed_along_are_not_computed_with() {
+    let ir = program(vec![
+        write("rsp", add(read("rsp"), constant((-8i64) as u64))),
+        store(based("rsp", 0), read("rdx")),
+        store(based("rcx", 0x10), read("r8")),
+        write("rbx", read("rdi")),
+        write("rax", add(read("rbx"), constant(4))),
+        store(based("rsi", 8), read("rax")),
+        call(CallConvention::SysvAmd64, None),
+        write("rax", load(based("rsp", 0))),
+        write("rsp", add(read("rsp"), constant(8))),
+        ret(),
+    ]);
+    let body = reads(&ir, CallConvention::SysvAmd64);
+    assert_eq!(body.computed, 0b1011);
+    // The wider question, whether the register is read at all, takes both.
+    assert_eq!(body.direct & 0b1_1111, 0b1_1111);
+}

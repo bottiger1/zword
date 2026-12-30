@@ -153,15 +153,21 @@ pub struct DeclaredArguments {
 
 /// Where the declared parameters of a function are floating-point ones: bit N
 /// of `floats` the N-th from the left, of `count`. As one number
-/// (`CalleeSource::declared_places`): the bits below the count.
+/// (`CalleeSource::declared_places`): the bits below the count, and from bit
+/// [`Self::COMPUTED`] on `computed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DeclaredPlaces {
     floats: u32,
     count: usize,
+    /// The integer argument registers the function's code computes with
+    /// (`callee_reads::BodyReads::computed`): it takes those for certain.
+    computed: u32,
 }
 
 impl DeclaredPlaces {
     const BITS: u32 = crate::classes::demangle::MAX_FLOAT_PLACES as u32;
+    /// The highest bits: one for each of the six registers.
+    const COMPUTED: u32 = u32::BITS - 6;
 
     /// The number that says where `count` parameters have those of `floats`;
     /// `None` where no other one follows a floating-point one.
@@ -177,8 +183,23 @@ impl DeclaredPlaces {
     fn of(word: u32) -> Option<Self> {
         (word != 0).then_some(Self {
             floats: word & ((1 << Self::BITS) - 1),
-            count: (word >> Self::BITS) as usize,
+            count: (word >> Self::BITS & ((1 << (Self::COMPUTED - Self::BITS)) - 1)) as usize,
+            computed: word >> Self::COMPUTED,
         })
+    }
+
+    /// `word` with the argument registers `computed`, a mask over
+    /// [`argument_registers`], beside the places.
+    pub(super) fn with_computed(word: u32, computed: u32) -> u32 {
+        word | computed << Self::COMPUTED
+    }
+
+    /// Whether the function computes with its integer argument register
+    /// `index`.
+    fn computes(self, index: u32) -> bool {
+        self.computed
+            .checked_shr(index)
+            .is_some_and(|mask| mask & 1 != 0)
     }
 
     /// The order the function declares its arguments in, as positions in a
@@ -9607,14 +9628,13 @@ fn declared_places(
         && usize::from(told.floats) == places.floats.count_ones() as usize;
     let most = told.most?;
     // An argument the symbols leave open may be a leftover the caller's code
-    // alone shows: the callee's has to read the last one.
-    let taken = || {
-        let reads = callees.argument_reads(address, CallConvention::SysvAmd64);
-        let last = u32::from(most).checked_sub(1).filter(|&last| last < 6);
-        last.zip(reads)
-            .is_some_and(|(last, reads)| reads >> last & 1 != 0)
-    };
-    (settled && (told.least == most || taken())).then_some((places, most))
+    // alone shows: the callee's has to compute with the last one.
+    // (`argument_reads` also counts a register that is pushed for room on the
+    // stack, or still in place at a call.)
+    let taken = most
+        .checked_sub(1)
+        .is_some_and(|last| places.computes(last.into()));
+    (settled && (told.least == most || taken)).then_some((places, most))
 }
 
 /// The address table row a call or jump finds in its convention's return
