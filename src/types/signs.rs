@@ -444,7 +444,16 @@ impl Reader<'_> {
                 // compare of such a call it leaves that to be read.
                 // Nothing converts what is no integer, so it is no other
                 // text there: `((float)p->n - 0.1f /* 0x2000 */)`.
-                let called = self.nodes[first..].iter().any(|node| node.call.is_some())
+                // So does a sum, a difference or a product of signed numbers,
+                // which may have to be written unsigned.
+                let sums = |node: &Node| {
+                    matches!(
+                        node.kind,
+                        Kind::Binary("+" | "-" | "*" | "<<", ..) | Kind::Unary(b'-', _)
+                    ) && node.ty.int().is_some_and(|ty| ty.signed)
+                };
+                let called = (self.nodes[first..].iter())
+                    .any(|node| node.call.is_some() || sums(node))
                     || matches!(self.nodes[inner].kind, Kind::Binary(..))
                         && matches!(self.nodes[inner].ty, Type::Other);
                 if self.text[from + 1..self.nodes[inner].from].contains("/*")
@@ -1991,6 +2000,7 @@ mod tests {
                 "s->n" | "s->m" | "g_n" => int(32, true),
                 "s->u" => int(32, false),
                 "s->w" | "wide(s)" => int(64, true),
+                "narrow(s)" => int(32, true),
                 "s->c" => int(8, true),
                 "s->x" => Some(Type::Float),
                 _ => None,
@@ -2430,6 +2440,41 @@ mod tests {
             ("int", "s->n = s->m << 3;", "s->n = (uint32_t)s->m << 3;"),
             ("int", "s->u = -s->m;", "s->u = -(uint32_t)s->m;"),
             ("int", "return g_n * 3;", "return g_n * 3u;"),
+            (
+                "int",
+                "if (s->u == s->n || (int32_t)(0 - s->n) > 0) return 1;",
+                "if (s->u == s->n || (int32_t)(0u - s->n) > 0) return 1;",
+            ),
+            (
+                "int",
+                "if ((int32_t)(0 - narrow(s)) > 0) return 1;",
+                "if ((int32_t)(0u - narrow(s)) > 0) return 1;",
+            ),
+            (
+                "int",
+                "if ((int32_t)(0 - narrow(s) /* note */) > 0) return 1;",
+                "if ((int32_t)(0u - narrow(s) /* note */) > 0) return 1;",
+            ),
+            (
+                "int",
+                "if (s->u == (uint32_t)narrow(s) /* note */ || (int32_t)(0 - narrow(s) /* note */) > 0) {",
+                "if (s->u == narrow(s) /* note */ || (int32_t)(0u - narrow(s) /* note */) > 0) {",
+            ),
+            (
+                "int",
+                "s->n = (s->n * s->m /* note */) ^ s->u;",
+                "s->n = (s->n * (uint32_t)s->m /* note */) ^ s->u;",
+            ),
+            (
+                "int",
+                "s->u = (-narrow(s) /* note */) ^ 5;",
+                "s->u = (-(uint32_t)narrow(s) /* note */) ^ 5;",
+            ),
+            (
+                "int",
+                "if ((int32_t)(7 - s->n) <= 2) return 1;",
+                "if ((int32_t)(7u - s->n) <= 2) return 1;",
+            ),
             (
                 "int",
                 "if (g_n * 3 < 4) return 1;",
