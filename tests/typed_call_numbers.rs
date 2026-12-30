@@ -107,3 +107,15 @@ fn a_vector_stays_whole() {
         line(&text, "uint128_t v2 = __result_xmm0();");
     }
 }
+
+/// `body->size = _mm_cvtss_f32(four(3));`: C converts no vector to its low
+/// lane, so the call does not initialise a `float`; the lane does.
+#[test]
+fn the_low_lane_of_a_vector_is_no_result() {
+    for [text] in texts("lane", ["one_of_four"]) {
+        assert!(!text.contains("= four("), "{text}");
+        assert!(text.contains("four("), "{text}");
+        line(&text, "float v2 = _mm_cvtss_f32((__m128)__result_xmm0());");
+        line(&text, "body->size = v2;");
+    }
+}
