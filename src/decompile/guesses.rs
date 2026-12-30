@@ -125,10 +125,17 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 /// the objects they refer to.
 pub const REFERENCES: &str = "references";
 
-/// The key of the type layer's object that lists the callees that return no
-/// `float` or `double` by their prototype, but something else, where the
-/// line after the call reads one out of XMM0.
+/// The key of the type layer's object that lists the callees that return
+/// something else by their prototype than the `float` or `double` the line
+/// after the call reads out of XMM0.
 pub const OTHER_RESULTS: &str = "other_results";
+
+/// What the readable view's type layer writes behind a line that reads a
+/// `float` or `double` out of XMM0 after a call whose callee, reached through
+/// a pointer or a table, returns something else by its prototype: the two are
+/// not one. [`float_results`] knows a callee called by its name from
+/// [`OTHER_RESULTS`]; no text is shown with this.
+pub(crate) const OTHER_RESULT: &str = " // of another type";
 
 /// The field that says a function has a signature the text does not follow.
 pub const SIGNATURE_NOT_APPLIED: &str = "signature_not_applied";
@@ -509,6 +516,9 @@ fn rewrite(
     };
     // No line of the function: a member read where its copy was used.
     lines.retain(|line| line.trim_start() != crate::types::present::READ_IN_PLACE);
+    if !whole {
+        drop_other_result(lines);
+    }
     // The members of the frame that are variables of their own, and the guesses
     // the structure is.
     let mut variables = (Vec::new(), 0);
@@ -572,6 +582,7 @@ fn rewrite(
             Candidate::FloatResult,
             float_results(lines, &prior.other_results),
         );
+        drop_other_result(lines);
         let (count, callees) = past_prototypes(lines);
         guesses.add(Candidate::PrototypeArguments, count);
         guesses.bounded_callees = callees;
@@ -1576,7 +1587,8 @@ fn no_integer_arguments(lines: &mut [String]) -> usize {
 /// callers show it returns that scalar; what is left are calls through a
 /// pointer, whose callee might return a vector. A call of a `sub_X` the
 /// default text did not join stays, and so does one of `others`, whose
-/// prototype says it returns something else (an `__m128`).
+/// prototype says it returns something else (an `__m128`, or a `double` where
+/// 4 bytes are read), and one before a line with [`OTHER_RESULT`].
 fn float_results(lines: &mut Vec<String>, others: &[String]) -> usize {
     let mut count = 0;
     let mut at = 0;
@@ -1641,6 +1653,15 @@ fn float_results(lines: &mut Vec<String>, others: &[String]) -> usize {
         count += 1;
     }
     count
+}
+
+/// Takes [`OTHER_RESULT`] off the lines.
+fn drop_other_result(lines: &mut [String]) {
+    for line in lines {
+        if let Some(kept) = line.strip_suffix(OTHER_RESULT) {
+            line.truncate(kept.len());
+        }
+    }
 }
 
 /// Whether the identifier that ends at `at` is a keyword (`if (`, `while

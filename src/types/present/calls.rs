@@ -2306,24 +2306,37 @@ impl Context<'_> {
         }
     }
 
-    /// The names of the functions `lines` call whose prototype gives a result
-    /// that is no `float` or `double`, an `__m128`, where the next line reads
-    /// one out of XMM0: the call is not that number.
+    /// The bytes of the `float` or `double` the line `text` reads out of XMM0.
+    fn number_read(&self, text: &str) -> Option<u64> {
+        read_from_xmm0(text)
+            .map(|(_, size)| size)
+            .or_else(|| self.number_from_xmm0(text).map(|(_, size)| size))
+    }
+
+    /// Whether the prototype `signature` gives a result that is not the
+    /// `float` or `double` of `size` bytes read after the call: an `__m128`, a
+    /// structure of two `float`s, or a `double` of which the low half is read.
+    /// C would convert the last to a `float`. The PDB calls routines in
+    /// assembly `void`.
+    fn other_number(&self, signature: &Signature, size: u64) -> bool {
+        !matches!(signature.ret, None | Some(Ty::Void))
+            && self.float_result(signature) != Some(size)
+    }
+
+    /// The names of the functions `lines` call whose prototype gives another
+    /// result than the number the next line reads out of XMM0
+    /// ([`Self::other_number`]): the call is not that number.
     pub(super) fn other_results(&self, lines: &[SourceLine]) -> Vec<String> {
         let mut names = Vec::new();
         for pair in lines.windows(2) {
-            if read_from_xmm0(&pair[1].text).is_none()
-                && self.number_from_xmm0(&pair[1].text).is_none()
-            {
+            let Some(size) = self.number_read(&pair[1].text) else {
                 continue;
-            }
+            };
             for (token, callee) in (pair[0].tokens.iter())
                 .filter_map(|token| called(token).map(|callee| (token, callee)))
             {
-                let other = self.callee_signature(callee).is_some_and(|signature| {
-                    !matches!(signature.ret, None | Some(Ty::Void))
-                        && self.float_result(&signature).is_none()
-                });
+                let other = (self.callee_signature(callee))
+                    .is_some_and(|signature| self.other_number(&signature, size));
                 if !other {
                     continue;
                 }
@@ -2336,6 +2349,56 @@ impl Context<'_> {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// The prototype of the function the last of `lines` calls through a
+    /// variable, `(*v2)(s)`, where a line above compares it with a function:
+    /// GCC writes the code of the virtual function they expect in place
+    /// of its call, behind such a check, and any other overrides it.
+    fn expected_prototype(&self, lines: &[SourceLine]) -> Option<Signature> {
+        let (call, above) = lines.split_last()?;
+        let (_, callee) = call.text.split_once("(*")?;
+        let (name, _) = callee.split_once(")(")?;
+        if !own::is_value(name) {
+            return None;
+        }
+        let checks = ["!=", "=="].map(|compared| format!("({name} {compared} "));
+        let check = (above.iter().rev()).find(|line| {
+            checks
+                .iter()
+                .any(|check| line.text.contains(check.as_str()))
+        })?;
+        let expected = check.tokens.iter().find_map(|token| match token.entity {
+            Some(EntityRef::Address { address }) => Some(address),
+            _ => None,
+        })?;
+        // Also where it is a compiler's copy, whose parameters may differ.
+        let entry = (self.set).get(store::SIGNATURE, &annotations::address_key(expected))?;
+        store::in_text::signature_from_json(self.set, &store::unpack(&entry.value)).ok()
+    }
+
+    /// Marks for the readable view ([`OTHER_RESULT`]) the reads of a number
+    /// out of XMM0 after a call through a pointer or a table whose prototype
+    /// gives another result ([`Self::other_number`]).
+    ///
+    /// [`OTHER_RESULT`]: crate::decompile::guesses::OTHER_RESULT
+    pub(super) fn mark_other_results(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+        let results = self.pointed_results.borrow();
+        for (at, edits) in edits.iter_mut().enumerate().skip(1) {
+            let text = lines[at].text.as_str();
+            let Some(size) = self.number_read(text) else {
+                continue;
+            };
+            let call = lines[at - 1].text.as_ptr() as usize;
+            let other = (results.get(&call).into_iter().flatten())
+                .chain(&self.expected_prototype(&lines[..at]))
+                .any(|signature| self.other_number(signature, size));
+            if other {
+                let end = text.len();
+                let mark = crate::decompile::guesses::OTHER_RESULT.to_owned();
+                own::replace(edits, text, end, end, mark, "return");
+            }
+        }
     }
 
     /// `float v2` and 4 of `uint128_t v2 = __result_xmm0();`, where the
