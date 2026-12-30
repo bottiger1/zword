@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1929,6 +1929,9 @@ pub fn open_snapshot(root: &Path, binary_id: &str) -> Result<PathBuf> {
     open_snapshot_with_max_bytes(root, binary_id, None)
 }
 
+/// How long after its folder last changed a missing input is waited for.
+const IMPORT_WAIT: Duration = Duration::from_secs(1);
+
 pub(crate) fn open_snapshot_with_max_bytes(
     root: &Path,
     binary_id: &str,
@@ -1939,7 +1942,7 @@ pub(crate) fn open_snapshot_with_max_bytes(
     #[cfg(target_os = "macos")]
     let _object_guard = mac_private_container(&dir)?;
     let canonical = dir.join("input.bin");
-    let mut candidates = Vec::from([canonical]);
+    let mut candidates = Vec::from([canonical.clone()]);
     for entry in fs::read_dir(&dir).context("listing snapshot candidates")? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1950,6 +1953,17 @@ pub(crate) fn open_snapshot_with_max_bytes(
         if candidates.len() > 128 {
             bail!("too many snapshot candidates for {binary_id}");
         }
+    }
+    // An import makes the folder before it moves the file into it.
+    if candidates.len() == 1 && fs::symlink_metadata(&canonical).is_err() {
+        let made = fs::metadata(&dir).and_then(|folder| folder.modified())?;
+        if made.elapsed().is_ok_and(|age| age < IMPORT_WAIT) {
+            std::thread::sleep(Duration::from_millis(10));
+            return open_snapshot_with_max_bytes(root, binary_id, max_bytes);
+        }
+        bail!(
+            "no verified input snapshot for {binary_id}: its folder holds no input file (an import that did not finish, or the file was removed)"
+        );
     }
     // A candidate with a verification record this installation wrote is
     // accepted without hashing anything, so a directory padded with large
@@ -5493,6 +5507,31 @@ mod tests {
         Ok(())
     }
 
+    /// An import makes the folder of an input before it moves the file into
+    /// it: a reader in between waits for the file, and says so if none comes.
+    #[test]
+    fn an_input_whose_folder_was_just_made_is_waited_for() -> Result<()> {
+        let scratch = crate::strings::fixtures::Scratch::new("import-order");
+        let bytes = b"the input";
+        let binary_id = format!("{:x}", Sha256::digest(bytes));
+        let folder = object_directory(&scratch.0, &binary_id, true)?;
+        let written = scratch.0.join("written");
+        fs::write(&written, bytes)?;
+        let input = folder.join("input.bin");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                fs::rename(&written, &input).unwrap();
+            });
+            assert_eq!(open_snapshot(&scratch.0, &binary_id)?, input);
+            anyhow::Ok(())
+        })?;
+        fs::remove_file(&input)?;
+        let error = open_snapshot(&scratch.0, &binary_id).unwrap_err();
+        assert!(error.to_string().contains("holds no input file"), "{error}");
+        Ok(())
+    }
+
     /// A graph another revision stored is refused as that, with the number;
     /// one under an ID of no revision may be damage.
     #[test]
@@ -5920,7 +5959,7 @@ mod tests {
     #[test]
     #[ignore]
     fn graph_codec_cost() -> Result<()> {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let Some(spec) = std::env::var_os("ZWORD_GRAPH_BENCH") else {
             return Ok(());
         };
