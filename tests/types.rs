@@ -3194,13 +3194,15 @@ fn a_frame_object_is_as_large_as_its_callees_use() {
     let [msvc, gcc] = both_images_as(&scratch.0, "rooms", true);
     for text in [&msvc, &gcc] {
         let post = text("post");
-        assert!(!post.contains("struct Head "), "{post}");
+        assert!(!post.contains("    struct Head "), "{post}");
         assert!(post.contains("    struct Letter l;"), "{post}");
         assert!(post.contains("l.head.length = 0x40;"), "{post}");
         let plant = text("plant");
         assert!(!plant.contains("struct Plant "), "{plant}");
         assert!(plant.contains("    struct Tree t;"), "{plant}");
     }
+    let post = gcc("post");
+    assert!(post.contains("start((struct Head *)&l, 3)"), "{post}");
     // Without the types of the locals only the prototype of `start` types
     // the object, and `fill` and `mail` say that it is larger.
     let input = scratch.0.join("in");
@@ -6211,7 +6213,11 @@ fn parts_of_one_object_stay_together() {
         // The object a callee returns, a constructor's and a base's.
         ("returned", true, "make_mesh(frame.corners, n)"),
         ("constructed", true, "Ends::Ends(&frame.from, "),
-        ("wiped", true, "Wipe<Span>::wipe(&frame.from)"),
+        (
+            "wiped",
+            true,
+            "Wipe<Span>::wipe((struct Wipe<Span> *)&frame.from)",
+        ),
         // A `void *` is to any number of bytes.
         ("filled", true, "fill(&frame.from, n)"),
         // The callee goes on from the first member to the whole.
@@ -6398,7 +6404,7 @@ fn frame_bytes_of_two_types_stay_raw() {
     let id = typed_frame(&input, &store, "frame_o2.so");
     let text = readable(&store, &id, "shared");
     assert!(text.contains("pair(") && text.contains("trio("), "{text}");
-    for name in ["both", "three", "struct Pair", "struct Trio"] {
+    for name in ["both", "three", "    struct Pair ", "    struct Trio "] {
         assert!(!text.contains(name), "{name}: {text}");
     }
     for build in [

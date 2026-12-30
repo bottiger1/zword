@@ -58,11 +58,13 @@ pub struct Pointee {
     /// an `unsigned long` under System V.
     pub exact: Option<&'static str>,
     pub constant: bool,
+    /// Its size, where that is known.
+    pub bytes: Option<i64>,
 }
 
-/// The parameters of the operators and the instances of templates the
-/// function calls, by the callee's printed name and the place in its argument
-/// list. None for one that is no pointer.
+/// The parameters of the functions the function calls, by the callee's
+/// printed name and the place in its argument list. None for one that is no
+/// pointer.
 pub type Taken = BTreeMap<String, Vec<Option<Pointee>>>;
 
 impl Pointee {
@@ -72,6 +74,25 @@ impl Pointee {
         let held = own.starts_with("const ") && !own.ends_with('*');
         let own = if held { &own["const ".len()..] } else { own };
         (!held || self.constant) && (self.spelled == "void" || self.is(own))
+    }
+
+    /// The conversion to a pointer to this of the address of an object of
+    /// `room` bytes: `(int *)`. None where the object has less than this
+    /// takes, which no conversion makes right, and for a type whose pointer
+    /// is not spelled with a `*` behind it.
+    pub(super) fn cast(&self, room: i64) -> Option<String> {
+        let plain = !self.spelled.is_empty()
+            && (self.spelled.bytes())
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_: <>,*&".contains(&byte));
+        if !plain || self.spelled == "void" || self.bytes.is_some_and(|bytes| bytes > room) {
+            return None;
+        }
+        let star = if self.spelled.ends_with('*') {
+            "*"
+        } else {
+            " *"
+        };
+        Some(format!("({}{star})", self.spelled))
     }
 
     fn is(&self, own: &str) -> bool {

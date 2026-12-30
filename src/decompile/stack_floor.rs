@@ -96,8 +96,7 @@ pub struct StackFacts {
     /// The parameters its prototype passes on the stack, by their slots
     /// (`super::stack_arguments`).
     pub received: std::collections::BTreeMap<i64, super::stack_arguments::Received>,
-    /// What the operators and the instances of templates it calls take
-    /// (`super::stack_types`).
+    /// What the functions it calls take (`super::stack_types`).
     pub taken: super::stack_types::Taken,
     /// Where the stack pointer is when the function allocates a number of
     /// bytes it computes (`alloca`): the bottom of the part of the frame

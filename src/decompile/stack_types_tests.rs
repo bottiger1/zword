@@ -679,6 +679,7 @@ fn a_pointer_converts_to_the_same_type_a_first_base_or_void() {
         spelled: spelled.to_owned(),
         exact,
         constant: false,
+        bytes: None,
     };
     let taken = |object: &ObjectType, at, spelled| object.taken_by(at, &to(spelled, None));
     for (at, spelled, converts) in [

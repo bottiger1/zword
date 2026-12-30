@@ -947,7 +947,7 @@ pub struct StackTypes {
     pub objects: std::collections::BTreeMap<i64, crate::decompile::stack_types::ObjectType>,
     /// The parameters the shown prototype passes there.
     pub received: std::collections::BTreeMap<i64, crate::decompile::stack_arguments::Received>,
-    /// The parameters of the operators and the instances of templates it calls.
+    /// The parameters of the functions it calls.
     pub taken: crate::decompile::stack_types::Taken,
 }
 

@@ -51,7 +51,7 @@ use super::guesses::{code_ranges, ident_byte, in_code};
 use super::stack_arguments::{Phase, Received, Use, declares, mentions, parameters, phases};
 use super::stack_floor::StackFacts;
 use super::stack_objects::{
-    Kind, Occurrence, call_argument, converts, hex, names, symbolic_argument,
+    Kind, Occurrence, call_argument, converts, given_as, hex, names, symbolic_argument,
 };
 use super::stack_types::Pointee;
 use crate::classes::fields::{canonical, spelling_bytes};
@@ -1367,14 +1367,15 @@ pub(super) fn caller(
                     is_stored(lines, occurrence),
                 ),
                 Kind::Address { argument, .. } => {
-                    let argument = *argument
-                        && converts(
-                            &lines[occurrence.line],
-                            &occurrence.span,
-                            facts,
-                            &|pointee| variable.taken_by(occurrence.offset, pointee),
-                        );
-                    variable.address(path, occurrence.offset, argument)
+                    let (line, span) = (&lines[occurrence.line], &occurrence.span);
+                    let fits = |pointee: &Pointee| variable.taken_by(occurrence.offset, pointee);
+                    let passed = *argument && converts(line, span, facts, &fits);
+                    let handed = variable.address(path, occurrence.offset, passed);
+                    let room = variable.offset + variable.bytes - occurrence.offset;
+                    match argument {
+                        true => given_as(handed, line, span, facts, &fits, room),
+                        false => handed,
+                    }
                 }
                 Kind::Register { .. } => return Edits::default(),
             };

@@ -527,6 +527,7 @@ fn an_operator_or_a_template_is_handed_a_home_slot() {
         spelled: spelled.to_owned(),
         exact,
         constant: false,
+        bytes: None,
     };
     for name in [
         "a::B::operator=",

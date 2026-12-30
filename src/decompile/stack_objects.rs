@@ -178,16 +178,48 @@ pub(super) fn converts(
     if called(callee) || !symbolic_name(callee) {
         return true;
     }
+    parameter(callee, index, facts).is_some_and(fits)
+}
+
+/// What the parameter `index` of `callee`, the text before an argument list,
+/// points to.
+fn parameter<'a>(callee: &str, index: usize, facts: &'a StackFacts) -> Option<&'a Pointee> {
     let whole = |name: &str| {
         callee.strip_suffix(name).is_some_and(|before| {
-            !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            // `p->f(` is a member that holds a function.
+            let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '>');
+            !before.ends_with(part)
         })
     };
     let known = facts.taken.iter().filter(|(name, _)| whole(name));
     known
         .max_by_key(|(name, _)| name.len())
         .and_then(|(_, taken)| taken.get(index)?.as_ref())
-        .is_some_and(fits)
+}
+
+/// `address`, the argument at `span` of `line` as it is spelled for a
+/// callee whose name is an identifier, converted to the pointer that callee
+/// takes where C++ does not do it. `fits`: whether it does. `room`: the bytes
+/// known to be the object's from there on.
+pub(super) fn given_as(
+    address: String,
+    line: &str,
+    span: &std::ops::Range<usize>,
+    facts: &StackFacts,
+    fits: &dyn Fn(&Pointee) -> bool,
+    room: i64,
+) -> String {
+    let name = address.strip_prefix('&').unwrap_or(&address);
+    let one = |byte: u8| ident_byte(byte) || b".[]".contains(&byte);
+    if !name.bytes().all(one) {
+        return address;
+    }
+    let cast = argument_list(line, span.start, span.end)
+        .filter(|(callee, _)| called(callee) && !callee.ends_with(')'))
+        .and_then(|(callee, index)| parameter(callee, index, facts))
+        .filter(|pointee| !fits(pointee))
+        .and_then(|pointee| pointee.cast(room));
+    cast.unwrap_or_default() + &address
 }
 
 /// Whether `callee`, before a `(`, ends with an identifier that is no keyword
@@ -1740,6 +1772,9 @@ fn structure_of(
         });
         let passed =
             |fits: &dyn Fn(&Pointee) -> bool| converts(line, &occurrence.span, facts, fits);
+        let given = |address: String, fits: &dyn Fn(&Pointee) -> bool, room: i64| {
+            given_as(address, line, &occurrence.span, facts, fits, room)
+        };
         let bytes = |pointee: &Pointee| pointee.takes("uint8_t");
         let text = match &occurrence.kind {
             Kind::Access { spelling, bytes }
@@ -1761,8 +1796,12 @@ fn structure_of(
             } if let Some((path, at, object)) = &object
                 && (*base || *reach == offset) =>
             {
-                let argument = *argument && passed(&|pointee| object.taken_by(*at, pointee));
-                object.address(path, *at, argument)
+                let fits = |pointee: &Pointee| object.taken_by(*at, pointee);
+                let handed = object.address(path, *at, *argument && passed(&fits));
+                match argument {
+                    true => given(handed, &fits, object.bytes - at),
+                    false => handed,
+                }
             }
             Kind::Access { spelling, bytes } => match bytes.and_then(|bytes| member(offset, bytes))
             {
@@ -1790,16 +1829,23 @@ fn structure_of(
                     (Some((start, _)), _) if start == offset => {
                         let path = format!("frame.obj_{}", offset_name(start));
                         // An array of bytes, by its own address.
-                        if *argument && passed(&|pointee| pointee.spelled == "void") {
-                            format!("&{path}")
+                        let fits = |pointee: &Pointee| pointee.spelled == "void";
+                        if *argument && passed(&fits) {
+                            let end = objects.iter().find(|object| object.0 == start);
+                            let room = end.map_or(0, |&(_, end)| end - start);
+                            given(format!("&{path}"), &fits, room)
                         } else {
                             format!("(uint64_t)&{path}")
                         }
                     }
                     (Some(_), Some((path, storage))) => {
-                        let argument =
-                            *argument && passed(&|pointee| storage.taken_by(offset, pointee));
-                        storage.address(&path, offset, argument)
+                        let fits = |pointee: &Pointee| storage.taken_by(offset, pointee);
+                        let handed = storage.address(&path, offset, *argument && passed(&fits));
+                        let room = storage.offset + storage.bytes - offset;
+                        match argument {
+                            true => given(handed, &fits, room),
+                            false => handed,
+                        }
                     }
                     (Some((start, _)), None) => {
                         let path = format!("frame.obj_{}", offset_name(start));

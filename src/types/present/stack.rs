@@ -330,9 +330,8 @@ impl Context<'_> {
             .collect()
     }
 
-    /// What the operators and the instances of templates that the function
-    /// calls take, where the types say so: a name no identifier ends. Two
-    /// callees of one name agree or say nothing.
+    /// What the functions that the function calls take, where the types say
+    /// so. Two callees of one name agree or say nothing.
     pub(super) fn taken(&self, function: &[SourceLine]) -> Taken {
         let mut taken = Taken::new();
         for line in function {
@@ -352,9 +351,6 @@ impl Context<'_> {
                         Some(own.to_owned())
                     })
                     .unwrap_or_default();
-                if name.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-                    continue;
-                }
                 let signature = (!self.folded(callee))
                     .then(|| self.callee_signature(callee))
                     .flatten()
@@ -378,6 +374,7 @@ impl Context<'_> {
                             spelled: c::render(&own, "").trim().to_owned(),
                             exact: self.fixed_width(&own),
                             constant: self.qualifiers(&to).is_some_and(|(constant, _)| constant),
+                            bytes: self.size_of(&own).and_then(|size| i64::try_from(size).ok()),
                         });
                     }
                 }
@@ -400,7 +397,7 @@ impl Context<'_> {
     /// The type of `<stdint.h>` that `ty` is another name of. `char` and
     /// `wchar_t` are types of their own, and so is the one of `long` and
     /// `long long` that `int64_t` is not.
-    fn fixed_width(&self, ty: &Ty) -> Option<&'static str> {
+    pub(super) fn fixed_width(&self, ty: &Ty) -> Option<&'static str> {
         let Ty::Base { name, .. } = ty else {
             return None;
         };

@@ -938,7 +938,7 @@ fn a_prototype_ends_the_list_of_a_callee_that_takes_no_more() {
         let list = lists(&number, "Thing::number").remove(0);
         assert_eq!(
             list,
-            ["t", "home.home_10", "/*xmm2*/ f"],
+            ["t", "(int *)home.home_10", "/*xmm2*/ f"],
             "{file}: {number}"
         );
         // One function of two prototypes: neither says how many it takes.

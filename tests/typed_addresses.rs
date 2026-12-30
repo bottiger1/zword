@@ -1,6 +1,6 @@
-//! Elements and chosen pointers under loaded types, on
-//! `tests/fixtures/widened_index` (g++) and `tests/fixtures/pointer_choice`
-//! (MSVC), the source beside each.
+//! Elements, chosen pointers and addresses given to callees under loaded
+//! types, on `tests/fixtures/widened_index` and `tests/fixtures/handed_object`
+//! (g++) and `tests/fixtures/pointer_choice` (MSVC), the source beside each.
 
 use std::path::Path;
 use std::process::Command;
@@ -94,5 +94,26 @@ fn a_choice_of_two_classes_has_a_type() {
             text.contains(choice),
             "{function}: no `{choice}` in\n{text}"
         );
+    }
+}
+
+/// A callee takes an `int *`, and what the frame has there is a number of its
+/// own: the address is converted. Nothing is for a `void *`, and an object
+/// smaller than what the callee may reach is no such thing.
+#[test]
+fn the_address_of_an_object_is_what_the_callee_takes() {
+    let scratch = fixtures::Scratch::new("typed-addresses-object");
+    let text = typed(&scratch.0, "handed_object", &["handed.so"]);
+    for (function, calls) in [
+        ("both", &["count((int *)&", "mix((unsigned int *)&"][..]),
+        ("first", &["count((int *)&"]),
+        ("word", &["step((const char **)&"]),
+        ("any", &["note(&"]),
+        ("less", &["whole(&"]),
+    ] {
+        let text = text(function, &["--readable"]);
+        for call in calls {
+            assert!(text.contains(call), "{function}: no `{call}` in\n{text}");
+        }
     }
 }
