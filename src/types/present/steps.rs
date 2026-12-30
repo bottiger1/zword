@@ -107,8 +107,11 @@ impl Context<'_> {
                 } => Some(self.pointer_to(self.strip(to))),
                 _ => None,
             };
-            for (from, to) in arms {
-                let own = self.value_type(&code, from, to, &calls, 0);
+            let owns: Vec<Option<Ty>> = (arms.iter())
+                .map(|&(from, to)| self.value_type(&code, from, to, &calls, 0))
+                .collect();
+            let apart = object.is_none() && self.no_common_type(&owns);
+            for ((from, to), own) in arms.into_iter().zip(owns) {
                 if let Some(ty) = &object {
                     // An object given for a reference: its address is taken.
                     if own.is_some_and(|own| self.moved(&self.pointer_to(own), ty))
@@ -125,19 +128,15 @@ impl Context<'_> {
                     let to_type = format!("({})", c::render(&self.strip(&ty), ""));
                     let cast = if self.moved(&own, &ty) {
                         to_type + "(void *)"
-                    } else if !code[from..to].starts_with(&to_type)
-                        && (others.iter()).any(|other| self.may_choose(&own, &ty, other))
+                    } else if apart && self.points_to_value(&ty) && !self.given_as_it_is(&own, &ty)
+                        || !code[from..to].starts_with(&to_type)
+                            && (others.iter()).any(|other| self.may_choose(&own, &ty, other))
                     {
                         to_type
                     } else {
                         continue;
                     };
-                    if operand::operators(&code, from, to).is_empty() {
-                        changes.push((from, cast));
-                    } else {
-                        changes.push((from, cast + "("));
-                        changes.push((to, ")".into()));
-                    }
+                    convert(&code, (from, to), cast, &mut changes);
                 }
             }
         }
@@ -429,7 +428,43 @@ impl Context<'_> {
         Some(ty)
     }
 
-    /// `c ? d : t` of a class and its base gives the address of the base.
+    /// Whether `ty` is a pointer to a number, a pointer or a class.
+    pub(super) fn points_to_value(&self, ty: &Ty) -> bool {
+        let Ty::Pointer {
+            to,
+            reference: false,
+            ..
+        } = self.strip(ty)
+        else {
+            return false;
+        };
+        matches!(self.strip(&to), Ty::Base { .. } | Ty::Pointer { .. })
+            || self.aggregate(&to).is_some()
+    }
+
+    /// Whether two of the arms of one conditional are pointers C++ has no
+    /// common type for: neither is a `void *`, nor points to a base of what
+    /// the other points to.
+    fn no_common_type(&self, arms: &[Option<Ty>]) -> bool {
+        let known: Vec<Ty> = (arms.iter().flatten())
+            .map(|own| self.decayed(own))
+            .filter(|own| self.points_to_value(own))
+            .collect();
+        let unlike = |one: &Ty, other: &Ty| {
+            let (Ty::Pointer { to: first, .. }, Ty::Pointer { to: second, .. }) = (one, other)
+            else {
+                return false;
+            };
+            self.canonical(first, 0) != self.canonical(second, 0)
+                && self.base(one, other) == Base::Not
+                && self.base(other, one) == Base::Not
+        };
+        (known.iter().enumerate())
+            .any(|(at, one)| known[at + 1..].iter().any(|other| unlike(one, other)))
+    }
+
+    /// `c ? d : t` of a class and its base gives the address of the base,
+    /// and is an error of two classes that have nothing to do with each other.
     fn chosen(&self, code: &str, calls: &[Call], changes: &mut Vec<(usize, String)>) {
         for (at, _) in code.match_indices(" ? ") {
             let (from, to) = region(code, at + 1);
@@ -439,18 +474,31 @@ impl Context<'_> {
                 continue;
             };
             let from = before.rfind(" = ").map_or(from, |last| from + last + 3);
-            let arms: Vec<(usize, Option<Ty>)> = (arms(code, from, to).into_iter())
-                .map(|(from, to)| (from, self.value_type(code, from, to, calls, 0)))
+            let arms = arms(code, from, to);
+            let owns: Vec<Option<Ty>> = (arms.iter())
+                .map(|&(from, to)| self.value_type(code, from, to, calls, 0))
                 .collect();
-            for (from, own) in &arms {
+            let changed = |changes: &[(usize, String)], from: usize| {
+                changes.iter().any(|(at, _)| *at == from)
+            };
+            for (&(from, to), own) in arms.iter().zip(&owns) {
                 if let Some(own) = own
-                    && !changes.iter().any(|(at, _)| at == from)
-                    && arms.iter().any(|(_, other)| {
-                        other.as_ref().is_some_and(|other| self.steps(own, other))
-                    })
+                    && !changed(changes, from)
+                    && (owns.iter().flatten()).any(|other| self.steps(own, other))
                 {
-                    changes.push((*from, "(void *)".into()));
+                    convert(code, (from, to), "(void *)".into(), changes);
                 }
+            }
+            // One `void *` makes the other one too.
+            if arms.iter().any(|&(from, _)| changed(changes, from))
+                || used_as_typed(code, from, to)
+                || !self.no_common_type(&owns)
+            {
+                continue;
+            }
+            let last = owns.iter().rposition(Option::is_some).unwrap_or(0);
+            for (&arm, _) in (arms.iter().zip(&owns).take(last)).filter(|(_, own)| own.is_some()) {
+                convert(code, arm, "(void *)".into(), changes);
             }
         }
     }
@@ -670,6 +718,31 @@ fn converted(text: &str) -> usize {
     }
 }
 
+/// Notes the conversion `cast` of the value `from..to`.
+fn convert(
+    code: &str,
+    (from, to): (usize, usize),
+    cast: String,
+    changes: &mut Vec<(usize, String)>,
+) {
+    if operand::operators(code, from, to).is_empty() {
+        changes.push((from, cast));
+    } else {
+        changes.push((from, cast + "("));
+        changes.push((to, ")".into()));
+    }
+}
+
+/// Whether the group `(from..to)` is read through or added to, which a
+/// `void *` is not: `(c ? p : q)->n`, `*(c ? p : q)`.
+fn used_as_typed(code: &str, from: usize, to: usize) -> bool {
+    let Some(before) = code[..from].trim_end().strip_suffix('(') else {
+        return false;
+    };
+    let after = code[to..].trim_start().strip_prefix(')').unwrap_or("");
+    before.ends_with('*') || after.trim_start().starts_with(['-', '[', '+'])
+}
+
 /// The expression around `at`: up to the bracket it is in, a `;`, a brace or
 /// a comma. The braces of a letter of a name (`\u{e9}`) are none.
 fn region(code: &str, at: usize) -> (usize, usize) {
@@ -845,6 +918,36 @@ mod tests {
             assert_eq!(end.map(|end| &code[..end]), Some(operand), "{code}");
         }
         assert_eq!(unary_end(") + 1", 0), None);
+    }
+
+    /// `(void *)d + 1` is one byte on, not one element.
+    #[test]
+    fn a_converted_sum_has_parentheses() {
+        for (arm, expected) in [("d", "(void *)d"), ("d + 1", "(void *)(d + 1)")] {
+            let mut changes = Vec::new();
+            convert(arm, (0, arm.len()), "(void *)".into(), &mut changes);
+            let mut text = arm.to_owned();
+            for (at, new) in changes.into_iter().rev() {
+                text.insert_str(at, &new);
+            }
+            assert_eq!(text, expected);
+        }
+    }
+
+    /// What is read through is no `void *`.
+    #[test]
+    fn a_choice_read_through_keeps_its_type() {
+        for (code, typed) in [
+            ("(c ? p : q)->n", true),
+            ("*(c ? p : q)", true),
+            ("(c ? p : q)[1]", true),
+            ("*(uint64_t*)(c ? p : q)", false),
+            ("f(c ? p : q)", false),
+        ] {
+            let from = code.find("c ?").unwrap();
+            let to = code.find(" q").unwrap() + 2;
+            assert_eq!(used_as_typed(code, from, to), typed, "{code}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Elements under loaded types, on `tests/fixtures/widened_index` (g++), the
-//! source beside it.
+//! Elements and chosen pointers under loaded types, on
+//! `tests/fixtures/widened_index` (g++) and `tests/fixtures/pointer_choice`
+//! (MSVC), the source beside each.
 
 use std::path::Path;
 use std::process::Command;
@@ -65,4 +66,33 @@ fn an_index_is_extended_as_the_code_does() {
     }
     let kept = text("kept_sign", &["--readable"]);
     assert!(kept.contains("s->in[j].a = 1;"), "{kept}");
+}
+
+/// C++ has no common type for a `Cat *` and a `Dog *`: one of them is
+/// converted, to what the callee takes or to `void *`. A class and its first
+/// base, and two pointers to one class, need nothing.
+#[test]
+fn a_choice_of_two_classes_has_a_type() {
+    let scratch = fixtures::Scratch::new("typed-addresses-choice");
+    let files = ["choice_o1.dll", "choice_o1.pdb"];
+    let text = typed(&scratch.0, "pointer_choice", &files);
+    for (function, choice) in [
+        ("two_classes", " ? (void *)cats : dogs)"),
+        ("two_stored", " ? (void *)cats : dogs;"),
+        ("two_returned", " ? (void *)cats : dogs;"),
+        ("given_as_one", " ? cats : (struct Cat *)dogs)"),
+        (
+            "three",
+            " ? (void *)cats : (((uint8_t)k & 4) != 0 ? (void *)dogs : bases))",
+        ),
+        ("read_as", " ? (void *)c : d)"),
+        ("first_base", " ? both : bases)"),
+        ("same_class", " ? c : cats)"),
+    ] {
+        let text = text(function, &["--readable"]);
+        assert!(
+            text.contains(choice),
+            "{function}: no `{choice}` in\n{text}"
+        );
+    }
 }
