@@ -2458,8 +2458,8 @@ pub(crate) fn read_provenance_for_evidence(
 }
 
 /// An artifact whose derived IR, SSA and HIR documents this build cannot
-/// reproduce: it was written by another build (another fork revision, see
-/// `crate::revision`). Reported with status `stale`; sweeping or
+/// reproduce, because another build wrote it (another fork revision, see
+/// `crate::revision`) or the store changed since. Reported with status `stale`; sweeping or
 /// decompiling the function again writes a current one. Its printed text
 /// and stored documents are still served as that build's.
 #[derive(Debug)]
@@ -2472,9 +2472,8 @@ impl std::fmt::Display for StaleArtifact {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             out,
-            "stale artifact: {}; this artifact (semantic profile {}) was written by another \
-             build, so this build cannot derive its IR, SSA or HIR documents: run the sweep \
-             (or decompile) again to rewrite it",
+            "stale artifact: {}; this build cannot derive the IR, SSA or HIR documents of this \
+             artifact (semantic profile {}): run the sweep (or decompile) again to rewrite it",
             self.reason, self.semantic_profile
         )
     }
@@ -2482,8 +2481,8 @@ impl std::fmt::Display for StaleArtifact {
 
 impl std::error::Error for StaleArtifact {}
 
-/// `error` as `StaleArtifact`: a derived document that does not match what
-/// the artifact recorded comes from another build.
+/// `error` as `StaleArtifact`: its text says what does not match what the
+/// artifact recorded.
 fn stale(semantic_profile: ProfileId, error: anyhow::Error) -> anyhow::Error {
     StaleArtifact {
         semantic_profile,
@@ -2509,9 +2508,9 @@ pub(crate) fn clear_derived_documents() {
 
 /// Run the pipeline of the manifest's profile on its pinned graph again and
 /// return one derived document with its SHA-256. The callee names and
-/// prototypes are the answers the pack recorded, so nothing outside the
-/// pinned graph and this pack is read; a pack without them (written before
-/// they were recorded) asks the binary's tables. Every derived document of
+/// prototypes are the answers the pack recorded; what the pack does not
+/// record (see `callee_log::Replay`) the stored binary answers again, and a
+/// pack without any answers asks the binary's tables for all. Every derived document of
 /// the run is checked against its recorded size, and the recorded answers
 /// and the documents together against `documents_sha256`. A mismatch means
 /// the store or the pipeline changed since the artifact was written; it is
@@ -2594,12 +2593,19 @@ fn derive_document(
                 Err(error) if callee_log::other_version(&bytes) => {
                     return Err(stale(
                         manifest.semantic_profile,
-                        error.context("decoding the recorded callee answers"),
+                        error.context(
+                            "decoding the recorded callee answers, which another build wrote",
+                        ),
                     ));
                 }
                 Err(error) => return Err(error.context("decoding the recorded callee answers")),
             };
-            crate::decompile::pipeline::run_owned_with(graph, &context, &log)
+            let image = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
+            let replay = Replay {
+                log: &log,
+                image: image.as_ref(),
+            };
+            crate::decompile::pipeline::run_owned_with(graph, &context, &replay)
         }
         None => {
             let callees = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
@@ -4783,6 +4789,81 @@ mod callee_log {
         }
     }
 
+    /// The answers a derivation reads: those the pack recorded from `log`, and
+    /// those `Recording` does not record from `image`, the callee table of the
+    /// stored binary. The run that wrote the artifact had both, and the
+    /// documents depend on both: the address model decides what folds, a
+    /// format string which arguments are doubtful, a literal how many tokens
+    /// a constant prints as.
+    pub(crate) struct Replay<'a> {
+        pub(crate) log: &'a CalleeLog,
+        pub(crate) image: &'a dyn CalleeSource,
+    }
+
+    macro_rules! answered {
+        ($from:ident: $(fn $name:ident($($arg:ident: $kind:ty),*) $(-> $answer:ty)?;)*) => {
+            $(fn $name(&self, $($arg: $kind),*) $(-> $answer)? {
+                self.$from.$name($($arg),*)
+            })*
+        };
+    }
+
+    impl CalleeSource for Replay<'_> {
+        answered! { log:
+            fn unbound_import(address: u64) -> bool;
+            fn name(address: u64) -> Option<String>;
+            fn after_padding(address: u64) -> bool;
+            fn declared_end(entry: u64) -> Option<u64>;
+            fn inferred_name(address: u64) -> Option<String>;
+            fn slot_name(slot: u64) -> Option<String>;
+            fn guard_dispatch_start(address: u64) -> bool;
+            fn guard_dispatch_slot(slot: u64) -> bool;
+            fn darwin_stack_check_slot(slot: u64) -> bool;
+            fn name_evidence(address: u64) -> Option<String>;
+            fn library_resemblance(address: u64) -> Option<String>;
+            fn defined_name(address: u64) -> Option<String>;
+            fn delay_target(merge: u64, row: u64) -> Option<String>;
+            fn delay_thunk(entry: u64) -> Option<(u64, u64)>;
+            fn data_slot_name(slot: u64) -> Option<String>;
+            fn prototype(callee: &Callee<'_>) -> Option<Prototype>;
+            fn returns_void(callee: &Callee<'_>) -> bool;
+            fn symbol_no_result(callee: &Callee<'_>) -> Option<String>;
+            fn objc_arc_register(address: u64) -> Option<ObjcArcRegister>;
+            fn start(address: u64) -> Option<Start>;
+            fn objc_selector(slot: u64) -> Option<String>;
+            fn objc_class_ref(slot: u64) -> Option<String>;
+            fn argument_reads(address: u64, convention: CallConvention) -> Option<u32>;
+            fn float_results(address: u64, convention: CallConvention) -> Option<FloatResults>;
+            fn stack_argument_reads(address: u64, convention: CallConvention) -> Option<u32>;
+            fn ignores_rax(address: u64, convention: CallConvention) -> bool;
+            fn hands_on_stack(address: u64, convention: CallConvention) -> bool;
+            fn handed_unknown(address: u64, convention: CallConvention) -> u32;
+            fn declared_arguments(address: u64, convention: CallConvention) -> Option<DeclaredArguments>;
+            fn left_alone(address: u64, convention: CallConvention) -> u32;
+            fn argument_uses(address: u64, convention: CallConvention) -> ArgumentUses;
+            fn stack_argument_widths(address: u64, convention: CallConvention) -> Option<u64>;
+            fn body_signature(address: u64, profile: &'static crate::decompile::profile::SemanticProfile) -> Option<Arc<BodySignature>>;
+            fn unread_result(address: u64) -> Option<Arc<UnreadResult>>;
+            fn clears_call_used() -> bool;
+            fn resource_note(query: u64) -> Option<String>;
+            fn part_owner(entry: u64) -> Option<PartOwner>;
+            fn never_resumed(entry: u64, code: &[(u64, u64)]) -> bool;
+        }
+
+        answered! { image:
+            fn direct_reads(address: u64) -> crate::decompile::return_uses::DirectReads;
+            fn xmm0_vector_read(address: u64, lane_bits: u16) -> bool;
+            fn xmm0_vector_possible(address: u64, lane_bits: u16) -> bool;
+            fn string_at(address: u64) -> Option<(String, bool)>;
+            fn data_name(address: u64) -> Option<String>;
+            fn function_start(address: u64) -> Option<(String, bool)>;
+            fn constant_literals() -> Option<&dyn crate::decompile::literals::LiteralSource>;
+            fn address_name(address: u64) -> Option<crate::decompile::names::AddressName>;
+            fn address_model() -> crate::decompile::address_constants::AddressModel;
+            fn address_field(field: u64) -> bool;
+        }
+    }
+
     /// A callee source that records the answers of another.
     pub(crate) struct Recording<'a> {
         inner: &'a dyn CalleeSource,
@@ -5328,7 +5409,7 @@ mod callee_log {
     }
 }
 
-pub(crate) use callee_log::{CalleeLog, Recording};
+pub(crate) use callee_log::{CalleeLog, Recording, Replay};
 
 /// Everything one stored artifact holds, for comparing builds: the manifest,
 /// every stored blob in hex, every pseudocode line page, and every semantic
@@ -6162,6 +6243,45 @@ mod callee_log_tests {
         assert!(trait_methods.len() > 20, "{trait_methods:?}");
         let missing: Vec<_> = trait_methods.difference(&wrapper).collect();
         assert!(missing.is_empty(), "Recording does not define {missing:?}");
+    }
+
+    /// A derivation asks the log for what the recording wrapper records and
+    /// the image for the rest: a question asked of neither, or of the log
+    /// though the pack does not hold it, would answer with the trait's
+    /// default and derive other documents than the sweep stored.
+    #[test]
+    fn a_derivation_asks_the_image_for_what_is_not_recorded() {
+        fn body<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+            let body = &source[source.find(start).expect(start) + start.len()..];
+            &body[..body.find(end).unwrap()]
+        }
+        fn names(body: &str) -> std::collections::BTreeSet<&str> {
+            (body.lines())
+                .filter_map(|line| line.trim_start().strip_prefix("fn "))
+                .map(|rest| &rest[..rest.find(['(', '<']).unwrap()])
+                .collect()
+        }
+        let source = include_str!("decomp_store.rs");
+        let replay = body(source, "impl CalleeSource for Replay<'_> {", "\n    }\n");
+        let (log, image) = replay.split_once("answered! { image:").unwrap();
+        let recording = body(source, "impl CalleeSource for Recording<'_> {", "\n    }\n");
+        let (recorded, asked): (Vec<_>, Vec<_>) = recording
+            .split("\n        }\n")
+            .partition(|method| method.contains("self.log"));
+        assert_eq!(names(log), names(&recorded.join("\n")));
+        assert_eq!(names(image), names(&asked.join("\n")));
+        let trait_body = body(
+            include_str!("decompile/calls.rs"),
+            "pub trait CalleeSource {",
+            "\n}\n",
+        );
+        assert_eq!(&names(log) | &names(image), names(trait_body));
+        let answers = body(source, "impl CalleeSource for CalleeLog {", "\n    }\n");
+        assert_eq!(
+            names(log),
+            names(answers),
+            "the log answers what is recorded"
+        );
     }
 
     /// A table of answers written out by hand.
