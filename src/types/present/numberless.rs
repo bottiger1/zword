@@ -58,6 +58,8 @@ impl Context<'_> {
             .map(|line| operand::code(&line.text).unwrap_or_default())
             .collect();
         let mut names = BTreeSet::new();
+        // The lines that set one of `names` so.
+        let mut set = BTreeSet::new();
         let mut returns = BTreeSet::new();
         for (index, line) in lines.iter().enumerate() {
             let direct = (direct_calls(line).into_iter())
@@ -67,15 +69,18 @@ impl Context<'_> {
                 continue;
             }
             let mut found = false;
-            // `float v1 = f(x);`
-            if let Some((name, value)) = assigned(codes[index].trim())
-                && ["float ", "double "]
-                    .iter()
-                    .any(|ty| codes[index].trim_start().starts_with(ty))
+            // `float v1 = f(x);`, and `v1 = f(x);` of a `float v1;`
+            let code = codes[index].trim();
+            if let Some((name, value)) = assigned(code)
+                && (code.starts_with("float ")
+                    || code.starts_with("double ")
+                    || (self.spellings.get(name))
+                        .is_some_and(|ty| matches!(ty.as_str(), "float" | "double")))
                 && one_call(value)
                 && handed(value).is_none()
             {
                 names.insert(name.to_owned());
+                set.insert(index);
                 found = true;
             }
             // Up to the next call, which leaves its own.
@@ -97,6 +102,7 @@ impl Context<'_> {
                         && handed(value) == Some(RETURNED_XMM0)
                     {
                         names.insert(name.to_owned());
+                        set.insert(at);
                         found = true;
                     }
                 }
@@ -114,13 +120,14 @@ impl Context<'_> {
         // The copies of it, and the returns of one.
         loop {
             let known = names.len();
-            for code in &codes {
+            for (at, code) in codes.iter().enumerate() {
                 for (_, statement) in statements(code) {
                     if returned(statement).is_none()
                         && let Some((name, value)) = assigned(statement)
                         && handed(value).is_some_and(|value| names.contains(value))
                     {
                         names.insert(name.to_owned());
+                        set.insert(at);
                     }
                 }
             }
@@ -131,7 +138,10 @@ impl Context<'_> {
         for (index, code) in codes.iter().enumerate() {
             for (start, statement) in statements(code) {
                 if let Some((offset, value)) = returned(statement)
-                    && handed(value).is_some_and(|value| names.contains(value))
+                    && handed(value).is_some_and(|value| {
+                        names.contains(value)
+                            && set_before(&codes, index, value).is_none_or(|at| set.contains(&at))
+                    })
                 {
                     returns.insert((index, start + offset));
                 }
@@ -185,6 +195,22 @@ fn outermost(code: &str, start: usize) -> bool {
         }
     }
     true
+}
+
+/// The line before `index` that sets `name` last, where only plain lines of
+/// the same block stand between: another way does not come in there.
+fn set_before(codes: &[String], index: usize, name: &str) -> Option<usize> {
+    let indent = |code: &str| code.len() - code.trim_start().len();
+    let own = indent(&codes[index]);
+    for (at, code) in codes[..index].iter().enumerate().rev() {
+        if indent(code) != own || code.contains(['{', '}']) || code.trim_end().ends_with(':') {
+            return None;
+        }
+        if assigned(code.trim()).is_some_and(|(set, _)| set == name) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The statements of a line of code, and where each starts.
@@ -274,6 +300,26 @@ mod tests {
             ("(float)(int32_t)v1", None),
         ] {
             assert_eq!(handed(value), name, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_line_that_sets_what_a_return_shows() {
+        let codes = [
+            "    if (k) {",
+            "        v1 = f(k);",
+            "        return v1;",
+            "    }",
+            "    v1 = 2.0f;",
+            "    return v1;",
+            "    v1 = 1.0f;",
+            "    if (k) {",
+            "    }",
+            "    return v1;",
+        ]
+        .map(str::to_owned);
+        for (at, set) in [(2, Some(1)), (5, Some(4)), (9, None)] {
+            assert_eq!(set_before(&codes, at, "v1"), set, "{at}");
         }
     }
 

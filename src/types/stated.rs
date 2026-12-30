@@ -97,7 +97,7 @@ fn float_results(set: &AnnotationSet) -> HashMap<u64, FloatResult> {
             }
             let signature = store::signature_from_json(&entry.value).ok()?;
             let mut stated = stated(&signature, microsoft, &resolvers)?;
-            stated.copy = entry.value["clone"] == true;
+            stated.copy = store::unpack(&entry.value)["clone"] == true;
             Some((address, stated))
         })
         .collect()

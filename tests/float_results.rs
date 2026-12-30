@@ -1002,14 +1002,25 @@ fn the_number_of_the_last_call_is_no_integer() {
 #[test]
 fn a_changed_copy_of_a_function_states_no_result() {
     const IMAGE: &str = "float_results/cloned_results.so";
+    const STRIPPED: &str = "float_results/cloned_results_stripped.so";
     let store = fixtures::Scratch::new("float_results_cloned");
     load_types(&store.0, IMAGE, IMAGE);
-    for flags in [&[][..], &["--readable"]] {
-        let decompile = |function| exports::decompile(&store.0, IMAGE, function, flags);
-        for copy in ["_ZL5totalP4Partf.isra.0", "_ZL4keepP4Partf.isra.0"] {
+    // Without a symbol only DWARF's entry says that it is an instance.
+    let stripped = fixtures::Scratch::new("float_results_cloned_stripped");
+    load_types(&stripped.0, STRIPPED, IMAGE);
+    let named = ["_ZL5totalP4Partf.isra.0", "_ZL4keepP4Partf.isra.0"];
+    for ((store, image, copies), flags) in [
+        (&store, IMAGE, named),
+        (&stripped, STRIPPED, ["0x1130", "0x1100"]),
+    ]
+    .into_iter()
+    .flat_map(|image| [(image, &[][..]), (image, &["--readable"])])
+    {
+        let decompile = |function| exports::decompile(&store.0, image, function, flags);
+        for copy in copies {
             let answer = decompile(copy);
             let text = exports::body(&answer);
-            assert!(text.contains("isra_0("), "{text}");
+            assert!(text.contains("isra_0(") || image == STRIPPED, "{text}");
             for returned in text.split("return ").skip(1) {
                 if returned.starts_with("type: ") {
                     continue;
@@ -1031,18 +1042,21 @@ fn a_changed_copy_of_a_function_states_no_result() {
 /// an integer: the C++ has no return on that way.
 #[test]
 fn what_a_callee_without_a_number_leaves_is_marked() {
-    const IMAGE: &str = "float_results/void_callees.dll";
-    let store = fixtures::Scratch::new("float_results_void_callees");
-    load_types(&store.0, IMAGE, "float_results/void_callees.pdb");
-    for flags in [&[][..], &["--readable"]] {
-        let show = |name| exports::body(&exports::decompile(&store.0, IMAGE, name, flags));
+    for (build, flags) in ["void_callees", "void_callees_od"]
+        .into_iter()
+        .flat_map(|build| [(build, &[][..]), (build, &["--readable"])])
+    {
+        let image = format!("float_results/{build}.dll");
+        let store = fixtures::Scratch::new(&format!("float_results_{build}_{}", flags.len()));
+        load_types(&store.0, &image, &format!("float_results/{build}.pdb"));
+        let show = |name| exports::body(&exports::decompile(&store.0, &image, name, flags));
         for name in ["ends_in_void", "ends_in_int", "ends_in_own"] {
             let text = show(name);
             assert_eq!(text.matches("return /*?*/ ").count(), 1, "{text}");
-            // The other way returns the member.
             assert_eq!(text.matches("return ").count(), 2, "{text}");
-            let first = text.split("return ").nth(1).unwrap();
-            assert!(!first.starts_with("/*?*/"), "{text}");
+            let other = text.split("return ").skip(1);
+            let other = other.filter(|value| !value.starts_with("/*?*/"));
+            assert_eq!(other.count(), 1, "{text}");
         }
         for name in ["ends_in_float", "goes_on"] {
             let text = show(name);
