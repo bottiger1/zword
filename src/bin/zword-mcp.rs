@@ -5345,8 +5345,10 @@ impl Zword {
         drop(token);
         let finished = |value: &Value| {
             // A reply that reports work it did itself (prepared.built_now)
-            // is not served again: a repeat does no such work.
+            // is not served again: a repeat does no such work. Nor is one
+            // that a repeat goes on from.
             if value.get("prepared").is_some()
+                || value["virtual_callers"].get("unfinished").is_some()
                 || value["instruction_evidence"]["status"] == "failed"
             {
                 return false;

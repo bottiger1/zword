@@ -42,6 +42,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
@@ -59,6 +60,8 @@ use crate::{
 
 /// Candidate functions searched for the virtual callers of one function.
 pub const MAX_CALLER_CANDIDATES: usize = 64;
+/// Threads that analyse them.
+const MAX_CALLER_THREADS: usize = 8;
 const MAX_ROWS: usize = 256;
 
 const NOTE: &str = "Virtual calls resolved from the class model (RTTI, vtables) and the \
@@ -93,6 +96,15 @@ pub fn finish(
         && shaped.is_object()
     {
         addition.apply(&mut shaped);
+        // The answer as a whole says so too, before anything else it notes.
+        if let Some(unfinished) = shaped["virtual_callers"]["unfinished"].as_str() {
+            let note = match shaped["note"].as_str() {
+                Some(note) => format!("{unfinished} {note}"),
+                None => unfinished.to_owned(),
+            };
+            shaped["note"] = json!(note);
+            shaped["status"] = json!("partial");
+        }
     }
     // The class model needs the reference index, built within the call's
     // budget: when the budget ended first, the layer is left out and the
@@ -2157,6 +2169,7 @@ fn calls_record(
         Ok(Some(record)) if record.inputs_hold(holds) => Arc::new(record),
         _ => {
             let record = Arc::new(compute_record(session, entry, &decompilation, &graph)?);
+            session.note_worked();
             // A store that cannot be written still gets its answer.
             let _ = persist::save_calls(session.root, session.binary_id, &key, &record);
             record
@@ -2176,17 +2189,14 @@ fn stored_decompilation(
     session: &Session<'_>,
     entry: u64,
 ) -> Option<crate::lookup::QuickDecompilation> {
-    let outcome =
-        crate::lookup::decompile_at(session.root, session.binary_id, entry, 1, || match session
-            .image()?
-        {
-            Ok((snapshot, _)) => {
-                let snapshot = snapshot.clone();
-                crate::lookup::open_image(&snapshot, |path| {
-                    crate::native_view::ImageSource::resolve_in_store(session.root, path)
-                })
-            }
-            Err(message) => Ok(crate::lookup::OpenedImage::Unsupported(message.clone())),
+    // The session's image: what an image computes on first use is computed
+    // once for all the functions an answer reads.
+    let (outcome, _) =
+        crate::lookup::decompile_at_keeping(session.root, session.binary_id, entry, 1, || {
+            Ok(match session.image()? {
+                Ok((_, image)) => Ok(Arc::clone(image)),
+                Err(message) => Err(message.clone()),
+            })
         })
         .ok()?;
     match outcome {
@@ -3437,6 +3447,72 @@ fn callees(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     })
 }
 
+/// The records of `candidates` in their order, up to where the call's budget
+/// ended; `None` for a function that cannot be analysed. Every record found
+/// is stored, so a repeated call gets further.
+fn candidate_records(
+    session: &Session<'_>,
+    index: &Arc<FunctionIndex>,
+    candidates: &[u64],
+) -> Vec<Option<Arc<CallsRecord>>> {
+    let mut records = Vec::new();
+    // Stored records are read here. The image is opened for the first
+    // function that has none.
+    for &candidate in candidates {
+        if session.search_ends() {
+            return records;
+        }
+        if session.image_is_open() && !session.budget_is_spent() {
+            break;
+        }
+        records.push(calls_record(session, candidate, None));
+    }
+    // The others are divided among threads, this one among them.
+    let rest = &candidates[records.len()..];
+    let Some(shared) = session.shared(index).filter(|_| !rest.is_empty()) else {
+        return records;
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_CALLER_THREADS)
+        .min(rest.len());
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(BTreeMap::new());
+    let cancel = crate::decompile::cancel::ambient();
+    let work = || {
+        crate::decompile::cancel::with_ambient(cancel, || {
+            shared.with(|session| {
+                while !session.search_ends() {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&candidate) = rest.get(at) else {
+                        break;
+                    };
+                    let record = calls_record(session, candidate, None);
+                    found
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(at, record);
+                }
+            })
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // Where a thread cannot be started, the others do its part.
+            let _ = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+    // A function that was taken was finished: there are no gaps.
+    let found = found
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
+    records.extend(found.into_values());
+    records
+}
+
 fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     let function = subject_address(answer)?;
     let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
@@ -3494,8 +3570,13 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     let mut rows = Vec::new();
     let mut failed = 0usize;
     let stated = StatedNames::of(session);
-    for &candidate in candidates.iter().take(MAX_CALLER_CANDIDATES) {
-        let Some(record) = calls_record(session, candidate, None) else {
+    let searched: Vec<u64> = (candidates.iter().copied())
+        .take(MAX_CALLER_CANDIDATES)
+        .collect();
+    let records = candidate_records(session, &index, &searched);
+    let (done, searched) = (records.len(), searched.len());
+    for (&candidate, record) in candidates.iter().zip(records) {
+        let Some(record) = record else {
             failed += 1;
             continue;
         };
@@ -3514,13 +3595,20 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     }
     let mut value = json!({
         "callers": rows,
-        "candidates_searched": total.min(MAX_CALLER_CANDIDATES),
-        "status": if total > MAX_CALLER_CANDIDATES || failed > 0 { "partial" } else { "complete" },
+        "candidates_searched": done,
+        "status": if done < total || failed > 0 { "partial" } else { "complete" },
         "note": format!("{NOTE} Only candidate functions are searched: the methods, constructors, destructors and table writers of the classes whose vtables hold this function, and functions whose mangled parameters name those classes."),
     });
+    if done < searched {
+        value["unfinished"] = json!(format!(
+            "Not finished: the time budget ended after {done} of the {searched} functions to \
+             search for virtual calls of this function, and callers may be missing. Repeat the \
+             same call to go on from there, or pass a larger budget_ms."
+        ));
+    }
     if total > MAX_CALLER_CANDIDATES {
         value["partial_reason"] = json!(format!(
-            "{total} candidate functions; the first {MAX_CALLER_CANDIDATES} were searched"
+            "{total} candidate functions; the first {MAX_CALLER_CANDIDATES} are searched"
         ));
     }
     if failed > 0 {
