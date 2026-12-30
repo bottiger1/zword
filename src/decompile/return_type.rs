@@ -1038,7 +1038,10 @@ pub(crate) fn classify(
             use super::return_uses::ResultPair::{RaxRdx, RaxXmm0};
             reads.integer.is_empty() && reads.registers & RaxRdx.bits() & RaxXmm0.bits() != 0
         })
-        && xmm0.is_some_and(|xmm0| keeps(function, xmm0));
+        && xmm0.map_or_else(
+            || never_touches_xmm0(function),
+            |xmm0| keeps(function, xmm0),
+        );
     if own_xmm0 {
         double = Double::No;
     }
@@ -1358,6 +1361,19 @@ fn keeps(function: &Function, var: VarId) -> bool {
         Terminator::TailCall { .. } => false,
         _ => true,
     })
+}
+
+/// Whether a System V function that never names XMM0 leaves it as it was: it
+/// calls nothing, jumps to no other function, and its text lacks nothing.
+fn never_touches_xmm0(function: &Function) -> bool {
+    function.sysv_float_returns
+        && function.issues.is_empty()
+        && !(function.values.iter()).any(|value| matches!(value.op, Op::Call(_)))
+        && function.blocks.iter().all(|block| match &block.term {
+            Terminator::TailCall { .. } => false,
+            Terminator::Return { target, .. } => target.is_none(),
+            _ => true,
+        })
 }
 
 /// System V: whether XMM0 may reach a return as it was at the entry, in a
