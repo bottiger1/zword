@@ -18,7 +18,8 @@
 //!   through as `v1->x`, converted back (`(uint64_t)v1 + 0x18`) wherever
 //!   the text computes with its address;
 //! - `float v2 = p->x;` for a variable whose one value is a `float` or
-//!   `double` place and that the text reads as that number.
+//!   `double` place and that the text reads as that number, and for one
+//!   that takes the XMM0 a call left and is read as that number alone.
 
 use super::*;
 
@@ -52,6 +53,68 @@ const FRAME_BITS: [(&str, &str, u64); 2] = [
     ("*(uint64_t*)(", "double", 8),
 ];
 const FRAME_NUMBER: [&str; 2] = ["*(float*)(", "*(double*)("];
+
+/// What a call left in XMM0, as the text reads it whole.
+pub(super) const XMM0: &str = "__result_xmm0()";
+
+/// How the text reads the number in the low lane of a variable that holds an
+/// XMM register: what stands before its name and after it, and the bytes.
+const LANES: [(&str, &str, u64); 4] = [
+    ("_mm_cvtss_f32((__m128)", ")", 4),
+    ("_mm_cvtsd_f64((__m128d)", ")", 8),
+    ("__float_from_bits((uint32_t)", ")", 4),
+    ("__double_from_bits((uint64_t)", ")", 8),
+];
+
+/// How the text makes a `float` and a `double` of its bits.
+const FROM_BITS: [&str; 2] = ["__float_from_bits(", "__double_from_bits("];
+
+/// `float` or `double`.
+fn scalar(size: u64) -> Ty {
+    Ty::Base {
+        name: (if size == 4 { "float" } else { "double" }).to_owned(),
+        encoding: Encoding::Float,
+        size: size as u32,
+    }
+}
+
+/// Where the integer starts that the text takes of the variable at
+/// `start..end`, `(uint32_t)v1`, where `edits` make a number of its bits,
+/// `__float_from_bits(` before it and `)` after it: those edits go, and what
+/// shows the variable in its place says the same.
+fn converted(
+    edits: &mut Vec<LineEdit>,
+    code: &str,
+    (start, end): (usize, usize),
+    from_bits: &str,
+) -> Option<usize> {
+    let cast = if from_bits == FROM_BITS[0] {
+        "(uint32_t)"
+    } else {
+        "(uint64_t)"
+    };
+    let from = code[..start].strip_suffix(cast)?.len();
+    let open = (edits.iter())
+        .position(|edit| (edit.start, edit.end) == (from, from) && edit.text == from_bits)?;
+    let close =
+        (edits.iter()).position(|edit| (edit.start, edit.end) == (end, end) && edit.text == ")")?;
+    edits.remove(open.max(close));
+    edits.remove(open.min(close));
+    Some(from)
+}
+
+/// Where the note before the argument at `start` of `text` starts, and the
+/// register it names: `/*xmm1*/ v2`.
+fn xmm_note(text: &str, start: usize) -> Option<(usize, &str)> {
+    let note = text[..start].strip_suffix("*/ ")?;
+    let from = note.rfind("/*")?;
+    let register = &note[from + 2..];
+    (register
+        .strip_prefix("xmm")?
+        .bytes()
+        .all(|b| b.is_ascii_digit()))
+    .then_some((from, register))
+}
 
 /// What a variable is declared as in place of the stored declaration.
 #[derive(Debug, Clone, PartialEq)]
@@ -759,6 +822,22 @@ impl Context<'_> {
                 );
                 continue;
             }
+            if spelled == "uint128_t"
+                && step.declares
+                && codes[*line][step.value.0..step.value.1].trim() == XMM0
+            {
+                if let Some(ty) = self.result_number(function, &codes, uses) {
+                    let size = self.number(&ty).unwrap_or_default();
+                    plan.insert(
+                        name.clone(),
+                        Retyped {
+                            ty,
+                            own: Own::Float(size),
+                        },
+                    );
+                }
+                continue;
+            }
             let Some(bytes) =
                 cast_size(&spelled).filter(|_| spelled.starts_with("uint") || spelled == "int32_t")
             else {
@@ -852,6 +931,101 @@ impl Context<'_> {
             }
         }
         self.retyped = plan;
+    }
+
+    /// The `float` or `double` a variable that takes the XMM0 a call left is,
+    /// by its `uses`: all of them read just the bits of that number, and one
+    /// says which it is. It stores them in a place of the type, hands them to
+    /// a parameter of the type, or reads the low lane.
+    fn result_number(
+        &mut self,
+        function: &[SourceLine],
+        codes: &[String],
+        uses: &Uses,
+    ) -> Option<Ty> {
+        let mut number: Option<Ty> = None;
+        let mut bits = Vec::new();
+        for &(line, start, end) in &uses.others {
+            let code = &codes[line];
+            let (before, after) = (&code[..start], &code[end..]);
+            let read = if let Some(step) = moves(code).iter().find(|step| {
+                (step.value.0..step.value.1).contains(&start)
+                    && code[step.value.0..step.value.1].trim() == &code[start..end]
+            }) {
+                let (places, _) = self.places_of(&function[line]);
+                let places = self.with_frame(code, places);
+                match self.number_place(&places, code, step.place) {
+                    Some((place, _)) => self.strip(&place.ty),
+                    None => {
+                        let target = &code[step.place.0..step.place.1];
+                        let size = [("*(uint32_t*)", 4), ("*(uint64_t*)", 8)]
+                            .into_iter()
+                            .find_map(|(cast, size)| target.starts_with(cast).then_some(size));
+                        bits.push(size?);
+                        continue;
+                    }
+                }
+            } else if let Some((_, _, size)) = LANES
+                .iter()
+                .find(|(open, close, _)| before.ends_with(open) && after.starts_with(close))
+            {
+                scalar(*size)
+            } else if before.ends_with("(uint32_t)") {
+                bits.push(4);
+                continue;
+            } else if before.ends_with("(uint64_t)") {
+                bits.push(8);
+                continue;
+            } else {
+                self.number_taken(&function[line], code, (start, end))?
+            };
+            let size = self.number(&read)?;
+            if *number.get_or_insert(read) != scalar(size) {
+                return None;
+            }
+        }
+        let size = self.number(number.as_ref()?)?;
+        (bits.iter().all(|&bits| bits == size)).then_some(scalar(size))
+    }
+
+    /// The `float` or `double` the prototype of the function called on `line`
+    /// declares the parameter with that the argument `/*xmm1*/ v2`, whose
+    /// value is `start..end`, arrives as.
+    fn number_taken(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        (start, end): (usize, usize),
+    ) -> Option<Ty> {
+        let (from, register) = xmm_note(&line.text, start)?;
+        if !code[..from].trim_end().ends_with(['(', ','])
+            || !code[end..].trim_start().starts_with([',', ')'])
+        {
+            return None;
+        }
+        // The innermost call around it.
+        let callee = (line.tokens.iter())
+            .filter_map(|token| Some((called(token)?, token)))
+            .filter(|(_, token)| {
+                let after = token.start as usize + usize::from(token.len);
+                super::call_arguments(&line.text, after).is_some_and(|spans| {
+                    spans.iter().any(|&(first, last)| {
+                        first <= from
+                            && end <= last
+                            && line.text[first..last].trim() == &line.text[from..end]
+                    })
+                })
+            })
+            .map(|(callee, _)| callee)
+            .next()?;
+        if self.folded(callee) {
+            return None;
+        }
+        let signature = self.callee_signature(callee)?;
+        let received = self.parameter_registers(&signature);
+        let &(_, index) = received.iter().find(|(name, _)| *name == register)?;
+        let ty = self.strip(&signature.params.get(index)?.1);
+        self.number(&ty).map(scalar)
     }
 
     /// Whether `ident` is a parameter the stored header declares and that has
@@ -1019,6 +1193,15 @@ impl Context<'_> {
             let (from, to) = step.value;
             let Some(value) = self.number_value(&places, &code, text, step.value, size, edits)
             else {
+                if code[from..to].trim() == XMM0 && self.retyped.contains_key(target) {
+                    let lane = if size == 4 {
+                        "_mm_cvtss_f32((__m128)__result_xmm0())"
+                    } else {
+                        "_mm_cvtsd_f64((__m128d)__result_xmm0())"
+                    };
+                    replace(edits, text, from, to, lane.to_owned(), "variable");
+                    continue;
+                }
                 // C would convert the integer of the bits to the number.
                 if self.retyped.contains_key(target) {
                     let bits = if size == 4 {
@@ -1100,12 +1283,25 @@ impl Context<'_> {
                 continue;
             }
             let (from_bits, bits) = if *size == 4 {
-                ("__float_from_bits(", "__float_bits")
+                (FROM_BITS[0], "__float_bits")
             } else {
-                ("__double_from_bits(", "__double_bits")
+                (FROM_BITS[1], "__double_bits")
             };
             let name = code[start..end].to_owned();
-            if code[..start].ends_with(from_bits) && code[end..].starts_with(')') {
+            if let Some((open, close, _)) = LANES.iter().find(|(open, close, _)| {
+                code[..start].ends_with(open) && code[end..].starts_with(close)
+            }) {
+                let (from, to) = (start - open.len(), end + close.len());
+                replace(edits, text, from, to, name, "variable");
+            } else if let Some((from, _)) = xmm_note(text, start) {
+                let note = if *size == 4 {
+                    "/*float*/"
+                } else {
+                    "/*double*/"
+                };
+                let shown = format!("{note} {name}");
+                replace(edits, text, from, end, shown, "variable");
+            } else if code[..start].ends_with(from_bits) && code[end..].starts_with(')') {
                 replace(
                     edits,
                     text,
@@ -1114,6 +1310,8 @@ impl Context<'_> {
                     name,
                     "variable",
                 );
+            } else if let Some(from) = converted(edits, &code, (start, end), from_bits) {
+                replace(edits, text, from, end, name, "variable");
             } else {
                 let shown = format!("{bits}({name})");
                 replace(edits, text, start, end, shown, "variable");
