@@ -498,39 +498,40 @@ impl Context<'_> {
     }
 
     /// The `float` and `double` members of the stack objects of `function`
-    /// that the readable view declares, where the text moves bits of the frame.
-    pub(super) fn frame_numbers(
-        &mut self,
-        function: &[SourceLine],
-        solved: &flow::Solved,
-    ) -> BTreeMap<i64, u64> {
+    /// that the readable view declares, and those that are an enum, where the
+    /// text moves bits of the frame.
+    pub(super) fn read_frame(&mut self, function: &[SourceLine], solved: &flow::Solved) {
         let moved = function.iter().any(|line| {
             (FRAME_BITS.iter()).any(|(bits, _, _)| line.text.contains(&format!("{bits}rsp - ")))
         });
         if !moved {
-            return BTreeMap::new();
+            return;
         }
         let objects = self.quietly(|this| this.stack_types(function, solved));
-        let mut numbers = BTreeMap::new();
         for (start, object) in &objects {
             for (at, scalar) in &object.scalars {
                 let shared =
                     (object.shared.iter()).any(|&(from, to)| from < at + scalar.bytes && *at < to);
+                if shared || scalar.qualified || object.fixed {
+                    continue;
+                }
+                // An enum without a name has none to compare.
+                if scalar.enumeration && scalar.bytes == 4 && !scalar.spelled.contains(['<', '(']) {
+                    self.frame_enums.insert(start + at, scalar.spelled.clone());
+                    continue;
+                }
                 let bytes = match scalar.spelled.as_str() {
                     "float" => 4,
                     "double" => 8,
                     _ => continue,
                 };
-                if !shared && !scalar.qualified && !object.fixed {
-                    numbers.insert(start + at, bytes);
-                }
+                self.frame_numbers.insert(start + at, bytes);
             }
         }
-        numbers
     }
 
     /// `places`, and those of the frame in `code` that are a `float` or
-    /// `double` member of a stack object ([`Context::frame_numbers`]).
+    /// `double` member of a stack object ([`Context::read_frame`]).
     fn with_frame(&self, code: &str, mut places: Vec<Place>) -> Vec<Place> {
         if self.frame_numbers.is_empty() {
             return places;
@@ -567,6 +568,45 @@ impl Context<'_> {
             }
         }
         places
+    }
+
+    /// Shows an enum loaded and stored in a member of a stack object of that
+    /// enum as such ([`Context::read_frame`]): C++ converts no integer to it.
+    /// One a variable holds is `stack_types::bare_stores`'s.
+    fn stored_enum(&self, code: &str, text: &str, places: &[Place], edits: &mut Vec<LineEdit>) {
+        if self.frame_enums.is_empty() {
+            return;
+        }
+        for step in moves(code) {
+            let (start, end) = step.place;
+            let Some(address) = (code[start..end].strip_prefix("*(uint32_t*)("))
+                .and_then(|address| address.strip_suffix(')'))
+                .filter(|address| address.starts_with("rsp - "))
+            else {
+                continue;
+            };
+            let Some(spelled) =
+                stack::stack_address(address).and_then(|at| self.frame_enums.get(&at))
+            else {
+                continue;
+            };
+            let (from, to) = step.value;
+            let Some(place) = places.iter().find(|place| {
+                place.start == from
+                    && blank(code, place.end, to)
+                    && place.bytes == 4
+                    && matches!(place.read, Read::Integer { .. })
+                    && !is_identifier(code[from..to].trim())
+                    && self.enum_of_type(&place.ty).is_some()
+                    && c::render(&self.strip(&place.ty), "").trim() == spelled
+            }) else {
+                continue;
+            };
+            let shown = format!("*({spelled}*)({address})");
+            if replace(edits, text, start, end, shown, "field") {
+                replace(edits, text, from, to, place.member.clone(), "field");
+            }
+        }
     }
 
     /// The `float` or `double` place the text at `start..end` moves the bits
@@ -927,6 +967,7 @@ impl Context<'_> {
         };
         let places = self.with_frame(&code, places);
         self.stored_floats(&code, text, edits);
+        self.stored_enum(&code, text, &places, edits);
         let named = !self.retyped.is_empty()
             && (values(&code)
                 .iter()
