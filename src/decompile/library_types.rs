@@ -123,6 +123,7 @@ pub(crate) fn stated_float(
         .map(|prototype| crate::types::stated::FloatResult {
             bits: prototype.parameters,
             of_float: prototype.row == STATED_FLOAT_OF_FLOAT_ROW,
+            copy: false,
         })
 }
 

@@ -21,6 +21,28 @@ pub struct FloatResult {
     /// What XMM0 holds at the entry is a parameter: under Microsoft x64 the
     /// first one is a `float` or `double`, under System V any one is.
     pub of_float: bool,
+    /// DWARF describes a concrete instance of an abstract function there: as
+    /// it is, or a copy GCC changed (`f.isra.0`), which may return nothing.
+    /// Only the symbol tells ([`of_symbol`](Self::of_symbol)).
+    pub copy: bool,
+}
+
+impl FloatResult {
+    /// What tells two stated results apart in a digest.
+    pub(crate) fn key(self) -> [u8; 3] {
+        [self.bits, u8::from(self.of_float), u8::from(self.copy)]
+    }
+
+    /// The result where the function has the symbol `symbol`, `None` where
+    /// it has none that is known: a prototype says nothing of the result of
+    /// a changed copy.
+    pub fn of_symbol(self, symbol: Option<&str>) -> Option<Self> {
+        match symbol {
+            Some(symbol) => !store::clone_symbol(symbol),
+            None => !self.copy,
+        }
+        .then_some(self)
+    }
 }
 
 /// The result the prototype of the function at `address` states, when it is
@@ -52,7 +74,9 @@ fn float_results(set: &AnnotationSet) -> HashMap<u64, FloatResult> {
                 return None;
             }
             let signature = store::signature_from_json(&entry.value).ok()?;
-            stated(&signature, microsoft, &resolvers).map(|stated| (address, stated))
+            let mut stated = stated(&signature, microsoft, &resolvers)?;
+            stated.copy = entry.value["clone"] == true;
+            Some((address, stated))
         })
         .collect()
 }
@@ -70,6 +94,7 @@ fn stated(signature: &Signature, microsoft: bool, resolver: &dyn Resolver) -> Op
         } else {
             params.any(|float| float)
         },
+        copy: false,
     })
 }
 

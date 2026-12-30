@@ -359,7 +359,7 @@ pub(crate) fn with_stated_result(
     let mut hasher = Sha256::new();
     hasher.update(digest.as_bytes());
     hasher.update(b"\0stated-float-result/");
-    hasher.update([stated.bits, u8::from(stated.of_float)]);
+    hasher.update(stated.key());
     std::borrow::Cow::Owned(format!("sha256:{:x}", hasher.finalize()))
 }
 
@@ -1435,6 +1435,20 @@ impl CalleeNames {
         }
     }
 
+    /// The symbol, as the image spells it, that names the function at
+    /// `address` itself.
+    fn own_symbol(&self, address: u64) -> Option<&str> {
+        self.functions
+            .get(&address)
+            .filter(|entry| {
+                matches!(
+                    entry.source,
+                    NameSource::Symbol | NameSource::LocalSymbol | NameSource::Export
+                )
+            })
+            .map(|entry| &*entry.raw)
+    }
+
     /// The name of the import bound to a pointer slot.
     pub fn slot(&self, address: u64) -> Option<&str> {
         self.slots.get(&address).map(|entry| &*entry.name)
@@ -2290,7 +2304,8 @@ impl CalleeSource for CalleeNames {
                 if let Some((root, binary_id)) = &self.prototypes
                     && !self.slots.contains_key(&address)
                     && let Some(stated) =
-                        crate::types::stated::float_result(root, binary_id, address) =>
+                        crate::types::stated::float_result(root, binary_id, address)
+                            .and_then(|stated| stated.of_symbol(self.own_symbol(address))) =>
             {
                 Some(Prototype {
                     parameters: stated.bits,

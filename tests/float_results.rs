@@ -996,6 +996,37 @@ fn the_number_of_the_last_call_is_no_integer() {
     assert!(text.contains("return /*?*/ sub_180001000("), "{text}");
 }
 
+/// GCC's copy of a function (`total.isra.0`) may return nothing: the
+/// prototype the debug information gives it is the source function's. An
+/// instance GCC left as it is returns what it states.
+#[test]
+fn a_changed_copy_of_a_function_states_no_result() {
+    const IMAGE: &str = "float_results/cloned_results.so";
+    let store = fixtures::Scratch::new("float_results_cloned");
+    load_types(&store.0, IMAGE, IMAGE);
+    for flags in [&[][..], &["--readable"]] {
+        let decompile = |function| exports::decompile(&store.0, IMAGE, function, flags);
+        for copy in ["_ZL5totalP4Partf.isra.0", "_ZL4keepP4Partf.isra.0"] {
+            let answer = decompile(copy);
+            let text = exports::body(&answer);
+            assert!(text.contains("isra_0("), "{text}");
+            for returned in text.split("return ").skip(1) {
+                if returned.starts_with("type: ") {
+                    continue;
+                }
+                assert!(returned.starts_with("/*?*/"), "{text}");
+            }
+            assert_ne!(answer["return_type"]["status"], "proven", "{text}");
+        }
+        let text = exports::body(&decompile("reach"));
+        assert!(text.contains("float reach("), "{text}");
+        assert!(
+            text.contains("return ") && !text.contains("/*?*/"),
+            "{text}"
+        );
+    }
+}
+
 /// What a call left in XMM0 is no result where the callee returns nothing or
 /// an integer: the C++ has no return on that way.
 #[test]

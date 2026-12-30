@@ -1517,9 +1517,19 @@ fn native_dependencies(
             Some(stated::FloatResult {
                 bits: settled.stated?,
                 of_float: settled.parameter,
+                copy: false,
             })
         });
-    let stated = derived.or_else(|| stated::float_result(root, binary_id, address));
+    let current = stated::float_result(root, binary_id, address);
+    let stated = match (derived, current) {
+        (Some(derived), Some(current))
+            if (derived.bits, derived.of_float) != (current.bits, current.of_float) =>
+        {
+            Some(derived)
+        }
+        (derived, None) => derived,
+        (_, current) => current,
+    };
     profile::profile(semantic_profile)
         .filter(|profile| !profile.is_legacy())
         .map(|profile| {
