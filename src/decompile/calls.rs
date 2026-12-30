@@ -5417,6 +5417,13 @@ fn picked_drops_stack(
     };
     picked_functions(function, value)
         .into_iter()
+        // A variadic function loads what lies past its registers for `va_arg`:
+        // how much of it there is only the caller says.
+        .filter(|&address| {
+            callees
+                .declared_arguments(address, convention)
+                .is_none_or(|told| told.saved == 0)
+        })
         .filter_map(|address| callees.stack_argument_reads(address, convention))
         .map(|reads| reads & STACK_ARGUMENT_SLOTS)
         .any(|reads| (0..u32::BITS).any(|slot| reads & (1 << slot) != 0 && !shown(slot)))

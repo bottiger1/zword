@@ -14,7 +14,14 @@ fn text(level: &str, function: &str, typed: bool) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let image: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/chosen_callee")
-        .join(format!("chosen_callee_{level}.so"));
+        .join(format!(
+            "{}_{level}.so",
+            if level == "o3" {
+                "chosen_variadic"
+            } else {
+                "chosen_callee"
+            }
+        ));
     let store = std::env::temp_dir().canonicalize().unwrap().join(format!(
         "zword-chosen-callee-{}-{}",
         std::process::id(),
@@ -190,6 +197,21 @@ fn a_function_received_proves_nothing() {
         assert!(
             lists[0].starts_with("rsi, rdx, rcx /* rcx=0x"),
             "{level}\n{text}"
+        );
+    }
+}
+
+/// `f(2, a + 5, b + 6)`, both functions variadic: their loop loads stack slots
+/// for `va_arg`, and this call passes nothing there.
+#[test]
+fn a_variadic_function_does_not_say_what_is_on_the_stack() {
+    for (types, list) in [(false, "2, rsi + 5, rdx + 6"), (true, "2, a + 5, b + 6")] {
+        let text = text("o3", "chosen_variadic", types);
+        assert!(!text.contains("// partial"), "{text}");
+        assert!(!text.contains("not shown"), "{text}");
+        assert!(
+            lists(&text).iter().any(|shown| shown.starts_with(list)),
+            "{text}"
         );
     }
 }
