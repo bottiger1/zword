@@ -412,6 +412,31 @@ fn a_copy_nothing_reads_goes_and_one_read_on_a_way_stays() {
     return;
 }"
     );
+    // One converted to another pointer is a copy too.
+    assert_eq!(
+        left_with(
+            "struct S *s, uint64_t k",
+            "    uint32_t *v1 = (uint32_t *)k;
+    sub_1000(v1);
+    if (k > 3) {
+        v1 = (uint32_t *)s;
+        sub_1000(1);
+    } else {
+        sub_1000(v1);
+    }
+    return;"
+        ),
+        "void f(struct S *s, uint64_t k) {
+    uint32_t *v1 = (uint32_t *)k;
+    sub_1000(v1);
+    if (k > 3) {
+        sub_1000(1);
+    } else {
+        sub_1000(v1);
+    }
+    return;
+}"
+    );
     // The loop reads what its last round set; a variable whose address is
     // taken may be read by the call.
     for kept in [

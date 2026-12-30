@@ -17051,6 +17051,44 @@ mod tests {
         );
     }
 
+    /// A pointer declared as one to a structure has a cast where it goes to a
+    /// variable that also holds something else and stays an `uint32_t *`.
+    #[test]
+    fn a_copy_to_a_pointer_of_another_type_has_a_cast() {
+        let texts = [
+            "uint64_t sub_1000(uint32_t *rdi, uint64_t rsi) {",
+            "    uint32_t *v4;",
+            "    rdi[1] = 2;",
+            "    if (rsi != 0) {",
+            "        v4 = (uint32_t *)(uint64_t)0x5000;",
+            "    } else {",
+            "        v4 = rdi;",
+            "    }",
+            "    return v4[1];",
+            "}",
+        ];
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        let applied = apply(
+            &set(),
+            &"a".repeat(64),
+            0x1000,
+            &"b".repeat(64),
+            &lines,
+            &[],
+            &lines,
+            None,
+            None,
+        )
+        .unwrap();
+        let shown = |line: usize| references::shown(&lines[line], &applied.edits[line]).text;
+        assert_eq!(shown(1), "    uint32_t *v4;");
+        assert_eq!(shown(6), "        v4 = (uint32_t *)c;");
+        assert_eq!(shown(4), texts[4]);
+    }
+
     /// Accesses through a variable the text declares as a typed pointer
     /// step by its element, in each form the printer writes; a member read
     /// as another kind of value, and a declaration, are left alone; a type

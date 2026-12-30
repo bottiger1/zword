@@ -927,6 +927,7 @@ impl Context<'_> {
         };
         let places = self.with_frame(&code, places);
         self.stored_floats(&code, text, edits);
+        self.copied_pointers(&code, edits);
         let named = !self.retyped.is_empty()
             && (values(&code)
                 .iter()
@@ -1111,6 +1112,54 @@ impl Context<'_> {
         self.assigned_pointer(line, &code, &given, &places, edits);
         self.chosen_pointers(text, &code, edits);
         self.declare(text, &code, &steps, edits);
+    }
+
+    /// Converts a pointer the text now declares as one to a structure where
+    /// it is copied to a variable that stays the pointer to a number the
+    /// stored text declares: `v2 = (uint32_t *)v1;` for a `struct E *v1`.
+    /// C++ has no such copy without it, and the address is the same.
+    fn copied_pointers(&self, code: &str, edits: &mut Vec<LineEdit>) {
+        for step in moves(code) {
+            let target = &code[step.place.0..step.place.1];
+            let (from, to) = step.value;
+            let value = code[from..to].trim();
+            let Some(declared @ fields::Declared::Pointer { element, .. }) =
+                (self.decls.get(target)).and_then(|decl| decl.declared.as_ref())
+            else {
+                continue;
+            };
+            if element == "void"
+                || self.retyped.contains_key(target)
+                || self.replaced.contains_key(target)
+                || !self.own_declaration(value)
+            {
+                continue;
+            }
+            let Some(Ty::Pointer { to: own, .. }) =
+                self.vars.get(value).map(|var| self.strip(&var.ty))
+            else {
+                continue;
+            };
+            if self.aggregate(&own).is_none() {
+                continue;
+            }
+            let from = to - code[from..to].trim_start().len();
+            // One that is converted already.
+            if (edits.iter()).any(|edit| {
+                edit.start == from && (edit.end == from || edit.text.starts_with(['(', '&']))
+            }) {
+                continue;
+            }
+            let cast = LineEdit {
+                start: from,
+                end: from,
+                text: format!("({})", declared.spelled().replace("* *", "**")),
+                kind: "variable",
+                was: String::new(),
+            };
+            surround(edits, vec![cast]);
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
     }
 
     /// The other arm of the conditional the variable `start..end` of `code` is

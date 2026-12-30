@@ -424,8 +424,10 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
             .iter()
             .find_map(|ty| value.strip_prefix(&format!("({ty})")))
             .unwrap_or(value);
-        let copy = identifier(value)
-            && (numbered(value) || register(value) || own.iter().any(|own| own == value));
+        // And `v1 = (uint32_t *)v2;`.
+        let plain = unpointed(value);
+        let copy = identifier(plain)
+            && (numbered(plain) || register(plain) || own.iter().any(|own| own == plain));
         let merged = || {
             byte_merge(value)
                 .is_some_and(|(upper, low)| pure(upper) && pure(low) && !loads(value, own))
