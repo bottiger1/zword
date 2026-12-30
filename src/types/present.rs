@@ -527,6 +527,9 @@ struct Context<'a> {
     /// `float` or `double` where the stored header returns one: what the
     /// text returns is that lane of XMM0, whatever the signature says.
     stored_float: Option<&'static str>,
+    /// How many low bytes of what the text returns in RAX XMM0 holds too, as
+    /// the text says; 0 where it says nothing.
+    bits_in_both: u64,
     /// Whether the prototype returns a `bool` in AL under an x86-64
     /// convention.
     bool_result: bool,
@@ -1106,6 +1109,19 @@ fn stored_float(lines: &[SourceLine]) -> Option<&'static str> {
         text.strip_prefix(scalar)
             .is_some_and(|rest| rest.starts_with(' ') && !rest.starts_with(" *"))
     })
+}
+
+/// How many low bytes of RAX are those of XMM0 at every return of the stored
+/// function `lines`, by the note on its return type.
+fn bits_in_both(lines: &[SourceLine]) -> u64 {
+    let note = (lines.iter())
+        .filter_map(|line| line.text.strip_prefix("// return type: "))
+        .find_map(|note| note.split_once(crate::decompile::return_type::BITS_IN_BOTH));
+    match note {
+        Some((_, register)) if register.starts_with("EAX") => 4,
+        Some((_, register)) if register.starts_with("RAX") => 8,
+        _ => 0,
+    }
 }
 
 /// Whether `line` is the header of the function.
@@ -1699,6 +1715,7 @@ fn apply_under(
         widths_declared: Default::default(),
         float_result: None,
         stored_float: stored_float(if function.is_empty() { lines } else { function }),
+        bits_in_both: bits_in_both(if function.is_empty() { lines } else { function }),
         bool_result: false,
         integer_result: None,
         register_result: None,
@@ -6994,8 +7011,9 @@ impl Context<'_> {
     /// expression is in C decides ([`value::kind`]):
     ///
     /// - a number of the prototype's type stays;
-    /// - the bits of a number are the number (`__double_bits(d + 0.5)` is
-    ///   `d + 0.5`, also inserted into the low lane of a register);
+    /// - the bits of a number in XMM0 are the number (`__double_bits(d + 0.5)` is
+    ///   `d + 0.5`, also inserted into the low lane of a register), and those in
+    ///   RAX where the text says that XMM0 holds the same;
     /// - a load is one of that type: the member's name (`s->d`), or
     ///   `*(double*)p` for `*(uint64_t*)p`;
     /// - the register of a parameter is the parameter;
@@ -7135,7 +7153,9 @@ impl Context<'_> {
                     format!(" return {value}{}", if braces { " }" } else { "" }),
                 ),
             ]
-        } else if let Some(inner) = low_lane(&code, at, end, bits, size) {
+        } else if (noted.is_some() || size <= self.bits_in_both)
+            && let Some(inner) = low_lane(&code, at, end, bits, size)
+        {
             vec![
                 edit(notes, inner.0, String::new()),
                 edit(inner.1, end, String::new()),

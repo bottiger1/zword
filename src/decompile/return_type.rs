@@ -437,6 +437,76 @@ pub(crate) fn forget_result(function: &mut Function) {
     function.recount();
 }
 
+/// The evidence that the text's RAX is what XMM0 holds, in front of `EAX` or
+/// `RAX`: the typed view takes the bits of a number returned there for the
+/// result of a `float` or `double` prototype.
+pub(crate) const BITS_IN_BOTH: &str = ", the same bits as ";
+
+/// How many low bytes, 4 or 8, RAX and XMM0 have in common at every return.
+fn bits_in_both(function: &Function) -> Option<u32> {
+    let xmm0 = register(function, "xmm0")?;
+    let mut common = Some(8);
+    let mut any = false;
+    for block in &function.blocks {
+        let Terminator::Return { values, target, .. } = &block.term else {
+            if matches!(block.term, Terminator::TailCall { .. }) {
+                return None;
+            }
+            continue;
+        };
+        if target.is_some() {
+            return None;
+        }
+        let held = |float: bool| {
+            values.iter().find_map(|&(loc, value)| match loc {
+                RetLoc::Integer(var) if !float => {
+                    super::summary::returned_value(function, var, value).then_some(value)
+                }
+                RetLoc::Vector(var) if float && var == xmm0 => Some(value),
+                _ => None,
+            })
+        };
+        let (rax, xmm) = (held(false)?, held(true)?);
+        let same = |size: u32| low_source(function, rax, size) == low_source(function, xmm, size);
+        any = true;
+        common = [8, 4]
+            .into_iter()
+            .find(|&size| Some(size) <= common && same(size));
+        common?;
+    }
+    common.filter(|_| any)
+}
+
+/// The value and its bit from which the low `size` bytes of `id` come,
+/// through extensions, slices and writes of parts.
+fn low_source(function: &Function, mut id: ValueId, size: u32) -> (ValueId, u32) {
+    let wide = 8 * size;
+    let mut at = 0;
+    for _ in 0..16 {
+        let bits = |v: ValueId| u32::from(function.value(v).bits);
+        match function.value(id).op {
+            Op::Extract { lo, v } => {
+                at += u32::from(lo);
+                id = v;
+            }
+            Op::Ext { v, .. } if at + wide <= bits(v) => id = v,
+            Op::Insert { lo, v, .. }
+                if u32::from(lo) <= at && at + wide <= u32::from(lo) + bits(v) =>
+            {
+                at -= u32::from(lo);
+                id = v;
+            }
+            Op::Insert { lo, into, v }
+                if at + wide <= u32::from(lo) || u32::from(lo) + bits(v) <= at =>
+            {
+                id = into;
+            }
+            _ => break,
+        }
+    }
+    (id, at)
+}
+
 /// What may be the result besides what the text shows as one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Double {
@@ -1082,7 +1152,13 @@ pub(crate) fn classify(
         Double::Value if shows_float && ty.is_none() && rax_of_a_call(function) => {
             "XMM0 may hold a double result, or RAX that of a call".to_owned()
         }
-        Double::Value => "XMM0 may hold a double result".to_owned(),
+        Double::Value => match bits_in_both(function) {
+            Some(size) if shows_integer && !shows_float => {
+                let register = if size == 4 { "EAX" } else { "RAX" };
+                format!("XMM0 may hold a double result{BITS_IN_BOTH}{register}")
+            }
+            _ => "XMM0 may hold a double result".to_owned(),
+        },
     };
     let allows = match pair {
         Some(pair) if allows.is_empty() => format!("{pair} {PAIR_EVIDENCE}"),
