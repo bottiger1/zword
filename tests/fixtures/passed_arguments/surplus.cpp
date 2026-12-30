@@ -71,3 +71,58 @@ EXPORT int told_none(Thing *t, int a, int b) { BEFORE say("done\n"); return ++le
 EXPORT int told_more(Thing *t, int a, int b) { BEFORE say("only %d\n", a, b); return ++level; }
 extern "C" __declspec(dllexport) const char *format = 0;
 EXPORT int told_any(Thing *t, int a, int b) { BEFORE say(format, a); return ++level; }
+
+// Values the caller computed for itself are still in RDX, R8 or R9 at a call
+// that takes none of them.
+struct Row { int size, used, limit, step; Thing *owner; };
+EXPORT int left_values(Row *row, int a, int b) {
+    int more = row->used + a;
+    if (more > row->limit) more = row->limit;
+    row->used = more;
+    return row->owner->none() + 1;
+}
+EXPORT int left_result(Row *row, int a, int b) {
+    int more = hook(a, b, 1, 2) * 3;
+    row->used = more;
+    row->step = more + a;
+    return same(b) + more;
+}
+EXPORT void left_loop(Row *row, int count, int by) {
+    for (int i = 0; i < count; i++) {
+        int next = row[i].used * by;
+        if (next > row[i].limit) row[i].owner->one(next);
+    }
+}
+// One name, of two parameters and of four: the call of the second gives four.
+NOINLINE int joined(int a, int b) { tell(); return hook(a, b, 1, 2) * 23; }
+NOINLINE int joined(int a, int b, int c, int d) { tell(); return hook(a, b, c, d) * 29; }
+EXPORT int call_joined(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    return joined(more, b) + 1;
+}
+EXPORT int call_joined_four(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    return joined(more, b, more + b, 7) + 1;
+}
+// By value, and of two prototypes after the link: nothing goes.
+EXPORT int left_pair(Row *row, int a, int b) {
+    int more = row->used + a;
+    row->used = more;
+    row->step = more * b;
+    Pair p = {a, b};
+    return row->owner->pair(p) + 1;
+}
+EXPORT int left_merged(Row *row, int a, int b) {
+    int more = row->used * b;
+    row->used = more;
+    row->step = more + b;
+    return merged(a) + merged_too(b, more);
+}
+// RDX holds one thing or another at the call, both by chance.
+EXPORT void *left_join(Row *row, int a) {
+    size_t size = 64;
+    if (a > 7) size = (size_t)(row->used / 10);
+    return make(size);
+}
