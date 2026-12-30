@@ -185,6 +185,7 @@ impl Context<'_> {
         let mut changes: Vec<((usize, usize), String)> = (changes.into_iter())
             .map(|(at, new)| ((at, at), new))
             .chain(gone.into_iter().map(|range| (range, String::new())))
+            .chain(self.above_null(&code, &calls))
             .collect();
         if changes.is_empty() {
             return;
@@ -620,6 +621,61 @@ impl Context<'_> {
                 )
                 || (self.value_type(code, inner, to, calls, 0))
                     .is_some_and(|ty| matches!(self.strip(&ty), Ty::Pointer { .. })))
+    }
+
+    /// `p > 0` of an address, which is no number to C++: `p != 0`, the same
+    /// for a number without a sign.
+    fn above_null(&self, code: &str, calls: &[Call]) -> Vec<((usize, usize), String)> {
+        let mut out = Vec::new();
+        for (at, _) in code.match_indices(" > 0") {
+            let after = &code[at + 4..];
+            if !(after.is_empty() || after.starts_with([')', ';', ',', ' '])) {
+                continue;
+            }
+            let (from, to) = region(code, at + 1);
+            let from = from + statement(&code[from..to]);
+            let all = operand::operators(code, from, to);
+            let Some(own) = all.iter().position(|operator| operator.at == at + 1) else {
+                continue;
+            };
+            // `!=` binds looser than `>`: nothing beside it may bind as it
+            // does or tighter.
+            let equality = operand::EQUALITY;
+            let beside = [own.checked_sub(1), Some(own + 1)];
+            if (beside.iter().flatten().filter_map(|&index| all.get(index)))
+                .any(|other| other.precedence() >= equality)
+            {
+                continue;
+            }
+            let start = own.checked_sub(1).map_or(from, |before| all[before].end());
+            let text = code[start..at].trim();
+            let signed = (self.decls.get(text)).is_some_and(|decl| {
+                !matches!(&decl.declared, Some(fields::Declared::Integer(spelled)) if spelled == "uint64_t")
+                    && !matches!(
+                        decl.declared,
+                        Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
+                    )
+            });
+            let pointer = self
+                .value_type(code, start, at, calls, 0)
+                .is_some_and(|ty| {
+                    matches!(
+                        self.strip(&ty),
+                        Ty::Pointer {
+                            reference: false,
+                            ..
+                        }
+                    )
+                });
+            // A parameter is declared by its register there, whichever it is.
+            let signed = signed
+                || !self.decls.contains_key(text)
+                    && (self.stored_params.values()).any(|ty| ty.starts_with("int"));
+            if pointer && !signed {
+                out.push(((at + 1, at + 2), "!=".to_owned()));
+            }
+        }
+        out
     }
 
     /// `d == t` of a class and its base compares the address of the base.

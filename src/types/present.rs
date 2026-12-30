@@ -17358,6 +17358,49 @@ mod tests {
         }
     }
 
+    /// `neg; sbb` leaves `p > 0` of a number without a sign, which C++ has
+    /// not for a pointer. `!=` binds looser: nothing may stand beside it.
+    #[test]
+    fn an_address_above_null_is_not_null() {
+        for (given, expected) in [
+            ("    return (0 - (uint64_t)(rdi > 0)) & rsi;", "(s != 0)"),
+            ("    if (rsi != 0 && rdi > 0) sub_9000(rsi);", "&& s != 0)"),
+            ("    if ((rdi > 0 == rsi) != 0) sub_9000(rsi);", "s > 0 == "),
+            ("    if (rsi > 0) sub_9000(rsi);", "(k > 0)"),
+        ] {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                given,
+                "    return *(uint64_t*)(rdi + 8);",
+                "}",
+            ];
+            let prototypes = [(
+                "0x1000",
+                "unsigned long run(struct shown *s, unsigned long k)",
+            )];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        // Of a number with a sign it is another question.
+        for (header, given) in [
+            ("int64_t rdi", "    if (rdi > 0) sub_9000(rsi);"),
+            ("uint64_t rdi", "    if ((int64_t)rdi > 0) sub_9000(rsi);"),
+        ] {
+            let texts = [
+                &format!("uint64_t sub_1000({header}, uint64_t rsi) {{"),
+                given,
+                "    return *(uint64_t*)(rdi + 8);",
+                "}",
+            ];
+            let prototypes = [(
+                "0x1000",
+                "unsigned long run(struct shown *s, unsigned long k)",
+            )];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            assert!(!text.contains("!= 0"), "{text}");
+        }
+    }
+
     /// Both arms are the pointer the function returns, with one conversion
     /// each.
     #[test]
