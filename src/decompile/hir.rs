@@ -1287,6 +1287,11 @@ pub struct Function {
     /// stored.
     #[serde(skip)]
     pub zero_return_assumed: bool,
+    /// System V: every return shows a number made for it in XMM0, and RAX or
+    /// XMM1 may hold the second part of a structure returned
+    /// (`emit::second_beside`): the text says so. Not stored.
+    #[serde(skip)]
+    pub second_beside: Option<super::emit::SecondPart>,
     /// What a constant of the function that is not proven to be an address
     /// (`Value::address`) may be. Not stored.
     #[serde(skip)]

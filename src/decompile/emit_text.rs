@@ -8735,6 +8735,16 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
+        if let Some(second) = self.function.second_beside {
+            let register = match (second.rax, second.xmm1) {
+                (true, true) => "RAX or XMM1",
+                (true, false) => "RAX",
+                _ => "XMM1",
+            };
+            parts.push(format!(
+                "the result is XMM0 alone: {register} may hold a second one"
+            ));
+        }
         // A scalar written over XMM0's low lane, the other lanes what
         // scalar code left: the code of a `__m128d` result (`__vectorcall`,
         // an intrinsic) is that of a `double` one, under either convention.

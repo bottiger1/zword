@@ -63,6 +63,7 @@ impl Sketch {
                 result_pair: None,
                 pair_declined: None,
                 zero_return_assumed: false,
+                second_beside: None,
                 address_model: Default::default(),
                 entry_registers_declared: false,
                 own_frame: false,

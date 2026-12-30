@@ -871,6 +871,13 @@ fn the_second_part_of_a_structure_is_not_passed_over() {
             );
         }
         assert!(show("total").contains("double total("), "-O{level}");
+        // At -O1 and -O2 the running sum looks like the whole result.
+        if level < 3 {
+            let text = show("weighed");
+            assert!(text.contains("\ndouble weighed("), "-O{level} {text}");
+            let note = "the result is XMM0 alone: XMM1 may hold a second one";
+            assert!(text.contains(note), "-O{level} {text}");
+        }
     }
 }
 

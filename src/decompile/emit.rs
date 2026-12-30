@@ -1437,6 +1437,27 @@ pub(crate) fn float_result(
     })
 }
 
+/// Where the second part of a returned structure may be in a System V function
+/// whose text claims the number in XMM0 without a mark ([`certain_alone`]).
+pub(crate) fn second_beside(
+    function: &Function,
+    calls: &CallTable,
+    second_held: bool,
+) -> Option<SecondPart> {
+    let open = function.sysv_float_returns
+        && function.float_result.is_none()
+        && function.rax_result.is_none()
+        && function.result_pair.is_none();
+    if !open || !certain_alone(function) {
+        return None;
+    }
+    let second = SecondPart {
+        rax: !rax_unset(function, calls),
+        xmm1: second_held,
+    };
+    (second.rax || second.xmm1).then_some(second)
+}
+
 /// Whether RAX holds, at some return, on some path, nothing the function
 /// put there: what it held at the entry, what a call left that is declared to
 /// return a number, or the difference of the stack protector's check. System

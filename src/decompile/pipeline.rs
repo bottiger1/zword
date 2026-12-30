@@ -5620,6 +5620,7 @@ fn native_keeping(
                         .filter_map(|&insn| function.insns.get(insn as usize))
                         .map(|insn| insn.address)
                         .collect();
+                    let second_held = sysv_float && super::xmm_results::second_held(&ir);
                     let settled = super::emit::float_result(
                         &function,
                         &table,
@@ -5627,11 +5628,13 @@ fn native_keeping(
                         sysv_float
                             && super::xmm_results::written_for_return(&ir, float_abi, 1, &fixed)
                                 .is_some(),
-                        sysv_float && super::xmm_results::second_held(&ir),
+                        second_held,
                         super::xmm_results::rax_spent(&ir),
                     );
                     function.float_result =
                         (stated_float.map(super::emit::stated_result)).or(settled);
+                    function.second_beside =
+                        super::emit::second_beside(&function, &table, second_held);
                 }
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not
