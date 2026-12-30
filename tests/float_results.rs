@@ -995,3 +995,27 @@ fn the_number_of_the_last_call_is_no_integer() {
     assert!(text.contains("\n/*?*/ auto squared_edge("), "{text}");
     assert!(text.contains("return /*?*/ sub_180001000("), "{text}");
 }
+
+/// What a call left in XMM0 is no result where the callee returns nothing or
+/// an integer: the C++ has no return on that way.
+#[test]
+fn what_a_callee_without_a_number_leaves_is_marked() {
+    const IMAGE: &str = "float_results/void_callees.dll";
+    let store = fixtures::Scratch::new("float_results_void_callees");
+    load_types(&store.0, IMAGE, "float_results/void_callees.pdb");
+    for flags in [&[][..], &["--readable"]] {
+        let show = |name| exports::body(&exports::decompile(&store.0, IMAGE, name, flags));
+        for name in ["ends_in_void", "ends_in_int", "ends_in_own"] {
+            let text = show(name);
+            assert_eq!(text.matches("return /*?*/ ").count(), 1, "{text}");
+            // The other way returns the member.
+            assert_eq!(text.matches("return ").count(), 2, "{text}");
+            let first = text.split("return ").nth(1).unwrap();
+            assert!(!first.starts_with("/*?*/"), "{text}");
+        }
+        for name in ["ends_in_float", "goes_on"] {
+            let text = show(name);
+            assert!(!text.contains("return /*?*/"), "{text}");
+        }
+    }
+}

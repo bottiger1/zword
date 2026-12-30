@@ -111,6 +111,7 @@ mod groups;
 mod members;
 mod mirrors;
 pub(crate) mod noted;
+mod numberless;
 mod once;
 mod overlaps;
 mod own;
@@ -2165,6 +2166,7 @@ fn apply_under(
     let mut header_line = None;
     let readable = neighbours.is_some_and(|neighbours| neighbours.readable());
     let mut wide_stores = Vec::new();
+    let mut numberless = BTreeSet::new();
     for (index, line) in lines.iter().enumerate() {
         let mut line_edits = Vec::new();
         if !header_done
@@ -2238,6 +2240,9 @@ fn apply_under(
                 );
             }
             let members = std::mem::take(&mut context.member_calls);
+            if context.any_numberless(line, &members) {
+                numberless.insert(index);
+            }
             context.member_results(
                 line,
                 &members,
@@ -2279,6 +2284,11 @@ fn apply_under(
         bools.push(context.bools.take());
     }
     context.settle_bools(lines, function, &bools, &mut edits);
+    if (signature.as_ref()).is_some_and(|(_, sig, source)| {
+        stated_source(source) && context.float_result(sig).is_some()
+    }) {
+        context.mark_numberless(lines, &numberless, &mut edits);
+    }
     // Under a `float` or `double` prototype that is not shown, the text
     // still has to return XMM0.
     if context.float_result.is_none()
@@ -7328,7 +7338,11 @@ impl Context<'_> {
         let added = if call {
             // One statement under a condition becomes two.
             let braces = !code[..keyword].trim().is_empty();
-            let uncertain = &text[keyword + "return ".len()..notes];
+            let uncertain = if self.calls_numberless(line, (at, end)) {
+                numberless::MARK
+            } else {
+                &text[keyword + "return ".len()..notes]
+            };
             let value = if self.sets_xmm0(line, (at, end), size) {
                 format!("{uncertain}{from_bits}{register}__result_xmm0());")
             } else {

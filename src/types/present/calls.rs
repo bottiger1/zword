@@ -2538,7 +2538,7 @@ impl Context<'_> {
     /// nothing of it but one public symbol, or, for a routine written in
     /// assembly, `void fmod(void)`. A function of the program would have a
     /// record of its own, or a decorated name.
-    fn runtime_number(&self, callee: u64) -> Option<u64> {
+    pub(super) fn runtime_number(&self, callee: u64) -> Option<u64> {
         use crate::decompile::protos;
         if self.abi.name != "win64" {
             return None;

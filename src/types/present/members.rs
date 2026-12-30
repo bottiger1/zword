@@ -1760,7 +1760,7 @@ impl Context<'_> {
         }
     }
 
-    fn note_after(&self, at: usize, note: String, edits: &mut Vec<LineEdit>) {
+    pub(super) fn note_after(&self, at: usize, note: String, edits: &mut Vec<LineEdit>) {
         if edits.iter().any(|edit| edit.start < at && at < edit.end) {
             return;
         }
