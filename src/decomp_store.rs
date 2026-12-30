@@ -4877,6 +4877,7 @@ mod callee_log {
             fn resource_note(query: u64) -> Option<String>;
             fn part_owner(entry: u64) -> Option<PartOwner>;
             fn never_resumed(entry: u64, code: &[(u64, u64)]) -> bool;
+            fn low_arguments(address: u64, convention: CallConvention) -> u32;
         }
 
         answered! { image:
