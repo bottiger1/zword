@@ -1175,6 +1175,28 @@ pub fn itanium_qualified_name(name: &str) -> Option<String> {
     if !name.starts_with("_Z") {
         return None;
     }
+    let copy = copy_suffix(name);
+    if !copy.is_empty() {
+        let (source, copy) = name.split_at(name.len() - copy.len());
+        let source = itanium_qualified_name(source)?;
+        // Behind template arguments (`f<int>`) an identifier has its `_`.
+        let copy = match source.ends_with('>') {
+            true => copy.to_owned(),
+            false => copy.replace('.', "_"),
+        };
+        // A name that is cut still says it.
+        let room = MAX_NAME_BYTES - CUT_SUFFIX_BYTES;
+        return Some(if copy.len() > room {
+            cut_identifier(name, c_identifier(&source))
+        } else if c_identifier(&source).len() + copy.len() > MAX_NAME_BYTES {
+            let mut short = cut_identifier(name, c_identifier(&source));
+            let digest = short.split_off(short.len() - CUT_SUFFIX_BYTES);
+            short.truncate(room - copy.len());
+            short + &digest + &copy.replace('.', "_")
+        } else {
+            source + &copy
+        });
+    }
     if let Some((text, _)) = crate::symbols::demangle(name) {
         return Some(text);
     }
@@ -1191,6 +1213,31 @@ pub fn itanium_qualified_name(name: &str) -> Option<String> {
     crate::classes::demangle::itanium_symbol(name)
         .filter(|symbol| symbol.special.is_none())
         .map(|symbol| symbol.qualified)
+}
+
+/// What a compiler appended to the symbol of a function where `name` is a copy
+/// or a part it made of that function (`.constprop.0.isra.0`,
+/// [`crate::types::store::clone_symbol`]); empty for any other symbol. The copy
+/// may take other arguments and set what its callers set before, so it does not
+/// print as the function.
+fn copy_suffix(name: &str) -> &str {
+    let word = |part: &str| {
+        !part.is_empty()
+            && (part.bytes().all(|byte| byte.is_ascii_digit())
+                || (part.bytes()).all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+    };
+    let mut start = name.len();
+    while let Some(dot) = name[..start].rfind('.')
+        && word(&name[dot + 1..start])
+    {
+        start = dot;
+    }
+    let suffix = &name[start..];
+    if crate::types::store::clone_symbol(suffix) {
+        suffix
+    } else {
+        ""
+    }
 }
 
 /// The Itanium C++ ABI's code of the operator spelled at the start of
