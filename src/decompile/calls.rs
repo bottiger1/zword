@@ -747,9 +747,9 @@ pub trait CalleeSource {
     /// The function whose code the function at `entry` is a part of, when
     /// a table of the image says so (a chained PE x64 unwind row, an x86-64
     /// ELF cold part), and whether that function's own graph reaches
-    /// `entry`. A part its owner
-    /// covers is printed as one line naming the owner (`pipeline`). The
-    /// answer must be a function of the image and the address alone.
+    /// `entry`. A line before the part's own text names the owner
+    /// (`pipeline`). The answer must be a function of the image and the
+    /// address alone.
     fn part_owner(&self, _entry: u64) -> Option<PartOwner> {
         None
     }
@@ -771,8 +771,8 @@ pub trait CalleeSource {
 pub struct PartOwner {
     /// The owner's entry, as the image's tables state it.
     pub owner: u64,
-    /// Whether the owner's graph reaches the part's first instruction, so
-    /// that the owner's text already shows the part's code.
+    /// Whether the owner's graph reaches the part's first instruction. Its
+    /// text may still leave the part's code out, in full or in places.
     pub covered: bool,
     /// What makes it a part.
     pub kind: PartKind,

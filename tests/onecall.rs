@@ -741,8 +741,8 @@ fn callers_in_split_blocks_name_the_function_their_unwind_chain_names() {
 }
 
 /// `tests/fixtures/pe_chained/split.exe` (see its README): a part of a
-/// function keeps its own text under a line naming the function, which says
-/// whether the function's text holds the part's code too. The part's status
+/// function keeps its own text under a line naming the function, which also
+/// says when the function's graph does not reach the part. The part's status
 /// is that of its own text, not the function's.
 #[test]
 fn chained_unwind_parts_print_as_their_owner_s_part() {
@@ -758,9 +758,7 @@ fn chained_unwind_parts_print_as_their_owner_s_part() {
     for part in ["0x140001064", "0x140001074"] {
         let shown = text(part);
         assert!(
-            shown.starts_with(
-                "// part of sub_140001030: chained unwind record (observed); its text shows this code too\n"
-            ),
+            shown.starts_with("// part of sub_140001030: chained unwind record (observed)\n"),
             "{part}: {shown}"
         );
         // The part's own code follows.
@@ -2220,9 +2218,7 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
     };
     let shown = text("0x1bc5");
     assert!(
-        shown.starts_with(
-            "// part of check_range: cold part (observed); its text shows this code too\n"
-        ),
+        shown.starts_with("// part of check_range: cold part (observed)\n"),
         "{shown}"
     );
     assert!(shown.lines().count() > 1, "{shown}");
@@ -2236,7 +2232,7 @@ fn elf_cold_parts_print_as_their_owner_s_part() {
         let shown = text(part);
         assert!(
             shown.starts_with(&format!(
-                "// part of {owner}: cold part entered from its landing pads (observed); its text shows this code too\n"
+                "// part of {owner}: cold part entered from its landing pads (observed)\n"
             )),
             "{shown}"
         );
@@ -12686,8 +12682,7 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
     let piece = text_of(&rows, "// part of parent: chained unwind record");
     assert!(
         piece.starts_with(&format!(
-            "// part of parent: chained unwind record (observed); its text shows this code \
-             too\n{declared}"
+            "// part of parent: chained unwind record (observed)\n{declared}"
         )),
         "{piece}"
     );
@@ -12732,8 +12727,7 @@ fn every_register_a_text_reads_as_it_was_entered_with_is_declared() {
     let part = text_of(&rows, "// part of run_steps: cold part");
     assert!(
         part.starts_with(&format!(
-            "// part of run_steps: cold part entered from its landing pads (observed); its \
-             text shows this code too\n{declared}"
+            "// part of run_steps: cold part entered from its landing pads (observed)\n{declared}"
         )),
         "{part}"
     );

@@ -1055,8 +1055,10 @@ fn end_part_header(
 /// of a function the PE x64 unwind table describes with several, or an
 /// x86-64 ELF cold part) is code that runs in its owner's frame. It keeps
 /// its own text, entered with nothing known, under a line that says whose
-/// part it is and whether the owner's text shows the same code (the
-/// owner's graph reaches the part). Its status is that of its own text:
+/// part it is, and that the owner's graph does not reach it where that is so.
+/// A graph that holds its first instruction shows nothing about the owner's
+/// text, which leaves out a branch it decided, so the line does not speak of
+/// that text. Its status is that of its own text:
 /// the line does not stand for the owner's, whose status may differ. A
 /// second line says, as a landing pad's routine's does, that the registers
 /// it reads before writing hold what the code before it left: the text
@@ -1082,15 +1084,15 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         }
     };
     let reach = if part.covered {
-        "its text shows this code too"
+        ""
     } else {
-        "not reached by its graph"
+        "; not reached by its graph"
     };
     let declared = super::pad_entry::note(None);
     if let Some(emitted) = &output.emitted {
         end_part_header(decompilation, &emitted.summary);
     }
-    for (at, text) in [format!("// part of {owner}: {what}; {reach}"), declared]
+    for (at, text) in [format!("// part of {owner}: {what}{reach}"), declared]
         .into_iter()
         .enumerate()
     {
