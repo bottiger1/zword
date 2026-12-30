@@ -16,36 +16,62 @@
 //! The statement before the second test stays an assignment, `(v = f()) == 3`,
 //! where something else reads `v`. It goes into the test only where that
 //! compares `v` with a literal before all else, so nothing changes its place.
+//! [`joined_late`] also takes a test that compares `v` with variables, and
+//! writes `(v = f(), v->a == g(v))` for any other: the comma runs the
+//! assignment first, whatever the test reads.
 //!
 //! Nothing is copied, so `T` may have labels; it keeps its own for other
 //! jumps. A test is negated only where the text of the opposite is certain
 //! without its types: not `<`, whose opposite is no `>=` for floats. And a
 //! test that may be of a class, whose `||` or `!` may be its own, joins none.
 
+use super::equal_ends::{notes, tested as noted};
 use super::guesses::{closing, code_ranges, ident_byte, identifier_places, in_code};
 use super::tail_copies::{
     Item, Path, declared, declares, find_label, jumps_to, list_at, list_at_mut, lists, mentions,
     numbered, printed, remark, seen,
 };
+use super::tests_again::{addressed, writes};
 use super::truth::Bools;
 
 /// Bytes a condition of two equal arms may have with an assignment in it.
 const ASSIGNED: usize = 120;
 /// Tests of one condition made here.
 const MAX_TESTS: usize = 12;
+/// Bytes a condition of [`joined_late`] may have that got an assignment, and
+/// one that did not.
+const LATE_ASSIGNED: usize = 200;
+const LATE: usize = 320;
 /// Conditions made in one function.
 const MAX_JOINED: usize = 64;
 
 /// Join the tests of `tree` that jump into the arm of another; whether any
 /// was.
 pub(super) fn joined(tree: &mut Vec<Item>) -> bool {
+    joined_by(tree, None)
+}
+
+/// [`joined`] for the tree the other rules leave, in a function of any size,
+/// where the types say more: a call of `bools` is a test that `!` turns, `!(a
+/// < b)` is the opposite of `a < b`, and a value goes into any test. `own` are
+/// the words of the function's parameters.
+pub(super) fn joined_late(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
+    joined_by(tree, Some((bools, own)))
+}
+
+fn joined_by(tree: &mut Vec<Item>, late: Late<'_>) -> bool {
     let mut changed = false;
     for _ in 0..MAX_JOINED {
         let mut ifs = Vec::new();
         find_ifs(tree, &mut Vec::new(), &mut ifs);
         let next = (ifs.iter()).find_map(|(path, index)| {
             let list = list_at(tree, path);
-            let join = around(list, *index).or_else(|| behind(list, *index))?;
+            let mut join = around(list, *index).or_else(|| behind(list, *index))?;
+            if let Some((bools, _)) = late {
+                join.bools = Some(bools);
+                join.late = late;
+                join.room = LATE;
+            }
             made(tree, path, *index, &join)
         });
         let Some(next) = next else {
@@ -75,6 +101,9 @@ const NONE: &Vec<Item> = &Vec::new();
 /// An assignment: its type where it declares, else empty; the name; the value.
 pub(super) type Given<'a> = (&'a str, &'a str, &'a str);
 
+/// What the types say, and the words of the function's parameters.
+type Late<'a> = Option<(&'a Bools, &'a [String])>;
+
 /// Two tests that lead to one arm.
 pub(super) struct Join<'a> {
     /// The items of the list that this takes the place of.
@@ -95,6 +124,7 @@ pub(super) struct Join<'a> {
     pub(super) note: String,
     pub(super) room: usize,
     pub(super) bools: Option<&'a Bools>,
+    pub(super) late: Late<'a>,
 }
 
 pub(super) fn condition(head: &str) -> Option<&str> {
@@ -173,18 +203,20 @@ fn around(list: &[Item], index: usize) -> Option<Join<'_>> {
         {
             continue;
         }
+        let ((first, one), (second, other_note)) = (noted(head)?, noted(inner)?);
         return Some(Join {
             items: 1,
             label: Some(label),
-            first: (condition(head)?, holds),
-            second: (condition(inner)?, jumps),
+            first: (first, holds),
+            second: (second, jumps),
             before,
             home,
             rest: other.iter().chain(&arm[at + 1..]).cloned().collect(),
             chained: *chained,
-            note: String::new(),
+            note: notes(&[one, other_note]),
             room: usize::MAX,
             bools: None,
+            late: None,
         });
     }
     None
@@ -221,18 +253,20 @@ fn behind(list: &[Item], index: usize) -> Option<Join<'_>> {
     } else {
         return None;
     };
+    let ((first, one), (test, other_note)) = (noted(head)?, noted(second)?);
     Some(Join {
         items: at + 2,
         label: Some(label),
-        first: (condition(head)?, true),
-        second: (condition(second)?, holds),
+        first: (first, true),
+        second: (test, holds),
         before,
         home,
         rest: rest.clone(),
         chained: false,
-        note: String::new(),
+        note: notes(&[one, other_note]),
         room: usize::MAX,
         bools: None,
+        late: None,
     })
 }
 
@@ -286,7 +320,12 @@ pub(super) fn made(
     let mut assigns = false;
     let mut given = None;
     let mut in_front = 0;
+    let mut comma = None;
     let (mut place, mut at) = (path.clone(), index);
+    let late = |test: &str, name: &str, value: &str| {
+        let (_, own) = join.late?;
+        with_variables(tree, own, test, name, value).or_else(|| beside(test, name, value))
+    };
     if let Some((kind, name, value)) = join.before {
         // (In a remark too.)
         let all = |line: &str| 0..line.len();
@@ -310,18 +349,31 @@ pub(super) fn made(
             return None;
         }
         given = Some((name, kind.clone()));
-        if own {
-            let value = converted(&kind, value);
-            second = inside(&second, name, &value)
-                .or_else(|| copied.then(|| beside(&second, name, &value))?)?;
+        let alone = own
+            .then(|| {
+                let value = converted(&kind, value);
+                inside(&second, name, &value)
+                    .or_else(|| copied.then(|| beside(&second, name, &value))?)
+                    .or_else(|| late(&second, name, &value))
+            })
+            .flatten();
+        if let Some(test) = alone {
+            second = test;
             if join.before?.0.is_empty() {
                 undeclared(&mut out, (&mut place, &mut at), name)?;
             }
         } else {
             assigns = copied;
-            let value = format!("({name} = {value})");
-            second = inside(&second, name, &value)
-                .or_else(|| copied.then(|| beside(&second, name, &value))?)?;
+            let given = format!("({name} = {value})");
+            let test = inside(&second, name, &given)
+                .or_else(|| copied.then(|| beside(&second, name, &given))?)
+                .or_else(|| late(&second, name, &given));
+            match test {
+                Some(test) => second = test,
+                None if join.late.is_some() => comma = Some(format!("{name} = {value}")),
+                None => return None,
+            }
+            assigns |= join.late.is_some();
             if !join.before?.0.is_empty() {
                 // It is declared in front of the `if` now.
                 let list = list_at(tree, path);
@@ -363,14 +415,15 @@ pub(super) fn made(
     }
     let when = |test: &Test, holds: bool| match holds {
         true => Some(test.clone()),
-        false if copied => test.clone().turned(&kinds),
+        false if copied || join.late.is_some() => test.clone().turned(&kinds),
         false => test.clone().negated(),
     };
     let head = |any: bool| {
-        let parts = vec![
-            when(&first, join.first.1 == any)?,
-            when(&second, join.second.1 == any)?,
-        ];
+        let mut test = when(&second, join.second.1 == any)?;
+        if let Some(given) = &comma {
+            test = Test::One(format!("({given}, {})", test.text(0)));
+        }
+        let parts = vec![when(&first, join.first.1 == any)?, test];
         Some(format!("if ({})", Test::Many { any, parts }.text(0)))
     };
     let (to_home, to_rest) = (head(true), head(false).filter(|_| !join.rest.is_empty()));
@@ -389,14 +442,17 @@ pub(super) fn made(
         _ => return None,
     };
     let room = if assigns {
-        join.room.min(ASSIGNED)
+        join.room.min(match join.late {
+            Some(_) => LATE_ASSIGNED,
+            None => ASSIGNED,
+        })
     } else {
         join.room
     };
     if head.len() > room {
         return None;
     }
-    let short = copied
+    let short = (copied || join.late.is_some())
         && else_.is_none()
         && !join.chained
         && join.note.is_empty()
@@ -651,6 +707,42 @@ pub(super) fn inside(test: &str, name: &str, value: &str) -> Option<String> {
     ends.then(|| format!("{before}{value}{behind}"))
 }
 
+/// `test` with `value` in the place of `name`, which its first operand of `||`
+/// or `&&` compares with a literal or a variable of this function that `value`
+/// has no way to change: C may read that one before `value` runs or behind it.
+fn with_variables(
+    tree: &[Item],
+    own: &[String],
+    test: &str,
+    name: &str,
+    value: &str,
+) -> Option<String> {
+    let end = (top(test, &[" && ", " || "]).first()).map_or(test.len(), |(at, _)| *at);
+    let (left, _, right) = compared(&test[..end])?;
+    let bare = |mut side: &str| -> Option<usize> {
+        let whole = side.len();
+        while let Some(rest) = side.strip_prefix('(') {
+            let (kind, rest) = rest.split_once(')')?;
+            if !is_type(kind) {
+                return None;
+            }
+            side = rest;
+        }
+        (!side.is_empty() && side.bytes().all(ident_byte)).then_some(whole - side.len())
+    };
+    let (one, other) = (bare(left)?, bare(right)?);
+    let (at, against) = match (&left[one..] == name, &right[other..] == name) {
+        (true, false) => (one, &right[other..]),
+        (false, true) => (end - right.len() + other, &left[one..]),
+        _ => return None,
+    };
+    let steady = against.starts_with(|c: char| c.is_ascii_digit())
+        || (numbered(against) || own.iter().any(|word| word == against))
+            && !addressed(tree, against)
+            && !writes(value, against);
+    steady.then(|| format!("{}{value}{}", &test[..at], &test[at + name.len()..]))
+}
+
 /// `test` with `value` in the place of `name` where all of its first operand of
 /// `||` or `&&` only reads, and `value` too: which of them C reads first
 /// makes no difference.
@@ -846,6 +938,9 @@ impl Test {
                 }
                 let bare = text.trim_start_matches('!');
                 let bare = whole(bare).unwrap_or(bare);
+                if compared(bare).is_some() {
+                    return true;
+                }
                 let given = (bare.split_once(" = "))
                     .is_some_and(|(name, _)| numbered(name) && certain(name) == Some(true));
                 let cast = (bare.strip_prefix('('))
@@ -867,7 +962,9 @@ impl Test {
                     .map(Self::negated)
                     .collect::<Option<_>>()?,
             }),
-            Self::One(text) => opposite(&text).map(Self::One),
+            Self::One(text) => behind_comma(&text, Self::negated)
+                .or_else(|| opposite(&text))
+                .map(Self::One),
         }
     }
 
@@ -882,7 +979,8 @@ impl Test {
                     .map(|part| part.turned(kinds))
                     .collect::<Option<_>>()?,
             }),
-            Self::One(text) => opposite(&text)
+            Self::One(text) => behind_comma(&text, |test| test.turned(kinds))
+                .or_else(|| opposite(&text))
                 .or_else(|| other_order(&text, kinds))
                 .or_else(|| (!top(&text, &COMPARES).is_empty()).then(|| format!("!({text})")))
                 .map(Self::One),
@@ -916,6 +1014,14 @@ pub(super) fn whole(text: &str) -> Option<&str> {
     (end + 1 == text.len()).then(|| &text[1..end])
 }
 
+/// `(v = e, !test)` for the opposite of `(v = e, test)`.
+fn behind_comma(text: &str, opposite: impl Fn(Test) -> Option<Test>) -> Option<String> {
+    let inner = whole(text)?;
+    let &(at, _) = top(inner, &[", "]).last()?;
+    let test = opposite(Test::read(&inner[at + 2..], 0)?)?;
+    Some(format!("({}, {})", &inner[..at], test.text(0)))
+}
+
 /// The opposite of one test.
 fn opposite(text: &str) -> Option<String> {
     let signs = top(
@@ -932,10 +1038,10 @@ fn opposite(text: &str) -> Option<String> {
         .collect();
     match compares.as_slice() {
         [] if one(text) => match text.strip_prefix('!') {
-            // `!(a)`, and not `!(v = e)`.
+            // `!(a)` and `!(a < b)`, and not `!(v = e)`.
             Some(rest) => Some(
                 whole(rest)
-                    .filter(|inner| one(inner))
+                    .filter(|inner| one(inner) || compared(inner).is_some())
                     .unwrap_or(rest)
                     .to_owned(),
             ),

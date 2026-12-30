@@ -82,6 +82,7 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         return none;
     };
     let own = parameters(&held[0]);
+    let first = super::jump_tests::joined_late(&mut tree, &own, bools);
     let before = tree.clone();
     let blocks = super::once_blocks::apply(&mut tree, &own, bools);
     let mut changed = joined(&mut tree, &own, bools);
@@ -95,6 +96,11 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
             changed = true;
         }
     }
+    let last = super::jump_tests::joined_late(&mut tree, &own, bools);
+    if last {
+        chain(&mut tree);
+    }
+    changed |= first || last;
     if !changed {
         return none;
     }
@@ -529,6 +535,7 @@ fn equal_arms(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Opt
                     note: notes(&[first_note, note, test_note]),
                     room: CONDITION + CONDITION_PER_LINE * printed(copy).len().min(CONDITION_LINES),
                     bools: Some(bools),
+                    late: None,
                 },
             );
             if next.is_some() {
