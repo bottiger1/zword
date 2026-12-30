@@ -494,7 +494,30 @@ fn split_constant(
 /// pointer of another type it adds the offset of a base. Only a statement of
 /// its own: something that takes the value of the store, a chain too, would
 /// have it with the member's type.
+///
+/// An enumeration too, `*(uint32_t*)&frame.obj_38.kind = v3;`, where the value
+/// is a variable the text declares as that enumeration or such a member of
+/// `objects`, converted to an integer or not: C++ converts no integer to it.
 pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]) {
+    let enumeration = |target: &str| {
+        objects.iter().find_map(|(path, object)| {
+            let rest = target.strip_prefix(path.as_str())?;
+            let shared =
+                |at: i64| (object.shared.iter()).any(|&(from, to)| from < at + 4 && at < to);
+            let mut scalars = object.scalars.iter();
+            let found = scalars.find(|&(&at, scalar)| {
+                scalar.enumeration
+                    && scalar.bytes == 4
+                    && !scalar.qualified
+                    && !object.fixed
+                    && !shared(at)
+                    // One without a name has none to compare.
+                    && !scalar.spelled.contains(['<', '('])
+                    && member("", &scalar.path) == rest
+            });
+            found.map(|(_, scalar)| scalar.spelled.as_str())
+        })
+    };
     let member = |target: &str| {
         objects.iter().find_map(|(path, object)| {
             let rest = target.strip_prefix(path.as_str())?;
@@ -511,6 +534,19 @@ pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]
     for index in 0..lines.len() {
         let line = &lines[index];
         let indent = line.len() - line.trim_start().len();
+        if let Some((target, value)) = (line[indent..].strip_prefix("*(uint32_t*)&"))
+            .and_then(|store| store.strip_suffix(';')?.split_once(" = "))
+            && let Some(own) = enumeration(target)
+        {
+            let types = types.get_or_insert_with(|| super::declared_types::declared_types(lines));
+            let value = value.strip_prefix("(uint32_t)").unwrap_or(value);
+            let given = types.get(value).and_then(Option::as_ref);
+            let same = given.is_some_and(|ty| *ty == super::declared_types::plain(own));
+            if same || enumeration(value) == Some(own) {
+                lines[index] = format!("{}{target} = {value};", &line[..indent]);
+            }
+            continue;
+        }
         let Some((target, value)) = ["*(uint64_t*)&", "*(int64_t*)&"]
             .iter()
             .find_map(|cast| line[indent..].strip_prefix(cast))
@@ -857,6 +893,9 @@ impl ObjectType {
             return format!("*({spelling}*)({})", self.address(path, at, true));
         };
         let name = member(path, &scalar.path);
+        if scalar.enumeration && spelling == scalar.spelled {
+            return name;
+        }
         if bytes != Some(scalar.bytes) {
             return format!("*({spelling}*)&{name}");
         }
