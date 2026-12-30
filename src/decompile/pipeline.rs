@@ -2364,7 +2364,8 @@ fn dropped_stack_arguments(
 /// received (no call can come before this one, and the function does not
 /// write it) and the call shows no XMM argument; the function is partial
 /// only where it reads the entry value of an XMM register as a number
-/// itself, as a parameter (the convention fills XMM0 first): otherwise the
+/// itself, as a parameter (the convention fills XMM0 first), or where a known
+/// function the call's pointer is chosen from reads one: otherwise the
 /// call is `RecoveredCall::float_unshown`, and
 /// the text says it may also take one. A callee with a declared prototype
 /// (a database row, or the parameters its C++ symbol gives) is not one,
@@ -2731,7 +2732,16 @@ fn unknown_float_passthroughs(
                     arg.float.is_some()
                         || matches!(arg.place, calls::ArgPlace::Register(var) if function.var_name(var).starts_with("xmm"))
                 });
-                if kept && first && !float_shown {
+                // One of the known functions its pointer is chosen from
+                // reads a number.
+                let taken = || {
+                    calls::callee_argument_reads(function, site, convention, callees).is_some_and(
+                        |reads| reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff != 0,
+                    )
+                };
+                if !float_shown && address.is_none() && taken() {
+                    true
+                } else if kept && first && !float_shown {
                     // Without a read of an XMM entry value as a number of
                     // its own (`callee_reads::FLOAT_READS_SHIFT`) nothing
                     // says the function received a float there: the text
