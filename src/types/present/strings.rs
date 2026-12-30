@@ -10,6 +10,10 @@
 //!   another argument of the function is, in the readable view: `p == "door" ||
 //!   same(p, "door")`.
 //!
+//! * [`Context::meant_strings`]: an argument that is the address of a literal of
+//!   one character or none and of nothing else is the literal, in the readable
+//!   view.
+//!
 //! The type of the place says that it takes characters of one byte: the bytes
 //! `A\0\0\0` are `"A"` or `L"A"`. It says neither that a literal starts there,
 //! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. Nor does
@@ -231,6 +235,23 @@ pub(super) struct Given {
     /// Where its `&g_` starts.
     pub start: usize,
     pub address: u64,
+}
+
+/// A constant that is an argument, or one that a choice makes the argument, for
+/// a `char *`, with the literal a symbol says is there.
+#[derive(Debug, Clone)]
+pub(super) struct Noted {
+    line: usize,
+    /// Its `&g_5000`.
+    at: (usize, usize),
+    address: u64,
+    literal: String,
+    /// Whether it is all of an argument, so that no other value beside it
+    /// asks for a number.
+    argument: bool,
+    /// Whether it is in place of a null pointer.
+    default: bool,
+    before: Before,
 }
 
 impl Context<'_> {
@@ -546,27 +567,120 @@ impl Context<'_> {
     }
 
     /// The literal of one character or none at `address`, where its symbol
-    /// says that one of that size and of `char` is there.
-    fn short_literal(&self, address: u64) -> Option<String> {
-        let size = globals::short_literal(self.set, address)?;
+    /// says that one of that size and of `char` is there, and what ends there.
+    fn short_literal(&self, address: u64) -> Option<(String, Before)> {
+        let (size, before) = globals::short_literal(self.set, address)?;
         let (bytes, _) = self.neighbours?.string_at(address, 2)?;
         let length = bytes.iter().position(|&byte| byte == 0)? as u64 + 1;
-        (length == size).then(|| self.text_there(address)).flatten()
+        let literal = (length == size).then(|| self.text_there(address));
+        Some((literal.flatten()?, before))
     }
 
     /// The edit that says in a comment, in the readable view, which literal of
     /// one character or none starts at the `address` that ends at `end`. It
     /// does not say that it is meant: `f(a, a + 4)` is the end of the array
-    /// before it.
-    fn note_literal(&self, address: u64, text: &str, end: usize, out: &mut Vec<LineEdit>) {
+    /// before it. Of an argument [`Self::meant_strings`] decides on that:
+    /// `passed` gives its line, whether the constant is all of it, not one of
+    /// a choice, and whether it is in place of a null pointer.
+    fn note_literal(
+        &self,
+        address: u64,
+        text: &str,
+        end: usize,
+        passed: Option<(usize, bool, bool)>,
+        out: &mut Vec<LineEdit>,
+    ) {
         if self.neighbours.is_some_and(|world| world.readable())
             && !text[end..].starts_with(" /* ")
-            && let Some(literal) = self.short_literal(address)
+            && let Some((literal, before)) = self.short_literal(address)
         {
             let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
             let start = digits.len() - "&g_".len();
             let shown = format!("{} /* {literal} */", &text[start..end]);
-            own::replace(out, text, start, end, shown, "string");
+            let noted = own::replace(out, text, start, end, shown, "string");
+            if let Some((line, argument, default)) = passed.filter(|_| noted) {
+                self.noted_strings.borrow_mut().push(Noted {
+                    line,
+                    at: (start, end),
+                    address,
+                    literal,
+                    argument,
+                    default,
+                    before,
+                });
+            }
+        }
+    }
+
+    /// Shows the constants [`Self::note_literal`] kept as their literals. A
+    /// symbol says how many bytes the literal has, and nothing ends at its
+    /// address; or another literal does, the constant is in place of a null
+    /// pointer, and the function has no address in that literal, whose end it
+    /// would be. All of a function's uses of an address are shown so, or none:
+    /// `h->n = "6"; id("6") == h->n` compares one object with itself.
+    pub(super) fn meant_strings(
+        &self,
+        lines: &[SourceLine],
+        function: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        const CAST: &str = "(uint64_t)";
+        let mut noted = self.noted_strings.take();
+        noted.sort_by_key(|noted| (noted.address, noted.line, noted.at));
+        noted.dedup_by_key(|noted| (noted.address, noted.line, noted.at));
+        if function.len() != lines.len() {
+            return;
+        }
+        for uses in noted.chunk_by(|one, other| one.address == other.address) {
+            // However the text has the address, in a comment too.
+            let (address, before) = (uses[0].address, uses[0].before);
+            let digits = format!("{address:x}");
+            let said = lines.iter().map(|line| line.text.matches(&digits).count());
+            if said.sum::<usize>() != uses.len() {
+                continue;
+            }
+            let within = |places: std::ops::Range<u64>| {
+                (lines.iter().flat_map(|line| &line.tokens)).any(|token| {
+                    matches!(token.entity, Some(EntityRef::Address { address: at })
+                        if places.contains(&at))
+                })
+            };
+            // `f("a", "a" + 1)`: the end of the literal, or what is behind its
+            // NUL, is one with its start.
+            let size = globals::short_literal(self.set, address).map_or(0, |(size, _)| size);
+            let part = |at: u64| {
+                let digits = format!("{at:x}");
+                lines.iter().any(|line| line.text.contains(&digits))
+            };
+            if within(address + 1..address + size + 1) || (address + 1..=address + size).any(part) {
+                continue;
+            }
+            let meant = match before {
+                Before::Nothing => true,
+                Before::Literal(start) => {
+                    uses.iter().all(|noted| noted.default) && !within(start..address)
+                }
+                Before::Unknown => false,
+            };
+            if !meant {
+                continue;
+            }
+            for noted in uses {
+                let (text, edits) = (&lines[noted.line].text, &mut edits[noted.line]);
+                let (start, end) = noted.at;
+                if !edits.iter().any(|edit| (edit.start, edit.end) == noted.at) {
+                    continue;
+                }
+                // The literal has the type the conversion gives the address.
+                let typed = (edits.iter())
+                    .find(|edit| edit.end == start && edit.text == "(const char *)")
+                    .map(|edit| edit.start);
+                let number = (noted.argument && text[..start].ends_with(CAST))
+                    .then(|| start - CAST.len())
+                    .filter(|_| !edits.iter().any(|edit| edit.end == start));
+                let from = typed.or(number).unwrap_or(start);
+                own::replace(edits, text, from, end, noted.literal.clone(), "string");
+            }
         }
     }
 
@@ -590,7 +704,10 @@ impl Context<'_> {
             let literal = match placeholder(value) {
                 Some(address) if ends => self.text_there(address),
                 Some(address) => {
-                    self.note_literal(address, text, end, out);
+                    let place = value_place(text, start, end, "", ["", ""]);
+                    let default = matches!(place, Some(ValuePlace::NullsDefault { .. }));
+                    let passed = self.line_index.map(|line| (line, whole, default));
+                    self.note_literal(address, text, end, passed, out);
                     continue;
                 }
                 None if whole => cast_literal(value).map(str::to_owned),
@@ -749,10 +866,44 @@ impl Context<'_> {
                 if !string {
                     continue;
                 }
-                self.note_literal(address, text, end, &mut edits[index]);
+                // What a variable or a result is compared with is not known.
+                let default = matches!(place, ValuePlace::NullsDefault { .. });
+                let passed =
+                    (default && is_argument(text, (start, end))).then_some((index, false, true));
+                self.note_literal(address, text, end, passed, &mut edits[index]);
             }
         }
     }
+}
+
+/// Whether the constant at `span` of `text` is an argument of a call by name,
+/// or one a choice that is an argument may give: `f(a, (p != 0 ? p : &g_5000))`.
+fn is_argument(text: &str, span: (usize, usize)) -> bool {
+    let code = code_ranges(text);
+    text[..span.0].match_indices('(').any(|(open, _)| {
+        let name = |c: char| c.is_ascii_alphanumeric() || "_:.->~".contains(c);
+        let callee = &text[text[..open].trim_end_matches(name).len()..open];
+        // `__rol(p, 3)` computes with it.
+        let call = callee.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !matches!(
+                callee,
+                "if" | "while" | "for" | "switch" | "return" | "sizeof"
+            )
+            && !callee.starts_with("__");
+        call && in_code(&code, open)
+            && call_arguments(text, open).is_some_and(|spans| {
+                let around = spans
+                    .iter()
+                    .find(|given| given.0 <= span.0 && span.1 <= given.1);
+                // `f(v2 = p != 0 ? p : &g_5000)` gives it to a variable too.
+                let around = around.filter(|given| !text[given.0..given.1].contains(" = "));
+                around.is_some_and(|&given| {
+                    let mut values = Vec::new();
+                    arms(text, given, 0, &mut values);
+                    values.contains(&span)
+                })
+            })
+    })
 }
 
 /// How the text has an address as a value.
@@ -908,6 +1059,39 @@ mod tests {
             "    v2 = v1 != 0 ? v1 : (uint64_t)&g_5000 + v3;",
         ] {
             assert!(!default(text, "", none), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_constant_that_a_call_is_given_is_an_argument() {
+        for (text, given) in [
+            ("    f(1, (v1 != 0 ? v1 : (uint64_t)&g_5000));", true),
+            (
+                "    v2 = f(v1 != 0 ? v1 : (uint64_t)&g_5000, 3) == v3;",
+                true,
+            ),
+            (
+                "    if (C::f((v1 == 0 ? (uint64_t)&g_5000 : v1)) == 0) {",
+                true,
+            ),
+            ("    v2 = v1 != 0 ? v1 : (uint64_t)&g_5000;", false),
+            ("    return v1 != 0 ? v1 : (uint64_t)&g_5000;", false),
+            ("    if ((v1 != 0 ? v1 : (uint64_t)&g_5000) == v2) {", false),
+            ("    f((v1 != 0 ? v1 : (uint64_t)&g_5000) == v2);", false),
+            ("    f(v2 - (v1 != 0 ? v1 : (uint64_t)&g_5000), 1);", false),
+            ("    f(v2 = v1 != 0 ? v1 : (uint64_t)&g_5000);", false),
+            (
+                "    v2 = __rol((v1 != 0 ? v1 : (uint64_t)&g_5000), 3);",
+                false,
+            ),
+            (
+                "    v2 = (uint64_t)(v1 != 0 ? v1 : (uint64_t)&g_5000);",
+                false,
+            ),
+        ] {
+            let start = text.find("(uint64_t)&g_5000").unwrap();
+            let span = (start, start + "(uint64_t)&g_5000".len());
+            assert_eq!(is_argument(text, span), given, "{text}");
         }
     }
 
