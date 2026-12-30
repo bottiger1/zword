@@ -1940,6 +1940,102 @@ fn a_call_whose_result_decides_says_nothing_of_the_ways_after_it() {
     assert_eq!(whole, [("rdi".into(), named("Dog"))]);
 }
 
+/// `Dog *v1 = next(); if (is_dog(v1)) ...`: the call may ask, but nothing on
+/// the ways after it takes the variable as anything else.
+#[test]
+fn a_call_whose_result_decides_types_what_only_such_places_take() {
+    let found = |lines: &[&str]| {
+        let mut text = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {"];
+        text.extend(lines);
+        text.extend(["    return 0;", "}"]);
+        placed(&mut takers(), &text)
+    };
+    let value = "    uint64_t v1 = sub_900(1);";
+    let asked = "    if ((uint32_t)sub_100(v1) == 0) return 1;";
+    let dog = (vec![], one("v1", named("Dog")));
+    assert_eq!(found(&[value, asked]), dog);
+    let twice = [
+        value,
+        "    if (v1 != 0) sub_100(v1);",
+        "    if ((uint32_t)sub_100(v1) == 0) return 1;",
+    ];
+    assert_eq!(found(&twice), dog);
+    // Something else uses it on one of the ways.
+    for other in [
+        "    *(uint32_t*)(v1 + 0xc) = 1;",
+        "    sub_200(v1);",
+        "    sub_900(v1);",
+        "    sub_100(v1 + 8);",
+        "    rsi = v1;",
+        "    v1 += 8;",
+        "    *(uint64_t*)(rsi + 8) = v1;",
+        "    sub_900(/*?*/ v1);",
+        "    sub_900(&v1);",
+    ] {
+        assert_eq!(found(&[value, asked, other]), (vec![], vec![]), "{other}");
+    }
+    // Loaded where nothing states a type, and at a member of another one.
+    assert_eq!(
+        found(&["    uint64_t v1 = *(uint64_t*)(rsi + 8);", asked]),
+        dog
+    );
+    let mut types = takers();
+    (types.variables).insert(0x1000, HashMap::from([("rsi".to_owned(), named("Dog"))]));
+    let (_, whole) = placed(
+        &mut types,
+        &[
+            "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+            "    uint64_t v1 = *(uint64_t*)(rsi + 0x18);",
+            asked,
+            "    return 0;",
+            "}",
+        ],
+    );
+    assert_ne!(whole, one("v1", named("Dog")));
+    // What only the code of a callee takes, not what is stated.
+    let text = [
+        ("uint64_t sub_1000(uint64_t rdi) {", None),
+        (value, None),
+        ("    if ((uint32_t)sub_500(v1) == 0) return 1;", None),
+        ("    return 0;", None),
+        ("}", None),
+    ];
+    let taker = [
+        ("uint32_t sub_500(uint64_t rdi) {", None),
+        ("    sub_100(rdi);", None),
+        ("    return 1;", None),
+        ("}", None),
+    ];
+    let graph = Graph::default().add(0x1000, &text).add(0x500, &taker);
+    let mut types = takers();
+    let solved = Propagator::new(&graph, &mut types, 8)
+        .solve(0x1000, Mode::Full, MAX_DEPTH)
+        .expect("solved");
+    assert!(solved.facts.is_empty(), "{:?}", solved.facts);
+    // The value is stated to be of a derived class, or no pointer to one.
+    for stated in [named("Puppy"), named("Cat"), int()] {
+        let mut types = takers().sign(0x400, Some(stated.clone()), &[]);
+        let (_, whole) = placed(
+            &mut types,
+            &[
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    uint64_t v1 = sub_400();",
+                asked,
+                "    return 0;",
+                "}",
+            ],
+        );
+        assert_ne!(whole, one("v1", named("Dog")), "{stated:?}");
+    }
+    // A second value nothing is known of, and a parameter: its callers'.
+    let second = "    if (rsi != 0) v1 = sub_900(2);";
+    assert_eq!(found(&[value, second, asked]), (vec![], vec![]));
+    assert_eq!(
+        found(&["    if ((uint32_t)sub_100(rdi) == 0) return 1;"]),
+        (vec![], vec![])
+    );
+}
+
 /// What `lines`, the body of a function given a pointer to a function in `rdx`,
 /// is found to hold text in.
 fn holds_text(lines: &[&str], types: &mut Types) -> Vec<String> {

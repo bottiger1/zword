@@ -12301,6 +12301,40 @@ impl Context<'_> {
     }
 }
 
+impl Context<'_> {
+    /// Whether each variable a PDB has in a register from code in `span` on, in
+    /// the function at `entry`, is as `fits` says.
+    fn begun(
+        &self,
+        entry: u64,
+        span: std::ops::RangeInclusive<u64>,
+        fits: &dyn Fn(&Value) -> bool,
+    ) -> bool {
+        let Some(signature) = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(entry))
+        else {
+            return true;
+        };
+        let value = store::unpack(&signature.value);
+        let begins = |range: &Value| {
+            // The register, whether it is doubtful, and pairs of an offset
+            // and a length.
+            let Some(range) = range.as_array() else {
+                return false;
+            };
+            let live = range.get(2..).unwrap_or_default();
+            (live.chunks(2)).any(|live| {
+                (live[0].as_i64())
+                    .is_some_and(|start| span.contains(&entry.wrapping_add_signed(start)))
+            })
+        };
+        (value["registers"].as_array().into_iter().flatten()).all(|local| {
+            fits(local) || !(local["ranges"].as_array().into_iter().flatten()).any(begins)
+        })
+    }
+}
+
 impl flow::Stated for Context<'_> {
     fn variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty> {
         self.stated_variables(entry, artifact)
@@ -12623,28 +12657,26 @@ impl flow::Stated for Context<'_> {
     }
 
     fn text_from(&self, entry: u64, at: u64) -> bool {
-        let Some(signature) = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(entry))
-        else {
-            return true;
-        };
-        let value = store::unpack(&signature.value);
-        let begins = |range: &Value| {
-            // The register, whether it is doubtful, and pairs of an offset
-            // and a length.
-            let Some(range) = range.as_array() else {
-                return false;
-            };
-            let live = range.get(2..).unwrap_or_default();
-            (live.chunks(2))
-                .any(|live| live[0].as_i64() == Some(at.wrapping_sub(entry).cast_signed()))
-        };
-        let text = |local: &Value| {
+        self.begun(entry, at..=at, &|local| {
             local["parameter"] == true || local["kind"] == "pointer" && local["to"] == 1
+        })
+    }
+
+    fn held_as(&self, entry: u64, from: u64, to: u64, ty: &Ty) -> bool {
+        // One of fewer bytes holds no pointer.
+        let small =
+            |local: &Value| (local["size"].as_u64()).is_some_and(|size| (1..8).contains(&size));
+        let bytes = self.pointee_size(ty);
+        // Those that begin with the value are it. Without one it may be any
+        // that begins later, behind a move to another register.
+        let to = match self.begun(entry, from..=from, &small) {
+            true => to,
+            false => from,
         };
-        (value["registers"].as_array().into_iter().flatten()).all(|local| {
-            text(local) || !(local["ranges"].as_array().into_iter().flatten()).any(begins)
+        self.begun(entry, from..=to, &|local| {
+            // A `void *` has no size there.
+            small(local)
+                || local["kind"] == "pointer" && bytes.is_some() && local["to"].as_u64() == bytes
         })
     }
 
@@ -17557,6 +17589,17 @@ mod tests {
         lines: &[SourceLine],
         world: Option<&dyn flow::World>,
     ) -> Applied {
+        rec_applied_with(prototypes, lines, world, &Value::Null)
+    }
+
+    /// [`rec_applied_in`] where a PDB has the locals `registers` of the
+    /// function.
+    fn rec_applied_with(
+        prototypes: &[(&str, &str)],
+        lines: &[SourceLine],
+        world: Option<&dyn flow::World>,
+        registers: &Value,
+    ) -> Applied {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct rec { char *cur; char *end; unsigned char *up; unsigned long ul; double d; \
@@ -17587,11 +17630,11 @@ mod tests {
                     *reference = spelled.contains('&');
                 }
             }
-            set.insert_for_tests(
-                store::SIGNATURE,
-                address,
-                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
-            );
+            let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            if *address == "0x1000" && !registers.is_null() {
+                value["registers"] = registers.clone();
+            }
+            set.insert_for_tests(store::SIGNATURE, address, entry(value));
         }
         let pointer = store::ty_to_json(
             &c::parse_type("struct rec *", &abi, &store::SetResolver::new(&set)).unwrap(),
@@ -17634,6 +17677,103 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// `if (check(v1))`: what the call takes is what the variable is, unless
+    /// the PDB has a local of another type in its register.
+    #[test]
+    fn what_only_a_deciding_call_takes_is_not_a_local_of_another_type() {
+        let shown = |registers: Value| {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi) {",
+                "    uint64_t v1 = sub_900(1);",
+                "    if ((uint32_t)sub_2300(v1) == 0) return 1;",
+                "    return 0;",
+                "}",
+            ];
+            let mut lines = texts.map(|text| crate::types::flow::tests::stored(text, None));
+            // The call at 0x1020 is the last thing that has it.
+            lines[2] = crate::types::flow::tests::stored(texts[2], Some(0x1020));
+            lines[1].source = Some(crate::decompile::SourceSpan {
+                address: 0x1010,
+                size: 5,
+                bytes: "e800000000".to_owned(),
+            });
+            let prototypes = [
+                ("0x1000", "unsigned long run(unsigned long k)"),
+                ("0x2300", "unsigned int check(struct one *s)"),
+            ];
+            let applied = rec_applied_with(&prototypes, &lines, None, &registers);
+            edited(&texts, &applied).join("\n")
+        };
+        let local = |kind: &str, to: u64, from: u64| json!([{"name": "it", "kind": kind, "size": 8, "to": to, "ranges": [["rax", 0, from, 4]]}]);
+        let two = |kind: &str, to: u64, from: u64| {
+            let mut both = local("pointer", 8, 0x15);
+            both.as_array_mut()
+                .unwrap()
+                .extend(local(kind, to, from).as_array().unwrap().clone());
+            both
+        };
+        for registers in [
+            Value::Null,
+            local("pointer", 8, 0x15),
+            local("integer", 0, 0x25),
+            // What has no room for a pointer is another variable.
+            json!([{"name": "n", "kind": "integer", "size": 4, "ranges": [["rbx", 0, 0x15, 4]]}]),
+            // The one that begins with the value is it.
+            two("pointer", 8, 0x18),
+        ] {
+            let text = shown(registers);
+            assert!(text.contains("struct one *v1 = "), "{text}");
+        }
+        for registers in [
+            local("pointer", 16, 0x15),
+            local("integer", 0, 0x15),
+            // Behind a move to the register the call has it in.
+            local("pointer", 0, 0x18),
+            two("pointer", 16, 0x15),
+        ] {
+            let text = shown(registers);
+            assert!(text.contains("uint64_t v1 = "), "{text}");
+        }
+    }
+
+    /// Each value of the variable is the local that begins with it.
+    #[test]
+    fn each_value_a_deciding_call_takes_is_a_local_of_its_type() {
+        let shown = |second: Value| {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi) {",
+                "    uint64_t v1;",
+                "    v1 = 0;",
+                "    if (rdi != 0) v1 = sub_900(2);",
+                "    if ((uint32_t)sub_2300(v1) == 0) return 1;",
+                "    return 0;",
+                "}",
+            ];
+            let stored = crate::types::flow::tests::stored;
+            let mut lines = texts.map(|text| stored(text, None));
+            lines[4] = stored(texts[4], Some(0x1040));
+            for (line, address) in [(2, 0x1010), (3, 0x1030)] {
+                lines[line].source = Some(crate::decompile::SourceSpan {
+                    address,
+                    size: 5,
+                    bytes: "e800000000".to_owned(),
+                });
+            }
+            let prototypes = [
+                ("0x1000", "unsigned long run(unsigned long k)"),
+                ("0x2300", "unsigned int check(struct one *s)"),
+            ];
+            let first = json!({"name": "a", "kind": "pointer", "size": 8, "to": 8, "ranges": [["rax", 0, 0x15, 4]]});
+            let applied = rec_applied_with(&prototypes, &lines, None, &json!([first, second]));
+            edited(&texts, &applied).join("\n")
+        };
+        let local = |kind: &str, to: u64| json!({"name": "b", "kind": kind, "size": 8, "to": to, "ranges": [["rax", 0, 0x35, 4]]});
+        let text = shown(local("pointer", 8));
+        assert!(text.contains("struct one *v1;"), "{text}");
+        let text = shown(local("integer", 0));
+        assert!(text.contains("uint64_t v1;"), "{text}");
     }
 
     /// C has no difference of a number and a pointer: the call has its

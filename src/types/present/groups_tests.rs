@@ -284,6 +284,47 @@ fn a_type_rests_on_the_value_or_a_use_of_it() {
     assert!(!split("sub_6000(rdx)", takes));
 }
 
+/// What a call that decides how the run goes on takes is that also where a test
+/// may find it null, if no place takes it as anything else.
+#[test]
+fn a_value_only_a_deciding_call_takes_has_a_variable() {
+    let body = |test: &'static str| {
+        [
+            "    uint64_t v1;",
+            "    v1 = *(uint64_t*)(rcx + 8);",
+            "    if (*(uint32_t*)(v1 + 4) != 0) return 0;",
+            "    v1 = *(uint64_t*)(rdx + 8);",
+            "    if ((uint32_t)sub_4000(v1) == 0) return 0;",
+            test,
+            "    return sub_3000(1);",
+        ]
+    };
+    let text = returning(&body("    if (v1 == 0) return 0;"));
+    assert!(
+        text.contains("struct conn *v1") && text.contains("struct inner *v2 = "),
+        "{text}"
+    );
+    let same = returning(&[
+        "    uint64_t v1;",
+        "    v1 = sub_3000(1);",
+        "    if (v1 == 0) return 0;",
+        "    if ((uint32_t)sub_4000(v1) == 0) return 0;",
+        "    v1 = *(uint64_t*)(rdx + 8);",
+        "    if ((uint32_t)sub_4000(v1) == 0) return 0;",
+        "    v1 = *(uint64_t*)(rdx + 16);",
+        "    if ((uint32_t)sub_4000(v1) == 0) return 0;",
+        "    return sub_3000(1);",
+    ]);
+    assert!(
+        ["v1", "v2", "v3"]
+            .iter()
+            .all(|name| same.contains(&format!("struct inner *{name}"))),
+        "{same}"
+    );
+    let text = returning(&body("    if ((uint32_t)sub_7000(v1) == 0) return 0;"));
+    assert!(!text.contains("struct inner *v"), "{text}");
+}
+
 #[test]
 fn a_value_given_another_way_keeps_the_variable() {
     let mut body = TWO;
