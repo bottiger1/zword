@@ -869,14 +869,21 @@ fn separate_numbers(lanes: &mut Lanes<'_>) -> HashSet<ValueId> {
 
 /// Whether `arg` is a vector register no text shows whole: an instruction
 /// read it since it was written and it is no scalar by itself, so at the call
-/// it holds what a computation left there; or it holds a number written into
-/// its low lane, and the number is what the text shows.
+/// it holds what a computation left there, as a join of joins does (what a
+/// loop's rounds left); or it holds a number written into its low lane, and
+/// the number is what the text shows.
 fn spare_vector(function: &Function, arg: &Arg) -> bool {
     let ArgLoc::Register(var) = arg.loc;
+    let joins = || match &function.value(arg.value).op {
+        Op::Phi { inputs, .. } => (inputs.iter()).any(|&(_, input)| {
+            input != arg.value && matches!(function.value(input).op, Op::Phi { .. })
+        }),
+        _ => false,
+    };
     function.value(arg.value).bits == 128
         && function.var_name(var).starts_with("xmm")
         && match super::calls::float_lane(function, arg.value) {
-            Some((shown, _)) => shown != arg.value,
+            Some((shown, _)) => shown != arg.value || arg.spare && joins(),
             None => arg.spare,
         }
 }
@@ -901,7 +908,9 @@ fn site_reads(function: &Function, site: &CallSite, read: &mut impl FnMut(ValueI
     for arg in &site.args {
         if !spare_vector(function, arg) {
             read(arg.value);
-        } else if let Some((shown, _)) = super::calls::float_lane(function, arg.value) {
+        } else if let Some((shown, _)) = super::calls::float_lane(function, arg.value)
+            && shown != arg.value
+        {
             read(shown);
         }
     }

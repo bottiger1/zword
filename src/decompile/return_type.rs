@@ -686,7 +686,12 @@ pub(crate) fn classify(
                     integer |= super::summary::returned_value(function, var, value);
                 }
                 RetLoc::Vector(var) if Some(var) == xmm0 => {
-                    if function.sysv_float_returns {
+                    if function
+                        .float_result
+                        .is_some_and(|settled| settled.computed)
+                    {
+                        certain = !function.float_result.is_some_and(|settled| settled.unsure);
+                    } else if function.sysv_float_returns {
                         match super::emit::sysv_float_result(function, var, value) {
                             // A load is made for a volatile read nothing
                             // uses as well.
@@ -711,11 +716,6 @@ pub(crate) fn classify(
                                 }
                             }
                         }
-                    } else if function
-                        .float_result
-                        .is_some_and(|settled| settled.computed)
-                    {
-                        certain = true;
                     } else if super::summary::returned_value(function, var, value) {
                         // What XMM0 holds is classified as under System V
                         // (the classification names no convention): a value
@@ -1001,6 +1001,10 @@ pub(crate) fn classify(
     if beside && !unrendered && matches!(double, Double::No | Double::Argument) {
         double = Double::Value;
     }
+    let unsure = shows_float && function.float_result.is_some_and(|settled| settled.unsure);
+    if unsure && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
     if !unrendered
         && !shared
         && pair.is_none()
@@ -1215,7 +1219,7 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
-        floats: pair.is_some() || contended_float,
+        floats: pair.is_some() || contended_float || unsure,
     })
 }
 

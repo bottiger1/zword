@@ -1260,16 +1260,17 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &["    return /*?*/ (uint32_t)r8 + 1;\n"],
         &["/*double*/", "double sub_"],
     );
-    // A double loaded for one return: the other returns the one it stores.
+    // A constant loaded for one return: the other returns the double it stores.
     expect(
         &pe,
         "0x140001240",
         "complete",
         &[
-            "    if (rcx != 0) return /*?*/ 3.0 /* 0x140002008 */;\n",
-            "    g_140003000 = v1;\n    return /*?*/ v1;\n",
+            "double sub_140001240(uint32_t rcx, int32_t rdx) {\n",
+            "    if (rcx != 0) return 3.0 /* 0x140002008 */;\n",
+            "    g_140003000 = v1;\n    return v1;\n",
         ],
-        &["is not rendered"],
+        &["is not rendered", "/*?*/"],
     );
     // A double a callee that keeps XMM0 reads, still there at the return:
     // the double or the callee's result may be the result.
