@@ -119,6 +119,7 @@ mod signed;
 mod stack;
 mod steps;
 mod strings;
+pub(super) use strings::literal_length;
 mod sums;
 mod virtuals;
 
@@ -675,6 +676,9 @@ struct Context<'a> {
     /// written to them ([`flow::Solved::numbers`]): one that holds a sum is
     /// still the place that sum reaches ([`Context::plan_sums`]).
     number_pointers: HashSet<String>,
+    /// Those of [`Self::vars`] that are pointers to text as a literal is given
+    /// to them.
+    literals: HashSet<String>,
     /// The variables whose type in `vars` is one shown for the line only
     /// ([`flow::Solved::lines`]), not what the text declares.
     placed: std::collections::BTreeSet<String>,
@@ -1701,6 +1705,7 @@ fn apply_under(
         retyped: HashMap::new(),
         frame_numbers: BTreeMap::new(),
         number_pointers: HashSet::new(),
+        literals: HashSet::new(),
         placed: std::collections::BTreeSet::new(),
         held: HashMap::new(),
         touched: HashMap::new(),
@@ -1971,9 +1976,13 @@ fn apply_under(
         .map(|(name, _)| name)
         .collect();
     for name in &numbers {
+        let fact = &travelled.solved.numbers[*name];
+        if fact.chain.iter().any(|step| step == flow::OF_LITERAL) {
+            context.literals.insert((*name).clone());
+        }
         let var = Var {
             name: None,
-            ty: travelled.solved.numbers[*name].ty.clone(),
+            ty: fact.ty.clone(),
             source: PROPAGATED.to_owned(),
         };
         context.vars.insert((*name).clone(), var);
@@ -12443,6 +12452,49 @@ impl flow::Stated for Context<'_> {
         self.points_to_plain_number(ty)
     }
 
+    fn to_char(&self, ty: &Ty) -> bool {
+        self.points_to_char(ty)
+    }
+
+    fn text(&self) -> Option<Ty> {
+        Some(Ty::Pointer {
+            to: Box::new(Ty::Qualified {
+                ty: Box::new(Ty::Base {
+                    name: "char".to_owned(),
+                    size: 1,
+                    encoding: Encoding::SignedChar,
+                }),
+                is_const: true,
+                is_volatile: false,
+            }),
+            size: self.abi.pointer_size,
+            reference: false,
+        })
+    }
+
+    fn takes_text(&self, ty: &Ty) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return false;
+        };
+        let constant = matches!(self.qualifiers(&to), Some((true, false)));
+        constant && (self.strip(&to) == Ty::Void || self.points_to_char(ty))
+    }
+
+    fn text_param(&self, signature: &Signature, index: usize) -> bool {
+        let Some(taken) = signature.params.get(..=index) else {
+            // One of `...`, or one left over that the call does not show.
+            return true;
+        };
+        // As in `param`, which also asks that the call has as many.
+        let printed = self.hidden_return(signature) == Ok(None)
+            && (taken.iter()).all(|(_, ty)| integer_class(ty, &self.abi, &self.resolvers, 0));
+        printed && self.takes_text(&taken[index].1)
+    }
+
+    fn literal(&self, address: u64) -> bool {
+        self.short_literal(address).is_some()
+    }
+
     fn same(&self, a: &Ty, b: &Ty) -> bool {
         self.canonical(a, 0) == self.canonical(b, 0)
     }
@@ -17484,6 +17536,109 @@ mod tests {
                 assert!(text.contains(shown), "{shown}: {text}");
             }
             assert!(!text.contains(not), "{not}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_variable_of_literals_is_a_pointer_to_text() {
+        for (body, shown) in [
+            // One of two.
+            (
+                &[
+                    "    uint64_t v1;",
+                    "    if (rsi > 3) {",
+                    "        v1 = (uint64_t)\"low\";",
+                    "    } else {",
+                    "        v1 = (uint64_t)\"high\";",
+                    "    }",
+                    "    sub_9000(v1);",
+                    "    return 0;",
+                ][..],
+                &["const char *v1;", "v1 = \"low\";", "v1 = \"high\";"][..],
+            ),
+            // Beside a `char *` of a structure.
+            (
+                &[
+                    "    uint64_t v1 = *(uint64_t*)rdi;",
+                    "    if (v1 == 0) v1 = (uint64_t)\"none\";",
+                    "    sub_9000(v1);",
+                    "    return 0;",
+                ],
+                &["const char *v1 = s->cur;", "v1 = \"none\";"],
+            ),
+            // Written through.
+            (
+                &[
+                    "    uint64_t v1 = *(uint64_t*)rdi;",
+                    "    if (v1 == 0) v1 = (uint64_t)\"none\";",
+                    "    if (rsi == 3) *(uint8_t*)(v1 + 2) = 0;",
+                    "    return 0;",
+                ],
+                &["uint64_t v1 = ", "v1 = (uint64_t)\"none\";"],
+            ),
+            // Returned by a function that returns a number.
+            (
+                &[
+                    "    uint64_t v1 = (uint64_t)\"low\";",
+                    "    if (rsi > 3) v1 = (uint64_t)\"high\";",
+                    "    return v1;",
+                ],
+                &["uint64_t v1 = (uint64_t)\"low\";", "return v1;"],
+            ),
+            // Half of the address.
+            (
+                &[
+                    "    uint64_t v1 = (uint64_t)\"low\";",
+                    "    if (rsi > 3) v1 = (uint64_t)\"high\";",
+                    "    sub_9000((uint32_t)v1);",
+                    "    return 0;",
+                ],
+                &["uint64_t v1 = (uint64_t)\"low\";"],
+            ),
+            // A copy that goes on as a number.
+            (
+                &[
+                    "    uint64_t v1 = (uint64_t)\"low\";",
+                    "    if (rsi > 3) v1 = (uint64_t)\"high\";",
+                    "    uint64_t v2 = v1;",
+                    "    if (rsi > 5) v2 = rsi;",
+                    "    sub_9000(v1, v2);",
+                    "    return 0;",
+                ],
+                &["uint64_t v1 = (uint64_t)\"low\";", "uint64_t v2 = v1;"],
+            ),
+            // Beside a number.
+            (
+                &[
+                    "    uint64_t v1 = *(uint64_t*)(rdi + 0x18);",
+                    "    if (v1 == 0) v1 = (uint64_t)\"none\";",
+                    "    sub_9000(v1);",
+                    "    return 0;",
+                ],
+                &["uint64_t v1 = s->ul;", "v1 = (uint64_t)\"none\";"],
+            ),
+            // Beside bytes, which are no text.
+            (
+                &[
+                    "    uint64_t v1 = *(uint64_t*)(rdi + 0x10);",
+                    "    if (v1 == 0) v1 = (uint64_t)\"none\";",
+                    "    sub_9000(v1);",
+                    "    return 0;",
+                ],
+                &["uint64_t v1 = ", "v1 = (uint64_t)\"none\";"],
+            ),
+        ] {
+            let mut texts = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {"];
+            texts.extend(body);
+            texts.push("}");
+            let prototypes = [(
+                "0x1000",
+                "unsigned long run(struct rec *s, unsigned long k)",
+            )];
+            let text = rec_texts(&prototypes, &texts).0.join("\n");
+            for shown in shown {
+                assert!(text.contains(shown), "{shown}: {text}");
+            }
         }
     }
 
