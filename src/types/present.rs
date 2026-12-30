@@ -17285,6 +17285,49 @@ mod tests {
         assert_eq!(shown(4), texts[4]);
     }
 
+    /// So has a member copied, and either copied to a pointer to an inferred
+    /// structure.
+    #[test]
+    fn a_member_copied_to_a_pointer_of_another_type_has_a_cast() {
+        for (kept, value, expected) in [
+            ("struct s_1000_1 *", "rdi", "c"),
+            ("struct s_1000_1 *", "*(uint64_t*)(rdi + 0x8)", "c->next"),
+            ("uint32_t *", "*(uint64_t*)(rdi + 0x8)", "c->next"),
+        ] {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {".to_owned(),
+                format!("    {kept}v4;"),
+                "    *(uint32_t*)(rdi + 4) = 2;".to_owned(),
+                "    if (rsi != 0) {".to_owned(),
+                format!("        v4 = ({kept})(uint64_t)0x5000;"),
+                "    } else {".to_owned(),
+                format!("        v4 = {value};"),
+                "    }".to_owned(),
+                "    return (uint64_t)v4;".to_owned(),
+                "}".to_owned(),
+            ];
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .map(|text| crate::types::flow::tests::stored(text, None))
+                .collect();
+            let applied = apply(
+                &set(),
+                &"a".repeat(64),
+                0x1000,
+                &"b".repeat(64),
+                &lines,
+                &[],
+                &lines,
+                None,
+                None,
+            )
+            .unwrap();
+            let shown = |line: usize| references::shown(&lines[line], &applied.edits[line]).text;
+            assert_eq!(shown(1), texts[1]);
+            assert_eq!(shown(6), format!("        v4 = ({kept}){expected};"));
+        }
+    }
+
     /// Accesses through a variable the text declares as a typed pointer
     /// step by its element, in each form the printer writes; a member read
     /// as another kind of value, and a declaration, are left alone; a type

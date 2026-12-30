@@ -967,7 +967,7 @@ impl Context<'_> {
         };
         let places = self.with_frame(&code, places);
         self.stored_floats(&code, text, edits);
-        self.copied_pointers(&code, edits);
+        self.copied_pointers(&code, &places, edits);
         self.stored_enum(&code, text, &places, edits);
         let named = !self.retyped.is_empty()
             && (values(&code)
@@ -1157,44 +1157,72 @@ impl Context<'_> {
 
     /// Converts a pointer the text now declares as one to a structure where
     /// it is copied to a variable that stays the pointer to a number the
-    /// stored text declares: `v2 = (uint32_t *)v1;` for a `struct E *v1`.
-    /// C++ has no such copy without it, and the address is the same.
-    fn copied_pointers(&self, code: &str, edits: &mut Vec<LineEdit>) {
+    /// stored text declares: `v2 = (uint32_t *)v1;` for a `struct E *v1`, and
+    /// any pointer copied to one that points to an inferred structure. The
+    /// pointer is a variable or a member (`v2 = (uint32_t *)p->next;`). C++
+    /// has no such copy without it, and the address is the same.
+    fn copied_pointers(&self, code: &str, places: &[Place], edits: &mut Vec<LineEdit>) {
         for step in moves(code) {
             let target = &code[step.place.0..step.place.1];
             let (from, to) = step.value;
             let value = code[from..to].trim();
-            let Some(declared @ fields::Declared::Pointer { element, .. }) =
+            let Some(declared @ (fields::Declared::Pointer { .. } | fields::Declared::Struct(_))) =
                 (self.decls.get(target)).and_then(|decl| decl.declared.as_ref())
             else {
                 continue;
             };
-            if element == "void"
+            let to = from + code[from..to].trim_end().len();
+            let start = to - value.len();
+            // A member the types name in place of what the code reads. The
+            // address of a table stays as it is.
+            let member = places.iter().find(|place| {
+                (place.start, place.end) == (start, to)
+                    && place.bytes == 8
+                    && !place.member.ends_with(virtuals::TABLE)
+                    && !place.member.starts_with(['&', '*', '('])
+            });
+            if matches!(declared, fields::Declared::Pointer { element, .. } if element == "void")
                 || self.retyped.contains_key(target)
                 || self.replaced.contains_key(target)
-                || !self.own_declaration(value)
+                || member.is_none() && !self.own_declaration(value)
             {
                 continue;
             }
-            let Some(Ty::Pointer { to: own, .. }) =
-                self.vars.get(value).map(|var| self.strip(&var.ty))
-            else {
+            let own = match member {
+                Some(place) => Some(self.strip(&place.ty)),
+                None => self.vars.get(value).map(|var| self.strip(&var.ty)),
+            };
+            let Some(Ty::Pointer { to: pointee, .. }) = &own else {
                 continue;
             };
-            if self.aggregate(&own).is_none() {
+            let other = match declared {
+                fields::Declared::Struct(_) => {
+                    own.as_ref().is_some_and(|own| self.points_to_value(own))
+                }
+                _ => self.aggregate(pointee).is_some(),
+            };
+            if !other {
                 continue;
             }
-            let from = to - code[from..to].trim_start().len();
+            let spelled = format!("({})", declared.spelled().replace("* *", "**"));
+            if let Some(place) = member {
+                if let Some(edit) = (edits.iter_mut())
+                    .find(|edit| (edit.start, edit.end) == (start, to) && edit.text == place.member)
+                {
+                    edit.text.insert_str(0, &spelled);
+                }
+                continue;
+            }
             // One that is converted already.
             if (edits.iter()).any(|edit| {
-                edit.start == from && (edit.end == from || edit.text.starts_with(['(', '&']))
+                edit.start == start && (edit.end == start || edit.text.starts_with(['(', '&']))
             }) {
                 continue;
             }
             let cast = LineEdit {
-                start: from,
-                end: from,
-                text: format!("({})", declared.spelled().replace("* *", "**")),
+                start,
+                end: start,
+                text: spelled,
                 kind: "variable",
                 was: String::new(),
             };
