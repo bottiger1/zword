@@ -611,12 +611,13 @@ pub struct DebugInfo {
     pub register_locals: BTreeMap<u64, Option<Vec<RegisterLocal>>>,
 }
 
-/// A variable or parameter of a function itself (not of one inlined there)
-/// and the code in which registers hold it.
+/// A variable or parameter of a function, or of one inlined there, and the code in which registers hold it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegisterLocal {
     pub name: String,
     pub parameter: bool,
+    /// It is one of a function inlined there: only what it holds counts.
+    pub inlined: bool,
     /// It has a place in memory too, or its address is taken: a register
     /// then only holds what it was at one time.
     pub memory: bool,
@@ -626,6 +627,8 @@ pub struct RegisterLocal {
     pub signed: bool,
     /// The bytes of what a pointer points to; 0 where they are not known.
     pub to: u64,
+    /// The type of a pointer or an `enum`, which `kind` and `size` do not say.
+    pub ty: Option<Ty>,
     /// The code of the block it is declared in; `None` for the function.
     pub block: Option<(u64, u64)>,
     pub ranges: Vec<RegisterRange>,

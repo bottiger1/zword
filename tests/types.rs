@@ -2230,8 +2230,12 @@ fn memory_a_call_returns_is_what_the_member_it_is_kept_in_says() {
             ("give_marks", "uint64_t"),
         ] {
             let text = text(name);
+            // Its PDB says what the source declares: `Named *named`.
+            let recorded = name == "keep_named" && text.contains(" *named = ");
+            let kind = if recorded { "struct Named *" } else { kind };
             assert_eq!(kinds(&text), [kind], "{name}:\n{text}");
         }
+        assert!(msvc("keep_named").contains("struct Named *named = take("));
         // The elements are those the source writes.
         let filled = text("fill_items");
         assert!(filled.contains(".size = "), "{filled}");

@@ -8,7 +8,9 @@
 //!
 //! Of several functions of one name C++ takes the one whose parameters are
 //! nearest to the arguments. Where that need not be the callee, the pointer
-//! is converted to what the callee takes: `feed((struct Animal *)d)`.
+//! is converted to what the callee takes: `feed((struct Animal *)d)`. So is a
+//! variable of the type a PDB has for it, where the place takes a pointer to
+//! something else or a number.
 
 use super::references::{Shown, shown};
 use super::{
@@ -164,10 +166,20 @@ impl Context<'_> {
                         }
                     }
                 } else if let Some(own) = own {
+                    if self.record_typed.contains(code[from..to].trim())
+                        && matches!(own, Ty::Pointer { .. })
+                        && matches!(self.strip(&ty), Ty::Base { size: 8, encoding, .. }
+                            if matches!(encoding, Encoding::Signed | Encoding::Unsigned))
+                    {
+                        changes.push((from, INTEGER_CAST.to_owned()));
+                        continue;
+                    }
                     let to_type = format!("({})", c::render(&self.strip(&ty), ""));
                     let cast = if self.moved(&own, &ty) {
                         to_type + "(void *)"
-                    } else if apart && self.points_to_value(&ty) && !self.given_as_it_is(&own, &ty)
+                    } else if (apart || self.record_typed.contains(code[from..to].trim()))
+                        && self.points_to_value(&ty)
+                        && !self.given_as_it_is(&own, &ty)
                         || !code[from..to].starts_with(&to_type)
                             && (others.iter()).any(|other| self.may_choose(&own, &ty, other))
                     {

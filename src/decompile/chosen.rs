@@ -13,6 +13,8 @@
 //! conditional would be long or hold another one, and beside a second `if` of
 //! the same condition, which a reader takes in as one choice of two values.
 
+use std::collections::BTreeMap;
+
 use super::guesses::{closing, code_ranges, ident_byte, identifier_places};
 use super::truth::{header, masked};
 use super::unread_text::mentions;
@@ -20,14 +22,18 @@ use super::unread_text::mentions;
 /// No longer than this, its indentation aside.
 const LONGEST: usize = 100;
 
-/// Writes the choices of the text `lines` as conditional expressions.
-pub(super) fn apply(lines: &mut Vec<String>) {
+/// Writes the choices of the text `lines` as conditional expressions. `joined`
+/// gets one more for a variable where two of its assignments become one.
+pub(super) fn apply(lines: &mut Vec<String>, joined: &mut BTreeMap<String, usize>) {
     let Some(header) = header(lines) else {
         return;
     };
     let mut at = header + 1;
     while at + 4 < lines.len() {
         if let Some(line) = chosen(lines, header, at) {
+            if let Some((name, _)) = assignment(&lines[at + 1]) {
+                *joined.entry(name.to_owned()).or_default() += 1;
+            }
             lines.splice(at..at + 5, [line]);
             if declare_there(lines, header, at) {
                 continue;

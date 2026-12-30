@@ -1008,6 +1008,8 @@ pub struct Session<'a> {
     /// The locals a PDB names in the text last shown, for the end of its
     /// readable view (`crate::types::register_locals`).
     pub(crate) local_names: RefCell<crate::types::register_locals::Names>,
+    /// The locals of the text last typed, by its function and artifact.
+    pub(crate) planned_locals: RefCell<Option<PlannedLocals>>,
     /// Which lines of the text last shown are stored ones; `None` before a
     /// view shows a text.
     pub shown_lines: RefCell<Option<shown_lines::ShownLines>>,
@@ -1015,6 +1017,10 @@ pub struct Session<'a> {
     /// ([`DecompileOptions::cut_when_shown`]).
     pub asked_page: RefCell<Option<shown_lines::AskedPage>>,
 }
+
+/// What `crate::types::register_locals::plan` says of the function at an entry
+/// in the text of a decompilation artifact.
+pub(crate) type PlannedLocals = (u64, String, crate::types::register_locals::Names);
 
 /// The stored lines (with their tokens and call sites) that a
 /// [`decompile`] answer returned, kept by its session so that the
@@ -1158,6 +1164,7 @@ impl<'a> Session<'a> {
             stack_types: RefCell::new(None),
             given_way: RefCell::new(None),
             local_names: RefCell::default(),
+            planned_locals: RefCell::default(),
             shown_lines: RefCell::new(None),
             asked_page: RefCell::new(None),
         }

@@ -529,6 +529,8 @@ impl Import {
                 object.remove("virtuals");
                 object.remove("virtual_types");
                 object.remove("registers");
+                object.remove("elsewhere");
+                object.remove("code_bytes");
             }
             value = store::pack(unpacked);
             size = measure(&value);
@@ -1077,9 +1079,32 @@ fn convert_entries(
         if frames
             && functions == 1
             && let Some(Some(held)) = info.register_locals.get(&function.low)
-            && held.iter().any(|local| !local.parameter)
+            && let Some(bytes) = function
+                .high
+                .and_then(|high| high.checked_sub(function.low))
         {
-            value["registers"] = super::register_locals::to_json(function.low, held);
+            value["code_bytes"] = json!(bytes);
+            if !held.is_empty() {
+                value["registers"] = super::register_locals::to_json(function.low, held);
+            }
+            // The types of what may hold an address at a place that is not in
+            // `registers`: in memory, or not known.
+            let mut elsewhere: Vec<Value> = Vec::new();
+            for local in &function.locals {
+                let registers = held
+                    .iter()
+                    .any(|of| of.name == local.name && !of.memory && !of.inlined);
+                let word = one_value(&local.ty, true, &resolver, 0)
+                    && layout::size_align(&local.ty, abi, &resolver)
+                        .is_none_or(|(size, _)| size == 8);
+                let ty = store::ty_to_json(&local.ty);
+                if word && !registers && !elsewhere.contains(&ty) {
+                    elsewhere.push(ty);
+                }
+            }
+            if !elsewhere.is_empty() {
+                value["elsewhere"] = json!(elsewhere);
+            }
         }
         if !slots.is_empty() {
             value["slots"] = json!(slots);

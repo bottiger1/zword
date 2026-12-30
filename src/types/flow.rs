@@ -29,7 +29,9 @@
 //!
 //! What a place takes a variable as holds on the lines every way to which
 //! passes that place, but for a call that may only ask what the object is
-//! ([`Call::decides`]) or is given a declared base class as a derived one ([`places`]), not before it nor on another way. A
+//! ([`Call::decides`]) or is given a declared base class as a derived one
+//! ([`places`]), not before it nor on another way. A call that may ask counts
+//! where the variable is in no place but those stated to be of that type. A
 //! variable has the strongest type that holds at every use; where a stronger
 //! one holds on a line, the line shows it with a cast ([`Solved::lines`]).
 //!
@@ -1903,6 +1905,10 @@ pub(crate) trait Facts {
     fn states_result(&self, _callee: u64) -> bool {
         false
     }
+    /// Whether the debug information or a user states what the function takes.
+    fn states_params(&self, _callee: u64) -> bool {
+        false
+    }
     /// The member of `bytes` bytes at `offset` through a pointer of type
     /// `pointer`: its type and its name.
     fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
@@ -1968,6 +1974,11 @@ pub(crate) trait Facts {
     /// Whether no variable of another type than a pointer to one byte is, by
     /// the debug information, in a register from the code at `at` on.
     fn text_from(&self, _at: u64) -> bool {
+        true
+    }
+    /// Whether the value that line `line` of the text gives a variable is no
+    /// local the debug information has with another type than `ty`.
+    fn held_as(&self, _line: usize, _ty: &Ty) -> bool {
         true
     }
     /// Whether a symbol says that a literal of `char` is at `address`.
@@ -2120,6 +2131,9 @@ pub struct Rests {
     /// The lines that take it as that type: as an argument, or stored to a
     /// place of it. A `return` of it is none: a null is returned as anything.
     pub uses: Vec<usize>,
+    /// It is in no place but those stated to be of that type, one of them a
+    /// call that may ask what it is.
+    pub alone: bool,
 }
 
 enum Evaluated {
@@ -2146,6 +2160,8 @@ struct Solver<'b, 'f> {
     ways: HashMap<String, Option<std::rc::Rc<Ways>>>,
     /// The variables whose type may rest on what [`BELOW`] says.
     below: std::collections::BTreeSet<String>,
+    /// The variables with a type because of [`Solver::alone`].
+    lone: std::collections::BTreeSet<String>,
     /// The variables that hold pointers to numbers, while those are looked
     /// for ([`Solved::numbers`]).
     numbers: Option<BTreeMap<String, Fact>>,
@@ -3438,7 +3454,10 @@ impl Solver<'_, '_> {
     fn rests(&mut self, name: &str, ty: &Ty, found: &Found) -> Option<Rests> {
         let body = self.body;
         let var = body.vars.get(name)?;
-        let mut rests = Rests::default();
+        let mut rests = Rests {
+            alone: self.lone.contains(name),
+            ..Rests::default()
+        };
         for place in &var.places {
             match place.event {
                 Event::Write(at) => {
@@ -3640,6 +3659,133 @@ impl Solver<'_, '_> {
             .then_some(one)
     }
 
+    /// Whether the variable `name` is only ever given a value, compared with
+    /// null and taken by places stated to be of one type. A call that may ask
+    /// what the object is ([`Call::decides`]) says nothing of the ways after
+    /// it, but here nothing on them uses the variable as anything else.
+    ///
+    /// No type found for a place or a variable counts, only those the set
+    /// states: else one found here could be the reason for the next. A value
+    /// stated to be of another type, a base or a derived class too, is not
+    /// one.
+    fn alone(
+        &mut self,
+        name: &str,
+        var: &Evidence,
+        found: &Found,
+        writes: &[Evaluated],
+        sinks: &[Option<Fact>],
+    ) -> bool {
+        let Some(Some(first)) = sinks.first() else {
+            return false;
+        };
+        let ty = first.ty.clone();
+        let local = var.param.is_none() && var.kind != Some(TokenKind::Param) && numbered(name);
+        let placed = var.places.iter().all(|place| match place.event {
+            Event::Write(at) => at < var.writes.len(),
+            Event::Sink(at) => at < var.sinks.len(),
+            Event::Null { .. } => true,
+            Event::Use(_) | Event::Passed | Event::Started => false,
+        });
+        if !local || !placed || !var.sinks.iter().all(|sink| self.states(sink)) {
+            return false;
+        }
+        let one = |facts: &dyn Facts, fact: &Fact| facts.same(&fact.ty, &ty);
+        let taken = (sinks.iter()).all(|fact| fact.as_ref().is_some_and(|it| one(self.facts, it)));
+        taken
+            && (writes.iter().zip(&var.writes)).all(|(value, write)| match value {
+                Evaluated::Typed(fact) => one(self.facts, fact),
+                Evaluated::Null => true,
+                Evaluated::Unknown => self.unstated(write, found),
+                Evaluated::Modified => false,
+            })
+            && var.places.iter().all(|place| match place.event {
+                Event::Write(at) => {
+                    matches!(writes[at], Evaluated::Null) || self.facts.held_as(place.line, &ty)
+                }
+                _ => true,
+            })
+    }
+
+    /// Whether the set itself states the type of the place `sink`.
+    fn states(&self, sink: &Sink) -> bool {
+        match sink {
+            Sink::Argument { call, .. } => match self.body.calls[*call].callee {
+                Callee::At(callee) => self.facts.states_params(callee),
+                Callee::Slot { .. } | Callee::Pointer(_) => false,
+            },
+            Sink::Returned => self.facts.stated_return().is_some(),
+            Sink::Global(_) => true,
+            Sink::Store { base, .. } => self.stated.contains_key(base),
+            Sink::Begins(_) => false,
+        }
+    }
+
+    /// Whether nothing says of what type the value `write` gives is, where it
+    /// is of none that is looked for. `void *` says nothing.
+    fn unstated(&mut self, write: &Write, found: &Found) -> bool {
+        // Bytes loaded through a pointer to a number have no type yet.
+        let open = |solver: &Self, ty: &Ty| {
+            solver.facts.to_plain_number(ty) || solver.facts.untyped_pointer(ty)
+        };
+        let of = |solver: &Self, name: &str| match solver.known(name, found, 0) {
+            Some(fact) => Some(fact.ty),
+            None => solver.facts.stated(name),
+        };
+        match write {
+            Write::Value | Write::Null => true,
+            Write::Copy(name) | Write::Chosen(name) => {
+                of(self, name).is_none_or(|ty| self.facts.untyped_pointer(&ty))
+            }
+            Write::Load { base, offset } => {
+                let through = of(self, base);
+                self.loads_unstated(through, &[*offset])
+            }
+            Write::Through { base, offsets } => {
+                let through = of(self, base);
+                self.loads_unstated(through, offsets)
+            }
+            Write::Scaled { terms, load, .. } => terms.iter().all(|(_, term, _)| {
+                let ty = match term {
+                    None | Some(Write::Value | Write::Null) => return true,
+                    Some(Write::Copy(name)) => of(self, name),
+                    Some(Write::Global { at, address: false }) => self.facts.global(*at),
+                    Some(_) => return false,
+                };
+                ty.is_none_or(|ty| matches!(ty, Ty::Base { .. }) || *load && open(self, &ty))
+            }),
+            Write::Result(call) => (self.stated_result(*call, found, 0))
+                .is_none_or(|ty| self.facts.untyped_pointer(&ty)),
+            Write::Global { at, address: false } => (self.facts.global(*at)).map_or_else(
+                || (self.facts.inside_global(*at, None)).is_none(),
+                |ty| self.facts.untyped_pointer(&ty),
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether what is loaded at `offsets`, each through the pointer loaded
+    /// before, first through one of type `through`, is stated to be of no
+    /// type, or is a `void *`.
+    fn loads_unstated(&mut self, through: Option<Ty>, offsets: &[i64]) -> bool {
+        let Some(mut ty) = through else {
+            return true;
+        };
+        for offset in offsets {
+            if self.facts.to_plain_number(&ty) || self.facts.untyped_pointer(&ty) {
+                return true;
+            }
+            if !self.facts.travels(&ty) {
+                return false;
+            }
+            match self.facts.member(&ty, *offset, self.pointer_bytes) {
+                Some((member, _)) => ty = member,
+                None => return false,
+            }
+        }
+        self.facts.untyped_pointer(&ty)
+    }
+
     /// One pass: each variable's type from the types `found` so far. With
     /// `strict`, a variable written by more than one value keeps a type
     /// only when every write gives it.
@@ -3688,6 +3834,8 @@ impl Solver<'_, '_> {
                 .zip(&lines.1)
                 .map(|(sink, &line)| self.taken(name, sink, found, line))
                 .collect();
+            let alone = self.alone(name, var, found, &writes, &sinks);
+            let mut lone = false;
             let asks = var
                 .sinks
                 .iter()
@@ -3699,7 +3847,9 @@ impl Solver<'_, '_> {
                     // A constructor makes the object it returns the address
                     // of: that result asks nothing.
                     let makes = *index == 0 && self.life(*call) == Some(Life::Begins);
-                    body.calls[*call].decides && !makes
+                    let asks = body.calls[*call].decides && !makes;
+                    lone |= asks && alone;
+                    asks && !alone
                         || start.iter().chain(&writes).any(|value| {
                             matches!(value, Evaluated::Typed(given)
                                 if !self.facts.same(&fact.ty, &given.ty)
@@ -3707,6 +3857,11 @@ impl Solver<'_, '_> {
                         })
                 })
                 .collect();
+            if lone {
+                self.lone.insert(name.clone());
+            } else {
+                self.lone.remove(name);
+            }
             let known = Known {
                 var,
                 start,
@@ -3997,6 +4152,7 @@ fn solve_with(
         callee_returns: HashMap::new(),
         ways: HashMap::new(),
         below: body.below(),
+        lone: std::collections::BTreeSet::new(),
         numbers: None,
     };
     // Grow from nothing, trusting writes not yet typed; then drop every
@@ -4126,6 +4282,17 @@ pub(crate) struct Text {
 }
 
 /// What [`Propagator`] reads of the image and the store.
+/// The locals a value may be, by their stored types.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LocalsHeld {
+    /// No debug information read here places locals in registers.
+    NoRecord,
+    /// It does, and which of them the value is is not known.
+    Unknown,
+    /// The value is one of these types, null for one that is not known.
+    Types(Vec<serde_json::Value>),
+}
+
 pub(crate) trait World {
     /// The evidence of the function at `entry`.
     fn text(&self, entry: u64) -> Option<Text>;
@@ -4157,6 +4324,16 @@ pub(crate) trait World {
     /// guesses (`crate::decompile::guesses`).
     fn readable(&self) -> bool {
         false
+    }
+    /// The stored types of the variables of the text shown that are locals the
+    /// debug information describes, by name.
+    fn locals(&self) -> Option<&std::collections::BTreeMap<String, serde_json::Value>> {
+        None
+    }
+    /// What the debug information has of the value line `line` of the text of
+    /// the function at `entry` gives a variable.
+    fn held(&self, _entry: u64, _line: usize) -> LocalsHeld {
+        LocalsHeld::NoRecord
     }
     /// Keeps what the types say of the stack of the function at `entry` for
     /// the readable view of it (`crate::decompile::stack_types`,
@@ -4351,6 +4528,10 @@ pub(crate) trait Stated {
     }
     /// See [`Facts::text_from`], of the function at `entry`.
     fn text_from(&self, _entry: u64, _at: u64) -> bool {
+        true
+    }
+    /// See [`Facts::held_as`], of the function at `entry`.
+    fn held_as(&self, _entry: u64, _line: usize, _ty: &Ty) -> bool {
         true
     }
     /// See [`Facts::literal`].
@@ -4807,6 +4988,10 @@ impl Facts for Function<'_, '_> {
         self.propagator.stated.states_result(callee)
     }
 
+    fn states_params(&self, callee: u64) -> bool {
+        self.propagator.stated.signature(callee).is_some()
+    }
+
     fn travels(&self, ty: &Ty) -> bool {
         self.propagator.stated.travels(ty)
     }
@@ -4857,6 +5042,10 @@ impl Facts for Function<'_, '_> {
 
     fn text_from(&self, at: u64) -> bool {
         self.propagator.stated.text_from(self.entry, at)
+    }
+
+    fn held_as(&self, line: usize, ty: &Ty) -> bool {
+        self.propagator.stated.held_as(self.entry, line, ty)
     }
 
     fn literal(&self, address: u64) -> bool {
@@ -4966,6 +5155,11 @@ pub(crate) struct Stored<'s> {
     session: &'s crate::onecall::Session<'s>,
     sweep: Option<Swept>,
     pointer_bytes: u64,
+    /// See [`World::locals`].
+    pub(crate) locals: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The text shown, and what its lines give ([`World::held`]) once asked.
+    pub(crate) shown: Option<crate::annotations::present::NamesPage>,
+    held: std::cell::OnceCell<Option<crate::annotations::present::HeldLines>>,
 }
 
 struct Swept {
@@ -4990,6 +5184,9 @@ impl<'s> Stored<'s> {
             session,
             sweep,
             pointer_bytes,
+            locals: Default::default(),
+            shown: None,
+            held: Default::default(),
         }
     }
 
@@ -5124,6 +5321,21 @@ impl Stored<'_> {
 impl World for Stored<'_> {
     fn readable(&self) -> bool {
         self.session.readable_shown.get()
+    }
+
+    fn locals(&self) -> Option<&std::collections::BTreeMap<String, serde_json::Value>> {
+        Some(&self.locals)
+    }
+
+    fn held(&self, entry: u64, line: usize) -> LocalsHeld {
+        let shown = self.shown.as_ref().filter(|page| page.entry == entry);
+        let held =
+            shown.and_then(|page| (self.held).get_or_init(|| page.held(self.session)).as_ref());
+        match held {
+            Some(held) => held.of(line),
+            None if crate::annotations::present::has_pdb(self.session) => LocalsHeld::Unknown,
+            None => LocalsHeld::NoRecord,
+        }
     }
 
     fn keep_stack_types(&self, entry: u64, types: crate::onecall::StackTypes) {

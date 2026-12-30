@@ -17,6 +17,10 @@
 //! the values without a type stay together. The groups of other variables, and
 //! the text of a function without such a variable, stay as they are.
 //!
+//! A value with a type only because nothing says another of it, in no place but
+//! those that take it so ([`flow::Rests::alone`]), has a variable for itself also
+//! where others are of that type.
+//!
 //! One type beside values without one is not enough where these may be made of
 //! the pointer: `v1 = f(k); ... v1 = v1 & ~7;` stays one number.
 //!
@@ -41,6 +45,9 @@ struct Change {
 
 /// The new name of each group of a variable, `None` for the one it has.
 type Names = BTreeMap<usize, Option<String>>;
+
+/// The type of a group, and the group where it alone has the variable.
+type Kind<'a> = (Option<&'a String>, Option<usize>);
 
 /// The types of the variables of some lines, under the header of a text shown
 /// before.
@@ -182,6 +189,16 @@ fn planned(
         for kind in kinds.values_mut() {
             *kind = kind.filter(|kind| read.contains(kind));
         }
+        // What such calls take has the type by itself (`flow::Rests::alone`),
+        // not beside another value: it is a variable for itself.
+        let alone: BTreeSet<usize> = (each.iter())
+            .filter(|(group, _)| kinds[group].is_some())
+            .filter(|(_, name)| {
+                (trial.rests.get(name.as_ref().unwrap_or(&part.name)))
+                    .is_some_and(|on| on.alone && !on.value)
+            })
+            .map(|(&group, _)| group)
+            .collect();
         // One type beside values without: not where one of them is made of
         // another, as `v1 & ~7` is, nor for what is left above a byte, where
         // the text shows that.
@@ -198,16 +215,19 @@ fn planned(
                 })
         };
         if one.is_none()
-            || kinds.values().all(|kind| *kind == one)
+            || alone.is_empty() && kinds.values().all(|kind| *kind == one)
             || read.len() == 1 && (made_of_itself(&texts, &part.name) || above())
         {
             continue;
         }
         // The value the declaration gives keeps the name, or else those
         // without a type, or else the first.
+        let kinds: BTreeMap<usize, Kind> = (kinds.into_iter())
+            .map(|(group, kind)| (group, (kind, alone.contains(&group).then_some(group))))
+            .collect();
         let own = match part.given {
             Some(group) => kinds.get(&group).copied()?,
-            None => (kinds.values().find(|kind| kind.is_none()))
+            None => (kinds.values().find(|(kind, _)| kind.is_none()))
                 .or_else(|| kinds.values().next())
                 .copied()?,
         };
@@ -216,7 +236,7 @@ fn planned(
         // values it may be all that is left of the variable.
         let nothing = (part.given)
             .filter(|group| whole.void_values.contains(&part.home) && part.sets[group].len() == 1);
-        let mut by_kind: BTreeMap<Option<&String>, Option<String>> = match nothing {
+        let mut by_kind: BTreeMap<Kind, Option<String>> = match nothing {
             Some(_) => BTreeMap::new(),
             None => BTreeMap::from([(own, None)]),
         };
@@ -224,7 +244,7 @@ fn planned(
             by_kind.entry(kind).or_insert_with(|| names.next());
         }
         let expected = (by_kind.iter())
-            .map(|(kind, name)| {
+            .map(|((kind, _), name)| {
                 let name = name.as_ref().unwrap_or(&part.name).clone();
                 (name, kind.cloned())
             })
@@ -483,14 +503,15 @@ fn fetched(value: &str) -> bool {
 /// say it, `if (v1 == 0) return v1;` returns any null as one, nor does a line
 /// that a null may come to, as a null is taken for any type: where the
 /// variable, what it is a copy of or a copy of it is tested, one that no test
-/// of the variable says to have a value.
+/// of the variable says to have a value. One in no other place says it as it
+/// does of a whole variable.
 fn rests(texts: &[String], on: &flow::Rests, name: &str) -> bool {
     let known = || {
         let held = sources(texts, name);
         let free = !(texts.iter()).any(|line| (0..held.len()).any(|at| compared(line, &held, at)));
         (on.uses.iter()).any(|&at| free || set_at(texts, at, name))
     };
-    !on.against && (on.value || known())
+    !on.against && (on.value || on.alone || known())
 }
 
 /// `name` and what it is a copy of: other variables, and the places read for

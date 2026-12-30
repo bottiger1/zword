@@ -440,6 +440,14 @@ impl AnnotationSet {
         })
     }
 
+    /// The last entry of one kind whose key sorts before `key`.
+    pub fn before(&self, kind: &str, key: &str) -> Option<(&str, &Entry)> {
+        let bounds = (Bound::Unbounded, Bound::Excluded(key));
+        let mut entries = self.entries.get(kind)?.range::<str, _>(bounds);
+        let (key, entry) = entries.next_back()?;
+        Some((key.as_str(), entry))
+    }
+
     /// Every entry as `(kind, key, entry)`, in kind and key order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str, &Entry)> + '_ {
         self.entries.iter().flat_map(|(kind, entries)| {

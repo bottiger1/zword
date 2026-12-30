@@ -52,19 +52,31 @@ fn texts<const N: usize>(name: &str, functions: [&str; N]) -> [[String; N]; 2] {
 /// `Crate *crate = (Crate *)find(index);`, where `find` returns an `Item *`
 /// and `Crate` begins with an `Item`: the members the value is shown to have
 /// stand without a conversion. `crate->extra`, at 0x50, is none of an `Item`:
-/// it stays the number read there.
+/// without a record of the local it stays the number read there.
 #[test]
 fn a_variable_read_as_one_class_is_declared_as_it() {
-    // The PDB says what the variable is called.
-    for ([text], name) in texts("one", ["fill"]).into_iter().zip(["crate", "v1"]) {
-        let declared = format!("struct Item *{name} = find(index);");
-        assert!(text.contains(&declared), "{text}");
+    let [[dll], [so]] = texts("one", ["fill"]);
+    // The PDB says what the variable is called, and that it is a `Crate`.
+    for (text, name, declared, read) in [
+        (
+            dll,
+            "crate",
+            "struct Crate *crate = (struct Crate *)find(index);",
+            "crate->extra",
+        ),
+        (
+            so,
+            "v1",
+            "struct Item *v1 = find(index);",
+            "((uint32_t *)v1)[0x14]",
+        ),
+    ] {
+        assert!(text.contains(declared), "{text}");
         for member in ["kind = 1;", "score = 3;", "rank = 4;"] {
             let wanted = format!("{name}->{member}");
             assert!(text.lines().any(|shown| shown.trim() == wanted), "{text}");
         }
-        let read = format!("((uint32_t *){name})[0x14]");
-        assert!(text.contains(&read), "{text}");
+        assert!(text.contains(read), "{text}");
         assert!(!text.contains("(struct Item *)"), "{text}");
     }
 }

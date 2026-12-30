@@ -31,8 +31,9 @@ use serde_json::{Value as Json, json};
 
 use self::proof::{Machine, ROUNDS, Text, Type, results, understood};
 use super::model::{RegisterKind, RegisterLocal};
+use super::store;
 use crate::analysis::FunctionGraph;
-use crate::annotations::inferred_names::{acceptable, written};
+use crate::annotations::inferred_names::acceptable;
 use crate::decompile::SourceLine;
 use crate::decompile::literals::printer_name;
 use crate::decompile::provenance::Provenance;
@@ -50,9 +51,52 @@ const XMM0: usize = 16;
 const ARGUMENTS: [usize; 8] = [1, 2, 8, 9, XMM0, XMM0 + 1, XMM0 + 2, XMM0 + 3];
 
 /// The `registers` of a function's stored signature: the ranges as offsets
-/// from its entry `low`.
+/// from its entry `low`. Those that give no name, the locals of inlined
+/// functions and the parameters of a function without a local of its own, are
+/// one row for each type, with every place that holds one ([`held`]): `in`.
 pub(super) fn to_json(low: u64, locals: &[RegisterLocal]) -> Json {
-    let rows = locals.iter().map(|local| {
+    let named = locals.iter().any(|one| !one.parameter && !one.inlined);
+    let (own, others): (Vec<_>, Vec<_>) =
+        (locals.iter()).partition(|local| named && !local.inlined);
+    let mut unnamed: Vec<(Json, BTreeMap<&str, Vec<(u64, u64)>>)> = Vec::new();
+    // One of fewer bytes holds no address.
+    for local in others.into_iter().filter(|one| !(1..8).contains(&one.size)) {
+        let ty =
+            (local.ty.as_ref().filter(|_| !local.parameter)).map_or(Json::Null, store::ty_to_json);
+        let at = unnamed.iter().position(|(of, _)| *of == ty);
+        let at = at.unwrap_or_else(|| {
+            unnamed.push((ty, BTreeMap::new()));
+            unnamed.len() - 1
+        });
+        for range in &local.ranges {
+            let places = unnamed[at].1.entry(range.register.as_ref()).or_default();
+            places.extend(range.live.iter().copied());
+        }
+    }
+    let unnamed = unnamed.into_iter().map(|(ty, places)| {
+        let ranges = places.into_iter().map(|(register, mut live)| {
+            live.sort_unstable();
+            live.dedup_by(|next, last| {
+                let meets = next.0 <= last.1;
+                if meets {
+                    last.1 = last.1.max(next.1);
+                }
+                meets
+            });
+            let mut row = vec![json!(register), json!(0)];
+            for (start, end) in live {
+                row.push(json!(start.wrapping_sub(low) as i64));
+                row.push(json!(end.saturating_sub(start)));
+            }
+            Json::Array(row)
+        });
+        let mut row = json!({"in": ranges.collect::<Vec<_>>()});
+        if !ty.is_null() {
+            row["type"] = ty;
+        }
+        row
+    });
+    let rows = own.into_iter().map(|local| {
         let ranges = local.ranges.iter().map(|range| {
             let mut row = vec![json!(range.register), json!(u8::from(range.doubtful))];
             for (start, end) in &range.live {
@@ -81,24 +125,32 @@ pub(super) fn to_json(low: u64, locals: &[RegisterLocal]) -> Json {
         if local.to != 0 {
             row["to"] = json!(local.to);
         }
+        // A parameter has its type in the signature.
+        if let Some(ty) = local.ty.as_ref().filter(|_| !local.parameter) {
+            row["type"] = store::ty_to_json(ty);
+        }
         if let Some((start, end)) = local.block {
             row["block"] = json!([start.wrapping_sub(low) as i64, end.saturating_sub(start)]);
         }
         row
     });
-    Json::Array(rows.collect())
+    Json::Array(rows.chain(unnamed).collect())
 }
 
 /// A variable of the function and the code in which registers hold it.
 struct Local {
     name: String,
     parameter: bool,
+    /// A row without a name, for [`held`] alone.
+    inlined: bool,
     memory: bool,
     kind: RegisterKind,
     size: u32,
     signed: bool,
     /// The bytes of what a pointer points to, where they are known.
     to: u64,
+    /// The stored type; null in an import of an older zword.
+    ty: Json,
     block: Option<(u64, u64)>,
     ranges: Vec<Range>,
 }
@@ -113,7 +165,8 @@ fn from_json(low: u64, value: &Json) -> Option<Vec<Local>> {
     let mut locals = Vec::new();
     for row in value.as_array()? {
         let mut ranges = Vec::new();
-        for range in row["ranges"].as_array()? {
+        let unnamed = row.get("in");
+        for range in unnamed.unwrap_or(&row["ranges"]).as_array()? {
             let range = range.as_array()?;
             let mut live = Vec::new();
             for part in range.get(2..)?.chunks(2) {
@@ -126,9 +179,26 @@ fn from_json(low: u64, value: &Json) -> Option<Vec<Local>> {
                 live,
             });
         }
+        if unnamed.is_some() {
+            locals.push(Local {
+                name: String::new(),
+                parameter: false,
+                inlined: true,
+                memory: false,
+                kind: RegisterKind::Other,
+                size: 8,
+                signed: false,
+                to: 0,
+                ty: row["type"].clone(),
+                block: None,
+                ranges,
+            });
+            continue;
+        }
         locals.push(Local {
             name: row["name"].as_str()?.to_owned(),
             parameter: row["parameter"] == true,
+            inlined: false,
             memory: row["memory"] == true,
             kind: match row["kind"].as_str()? {
                 "pointer" => RegisterKind::Pointer,
@@ -139,6 +209,7 @@ fn from_json(low: u64, value: &Json) -> Option<Vec<Local>> {
             size: row["size"].as_u64()? as u32,
             signed: row["signed"] == true,
             to: row["to"].as_u64().unwrap_or(0),
+            ty: row["type"].clone(),
             block: match row["block"].as_array() {
                 Some(block) => {
                     let start = low.wrapping_add_signed(block.first()?.as_i64()?);
@@ -1442,6 +1513,9 @@ pub(crate) struct Names {
     pub named: Vec<Named>,
     /// Every name the record has for a variable of the function itself.
     pub own: BTreeSet<String>,
+    /// The type the record has for the variables of `named`, by their number,
+    /// where that is a pointer or an `enum` of the variable's size.
+    pub types: BTreeMap<String, Json>,
 }
 
 /// One place where the text gives a variable a value.
@@ -1460,6 +1534,8 @@ struct Variable<'a> {
     ty: Option<Type>,
     /// `None` for one that is no `v = expression`.
     set: Vec<Option<Definition<'a>>>,
+    /// The line of each of `set`.
+    lines: Vec<usize>,
 }
 
 /// The names a line declares and sets to nothing, and their types.
@@ -1494,7 +1570,7 @@ fn variables<'a>(
     let mut variables: BTreeMap<&str, Variable> = BTreeMap::new();
     let mut parameters: HashMap<&str, Type> = HashMap::new();
     let defines = defines(lines.iter().map(|line| line.text.as_str()));
-    for (line, defines) in lines.iter().zip(defines) {
+    for (number, (line, defines)) in lines.iter().zip(defines).enumerate() {
         if defines {
             continue;
         }
@@ -1570,6 +1646,7 @@ fn variables<'a>(
                     })
                 });
             variable.set.push(definition);
+            variable.lines.push(number);
         }
     }
     (variables, parameters)
@@ -1923,14 +2000,17 @@ pub(crate) fn plan(
     provenance: &Provenance,
     graph: &FunctionGraph,
 ) -> Names {
-    let Some(locals) = from_json(entry, registers) else {
+    let Some(mut locals) = from_json(entry, registers) else {
         return Names::default();
     };
+    locals.retain(|local| !local.inlined);
     let mut names = Names {
         named: Vec::new(),
         own: locals.iter().map(|local| local.name.clone()).collect(),
+        types: BTreeMap::new(),
     };
     let mut found: Vec<(String, usize, usize)> = Vec::new();
+    let mut sizes: BTreeMap<String, Option<u32>> = BTreeMap::new();
     // Where a range of a register ends another one's may start.
     let mut proven: BTreeSet<usize> = BTreeSet::new();
     for wide in [false, true] {
@@ -1960,8 +2040,10 @@ pub(crate) fn plan(
             }
             proven.insert(local);
             found.extend(of().map(|found| {
-                let writes = variables[found.was].set.len();
-                (found.was.to_owned(), local, writes)
+                let variable = &variables[found.was];
+                let size = variable.ty.as_ref().and_then(Type::size);
+                sizes.insert(found.was.to_owned(), size);
+                (found.was.to_owned(), local, variable.set.len())
             }));
         }
     }
@@ -1988,14 +2070,92 @@ pub(crate) fn plan(
     found.retain(|(_, local, _)| proven.contains(local));
     for (was, local, writes) in &found {
         if found.iter().filter(|(other, _, _)| other == was).count() == 1 {
+            let local = &locals[*local];
             names.named.push(Named {
                 was: was.clone(),
-                name: locals[*local].name.clone(),
+                name: local.name.clone(),
                 writes: *writes,
             });
+            if !local.ty.is_null() && sizes.get(was) == Some(&Some(local.size)) {
+                names.types.insert(was.clone(), local.ty.clone());
+            }
         }
     }
     names
+}
+
+/// The types of the locals each value may be that a line of the stored text
+/// `lines` gives a variable, by the number of the line; null for one the
+/// record says no type of. A line whose value the code does not show is not
+/// in it, and there is nothing at all where the code is not followed.
+///
+/// `low` is where the function of the record starts, of which `graph` may be a
+/// part. Any register that holds the value counts, and so does a value it is
+/// joined into.
+pub(crate) fn held(
+    low: u64,
+    registers: &Json,
+    lines: &[SourceLine],
+    provenance: &Provenance,
+    graph: &FunctionGraph,
+) -> Option<BTreeMap<usize, Vec<Json>>> {
+    let locals = from_json(low, registers)?;
+    let flow = Flow::of(graph, true)?;
+    let mut order: Vec<(u64, usize)> = flow.at.iter().map(|(&at, &index)| (at, index)).collect();
+    order.sort_unstable();
+    let mut claims: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+    for (local, record) in locals.iter().enumerate() {
+        // One of fewer bytes holds no address.
+        if (1..8).contains(&record.size) {
+            continue;
+        }
+        for range in &record.ranges {
+            for &(start, end) in &range.live {
+                let from = order.partition_point(|(at, _)| *at < start);
+                for &(at, index) in &order[from..] {
+                    if at >= end {
+                        break;
+                    }
+                    if let Some(state) = &flow.before[index] {
+                        let value = state[range.register];
+                        claims.entry(value).or_default().insert(local);
+                    }
+                }
+            }
+        }
+    }
+    let (variables, parameters) = variables(lines, provenance, &flow.at);
+    let mut solver = Solver::new(&flow, &variables, &parameters);
+    solver.solve();
+    let mut out: BTreeMap<usize, Vec<Json>> = BTreeMap::new();
+    let mut unknown: BTreeSet<usize> = BTreeSet::new();
+    for (name, variable) in &variables {
+        let given = solver.given.get(name);
+        for (number, line) in variable.lines.iter().enumerate() {
+            let values = given.and_then(|given| given.get(number));
+            let Some(values) = values.filter(|values| !values.is_empty()) else {
+                unknown.insert(*line);
+                continue;
+            };
+            let mut all = values.clone();
+            let mut pending: Vec<Value> = values.iter().copied().collect();
+            while let Some(value) = pending.pop() {
+                for join in flow.joins_of.get(&value).into_iter().flatten() {
+                    if all.insert(*join) {
+                        pending.push(*join);
+                    }
+                }
+            }
+            let types = out.entry(*line).or_default();
+            for local in all.iter().filter_map(|value| claims.get(value)).flatten() {
+                if !types.contains(&locals[*local].ty) {
+                    types.push(locals[*local].ty.clone());
+                }
+            }
+        }
+    }
+    out.retain(|line, _| !unknown.contains(line));
+    Some(out)
 }
 
 /// Whether a range of one local starts where one of the other's ends, in the
@@ -2458,6 +2618,14 @@ fn defines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<bool> {
             defines
         })
         .collect()
+}
+
+/// Whether the variable at `start..end` of `text` is given a value or shown by
+/// its address there. `&v1->next` is the address of what `v1` points to, and
+/// `v1` stays as it is.
+fn written(text: &str, start: usize, end: usize, declared: bool) -> bool {
+    let through = text[end..].starts_with("->") && !text[..start].ends_with(['+', '-']);
+    !through && crate::annotations::inferred_names::written(text, start, end, declared)
 }
 
 /// How often `lines` give `name` a value or show its address. `x += k` and
@@ -3215,6 +3383,7 @@ mod tests {
                 writes: 2,
             }],
             own: ["n".into()].into(),
+            types: BTreeMap::new(),
         };
         let shown = |joined: &[(&str, usize)]| {
             let mut lines = vec!["v1 = 0;".to_owned(), "g(v1);".to_owned()];
@@ -3252,6 +3421,7 @@ mod tests {
                 })
                 .collect(),
             own: own.iter().map(|&name| name.into()).collect(),
+            types: BTreeMap::new(),
         };
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let rows = rename(&mut lines, &names, &BTreeMap::new());
@@ -3468,6 +3638,8 @@ v1:
             "    *v1 += 1;",
             "    v1[2]++;",
             "    v1->count--;",
+            "    v2 = &v1->count;",
+            "    f(&v1->next->count);",
             "    ((struct T *)v1)->count++;",
             "    // v1 += 1;",
             "    v2 = 3 /* v1 += 1; */;",

@@ -819,6 +819,16 @@ fn register_kind(ty: &Ty) -> (RegisterKind, bool) {
     }
 }
 
+/// Whether the kind and the size of `ty` leave out what it is.
+fn names_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::Qualified { ty, .. } => names_type(ty),
+        Ty::Pointer { .. } => true,
+        Ty::Named { kind, .. } => *kind == DefKind::Enum,
+        _ => false,
+    }
+}
+
 fn unknown(reason: impl Into<String>) -> Ty {
     Ty::Unknown {
         reason: reason.into(),
@@ -2485,6 +2495,32 @@ impl<'a> Ctx<'a> {
         });
         let ty = self.conv.top(p.ty);
         if p.inlined {
+            // One that may hold an address. Those of 8 bytes are kept.
+            if self.machine == Machine::X64
+                && let (kind @ (RegisterKind::Pointer | RegisterKind::Integer), signed) =
+                    register_kind(&ty)
+                && self.conv.size_of(p.ty, 0) == Some(8)
+            {
+                match self.register_ranges(&p) {
+                    Some(ranges) => pb.registers.push((
+                        p.scope,
+                        RegisterLocal {
+                            name: p.name.clone(),
+                            parameter: false,
+                            inlined: true,
+                            memory: false,
+                            kind,
+                            size: 8,
+                            signed,
+                            to: 0,
+                            ty: names_type(&ty).then(|| ty.clone()),
+                            block: None,
+                            ranges,
+                        },
+                    )),
+                    None => pb.unread = true,
+                }
+            }
             let (name, scope) = (p.name, p.scope);
             let var = InlinedVar {
                 name,
@@ -2503,12 +2539,14 @@ impl<'a> Ctx<'a> {
                     RegisterLocal {
                         name: p.name.clone(),
                         parameter: p.flags & 1 != 0,
+                        inlined: false,
                         // The second flag: its address is taken.
                         memory: p.flags & 2 != 0 || ranges.len() < p.ranges.len(),
                         kind: size.map_or(RegisterKind::Other, |_| kind),
                         size: size.map_or(0, |size| size.min(255) as u32),
                         signed,
                         to: self.conv.size_behind(p.ty).unwrap_or(0),
+                        ty: names_type(&ty).then(|| ty.clone()),
                         block: self.blocks.get(&p.scope).copied(),
                         ranges,
                     },
@@ -2777,6 +2815,9 @@ impl<'a> Ctx<'a> {
                         known.memory |= local.memory;
                         if (known.kind, known.size) != (local.kind, local.size) {
                             known.kind = RegisterKind::Other;
+                        }
+                        if known.ty != local.ty {
+                            known.ty = None;
                         }
                         known.ranges.extend(local.ranges);
                     }

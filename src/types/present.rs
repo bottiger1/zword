@@ -520,6 +520,9 @@ struct Context<'a> {
     /// What the set states of the function's variables (`vars` before
     /// propagated types join it).
     stated: HashMap<String, Ty>,
+    /// The variables that have the type the debug information has for them as
+    /// locals ([`Context::type_locals`]).
+    record_typed: HashSet<String>,
     /// The parameter registers the function's signature types: the
     /// rewritten header declares them with those types.
     typed_params: Vec<&'static str>,
@@ -1780,6 +1783,7 @@ fn apply_under(
         given_strings: std::cell::RefCell::new(Vec::new()),
         noted_strings: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
+        record_typed: HashSet::new(),
         frame_numbers: BTreeMap::new(),
         frame_enums: BTreeMap::new(),
         number_pointers: HashSet::new(),
@@ -1852,6 +1856,7 @@ fn apply_under(
     context.shared_slots = loaded.shared_slots.clone();
     context.value_slots = loaded.value_slots.clone();
     context.stated_result = loaded.stated_result;
+    context.type_locals(neighbours.and_then(|neighbours| neighbours.locals()));
     context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
     let result = signature
@@ -4122,6 +4127,35 @@ impl Context<'_> {
                 self.slots.insert(offset, var);
             } else {
                 self.vars.insert(variable.to_owned(), var);
+            }
+        }
+    }
+
+    /// The variables that are `locals` of the debug information have their
+    /// types, but for those a user typed, where that is a pointer to a
+    /// structure it defines. One to a `const` structure stays as it was: where
+    /// the source casts that away, the text would write to what it may not.
+    fn type_locals(&mut self, locals: Option<&BTreeMap<String, Value>>) {
+        for (name, ty) in locals.into_iter().flatten() {
+            let Ok(ty) = store::in_text::ty_from_json(self.set, ty) else {
+                continue;
+            };
+            let known = match self.strip(&ty) {
+                Ty::Pointer { to, .. } => {
+                    self.aggregate(&to).is_some()
+                        && self.size_of(&to).is_some()
+                        && self.qualifiers(&to) == Some((false, false))
+                }
+                _ => false,
+            };
+            if known && !self.vars.contains_key(name) {
+                let var = Var {
+                    name: None,
+                    ty,
+                    source: store::DEBUG_INFO.to_owned(),
+                };
+                self.vars.insert(name.clone(), var);
+                self.record_typed.insert(name.clone());
             }
         }
     }
@@ -12366,6 +12400,43 @@ impl Context<'_> {
     }
 }
 
+impl Context<'_> {
+    /// Whether each variable a PDB has in a register from code in `span` on, in
+    /// the function at `entry`, is as `fits` says.
+    fn begun(
+        &self,
+        entry: u64,
+        span: std::ops::RangeInclusive<u64>,
+        fits: &dyn Fn(&Value) -> bool,
+    ) -> bool {
+        let Some(signature) = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(entry))
+        else {
+            return true;
+        };
+        let value = store::unpack(&signature.value);
+        let begins = |range: &Value| {
+            // The register, whether it is doubtful, and pairs of an offset
+            // and a length.
+            let Some(range) = range.as_array() else {
+                return false;
+            };
+            let live = range.get(2..).unwrap_or_default();
+            (live.chunks(2)).any(|live| {
+                (live[0].as_i64())
+                    .is_some_and(|start| span.contains(&entry.wrapping_add_signed(start)))
+            })
+        };
+        (value["registers"].as_array().into_iter().flatten()).all(|local| {
+            // What a function inlined there has begins at a value of its own.
+            local["inlined"] == true
+                || fits(local)
+                || !(local["ranges"].as_array().into_iter().flatten()).any(begins)
+        })
+    }
+}
+
 impl flow::Stated for Context<'_> {
     fn variables(&self, entry: u64, artifact: &str) -> HashMap<String, Ty> {
         self.stated_variables(entry, artifact)
@@ -12688,29 +12759,23 @@ impl flow::Stated for Context<'_> {
     }
 
     fn text_from(&self, entry: u64, at: u64) -> bool {
-        let Some(signature) = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(entry))
-        else {
+        self.begun(entry, at..=at, &|local| {
+            local["parameter"] == true || local["kind"] == "pointer" && local["to"] == 1
+        })
+    }
+
+    fn held_as(&self, entry: u64, line: usize, ty: &Ty) -> bool {
+        let Some(neighbours) = self.neighbours else {
             return true;
         };
-        let value = store::unpack(&signature.value);
-        let begins = |range: &Value| {
-            // The register, whether it is doubtful, and pairs of an offset
-            // and a length.
-            let Some(range) = range.as_array() else {
-                return false;
-            };
-            let live = range.get(2..).unwrap_or_default();
-            (live.chunks(2))
-                .any(|live| live[0].as_i64() == Some(at.wrapping_sub(entry).cast_signed()))
-        };
-        let text = |local: &Value| {
-            local["parameter"] == true || local["kind"] == "pointer" && local["to"] == 1
-        };
-        (value["registers"].as_array().into_iter().flatten()).all(|local| {
-            text(local) || !(local["ranges"].as_array().into_iter().flatten()).any(begins)
-        })
+        match neighbours.held(entry, line) {
+            flow::LocalsHeld::NoRecord => true,
+            flow::LocalsHeld::Unknown => false,
+            flow::LocalsHeld::Types(types) => types.iter().all(|of| {
+                store::in_text::ty_from_json(self.set, of)
+                    .is_ok_and(|of| flow::Stated::same(self, &of, ty))
+            }),
+        }
     }
 
     fn literal(&self, address: u64) -> bool {
@@ -17709,6 +17774,17 @@ mod tests {
         lines: &[SourceLine],
         world: Option<&dyn flow::World>,
     ) -> Applied {
+        rec_applied_with(prototypes, lines, world, &Value::Null)
+    }
+
+    /// [`rec_applied_in`] where a PDB has the locals `registers` of the
+    /// function.
+    fn rec_applied_with(
+        prototypes: &[(&str, &str)],
+        lines: &[SourceLine],
+        world: Option<&dyn flow::World>,
+        registers: &Value,
+    ) -> Applied {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct rec { char *cur; char *end; unsigned char *up; unsigned long ul; double d; \
@@ -17739,11 +17815,11 @@ mod tests {
                     *reference = spelled.contains('&');
                 }
             }
-            set.insert_for_tests(
-                store::SIGNATURE,
-                address,
-                entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
-            );
+            let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
+            if *address == "0x1000" && !registers.is_null() {
+                value["registers"] = registers.clone();
+            }
+            set.insert_for_tests(store::SIGNATURE, address, entry(value));
         }
         let pointer = store::ty_to_json(
             &c::parse_type("struct rec *", &abi, &store::SetResolver::new(&set)).unwrap(),
@@ -17786,6 +17862,102 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// What the debug information has of the value of each line.
+    struct Locals(Vec<(usize, flow::LocalsHeld)>);
+
+    impl flow::World for Locals {
+        fn text(&self, _entry: u64) -> Option<flow::Text> {
+            None
+        }
+
+        fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+
+        fn held(&self, _entry: u64, line: usize) -> flow::LocalsHeld {
+            (self.0.iter())
+                .find(|(at, _)| *at == line)
+                .map_or(flow::LocalsHeld::Unknown, |(_, held)| held.clone())
+        }
+    }
+
+    /// A value the debug information has a local for is of that local's type
+    /// or of none, whatever the one call that takes it says.
+    #[test]
+    fn what_only_a_deciding_call_takes_is_not_a_local_of_another_type() {
+        use flow::LocalsHeld;
+        let shown = |held: LocalsHeld| {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi) {",
+                "    uint64_t v1 = sub_900(1);",
+                "    if ((uint32_t)sub_2300(v1) == 0) return 1;",
+                "    return 0;",
+                "}",
+            ];
+            let lines = texts.map(|text| crate::types::flow::tests::stored(text, None));
+            let prototypes = [
+                ("0x1000", "unsigned long run(unsigned long k)"),
+                ("0x2300", "unsigned int check(struct one *s)"),
+            ];
+            let world = Locals(vec![(1, held)]);
+            let applied = rec_applied_with(&prototypes, &lines, Some(&world), &Value::Null);
+            edited(&texts, &applied).join("\n")
+        };
+        let to = |name: &str| json!({"ptr": name, "size": 8});
+        for held in [
+            LocalsHeld::NoRecord,
+            LocalsHeld::Types(vec![]),
+            LocalsHeld::Types(vec![to("struct one")]),
+        ] {
+            let text = shown(held);
+            assert!(text.contains("struct one *v1 = "), "{text}");
+        }
+        for held in [
+            LocalsHeld::Unknown,
+            LocalsHeld::Types(vec![to("struct both")]),
+            // Of the size a `struct one` has.
+            LocalsHeld::Types(vec![to("base 8 signed long")]),
+            LocalsHeld::Types(vec![to("void")]),
+            LocalsHeld::Types(vec![json!("base 8 unsigned unsigned long")]),
+            // One whose type is not known, as in what an older zword stored.
+            LocalsHeld::Types(vec![Value::Null]),
+            LocalsHeld::Types(vec![to("struct one"), to("struct both")]),
+        ] {
+            let text = shown(held);
+            assert!(text.contains("uint64_t v1 = "), "{text}");
+        }
+    }
+
+    /// Each value of the variable is a local of that type; null is one of any.
+    #[test]
+    fn each_value_a_deciding_call_takes_is_a_local_of_its_type() {
+        use flow::LocalsHeld;
+        let shown = |second: LocalsHeld| {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi) {",
+                "    uint64_t v1;",
+                "    v1 = 0;",
+                "    if (rdi != 0) v1 = sub_900(2);",
+                "    if ((uint32_t)sub_2300(v1) == 0) return 1;",
+                "    return 0;",
+                "}",
+            ];
+            let lines = texts.map(|text| crate::types::flow::tests::stored(text, None));
+            let prototypes = [
+                ("0x1000", "unsigned long run(unsigned long k)"),
+                ("0x2300", "unsigned int check(struct one *s)"),
+            ];
+            let world = Locals(vec![(3, second)]);
+            let applied = rec_applied_with(&prototypes, &lines, Some(&world), &Value::Null);
+            edited(&texts, &applied).join("\n")
+        };
+        let one = json!({"ptr": "struct one", "size": 8});
+        let text = shown(LocalsHeld::Types(vec![one]));
+        assert!(text.contains("struct one *v1;"), "{text}");
+        let text = shown(LocalsHeld::Types(vec![json!("base 8 signed long")]));
+        assert!(text.contains("uint64_t v1;"), "{text}");
     }
 
     /// C has no difference of a number and a pointer: the call has its

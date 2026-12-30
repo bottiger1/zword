@@ -361,7 +361,8 @@ impl Guesses {
         self
     }
 
-    /// How many assignments of each variable went into another, equal one.
+    /// How many assignments of each variable went into another: an equal one,
+    /// or one line with it that chooses the value.
     pub(crate) fn joined_writes(&self) -> &BTreeMap<String, usize> {
         &self.joined_writes
     }
@@ -662,7 +663,7 @@ fn rewrite(
         if let Some(header) = super::truth::header(lines) {
             crate::types::signs::complements(lines, header);
         }
-        super::chosen::apply(lines);
+        super::chosen::apply(lines, &mut guesses.joined_writes);
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
         super::quiet::mark_empty_arms(lines);

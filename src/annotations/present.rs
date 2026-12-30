@@ -314,6 +314,7 @@ pub fn finish_view(
         .set(view.readable || view.readable_rows);
     session.given_way.replace(None);
     session.local_names.take();
+    session.planned_locals.take();
     let answer = if view.annotations {
         super::value_names::give_way(session, answer, view.types)
     } else {
@@ -814,8 +815,9 @@ impl QuietPage {
 
 /// The stored page a decompile answer's text shows, for the inferred
 /// variable names.
-struct NamesPage {
-    entry: u64,
+#[derive(Debug)]
+pub(crate) struct NamesPage {
+    pub(crate) entry: u64,
     artifact: String,
     offset: usize,
     line_count: usize,
@@ -823,9 +825,45 @@ struct NamesPage {
     graph: Option<String>,
 }
 
+/// The types of the locals the values of a text's lines may be.
+#[derive(Debug)]
+pub(crate) struct HeldLines {
+    /// By the number of the line that gives a variable the value
+    /// ([`crate::types::register_locals::held`]).
+    types: BTreeMap<usize, Vec<Value>>,
+    /// Those of the function's locals that are not in registers: a value no
+    /// register has as a local may be one of them.
+    elsewhere: Vec<Value>,
+}
+
+impl HeldLines {
+    pub(crate) fn of(&self, line: usize) -> crate::types::flow::LocalsHeld {
+        use crate::types::flow::LocalsHeld;
+        match self.types.get(&line) {
+            None => LocalsHeld::Unknown,
+            Some(types) if types.is_empty() => LocalsHeld::Types(self.elsewhere.clone()),
+            Some(types) => LocalsHeld::Types(types.clone()),
+        }
+    }
+}
+
+/// Whether the functions of a PDB are loaded for the image.
+pub(crate) fn has_pdb(session: &Session<'_>) -> bool {
+    use crate::types::store;
+    super::load(session.root, session.binary_id).is_ok_and(|set| {
+        (set.kind(store::DEBUG_FILE))
+            .any(|(_, file)| file.value["format"] == "pdb" && file.value["types_only"] != true)
+    })
+}
+
 impl NamesPage {
     fn of(answer: &Value) -> Option<Self> {
         answer["pseudocode"].as_str()?;
+        Self::of_lines(answer)
+    }
+
+    /// Also of an answer that gives the lines one by one.
+    fn of_lines(answer: &Value) -> Option<Self> {
         Some(Self {
             entry: answer.get("address").and_then(parse_hex)?,
             artifact: answer["decompilation"]["artifact_id"].as_str()?.to_owned(),
@@ -838,13 +876,116 @@ impl NamesPage {
         })
     }
 
-    /// The variables of the whole stored text `lines` the PDB names.
+    /// `stored` for the types of the whole text `lines`, which is this one's.
+    fn shown_in<'s>(
+        self,
+        mut stored: crate::types::flow::Stored<'s>,
+        session: &Session<'_>,
+        set: &AnnotationSet,
+        lines: &[SourceLine],
+    ) -> crate::types::flow::Stored<'s> {
+        let locals = self.locals(session, set, lines).unwrap_or_default();
+        stored.locals = locals.types;
+        stored.shown = Some(self);
+        stored
+    }
+
+    /// The variables of the whole stored text `lines` the PDB has as locals,
+    /// for the readable view with types.
     fn locals(
+        &self,
+        session: &Session<'_>,
+        set: &AnnotationSet,
+        lines: &[SourceLine],
+    ) -> Option<crate::types::register_locals::Names> {
+        if !(session.readable_shown.get()
+            && session.types_shown.get()
+            && session.given_way.borrow().is_none())
+        {
+            return None;
+        }
+        if let Some((entry, artifact, names)) = &*session.planned_locals.borrow()
+            && (*entry, artifact) == (self.entry, &self.artifact)
+        {
+            return Some(names.clone());
+        }
+        let signature = set.get(
+            crate::types::store::SIGNATURE,
+            &super::address_key(self.entry),
+        )?;
+        let signature = crate::types::store::unpack(&signature.value);
+        let registers = signature.get("registers")?;
+        (registers.as_array()?.iter())
+            .any(|local| local["parameter"] != true && local.get("in").is_none())
+            .then_some(())?;
+        let names = self.planned(session, registers, lines)?;
+        let planned = (self.entry, self.artifact.clone(), names.clone());
+        session.planned_locals.replace(Some(planned));
+        Some(names)
+    }
+
+    /// What a PDB has of the values the lines of the text give, where it has
+    /// the function, or the one this is a part of.
+    pub(crate) fn held(&self, session: &Session<'_>) -> Option<HeldLines> {
+        use crate::types::store;
+        let set = super::load(session.root, session.binary_id).ok()?;
+        let key = super::address_key(self.entry);
+        let (low, saved) = match set.get(store::SIGNATURE, &key) {
+            Some(saved) => (self.entry, saved),
+            None => {
+                let (before, saved) = set.before(store::SIGNATURE, &key)?;
+                (super::parse_address_key(before)?, saved)
+            }
+        };
+        let record = store::unpack(&saved.value);
+        let bytes = record["code_bytes"].as_u64()?;
+        if !(low..low.checked_add(bytes)?).contains(&self.entry) {
+            return None;
+        }
+        let lines = onecall::answer_lines(
+            session.root,
+            session.binary_id,
+            Some(session),
+            self.entry,
+            &self.artifact,
+            0,
+            self.line_count,
+        )
+        .ok()?;
+        let (provenance, graph) = self.code(session)?;
+        let none = json!([]);
+        let registers = record.get("registers").unwrap_or(&none);
+        let types =
+            crate::types::register_locals::held(low, registers, &lines, &provenance, &graph)?;
+        let elsewhere = record["elsewhere"].as_array().cloned().unwrap_or_default();
+        Some(HeldLines { types, elsewhere })
+    }
+
+    /// See [`Self::locals`]: `registers` is what is stored of the PDB's.
+    fn planned(
         &self,
         session: &Session<'_>,
         registers: &Value,
         lines: &[SourceLine],
     ) -> Option<crate::types::register_locals::Names> {
+        let (provenance, graph) = self.code(session)?;
+        Some(crate::types::register_locals::plan(
+            self.entry,
+            registers,
+            lines,
+            &provenance,
+            &graph,
+        ))
+    }
+
+    /// The code of the text.
+    fn code(
+        &self,
+        session: &Session<'_>,
+    ) -> Option<(
+        crate::decompile::provenance::Provenance,
+        crate::analysis::FunctionGraph,
+    )> {
         let provenance = crate::decomp_store::read_provenance_for_evidence(
             session.root,
             session.binary_id,
@@ -853,22 +994,30 @@ impl NamesPage {
             16 << 20,
         )
         .ok()??;
+        let graph = match &self.graph {
+            Some(graph) => graph.clone(),
+            None => {
+                let page = crate::decomp_store::read_decompilation_page(
+                    session.root,
+                    session.binary_id,
+                    self.entry,
+                    &self.artifact,
+                    0,
+                    1,
+                );
+                page.ok()?.artifact.graph_artifact_id
+            }
+        };
         let (graph, _) = crate::store::load_function_graph(
             session.root,
             session.binary_id,
             self.entry,
-            Some(self.graph.as_deref()?),
+            Some(&graph),
             100_000,
             10_000,
         )
         .ok()?;
-        Some(crate::types::register_locals::plan(
-            self.entry,
-            registers,
-            lines,
-            &provenance,
-            &graph,
-        ))
+        Some((provenance, graph))
     }
 
     /// Show the inferred names in the shaped answer's text, line by line
@@ -918,20 +1067,8 @@ impl NamesPage {
             .and_then(|index| crate::decompile::protos::Family::for_format(&index.header.format));
         let set = super::load(session.root, session.binary_id).ok();
         let entry = self.entry;
-        let registers = (session.readable_shown.get()
-            && session.types_shown.get()
-            && session.given_way.borrow().is_none())
-        .then(|| {
-            set.as_ref()?
-                .get(crate::types::store::SIGNATURE, &super::address_key(entry))
-        })
-        .flatten()
-        .and_then(|entry| {
-            let value = crate::types::store::unpack(&entry.value);
-            value.get("registers").cloned()
-        });
-        let locals = (registers.as_ref())
-            .and_then(|registers| self.locals(session, registers, &all))
+        let locals = (set.as_ref())
+            .and_then(|set| self.locals(session, set, &all))
             .unwrap_or_default();
         session.local_names.replace(locals.clone());
         let excluded = |identifier: &str| {
@@ -1456,7 +1593,13 @@ pub(super) fn rewrite_decompilation(
         .then(|| {
             let pointer_bytes = crate::types::store::config_of(set)
                 .map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-            session.map(|session| crate::types::flow::Stored::new(session, pointer_bytes))
+            session.map(|session| {
+                let stored = crate::types::flow::Stored::new(session, pointer_bytes);
+                match NamesPage::of_lines(answer) {
+                    Some(page) => page.shown_in(stored, session, set, function),
+                    None => stored,
+                }
+            })
         })
         .flatten();
     // The class layer's `this` keeps its class: a type carried to it
@@ -1647,7 +1790,16 @@ fn unproven_under_types(
     let stored = session.map(|session| {
         let pointer_bytes =
             crate::types::store::config_of(set).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-        crate::types::flow::Stored::new(session, pointer_bytes)
+        let page = NamesPage {
+            entry,
+            artifact: artifact.to_owned(),
+            offset: 0,
+            line_count,
+            library_types: None,
+            graph: None,
+        };
+        let stored = crate::types::flow::Stored::new(session, pointer_bytes);
+        page.shown_in(stored, session, set, all)
     });
     let held =
         session.and_then(|session| crate::classes::fields::class_register(session, entry, all));

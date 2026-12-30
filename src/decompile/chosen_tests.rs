@@ -8,7 +8,7 @@ fn shown(declarations: &str, body: &str) -> Vec<String> {
         .chain(["}"])
         .map(str::to_owned)
         .collect();
-    super::chosen::apply(&mut lines);
+    super::chosen::apply(&mut lines, &mut Default::default());
     lines[1..lines.len() - 1].to_vec()
 }
 
@@ -27,6 +27,36 @@ fn chooses(ty: &str, a: &str, b: &str) -> bool {
     let one = lines.contains(&line);
     assert!(one || lines.join("\n").contains(&body), "{lines:#?}");
     one
+}
+
+/// What is known of a variable by the number of its assignments still holds
+/// where two of them are one line: each such line is counted.
+#[test]
+fn assignments_that_became_one_are_counted() {
+    let choice = |name: &str, value: &str| {
+        format!(
+            "    if (rcx == 0) {{\n        {name} = {value};\n    }} else {{\n        {name} = 1;\n    }}"
+        )
+    };
+    let body = [
+        choice("v1", "0"),
+        "    g_1 = v1;".to_owned(),
+        choice("v1", "2"),
+        "    g_2 = v1;".to_owned(),
+        choice("v2", "2 /* kept */"),
+    ]
+    .join("\n");
+    let mut lines: Vec<String> = std::iter::once("int f(uint32_t rcx) {")
+        .chain(["    uint32_t v1;", "    uint32_t v2;"])
+        .chain(body.lines())
+        .chain(["    return v1 + v2;", "}"])
+        .map(str::to_owned)
+        .collect();
+    let mut joined = [("v1".to_owned(), 1)].into();
+    super::chosen::apply(&mut lines, &mut joined);
+    let text = lines.join("\n");
+    assert_eq!(text.matches("? ").count(), 2, "{text}");
+    assert_eq!(joined, [("v1".to_owned(), 3)].into());
 }
 
 #[test]
