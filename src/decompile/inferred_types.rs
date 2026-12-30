@@ -2801,6 +2801,10 @@ impl Pass<'_> {
                 })
                 .collect();
             let bottom = sp.and_then(|sp| self.locals_bottom(calls, sp));
+            // A load or store below a pointer that may be a frame address
+            // kept elsewhere reaches the bytes before the object it was let
+            // go of as. `reloads` are those followed exactly.
+            let below = sp.and_then(|sp| super::condense_alias::lowest_kept_access(function, sp));
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
@@ -2819,6 +2823,10 @@ impl Pass<'_> {
                         .filter(|&save| save > offset)
                         .fold(reach, i64::min),
                 };
+                if let Some(below) = below {
+                    let low = i128::from(offset) + i128::from(below);
+                    refused.push((low, i128::from(end.max(offset + 1))));
+                }
                 overrun |= reloads
                     .iter()
                     .any(|&(base, low, high)| base == offset && (low < offset || high > end));
@@ -2931,7 +2939,8 @@ impl Pass<'_> {
             // memory.
             for &(low, high) in &arith {
                 let end = top(low).max(high + 16);
-                refused.push((i128::from(low), i128::from(end)));
+                let start = i128::from(low) + i128::from(below.unwrap_or(0));
+                refused.push((start, i128::from(end)));
             }
             if overrun {
                 accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));

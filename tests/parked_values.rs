@@ -285,6 +285,8 @@ fn a_store_below_a_pointer_kept_unseen_writes_the_element_there() {
         let line = *body.last().unwrap();
         assert!(line.contains("return "), "{function}:\n{text}");
         assert_eq!(names_stack(line), again, "{function}:\n{text}");
+        // As a variable of its own the element is not where the store goes.
+        assert!(!line.contains("local_"), "{function}:\n{text}");
         if !again {
             let read = |line: &&str| line.contains(" v2 = ") && names_stack(line);
             assert!(body[..at].iter().any(read), "{function}:\n{text}");

@@ -155,6 +155,39 @@ enum Derivation {
 
 /// The `Derivation` of every value, to a fixed point over joins.
 fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
+    derivations(function, sp).1
+}
+
+/// The lowest offset (below 0) at which the function loads or stores through a
+/// pointer it did not compute from the stack pointer, but which may be a frame
+/// address kept elsewhere: what a load or a call gave, or that and an index.
+pub(crate) fn lowest_kept_access(function: &Function, sp: VarId) -> Option<i64> {
+    let mut lowest: i128 = 0;
+    let mut found: Option<(Vec<Derivation>, Vec<Derivation>)> = None;
+    for id in function.blocks.iter().flat_map(|block| &block.body) {
+        let Some((addr, _)) = access(function, *id) else {
+            continue;
+        };
+        let Some((Base::Value(base), at)) = split(function, addr) else {
+            continue;
+        };
+        if at >= lowest {
+            continue;
+        }
+        let (direct, all) = found.get_or_insert_with(|| derivations(function, sp));
+        // An index added to a frame address: the object there bounds it.
+        let indexed = matches!(function.value(base).op, Op::Bin(_, a, b)
+            if direct[a as usize] != Derivation::None || direct[b as usize] != Derivation::None);
+        if !indexed && all[base as usize] != Derivation::None {
+            lowest = at;
+        }
+    }
+    (lowest < 0).then(|| i64::try_from(lowest).unwrap_or(i64::MIN / 2))
+}
+
+/// The `Derivation` of every value: with every loaded value and call result
+/// taken as none of the frame, and as `stack_derived` says.
+fn derivations(function: &Function, sp: VarId) -> (Vec<Derivation>, Vec<Derivation>) {
     let count = function.values.len();
     let mut state = vec![Derivation::None; count];
     let mut users: Vec<Vec<ValueId>> = vec![Vec::new(); count];
@@ -187,8 +220,10 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
     // callee keeps (alone or in a structure given by value), and the bytes
     // may be copied elsewhere, by a wider load and store or by `rep movs`.
     let mut anywhere = false;
+    let mut direct = None;
     loop {
         propagate(function, &users, &mut state, &mut work, entry_based);
+        direct.get_or_insert_with(|| state.clone());
         let mut changed = false;
         for value in &function.values {
             if let Op::Call(site) = &value.op
@@ -218,7 +253,7 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
             break;
         }
     }
-    state
+    (direct.unwrap_or_default(), state)
 }
 
 /// Raise the `Derivation` of the users of every value in `work` to a fixed
