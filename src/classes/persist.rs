@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 6;
+pub const MODEL_VERSION: u32 = 7;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 7;
@@ -364,6 +364,8 @@ struct StoredModel {
     /// `(function, [(table, slot address)])`.
     extent_unknown: Vec<(u64, Vec<(u64, u64)>)>,
     symbol_vtables: Vec<u64>,
+    deleting: Vec<u64>,
+    apart: bool,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -473,6 +475,8 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
             .map(|(function, slots)| (*function, slots.clone()))
             .collect(),
         symbol_vtables: model.symbol_vtables.iter().copied().collect(),
+        deleting: model.deleting.iter().copied().collect(),
+        apart: model.apart,
     }
 }
 
@@ -607,6 +611,10 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         stored.symbol_vtables.len() <= MAX_LIST,
         "too many tables inside vtable symbols"
     );
+    ensure!(
+        stored.deleting.len() <= MAX_LIST,
+        "too many deleting destructors"
+    );
     let mut model = ClassModel {
         format: stored.image_format,
         architecture: stored.architecture,
@@ -619,6 +627,8 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         classes,
         vtables,
         slot_functions: Default::default(),
+        long_held: Default::default(),
+        base_names: Default::default(),
         by_address: Default::default(),
         by_name: Default::default(),
         partial_reasons: stored.partial_reasons,
@@ -630,6 +640,8 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
             .map(|list| list.into_iter().collect()),
         extent_unknown: stored.extent_unknown.into_iter().collect(),
         symbol_vtables: stored.symbol_vtables.into_iter().collect(),
+        deleting: stored.deleting.into_iter().collect(),
+        apart: stored.apart,
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -929,6 +941,8 @@ mod tests {
                 },
             ],
             slot_functions: Default::default(),
+            long_held: Default::default(),
+            base_names: Default::default(),
             by_address: Default::default(),
             by_name: Default::default(),
             partial_reasons: vec!["a bound".into()],
@@ -938,6 +952,8 @@ mod tests {
             entered_elsewhere: None,
             extent_unknown: Default::default(),
             symbol_vtables: Default::default(),
+            deleting: Default::default(),
+            apart: false,
         };
         model.finish();
         model

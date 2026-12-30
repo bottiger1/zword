@@ -1952,3 +1952,31 @@ fn a_function_that_does_not_return_keeps_the_name_a_user_gave_it() {
         assert!(!text.contains("named_by_hand"), "{file}: {text}");
     }
 }
+
+/// `tests/fixtures/base_names/names.cpp`: GCC leaves out the vtables of
+/// `Shape`, `Tool` and `Cheap`, whose constructors it inlines. What two classes
+/// have from one of them is named after that base, not after the class whose
+/// table lies first, and a line says what the name rests on.
+#[test]
+fn a_function_inherited_from_a_base_without_a_vtable_is_named_after_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base_names/names.so");
+    let scratch = fixtures::Scratch::new("classes-base-names");
+    let root = scratch.0.join("store");
+    for (address, class, holders) in [
+        ("0x10b0", "Shape", "Square, Round"),
+        ("0x1110", "Tool", "Saw, File"),
+        ("0x1170", "Cheap", "Nail, Bolt"),
+    ] {
+        let answer = zword(&root, &["decompile", path.to_str().unwrap(), address]);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains(&format!(" {class}::slot_1(")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "// class: {class} inferred (the nearest base of the 2 classes whose vtables \
+                 hold the function; the image has no vtable of its own), or the same code of \
+                 {holders}\n"
+            )),
+            "{text}"
+        );
+    }
+}

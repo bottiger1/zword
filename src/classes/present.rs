@@ -175,8 +175,8 @@ pub fn text_with_notice(answer: &Value, pseudocode: &str) -> String {
 }
 
 /// The lines the class layer prints before a function: the definitions of
-/// the class structures it uses, then the line saying what an inferred
-/// `this` class rests on.
+/// the class structures it uses, then the lines saying what an inferred
+/// `this` class and the class in the function's name rest on.
 pub(crate) fn lines_before(classes: &Value) -> Vec<&str> {
     classes["fields"]["definition"]
         .as_array()
@@ -184,6 +184,7 @@ pub(crate) fn lines_before(classes: &Value) -> Vec<&str> {
         .flatten()
         .filter_map(Value::as_str)
         .chain(classes["this_line"].as_str())
+        .chain(classes["class_line"].as_str())
         .collect()
 }
 
@@ -2292,10 +2293,10 @@ fn compute_record(
                 {
                     continue;
                 }
-                if let Some((table, slot)) = model.naming_slot(address) {
-                    slot_names
-                        .entry(address)
-                        .or_insert_with(|| model.slot_name(table, slot));
+                if !slot_names.contains_key(&address)
+                    && let Some(name) = model.function_name(address)
+                {
+                    slot_names.insert(address, name);
                 }
             }
         }
@@ -2451,6 +2452,12 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
             value["this_line"] = json!(line);
         }
     }
+    if offset == 0
+        && let Some(value) = value.as_mut()
+        && let Some(line) = class_line(session, entry, &lines, &texts)
+    {
+        value["class_line"] = json!(line);
+    }
     // The fields the function uses through `this`, as members of its
     // class's structure: only for the whole function. With --readable,
     // also the parameters every caller passes an object of a class in (at
@@ -2546,6 +2553,65 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         }
     }
     Some(addition)
+}
+
+/// The line that says what the class in the function's own name rests on,
+/// where the function is named after one of several classes and no vtable of
+/// that class shows it is the function's: `// class: Shape inferred (..)`,
+/// `// class: one of Dog, Cat (..)`.
+fn class_line(
+    session: &Session<'_>,
+    entry: u64,
+    lines: &[crate::decompile::SourceLine],
+    texts: &[String],
+) -> Option<String> {
+    let (position, _) = lines
+        .iter()
+        .enumerate()
+        .take(512)
+        .find(|(_, line)| super::fields::parameter_ends(line, entry).is_some())?;
+    let (_, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    let naming = model.naming(entry)?;
+    // A name of the image or of a user stands for itself.
+    if !texts.get(position)?.contains(&model.function_name(entry)?) {
+        return None;
+    }
+    let classes = virtual_calls::classes_of_holders(&model, entry);
+    match naming {
+        super::Naming::Table(..) => None,
+        super::Naming::Base(class, _) => Some(format!(
+            "// class: {} inferred (the nearest base of the {} classes whose vtables hold the \
+             function; the image has no vtable of its own){}",
+            model.classes[class].name,
+            classes.len(),
+            if model.apart {
+                String::new()
+            } else {
+                format!(", or the same code of {}", listed_classes(&model, &classes))
+            }
+        )),
+        super::Naming::First(..) if classes.len() < 2 => None,
+        super::Naming::First(..) => Some(format!(
+            "// class: one of {} (their vtables hold the function; which of them or of their \
+             bases it is from is not known)",
+            listed_classes(&model, &classes)
+        )),
+    }
+}
+
+/// The names of `classes`, the first [`MAX_NOTED_CANDIDATES`] of them and the
+/// number of the others.
+fn listed_classes(model: &ClassModel, classes: &[usize]) -> String {
+    let names: Vec<&str> = classes
+        .iter()
+        .take(MAX_NOTED_CANDIDATES)
+        .map(|&class| model.classes[class].name.as_str())
+        .collect();
+    let mut listed = names.join(", ");
+    if classes.len() > names.len() {
+        listed.push_str(&format!(" and {} more", classes.len() - names.len()));
+    }
+    listed
 }
 
 /// Candidate classes a comment names before `and N more`.
@@ -2721,14 +2787,20 @@ fn declaration_classes(
             .iter()
             .map(|&class| model.classes[class].name.as_str())
             .collect();
-        let mut listed = names[..names.len().min(MAX_NOTED_CANDIDATES)].join(", ");
-        if names.len() > MAX_NOTED_CANDIDATES {
-            listed.push_str(&format!(" and {} more", names.len() - MAX_NOTED_CANDIDATES));
-        }
+        let listed = listed_classes(&model, &virtual_calls::classes_of_holders(&model, entry));
+        // Where the list compared is cut short, the class the function is from
+        // may be in none of it.
+        let shared = if model.long_held.contains_key(&entry) {
+            ""
+        } else {
+            "; no base is shared there"
+        };
         notes.insert(
             1,
             (
-                Some(format!("this: one of {listed} (their vtables hold the function; no base is shared there)")),
+                Some(format!(
+                    "this: one of {listed} (their vtables hold the function{shared})"
+                )),
                 json!({
                     "parameter": 1,
                     "candidates": names,
@@ -2970,10 +3042,7 @@ fn virtual_layer(
         }
         record = Arc::new(CallsRecord::default());
         let model = &model;
-        Box::new(move |address| {
-            let (table, slot) = model.naming_slot(address)?;
-            Some(model.slot_name(table, slot))
-        })
+        Box::new(move |address| model.function_name(address))
     };
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();

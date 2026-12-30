@@ -1933,6 +1933,14 @@ pub(crate) fn symbol_scope_class(
     model.class(symbol.scope.as_ref()?)
 }
 
+/// The classes of all vtables that hold the function at `entry`.
+pub(crate) fn classes_of_holders(model: &ClassModel, entry: u64) -> Vec<usize> {
+    let classes: BTreeSet<usize> = (model.holders(entry).iter())
+        .filter_map(|&(table, _)| model.vtables[table].class)
+        .collect();
+    classes.into_iter().collect()
+}
+
 /// The classes of the vtables that hold the function at `entry` when no
 /// class places `this` for all of them (the linker folded the methods of
 /// unrelated classes into one function): `None` when one class does or no

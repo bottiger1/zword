@@ -42,6 +42,7 @@ pub mod demangle;
 mod evidence;
 pub mod export;
 pub mod fields;
+mod folding;
 mod itanium;
 mod msvc;
 pub mod persist;
@@ -233,6 +234,12 @@ pub struct ClassModel {
     pub vtables: Vec<Vtable>,
     /// Function -> `(vtable, slot)` for every code slot.
     pub slot_functions: HashMap<u64, Vec<(usize, usize)>>,
+    /// All of them for a function whose list above is cut short: what names
+    /// the function is decided on every table.
+    pub long_held: HashMap<u64, Vec<(usize, usize)>>,
+    /// The functions named after a base without a table ([`Naming::Base`]):
+    /// the base and the slot, found on first use.
+    base_names: std::sync::OnceLock<HashMap<u64, (usize, usize)>>,
     /// Address point -> vtable.
     pub by_address: BTreeMap<u64, usize>,
     pub by_name: HashMap<String, usize>,
@@ -258,6 +265,24 @@ pub struct ClassModel {
     /// point lie inside an ELF `_ZTV` data symbol: that object is the
     /// class's vtable group, so the table is one.
     pub symbol_vtables: BTreeSet<u64>,
+    /// The deleting destructors in slots, by their code ([`folding`]).
+    pub deleting: BTreeSet<u64>,
+    /// Functions of equal code were left apart, so that one in the tables of
+    /// several classes is one function of the source.
+    pub apart: bool,
+}
+
+/// What a function vtables hold is named after ([`ClassModel::naming`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Naming {
+    /// This table's class: the only one, or the one all others derive from.
+    Table(usize, usize),
+    /// This class, which all holders derive from and which has no vtable in
+    /// the image, and the slot.
+    Base(usize, usize),
+    /// The first table of several, none of which is known to be of the class
+    /// the function is from.
+    First(usize, usize),
 }
 
 impl ClassModel {
@@ -269,6 +294,8 @@ impl ClassModel {
             classes: Vec::new(),
             vtables: Vec::new(),
             slot_functions: HashMap::new(),
+            long_held: HashMap::new(),
+            base_names: Default::default(),
             by_address: BTreeMap::new(),
             by_name: HashMap::new(),
             partial_reasons: Vec::new(),
@@ -278,6 +305,8 @@ impl ClassModel {
             entered_elsewhere: None,
             extent_unknown: BTreeMap::new(),
             symbol_vtables: BTreeSet::new(),
+            deleting: BTreeSet::new(),
+            apart: false,
         }
     }
 
@@ -386,29 +415,62 @@ impl ClassModel {
         name
     }
 
-    /// The table and slot that name `function`: of the classes whose tables
-    /// hold it the one all others derive from, which they have it from; the
-    /// first table where there is none.
-    pub(crate) fn naming_slot(&self, function: u64) -> Option<(usize, usize)> {
-        let held = self.slot_functions.get(&function)?;
-        let first = *held.first()?;
-        let mut classes = BTreeSet::new();
-        for &(table, _) in held {
-            let Some(class) = self.vtables[table].class else {
-                return Some(first);
-            };
-            classes.insert(class);
+    /// Every table and slot that holds `function`.
+    pub(crate) fn holders(&self, function: u64) -> &[(usize, usize)] {
+        self.long_held
+            .get(&function)
+            .or_else(|| self.slot_functions.get(&function))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The classes of the tables that hold `function`; `None` where one of the
+    /// tables has no known class.
+    fn holding_classes(&self, function: u64) -> Option<BTreeSet<usize>> {
+        self.holders(function)
+            .iter()
+            .map(|&(table, _)| self.vtables[table].class)
+            .collect()
+    }
+
+    /// What names `function`: of the classes whose tables hold it the one all
+    /// others derive from, which they have it from; else the nearest base of
+    /// all of them, where that has no table.
+    pub(crate) fn naming(&self, function: u64) -> Option<Naming> {
+        let held = self.holders(function);
+        let &(table, slot) = held.first()?;
+        let Some(classes) = self.holding_classes(function) else {
+            // One table without a class is all there is to name it after.
+            return Some(if held.iter().all(|&(other, _)| other == table) {
+                Naming::Table(table, slot)
+            } else {
+                Naming::First(table, slot)
+            });
+        };
+        if classes.len() < 2 {
+            return Some(Naming::Table(table, slot));
         }
-        // Where the list is cut short, the class may be in none of it.
-        if classes.len() < 2 || held.len() >= MAX_HELD {
-            return Some(first);
+        if let Some((table, slot)) = self.common_holder(held, &classes) {
+            return Some(Naming::Table(table, slot));
         }
+        let bases = self.base_names.get_or_init(|| self.find_base_names());
+        Some(match bases.get(&function) {
+            Some(&(class, slot)) => Naming::Base(class, slot),
+            None => Naming::First(table, slot),
+        })
+    }
+
+    /// The table of `held` whose class all others of `classes` derive from.
+    fn common_holder(
+        &self,
+        held: &[(usize, usize)],
+        classes: &BTreeSet<usize>,
+    ) -> Option<(usize, usize)> {
         let mut common = classes.clone();
-        for &class in &classes {
+        for &class in classes {
             let bases = export::with_bases(self, class);
             common.retain(|base| bases.contains(base));
             if common.is_empty() {
-                return Some(first);
+                return None;
             }
         }
         (held.iter().copied())
@@ -418,6 +480,116 @@ impl ClassModel {
                     .is_some_and(|class| common.contains(&class))
             })
             .min_by_key(|&(table, _)| (self.vtables[table].offset != 0, table))
+    }
+
+    /// The functions that several classes hold in one slot which have a base
+    /// without a table in common, none of them being a base of the others.
+    /// Two functions in the same slot of one such base are left out: at most
+    /// one of them is from it. So is one in a slot that a class derived from
+    /// the base does not have, or has as a pure one.
+    ///
+    /// Overrides of equal code, kept once, look like one function of the base.
+    /// Microsoft's linker folds them in all of an image, so there the image
+    /// has to show that it did not ([`Self::apart`]); GCC does in one source
+    /// file, and the line of the name says so.
+    fn find_base_names(&self) -> HashMap<u64, (usize, usize)> {
+        let mut found: BTreeMap<(usize, usize), Vec<u64>> = BTreeMap::new();
+        if self.abi == Abi::Msvc && !self.apart {
+            return HashMap::new();
+        }
+        for &function in self.slot_functions.keys() {
+            if let Some(place) = self.base_without_table(function) {
+                found.entry(place).or_default().push(function);
+            }
+        }
+        let bases: BTreeSet<usize> = found.keys().map(|&(base, _)| base).collect();
+        for table in self.vtables.iter().filter(|table| table.offset == 0) {
+            let Some(class) = table.class else { continue };
+            for base in propagate::at_zero(self, class) {
+                if bases.contains(&base) {
+                    let absent: Vec<_> = found
+                        .range((base, 0)..=(base, usize::MAX))
+                        .map(|(&place, _)| place)
+                        .filter(|&(_, slot)| match table.slots.get(slot) {
+                            None => true,
+                            Some(SlotTarget::Import(name)) => name.contains("pure_virtual"),
+                            Some(_) => false,
+                        })
+                        .collect();
+                    for place in absent {
+                        found.remove(&place);
+                    }
+                }
+            }
+        }
+        (found.into_iter())
+            .filter_map(|(place, functions)| match functions[..] {
+                [function] => Some((function, place)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn base_without_table(&self, function: u64) -> Option<(usize, usize)> {
+        let held = self.holders(function);
+        let &(_, slot) = held.first()?;
+        let classes = self.holding_classes(function)?;
+        if classes.len() < 2
+            || held.iter().any(|&(_, other)| other != slot)
+            || (held.iter()).any(|&(table, slot)| folding::destructor(self, table, slot))
+            || classes
+                .iter()
+                .any(|&class| self.classes[class].bases_partial)
+            || self.common_holder(held, &classes).is_some()
+        {
+            return None;
+        }
+        let known: BTreeSet<(usize, i64)> = held
+            .iter()
+            .map(|&(table, _)| {
+                (
+                    self.vtables[table].class.unwrap(),
+                    self.vtables[table].offset,
+                )
+            })
+            .collect();
+        let (base, 0) = propagate::common_class(self, &known)? else {
+            return None;
+        };
+        let nameless = |class: usize| {
+            self.classes[class].vtables.is_empty()
+                && self.by_name.get(&self.classes[class].name) == Some(&class)
+        };
+        if !nameless(base) {
+            return None;
+        }
+        // Another common base without a table may be the one that places the
+        // subobject, and have a function of its own there.
+        if known.iter().any(|&(_, offset)| offset != 0) {
+            let mut common: Option<BTreeSet<usize>> = None;
+            for &class in &classes {
+                let mut bases = export::with_bases(self, class);
+                if let Some(common) = common {
+                    bases.retain(|class| common.contains(class));
+                }
+                common = Some(bases);
+            }
+            let inside = propagate::at_zero(self, base);
+            if (common?.into_iter())
+                .any(|class| !inside.contains(&class) && self.classes[class].vtables.is_empty())
+            {
+                return None;
+            }
+        }
+        Some((base, slot))
+    }
+
+    /// The `Class::slot_N` name of `function`, from what [`Self::naming`] says.
+    pub(crate) fn function_name(&self, function: u64) -> Option<String> {
+        Some(match self.naming(function)? {
+            Naming::Table(table, slot) | Naming::First(table, slot) => self.slot_name(table, slot),
+            Naming::Base(class, slot) => format!("{}::slot_{slot}", self.classes[class].name),
+        })
     }
 
     fn finish(&mut self) {
@@ -468,6 +640,8 @@ impl ClassModel {
         self.vtables.dedup_by_key(|table| table.address);
         self.by_address.clear();
         self.slot_functions.clear();
+        self.long_held.clear();
+        self.base_names = Default::default();
         for (index, table) in self.vtables.iter().enumerate() {
             self.by_address.insert(table.address, index);
             if let Some(class) = table.class {
@@ -478,6 +652,11 @@ impl ClassModel {
                     let held = self.slot_functions.entry(*function).or_default();
                     if held.len() < MAX_HELD {
                         held.push((index, slot));
+                    } else {
+                        self.long_held
+                            .entry(*function)
+                            .or_insert_with(|| held.clone())
+                            .push((index, slot));
                     }
                 }
             }
@@ -1168,6 +1347,7 @@ pub fn build(
         model.extent_unknown = unknown;
     }
     model.symbol_vtables = symbol_vtables(&groups, &model);
+    (model.deleting, model.apart) = folding::read(image, &data, &model);
     model
 }
 

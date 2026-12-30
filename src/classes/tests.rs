@@ -62,6 +62,8 @@ fn model() -> ClassModel {
             table(0x4000, 2, &[0x1030, 0x1020]),
         ],
         slot_functions: HashMap::new(),
+        long_held: HashMap::new(),
+        base_names: Default::default(),
         by_address: BTreeMap::new(),
         by_name: HashMap::new(),
         partial_reasons: Vec::new(),
@@ -71,6 +73,8 @@ fn model() -> ClassModel {
         entered_elsewhere: None,
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
+        deleting: Default::default(),
+        apart: false,
     };
     model.finish();
     model
@@ -109,15 +113,128 @@ fn a_function_is_named_after_the_class_it_is_inherited_from() {
         table(0x8000, 4, &[0x1070]),
     ]);
     model.finish();
-    let name = |function: u64| {
-        let (table, slot) = model.naming_slot(function).unwrap();
-        model.slot_name(table, slot)
-    };
+    let name = |function: u64| model.function_name(function).unwrap();
     assert_eq!(name(0x1020), "Animal::slot_1");
     // Held by Dog and Cat, whose base has another function there.
     assert_eq!(name(0x1010), "Dog::slot_0");
     assert_eq!(name(0x1080), "Stone::slot_0");
-    assert_eq!(model.naming_slot(0x9999), None);
+    assert_eq!(model.naming(0x9999), None);
+}
+
+/// Every table decides the name, not the first 64 of them: the class all
+/// others derive from has the last one here.
+#[test]
+fn a_function_of_more_tables_than_are_listed_is_named_after_their_base() {
+    let mut model = model();
+    model.classes.push(class("Pet", &[]));
+    for number in 0..100 {
+        model
+            .classes
+            .push(class(&format!("Pet{number}"), &[("Pet", false)]));
+        model.vtables.push(table(
+            0x5000 + number * 0x100,
+            4 + number as usize,
+            &[0x1050],
+        ));
+    }
+    model.vtables.push(table(0x90000, 3, &[0x1050]));
+    model.finish();
+    assert_eq!(model.slot_functions[&0x1050].len(), MAX_HELD);
+    assert_eq!(model.holders(0x1050).len(), 101);
+    assert_eq!(model.function_name(0x1050).unwrap(), "Pet::slot_0");
+    model.finish();
+    assert_eq!(model.holders(0x1050).len(), 101);
+}
+
+/// Classes that derive from one without a table have a function in common from
+/// it; where two functions stand in that slot, neither is known to be its.
+#[test]
+fn a_function_is_named_after_a_base_without_a_table() {
+    let mut model = model();
+    let places = [
+        ("One", 0x1200),
+        ("Two", 0x1200),
+        ("Red", 0x1300),
+        ("Blue", 0x1300),
+    ];
+    model.classes.push(class("Shape", &[]));
+    model.classes.push(class("Tone", &[]));
+    model.classes.push(class("Lone", &[]));
+    for (number, (name, function)) in places.into_iter().enumerate() {
+        model.classes.push(class(name, &[("Shape", false)]));
+        let own = 0x1210 + number as u64;
+        model.vtables.push(table(
+            0x5000 + number as u64 * 0x100,
+            6 + number,
+            &[own, function],
+        ));
+    }
+    // Dog::slot_3 and Lone::slot_3: no base in common.
+    model.vtables.push(table(0x6000, 1, &[1, 2, 3, 0x1400]));
+    model.vtables.push(table(0x7000, 5, &[4, 5, 6, 0x1400]));
+    model.finish();
+    let first = |model: &ClassModel, function| {
+        assert!(matches!(model.naming(function), Some(Naming::First(..))));
+        model.function_name(function).unwrap()
+    };
+    assert_eq!(first(&model, 0x1200), "One::slot_1");
+    assert_eq!(first(&model, 0x1300), "Red::slot_1");
+    assert_eq!(first(&model, 0x1400), "Dog::slot_3");
+    // Red and Blue derive from another class: one function is left.
+    let tone = model.class("Tone").unwrap();
+    for name in ["Red", "Blue"] {
+        let class = model.class(name).unwrap();
+        model.classes[class].bases[0].name = "Tone".into();
+        model.classes[class].bases[0].class = Some(tone);
+    }
+    model.finish();
+    assert_eq!(model.function_name(0x1200).unwrap(), "Shape::slot_1");
+    assert_eq!(model.function_name(0x1300).unwrap(), "Tone::slot_1");
+    assert_eq!(model.function_name(0x1210).unwrap(), "One::slot_0");
+    // Each class has its own destructor: one in two classes' tables is two
+    // of equal code. The one before the deleting one is a destructor too.
+    let mut folded = model.clone();
+    folded.deleting.insert(0x1200);
+    folded.finish();
+    assert_eq!(first(&folded, 0x1200), "One::slot_1");
+    let mut pair = model.clone();
+    pair.deleting.insert(0x1700);
+    for table in &mut pair.vtables {
+        if table.slots.get(1) == Some(&SlotTarget::Code(0x1200)) {
+            table.slots.push(SlotTarget::Code(0x1700));
+        }
+    }
+    pair.finish();
+    assert_eq!(first(&pair, 0x1200), "One::slot_1");
+    // Microsoft's linker folds equal functions unless the image shows equal
+    // ones.
+    let mut linked = model.clone();
+    linked.abi = Abi::Msvc;
+    linked.finish();
+    assert_eq!(first(&linked, 0x1200), "One::slot_1");
+    linked.apart = true;
+    linked.finish();
+    assert_eq!(linked.function_name(0x1200).unwrap(), "Shape::slot_1");
+    // A class derived from the base without the slot, or with a pure one.
+    for slots in [
+        vec![SlotTarget::Code(0x1800)],
+        vec![
+            SlotTarget::Code(0x1800),
+            SlotTarget::Import("__cxa_pure_virtual".into()),
+        ],
+    ] {
+        let mut other = model.clone();
+        other.classes.push(class("Other", &[("Shape", false)]));
+        let mut own = table(0x9000, other.classes.len() - 1, &[]);
+        own.slots = slots;
+        other.vtables.push(own);
+        other.finish();
+        assert_eq!(first(&other, 0x1200), "One::slot_1");
+    }
+    // A base with a table of its own does not hold the function there.
+    model.vtables.push(table(0x8000, 3, &[0x1500, 0x1600]));
+    model.finish();
+    assert_eq!(first(&model, 0x1200), "One::slot_1");
 }
 
 /// Slot 0 of a class's second table is another function than slot 0 of its
@@ -207,6 +324,8 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         classes,
         vtables: Vec::new(),
         slot_functions: HashMap::new(),
+        long_held: HashMap::new(),
+        base_names: Default::default(),
         by_address: BTreeMap::new(),
         by_name: HashMap::new(),
         partial_reasons: Vec::new(),
@@ -216,6 +335,8 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         entered_elsewhere: None,
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
+        deleting: Default::default(),
+        apart: false,
     };
     SCAN_WORK.with(|work| work.set(0));
     model.finish();
