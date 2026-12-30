@@ -2289,10 +2289,11 @@ fn tail_call_float_returns(
 /// register position before the stack arguments that holds nothing known
 /// (`calls::tail_stack_arguments`). The tail call gets the unrendered
 /// stack argument issue and the function is partial, rather than the
-/// argument left out. A call printed `(?)` lists no argument: the clause
+/// argument left out. A tail call printed `(?)` lists no argument: the clause
 /// it prints says it may take what the function received, which its stack
-/// arguments are. So is any call whose list stops before a stack argument
-/// the caller wrote only part of (`RecoveredCall::narrow_stack`).
+/// arguments are; those of an ordinary call lie in the caller's own frame. So
+/// is any call whose list stops before a stack argument the caller wrote only
+/// part of (`RecoveredCall::narrow_stack`).
 fn dropped_stack_arguments(
     function: &mut hir::Function,
     table: &mut CallTable,
@@ -2300,7 +2301,10 @@ fn dropped_stack_arguments(
 ) {
     // The text says so at the call as well.
     for call in &mut table.calls {
-        call.unshown_stack = call.narrow_stack || drops_stack_argument(call, callees);
+        let (dropped, in_doubt) = drops_stack_argument(call, callees);
+        let missing = call.narrow_stack || dropped;
+        call.stack_count_in_doubt = !missing && (call.stack_count_in_doubt || in_doubt);
+        call.unshown_stack = missing || call.stack_count_in_doubt;
     }
     let tail_calls: Vec<&calls::RecoveredCall> = function
         .blocks
@@ -2320,7 +2324,7 @@ fn dropped_stack_arguments(
     ] {
         let flagged = calls
             .into_iter()
-            .filter(|call| call.unshown_stack)
+            .filter(|call| call.unshown_stack && !call.stack_count_in_doubt)
             .map(|call| {
                 function
                     .insns
@@ -2330,16 +2334,18 @@ fn dropped_stack_arguments(
             .collect();
         not_rendered(function, kind, flagged);
     }
-    let in_doubt = (table.calls.iter())
-        .filter(|call| call.low_in_doubt)
-        .map(|call| {
-            function
-                .insns
-                .get(call.instruction as usize)
-                .map(|insn| insn.address)
-        })
-        .collect();
-    not_rendered(function, IssueKind::CallStackArgumentWidth, in_doubt);
+    let at = |of: &dyn Fn(&calls::RecoveredCall) -> bool| -> Vec<Option<u64>> {
+        let calls = table.calls.iter().filter(|call| of(call));
+        calls
+            .map(|call| (function.insns.get(call.instruction as usize)).map(|insn| insn.address))
+            .collect()
+    };
+    let (width, count) = (
+        at(&|call| call.low_in_doubt),
+        at(&|call| call.stack_count_in_doubt),
+    );
+    not_rendered(function, IssueKind::CallStackArgumentWidth, width);
+    not_rendered(function, IssueKind::CallStackArgumentCount, count);
 }
 
 /// Calls of a function whose prototype is not known (an import, a PLT
@@ -3050,36 +3056,48 @@ fn passed_elsewhere(
     })
 }
 
-/// Whether `call` does not show a stack argument its callee loads.
-fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource) -> bool {
+/// Whether `call` does not show a stack argument its callee loads; and whether
+/// it shows no stack argument to a callee that takes the address of its slots
+/// (`calls::STACK_ARGUMENTS_BY_ADDRESS`), or is a jump to one.
+fn drops_stack_argument(call: &calls::RecoveredCall, callees: &dyn CalleeSource) -> (bool, bool) {
+    let none = (false, false);
     let (Some(address), Some(convention)) = (call.target.or(call.slot), call.convention) else {
-        return false;
+        return none;
     };
     if !matches!(
         convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
-    ) || (call.import.is_none()
+    ) || (call.tail
+        && call.import.is_none()
         && call.args.is_empty()
         && call.arity == Source::Heuristic
         && !call.hide_arguments)
     {
-        return false;
+        return none;
     }
     let (Some(base), Some(reads)) = (
         calls::outgoing_stack_base(convention),
         callees.stack_argument_reads(address, convention),
     ) else {
-        return false;
+        return none;
     };
+    // Behind the first slot shown, the stores before an ordinary call say how
+    // many were written for it (`calls::further_argument_in_doubt`). Nothing
+    // says it at a jump.
+    let listed = !call.tail
+        && (call.args.iter()).any(|arg| matches!(arg.place, calls::ArgPlace::Stack { .. }));
+    let in_doubt = !listed && reads & calls::STACK_ARGUMENTS_BY_ADDRESS != 0;
+    let reads = reads & calls::STACK_ARGUMENT_SLOTS;
     let slot_bytes = calls::stack_argument_slot_bytes(convention);
-    (0..i64::from(u32::BITS))
+    let dropped = (0..i64::from(u32::BITS))
         .filter(|slot| reads & (1 << slot) != 0)
         .any(|slot| {
             let offset = base + slot_bytes * slot;
             !call.args.iter().any(|arg| {
                 matches!(arg.place, calls::ArgPlace::Stack { offset: shown } if i64::from(shown) == offset)
             })
-        })
+        });
+    (dropped, in_doubt)
 }
 
 /// System V: a return of what a call left in RAX (`return f()`), or a

@@ -4870,7 +4870,10 @@ impl Printer<'_> {
                 .filter(|register| call.unshown_floats & (1 << register) != 0)
                 .map(|register| format!("xmm{register}"))
                 .collect();
-            if call.unshown_stack && !unknown_arguments {
+            // The word in doubt is in the list where there is one.
+            let listed_in_doubt = call.stack_count_in_doubt
+                && (args.iter()).any(|arg| matches!(arg.place, ArgPlace::Stack { .. }));
+            if call.unshown_stack && !unknown_arguments && !listed_in_doubt {
                 places.push("stack argument".to_owned());
             }
             if !places.is_empty() {

@@ -13139,7 +13139,6 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
         ("c_k_2", "k_2(rdi + 1, rsi)"),
         ("c_e4", "e4(rdi + 1, rsi, rdx)"),
         ("c_e5", "e5(rdi + 1, /*?*/ rsi, rdx)"),
-        ("c_e6", "e6(rdi + 1, rsi)"),
         ("c_e7", "e7(rdi + 1, rsi, rdx)"),
         ("c_e8", "e8(rdi + 1, rsi, rdx)"),
         ("c_e9", "e9(rdi + 1, rsi, rdx)"),
@@ -13156,6 +13155,11 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
         let text = text(&probes, name);
         assert!(text.contains(call), "{text}");
     }
+    // `e6` is written by hand: it hands on the address behind its return
+    // address, as a compiled function does with a structure passed by value.
+    let row = probes.iter().find(|row| row.2.contains(" c_e6(")).unwrap();
+    assert_eq!(row.1, "partial", "{}", row.2);
+    assert!(row.2.contains("e6(rdi + 1, rsi, ?"), "{}", row.2);
     let gap = rows_of("gap.so");
     let text = text(&gap, "c2");
     assert!(text.contains("hG(rdi + 1, /*?*/ rsi, rdx)"), "{text}");
