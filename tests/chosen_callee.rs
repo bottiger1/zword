@@ -205,7 +205,7 @@ fn a_function_received_proves_nothing() {
 /// for `va_arg`, and this call passes nothing there.
 #[test]
 fn a_variadic_function_does_not_say_what_is_on_the_stack() {
-    for (types, list) in [(false, "2, rsi + 5, rdx + 6"), (true, "2, a + 5, b + 6")] {
+    for (types, list) in [(false, "2, rsi + 5, rdx + 6"), (true, "2, a + 5u, b + 6u")] {
         let text = text("o3", "chosen_variadic", types);
         assert!(!text.contains("// partial"), "{text}");
         assert!(!text.contains("not shown"), "{text}");
