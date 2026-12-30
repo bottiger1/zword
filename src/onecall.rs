@@ -1101,39 +1101,6 @@ fn stored_lines(
     Ok(AnswerLines::Read(lines))
 }
 
-/// The parts of a [`Session`] that threads share.
-pub(crate) struct Shared<'a> {
-    root: &'a Path,
-    binary_id: &'a str,
-    cache: Option<&'a IndexCache>,
-    budget: Budget,
-    opened: Opened,
-    index: Arc<FunctionIndex>,
-    sweep_texts: Option<Option<Arc<crate::classes::fields::SweepTexts>>>,
-    /// Annotations, types, the readable view.
-    shown: [bool; 3],
-}
-
-impl Shared<'_> {
-    /// Run `work` with a session of this thread on the same image, index
-    /// and budget.
-    pub(crate) fn with<T>(&self, work: impl FnOnce(&Session<'_>) -> T) -> T {
-        let open = || bail!("the image of a shared session is open");
-        let mut session = Session::new(self.root, self.binary_id, &open);
-        session.cache = self.cache;
-        session.budget = self.budget;
-        let _ = session.opened.set(self.opened.clone());
-        let _ = session.loaded.set(self.index.clone());
-        if let Some(texts) = &self.sweep_texts {
-            let _ = session.sweep_texts.set(texts.clone());
-        }
-        session.annotations_shown.set(self.shown[0]);
-        session.types_shown.set(self.shown[1]);
-        session.readable_shown.set(self.shown[2]);
-        work(&session)
-    }
-}
-
 impl<'a> Session<'a> {
     /// The stored lines the last [`decompile`] of this session returned,
     /// when they are the `count` lines from `offset` of decompilation
@@ -1398,32 +1365,6 @@ impl<'a> Session<'a> {
             && self
                 .deadline()
                 .is_some_and(|deadline| Instant::now() >= deadline)
-    }
-
-    pub(crate) fn image_is_open(&self) -> bool {
-        self.opened.get().is_some()
-    }
-
-    pub(crate) fn budget_is_spent(&self) -> bool {
-        self.budget.spent()
-    }
-
-    /// What other threads need to analyse functions for this answer.
-    pub(crate) fn shared(&self, index: &Arc<FunctionIndex>) -> Option<Shared<'a>> {
-        Some(Shared {
-            root: self.root,
-            binary_id: self.binary_id,
-            cache: self.cache,
-            budget: self.budget,
-            opened: self.image().ok()?.clone(),
-            index: index.clone(),
-            sweep_texts: self.sweep_texts.get().cloned(),
-            shown: [
-                self.annotations_shown.get(),
-                self.types_shown.get(),
-                self.readable_shown.get(),
-            ],
-        })
     }
 
     pub(crate) fn note_worked(&self) {
