@@ -97,6 +97,9 @@ mod tests {
         struct S *v3 = (struct S *)rcx;
         const struct L<int, struct S *> *v6 = h(rcx);
         enum N::Kind v7 = v6->kind;
+        __m128 v8 = _mm_set_ss(v7);
+        __m128d v9 = _mm_castps_pd(v8);
+        __m128i v10 = _mm_castps_si128(v8);
         g(v2, v3);
         break;
     case 1:
@@ -113,6 +116,9 @@ mod tests {
     struct S *v3;
     const struct L<int, struct S *> *v6;
     enum N::Kind v7;
+    __m128 v8;
+    __m128d v9;
+    __m128i v10;
     v1 = h(rcx);
     switch (v1) {
     case 0:
@@ -120,6 +126,9 @@ mod tests {
         v3 = (struct S *)rcx;
         v6 = h(rcx);
         v7 = v6->kind;
+        v8 = _mm_set_ss(v7);
+        v9 = _mm_castps_pd(v8);
+        v10 = _mm_castps_si128(v8);
         g(v2, v3);
         break;
     case 1:

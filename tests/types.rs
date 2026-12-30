@@ -2353,6 +2353,45 @@ fn a_double_moved_into_the_high_half_stays_a_double() {
     }
 }
 
+/// `gathered_lanes/masks.so`: both functions return the low lane of a mask,
+/// which the text does not show, and have the bits of another number in EAX.
+/// Those are not the result, under the header of the prototype either; in
+/// `doubled` XMM0 holds the same bits, and they are.
+#[test]
+fn bits_left_in_eax_are_no_float_result() {
+    let scratch = fixtures::Scratch::new("types-gathered-masks");
+    let image = fixture("../gathered_lanes/masks.so", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap();
+    for name in ["below", "below_moved"] {
+        for more in [&[][..], &["--readable"][..]] {
+            let shown = run(&store, &[&["decompile", id, name][..], more].concat());
+            let text = shown["pseudocode"].as_str().unwrap();
+            assert_eq!(shown["status"], "partial", "{text}");
+            for holds in [
+                format!("\nfloat {name}(struct Marks *p, float x) {{"),
+                "the floating-point result of the prototype is not shown".to_owned(),
+                "    return /*?*/;".to_owned(),
+            ] {
+                assert!(text.contains(&holds), "no `{holds}` in\n{text}");
+            }
+        }
+    }
+    let shown = run(&store, &["decompile", id, "doubled"]);
+    let text = shown["pseudocode"].as_str().unwrap();
+    assert_eq!(shown["status"], "complete", "{text}");
+    for holds in [
+        "(XMM0 may hold a double result, the same bits as EAX)",
+        "\nfloat doubled(struct Marks *p) {",
+        "    float v2 = v1 + v1;",
+        "    return /*?*/ v2;",
+    ] {
+        assert!(text.contains(holds), "no `{holds}` in\n{text}");
+    }
+}
+
 /// `typed_refs`: under `T &r` the name is the object, so the address the
 /// code computes with is `&r`.
 #[test]

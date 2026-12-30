@@ -187,12 +187,15 @@ fn skipped_values(body: &[String]) -> Vec<(String, String)> {
 /// The type a declaration `T v3 = x;` gives the variable, where `T v3;` and
 /// `v3 = x;` do the same. Other types than these: none.
 fn plain_type<'l>(line: &'l str, name: &str) -> Option<&'l str> {
-    const TYPES: [&str; 15] = [
+    const TYPES: [&str; 18] = [
         "uint8_t",
         "uint16_t",
         "uint32_t",
         "uint64_t",
         "uint128_t",
+        "__m128",
+        "__m128d",
+        "__m128i",
         "int8_t",
         "int16_t",
         "int32_t",
