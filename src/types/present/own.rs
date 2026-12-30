@@ -591,6 +591,17 @@ impl Context<'_> {
                 .is_some_and(|retyped| retyped.own == Own::Pointer)
     }
 
+    /// Whether a pointer to `pointee` is one to the number `element` of the
+    /// stored text without a conversion.
+    fn is_element(&self, pointee: &Ty, element: &str) -> bool {
+        if self.qualifiers(pointee) != Some((false, false)) {
+            return false;
+        }
+        let ty = self.strip(pointee);
+        self.fixed_width(&ty) == Some(element)
+            || matches!(&ty, Ty::Base { name, .. } if name == element)
+    }
+
     /// The pointer types the text declares variables with.
     pub(super) fn declared_pointers(&self) -> BTreeMap<String, String> {
         (self.retyped.iter())
@@ -1302,8 +1313,9 @@ impl Context<'_> {
 
     /// Converts a pointer the text now declares as one to a structure where
     /// it is copied to a variable that stays the pointer to a number the
-    /// stored text declares: `v2 = (uint32_t *)v1;` for a `struct E *v1`, and
-    /// any pointer copied to one that points to an inferred structure. The
+    /// stored text declares: `v2 = (uint32_t *)v1;` for a `struct E *v1` or a
+    /// `const char *v1`, and any pointer copied to one that points to an
+    /// inferred structure. The
     /// pointer is a variable or a member (`v2 = (uint32_t *)p->next;`). C++
     /// has no such copy without it, and the address is the same.
     fn copied_pointers(&self, code: &str, places: &[Place], edits: &mut Vec<LineEdit>) {
@@ -1344,7 +1356,8 @@ impl Context<'_> {
                 fields::Declared::Struct(_) => {
                     own.as_ref().is_some_and(|own| self.points_to_value(own))
                 }
-                _ => self.aggregate(pointee).is_some(),
+                fields::Declared::Pointer { element, .. } => !self.is_element(pointee, element),
+                fields::Declared::Integer(_) => false,
             };
             if !other {
                 continue;

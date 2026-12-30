@@ -117,3 +117,12 @@ fn the_address_of_an_object_is_what_the_callee_takes() {
         }
     }
 }
+
+/// The pointer variable keeps the number the code reads through it.
+#[test]
+fn a_pointer_copied_to_one_to_a_number_has_a_cast() {
+    let scratch = fixtures::Scratch::new("typed-addresses-copy");
+    let text = typed(&scratch.0, "handed_object", &["handed.so"]);
+    let text = text("joined", &["--readable"]);
+    assert!(text.contains(" = (uint64_t *)t;"), "{text}");
+}
