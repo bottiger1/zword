@@ -6,6 +6,7 @@
 //! written from the instructions of each body by hand.
 
 use super::*;
+use crate::decompile::register_flow;
 use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
@@ -1899,9 +1900,10 @@ fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
                     .find(|(address, _)| *address == at)
                     .map(|(_, reads)| reads.clone())
             },
+            |_| None,
             &|at| {
                 (stated.iter())
-                    .find(|(address, _)| *address == at)
+                    .find(|(address, _)| Destination::Function(*address) == at)
                     .map(|&(_, count)| count)
             },
         )
@@ -1975,6 +1977,119 @@ fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
         ..body()
     };
     assert!(takes(&[(0x1000, variadic)], &[], 1));
+}
+
+/// `test ecx, ecx; je L; call 0x9000; L: jmp 0x3000`: the jump finds in R8
+/// what the caller set where the call was left out.
+#[test]
+fn a_way_without_a_call_hands_a_register_on() {
+    const X64: CallConvention = CallConvention::MicrosoftX64;
+    type Code<'a> = (u64, &'a [&'a str], &'a [u64]);
+    let of = |blocks: &[Code]| {
+        let mut ir = program(vec![ret()]);
+        let model = ir.blocks.remove(0);
+        for &(start, code, successors) in blocks {
+            let mut one = model.clone();
+            one.start = start;
+            one.successors = successors.to_vec();
+            let mut address = start;
+            one.instructions = (code.iter())
+                .map(|bytes| {
+                    let effects = if bytes.starts_with("e8") {
+                        vec![call(X64, None)]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut made = instruction(address, LiftStatus::Exact, effects);
+                    made.bytes = (*bytes).into();
+                    made.size = (bytes.len() / 2) as u32;
+                    address += u64::from(made.size);
+                    made
+                })
+                .collect();
+            ir.blocks.push(one);
+        }
+        ir.entry = blocks[0].0;
+        let found = register_flow::passed_on(&ir, X64);
+        assert!(!found.open && found.lost == 0);
+        found.to
+    };
+    let every: Vec<u32> = (0..4).chain(16..20).map(|bit| 1 << bit).collect();
+    let all = |to: u64| -> Vec<_> {
+        (every.iter())
+            .map(|&bit| (Destination::Function(to), bit, bit))
+            .collect()
+    };
+    let to = |found: &[(Destination, u32, u32)], at: u64| -> Vec<_> {
+        (found.iter().copied())
+            .filter(|one| one.0 == Destination::Function(at))
+            .collect()
+    };
+    let some = of(&[
+        (0x1000, &["85c9", "7405"], &[0x1004, 0x1009]),
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&some, 0x3000), all(0x3000));
+    assert_eq!(to(&some, 0x9000), all(0x9000));
+    // The call on every way.
+    let none = of(&[
+        (0x1004, &["e8f70f0000"], &[0x1009]),
+        (0x1009, &["e9f21f0000"], &[]),
+    ]);
+    assert_eq!(to(&none, 0x3000), []);
+    // Round a loop: the first time it is still there, in R9 too.
+    let round = of(&[
+        (0x1001, &["4d89c1"], &[0x1004]),
+        (0x1004, &["e8f70f0000"], &[0x1004, 0x1009]),
+        (0x1009, &["c3"], &[]),
+    ]);
+    let there = Destination::Function(0x9000);
+    assert!(round.contains(&(there, 4, 4)) && round.contains(&(there, 4, 8)));
+    assert!(!round.contains(&(there, 8, 8)));
+    // `jmp [rip + 0x100]`, `jmp rax`: a pointer at a
+    // known place, and one anywhere.
+    let slot = of(&[(0x1000, &["ff2500010000"], &[])]);
+    assert!(slot.contains(&(Destination::Slot(0x1106), 4, 4)));
+    let anywhere = of(&[(0x1000, &["ffe0"], &[])]);
+    assert!(anywhere.contains(&(Destination::Unknown, 4, 4)));
+
+    let takes = |to: Destination, bound: Option<Bound>, stated: Option<usize>| {
+        let hands = BodyReads {
+            passed_on: PassedOn {
+                to: vec![(to, 4, 4)],
+                ..PassedOn::default()
+            },
+            ..BodyReads::default()
+        };
+        takes_past(
+            0x1000,
+            2,
+            |at| match at {
+                0x1000 => Some(hands.clone()),
+                0x4000 => Some(BodyReads {
+                    direct: 4,
+                    ..BodyReads::default()
+                }),
+                _ => None,
+            },
+            |_| bound,
+            &|asked| stated.filter(|_| asked == to),
+        )
+    };
+    // To a function of three, of two, of a number not known.
+    let function = Destination::Function(0x3000);
+    assert!(takes(function, None, Some(3)) && !takes(function, None, Some(2)));
+    assert!(takes(function, None, None));
+    // Through a pointer to a function of three, of two, of a type not known.
+    let slot = Destination::Slot(0x7000);
+    assert!(takes(slot, None, Some(3)) && !takes(slot, None, Some(2)));
+    assert!(!takes(slot, None, None) && !takes(Destination::Unknown, None, None));
+    // It points to a function that reads the third register, or to an import
+    // that is declared to take three arguments, or two.
+    assert!(takes(slot, Some(Bound::Function(0x4000)), None));
+    assert!(takes(slot, Some(Bound::Takes(7)), None));
+    assert!(!takes(slot, Some(Bound::Takes(3)), None));
 }
 
 #[test]

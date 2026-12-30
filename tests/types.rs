@@ -4415,6 +4415,9 @@ fn a_function_without_parameters_is_passed_what_the_caller_sets_for_it() {
         assert!(drawn.contains("code does not show it: draw"), "{drawn}");
         let with = text("drawn_with");
         assert!(with.contains("return draw(5, 7) % 0x64;"), "{with}");
+        let full = run(&store, &["decompile", id, "drawn_with"]);
+        let full = full["pseudocode"].as_str().unwrap();
+        assert!(full.contains(" = draw(5, 7)"), "{full}");
         let shaped = text("shaped");
         assert!(
             shaped.contains("shaped(struct Shape *s, int change) {"),
