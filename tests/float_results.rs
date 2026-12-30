@@ -977,3 +977,14 @@ fn a_result_is_stated_only_while_the_prototype_is() {
         assert_eq!(show(), before);
     }
 }
+
+/// `dot` returns a number in XMM0 and never writes RAX: the caller, whose last
+/// call it is, returns the type of `dot`, whatever it is.
+#[test]
+fn the_number_of_the_last_call_is_no_integer() {
+    let store = fixtures::Scratch::new("float_results_last_number");
+    let (image, _) = STATED[0];
+    let text = exports::body(&exports::decompile(&store.0, image, "squared_edge", &[]));
+    assert!(text.contains("\n/*?*/ auto squared_edge("), "{text}");
+    assert!(text.contains("return /*?*/ sub_180001000("), "{text}");
+}

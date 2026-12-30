@@ -4423,6 +4423,47 @@ fn forwarded_returns(
     }
 }
 
+/// Microsoft x64: the exits of `function` where each hands on the whole result
+/// of a direct call ([`forwarded_returns`]) whose callee writes XMM0 and never
+/// RAX (`tail_results::left_alone`): the result, if there is one, is the
+/// callee's number. None otherwise.
+fn returns_of_floats(
+    function: &hir::Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) -> Vec<hir::BlockId> {
+    if function.sysv_float_returns {
+        return Vec::new();
+    }
+    let convention = CallConvention::MicrosoftX64;
+    let mut asked = BTreeSet::new();
+    let (forwarded, own) = forwarded_returns(function, ir, table, &mut |address| {
+        asked.insert(address);
+        callees.float_results(address, convention)
+    });
+    let number = |&address: &u64| {
+        super::tail_results::left_alone(callees, address, convention).0
+            && callees
+                .float_results(address, convention)
+                .is_some_and(|results| results.written & 1 != 0)
+    };
+    let direct = |&block: &hir::BlockId| match &function.blocks[block as usize].term {
+        Terminator::TailCall { site, .. } => matches!(site.target, Target::Direct { .. }),
+        Terminator::Return { values, .. } => values.iter().any(|&(_, value)| {
+            matches!(function.value(value).op, Op::CallResult { call, .. }
+                if matches!(&function.value(call).op, Op::Call(site)
+                    if matches!(site.target, Target::Direct { .. })))
+        }),
+        _ => false,
+    };
+    if own.is_empty() && forwarded.iter().all(direct) && asked.iter().all(number) {
+        forwarded
+    } else {
+        Vec::new()
+    }
+}
+
 /// A C function returns one type on every path: where one return shows a
 /// floating-point result in XMM0 (`emit::returned_at`) and another shows
 /// an integer or nothing, the text says two things of one result. Each
@@ -5799,6 +5840,12 @@ fn native_keeping(
                         && !claim.is_stated()
                         && super::return_type::returns_rax_of_another(&function, callees)
                     {
+                        // The type the callee returns, whatever it is.
+                        if function.forwarded_returns.is_empty() && function.float_result.is_none()
+                        {
+                            function.forwarded_returns =
+                                returns_of_floats(&function, &ir, &table, callees);
+                        }
                         super::return_type::Claim::rax_or_xmm0()
                     } else {
                         claim
