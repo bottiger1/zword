@@ -105,6 +105,8 @@ struct Text<'l> {
     /// The objects of the program the text declares (`extern`) and their
     /// types.
     globals: BTreeMap<String, String>,
+    /// Whether a load moved past a statement that reads memory too.
+    passed_load: bool,
 }
 
 /// Puts what is used once into its use. `entered` says that the function is
@@ -136,10 +138,15 @@ pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool, guarded
             text.replace(&mut stored, &mut dropped, at, to, line);
         }
     }
+    let passed = text.passed_load;
     if dropped.contains(&true) {
         let mut dropped = dropped.into_iter();
         stored.retain(|_| dropped.next() != Some(true));
         *lines = stored;
+    }
+    let told = |line: &String| line.contains(super::load_order::CLAUSE);
+    if passed && super::load_order::shows_threads(lines) && !lines.iter().any(told) {
+        super::guesses::say(lines, super::load_order::CLAUSE);
     }
 }
 
@@ -294,6 +301,13 @@ fn through(target: &str) -> Option<&str> {
     (once && !name.is_empty()).then_some(name)
 }
 
+/// Whether the value the statement `code` assigns or tests reads memory
+/// through a pointer.
+fn reads_memory(code: &str) -> bool {
+    let value = code.split_once(" = ").map_or(code, |(_, value)| value);
+    value.contains("->") || value.contains("*(") || value.contains('[')
+}
+
 /// Whether two member paths name different bytes.
 fn apart(one: &str, other: &str) -> bool {
     let inside = |outer: &str, inner: &str| {
@@ -406,6 +420,7 @@ impl<'l> Text<'l> {
             structures: structures(&lines[..declaration]),
             body,
             parameters,
+            passed_load: false,
         })
     }
 
@@ -417,6 +432,8 @@ impl<'l> Text<'l> {
         to: usize,
         line: String,
     ) {
+        self.passed_load |= reads_memory(&self.body.code[from])
+            && (self.body.code[from + 1..to].iter()).any(|code| reads_memory(code));
         self.body.code[to] = Scan::of(&line).code();
         stored[to] = line;
         let moved = std::mem::take(&mut self.body.code[from]);

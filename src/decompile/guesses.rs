@@ -802,7 +802,11 @@ fn assume(lines: &mut Vec<String>, clause: &str, names: &[String]) {
     if names.is_empty() {
         return;
     }
-    let clause = format!("{clause}: {}", names.join(", "));
+    say(lines, &format!("{clause}: {}", names.join(", ")));
+}
+
+/// Add `clause` to the `// assumes:` line, as [`assume`] does.
+pub(super) fn say(lines: &mut Vec<String>, clause: &str) {
     let declared = declaration(lines);
     let head = declared.unwrap_or(lines.len());
     if let Some(line) = lines[..head]
@@ -810,7 +814,7 @@ fn assume(lines: &mut Vec<String>, clause: &str, names: &[String]) {
         .find(|line| line.starts_with("// assumes: "))
     {
         line.push_str("; ");
-        line.push_str(&clause);
+        line.push_str(clause);
         return;
     }
     let end = declared.unwrap_or(0);

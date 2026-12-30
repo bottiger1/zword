@@ -1154,3 +1154,34 @@ fn an_address_is_looked_for_beside_a_shortened_name() {
     assert!(addressed("f<a…>(&v1234);", "v1234"));
     assert!(!addressed("f<a…>(&v1234[2], &v1234->x, v1234);", "v1234"));
 }
+
+/// A load that moves down past another one stands in another order than it
+/// runs, which a text with an atomic operation says.
+#[test]
+fn a_load_moved_past_a_load_is_said_beside_an_atomic_operation() {
+    let moved = [
+        "    float v1 = rdx->field_0;",
+        "    float v2 = rdx->field_4;",
+        "    rcx[2] = v2 * v2;",
+        "    rcx[1] = v1 * 3.0f;",
+    ];
+    let clause = super::load_order::CLAUSE;
+    let said = |body: &[&str]| {
+        let mut lines: Vec<String> = HEAD.iter().map(|&line| line.to_owned()).collect();
+        lines.extend(body.iter().map(|&line| line.to_owned()));
+        lines.push("}".to_owned());
+        apply(&mut lines, true, true, false);
+        (lines.iter()).filter(|line| line.contains(clause)).count()
+    };
+    // The store may write `rdx->field_0`: the load stays.
+    assert_eq!(said(&moved), 0);
+    let moved = [
+        "    float v1 = rdx->field_0;",
+        "    float v2 = rdx->field_4;",
+        "    rcx[1] = v1 * v2 * v2;",
+    ];
+    let atomic = "    __atomic_fetch_add(&rdx->field_8, 1, __ATOMIC_SEQ_CST);";
+    assert!(folded(&moved).contains(&"    rcx[1] = rdx->field_0 * v2 * v2;".to_owned()));
+    assert_eq!(said(&moved), 0);
+    assert_eq!(said(&[&[atomic], &moved[..]].concat()), 1);
+}

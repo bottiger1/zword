@@ -9558,6 +9558,9 @@ impl Printer<'_> {
         {
             clauses.push(READ_ONLY_DATA.to_owned());
         }
+        if super::load_order::matters(self.function, self.summary.convention, &self.lines) {
+            clauses.push(super::load_order::CLAUSE.to_owned());
+        }
         let read = (!clauses.is_empty()).then(|| clauses.join("; "));
         let Some((at, parts)) = self.assumes.take() else {
             if let Some(read) = read {
