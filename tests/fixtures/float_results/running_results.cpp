@@ -177,6 +177,9 @@ API double weighed(double, double by, const double *a, int n) {
     for (int i = 0; i < n; i++) sum += a[i] * by;
     return sum;
 }
+// A constant is loaded for the return; the only caller reads it.
+APART float fixed() { return 3.0f; }
+API float raised(float x) { return fixed() * x + 1; }
 // What a library function returns is the argument of the next.
 #include <math.h>
 API float slope(float x) { return tanf(acosf(x)) * 5.0f; }

@@ -1351,9 +1351,9 @@ pub(crate) fn takes_second_float(function: &Function, calls: &CallTable) -> bool
     })
 }
 
-/// Whether every return shows XMM0 and one of them holds a number computed
-/// for it alone ([`sysv_float_result`]): the result's type is certain without
-/// [`float_result`], whose mark would only take that away.
+/// Whether every return shows XMM0 and one of them holds a number made for
+/// it alone ([`sysv_float_result`]): the text shows the result without
+/// [`float_result`], whose mark would only take from what it claims.
 fn certain_alone(function: &Function) -> bool {
     let mut certain = false;
     function.blocks.iter().all(|block| match &block.term {
@@ -1365,8 +1365,7 @@ fn certain_alone(function: &Function) -> bool {
             certain |= values.iter().any(|&(loc, value)| {
                 matches!(loc, RetLoc::Vector(var)
                     if function.var_name(var) == "xmm0"
-                        && sysv_float_result(function, var, value) == FloatResult::Certain
-                        && !from_a_load(function, value))
+                        && sysv_float_result(function, var, value) == FloatResult::Certain)
             });
             matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))
         }

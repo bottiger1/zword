@@ -412,6 +412,21 @@ fn an_inferred_return_type_keeps_the_whole_name() {
     }
 }
 
+/// The callers read XMM0, which the text shows as a `float`: `movss` leaves
+/// no double.
+#[test]
+fn an_inferred_result_in_xmm0_keeps_the_float_the_text_shows() {
+    let (shown, guesses) = readable(
+        "// return type: inferred double (XMM0 may hold a double result; 2 call sites read XMM0)\n\
+         /*?*/ float f(float *rdi) {\n\
+         \x20   return /*?*/ rdi[1];\n\
+         }",
+    );
+    assert!(shown.contains("\nfloat /*~*/ f(float *rdi) {\n"), "{shown}");
+    assert!(shown.contains("    return rdi[1];\n"), "{shown}");
+    assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+}
+
 #[test]
 fn an_inferred_void_return_of_a_call_becomes_a_statement() {
     // C returns no call's value from a `void` function, and the call must

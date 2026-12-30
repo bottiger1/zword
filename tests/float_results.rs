@@ -647,6 +647,21 @@ fn an_argument_left_in_xmm1_may_be_half_of_the_result() {
     assert!(weighed.contains("\ndouble weighed("), "{weighed}");
 }
 
+/// `return 3.0f;` of a function nothing but one caller reaches: the load is
+/// the result, a `float` as the caller reads it, though XMM1 is untouched.
+#[test]
+fn a_constant_a_caller_reads_is_a_float() {
+    let store = fixtures::Scratch::new("float_results_constant");
+    let raised = exports::body(&exports::decompile(&store.0, RUNNING[1], "raised", &[]));
+    let callee = raised.split("sub_").nth(1).expect("the call");
+    let address = format!("0x{}", callee.split('(').next().unwrap());
+    for flags in [&[][..], &["--readable"]] {
+        let text = exports::body(&exports::decompile(&store.0, RUNNING[1], &address, flags));
+        assert!(text.contains("\nfloat sub_"), "{text}");
+        assert!(text.contains("return 3.0f"), "{text}");
+    }
+}
+
 /// The sum beside the count of `struct { double; long long; }` is half of the
 /// result, the count left by a loop or copied from a parameter that other code
 /// reads; three floats fill XMM0 and XMM1, also behind the check of the stack
