@@ -4653,7 +4653,10 @@ impl Context<'_> {
                         edits.push(edit);
                         continue;
                     }
-                    if let Some(edit) = self.integer_use(text, start, original, &shown) {
+                    let same = token.reads_low_register()
+                        && !text[..start].ends_with(')')
+                        && self.keeps_low_word(original);
+                    if !same && let Some(edit) = self.integer_use(text, start, original, &shown) {
                         edits.push(edit);
                         continue;
                     }
@@ -8121,6 +8124,23 @@ impl Context<'_> {
             kind: "parameter",
             was: ident.to_owned(),
         })
+    }
+
+    /// Whether the integer the parameter `ident` is shown as converts to one
+    /// with the low 32 bits of its register.
+    fn keeps_low_word(&self, ident: &str) -> bool {
+        self.typed_params.contains(&ident)
+            && self.vars.get(ident).is_some_and(|var| {
+                let ty = self.strip(&var.ty);
+                let integer = match ty {
+                    Ty::Base { encoding, .. } => {
+                        matches!(encoding, Encoding::Signed | Encoding::Unsigned)
+                    }
+                    Ty::Named { kind, .. } => kind == DefKind::Enum,
+                    _ => false,
+                };
+                integer && matches!(self.size_of(&ty), Some(4 | 8))
+            })
     }
 
     /// How the bytes are read when the stored text spells their type

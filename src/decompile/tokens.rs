@@ -126,6 +126,14 @@ pub(crate) struct TokenWireFields {
 }
 
 impl Token {
+    /// Whether the token is a parameter declared `uint32_t` that stands for
+    /// its whole register, alone as an argument or the value of an
+    /// assignment, where nothing needs the bits above the low 32. The text
+    /// computes the same with any value there that has those 32 bits.
+    pub(crate) fn reads_low_register(&self) -> bool {
+        self.kind == TokenKind::Param && matches!(self.entity, Some(EntityRef::Value { .. }))
+    }
+
     pub(crate) fn wire_fields(&self) -> TokenWireFields {
         let kind = KINDS
             .iter()

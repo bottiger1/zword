@@ -392,17 +392,23 @@ fn value(
 
 /// `line` with every use of `params` spelled for the declared types; `taken`
 /// gives the type of the callee's parameter the whole argument at a place goes
-/// to.
+/// to, and `low` says whether only the low 32 bits of the register matter at
+/// a place that names it alone (`Token::reads_low_register`).
 pub(super) fn respell(
     line: &str,
     params: &[Param],
     long: u64,
     taken: impl Fn(usize) -> Option<String>,
+    low: impl Fn(usize) -> bool,
 ) -> Option<String> {
     let code = operand::code(line)?;
     let mut edits: Vec<Edit> = Vec::new();
     for param in params {
         for at in places(&code, &param.name) {
+            let wide = matches!(element(&param.declared, long), Element::Integer(4.., _));
+            if wide && low(at) {
+                continue;
+            }
             edits.extend(spelled(&code, at, param, taken(at).as_deref(), long));
         }
     }
@@ -427,7 +433,7 @@ mod tests {
             stored: stored.to_owned(),
             declared: declared.to_owned(),
         };
-        respell(line, &[param], 8, |_| None).unwrap_or_else(|| line.to_owned())
+        respell(line, &[param], 8, |_| None, |_| false).unwrap_or_else(|| line.to_owned())
     }
 
     /// Each text on the right reads the same bytes under the declared type
@@ -654,8 +660,14 @@ mod tests {
             declared: declared.to_owned(),
         };
         let given = |declared: &str, taken: &str| {
-            respell("f(rdi);", &[param(declared)], 8, |_| Some(taken.to_owned()))
-                .unwrap_or_else(|| "f(rdi);".to_owned())
+            respell(
+                "f(rdi);",
+                &[param(declared)],
+                8,
+                |_| Some(taken.to_owned()),
+                |_| false,
+            )
+            .unwrap_or_else(|| "f(rdi);".to_owned())
         };
         assert_eq!(given("Item&", "Item const&"), "f(rdi);");
         assert_eq!(given("Item*", "Item const&"), "f(*rdi);");

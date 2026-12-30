@@ -536,6 +536,9 @@ pub struct CalleeNames {
     /// The argument counts the C++ symbols of the functions the image
     /// defines or imports allow ([`symbol_bounds`]), by address.
     symbol_bounds: HashMap<u64, calls::DeclaredArguments>,
+    /// The integer argument registers the C++ symbols of a function the
+    /// image defines say hold pointers ([`symbol_pointers`]), by address.
+    symbol_pointers: HashMap<u64, u8>,
     /// The functions of a PE image that more than one decorated name was
     /// given to: one body for several functions, whose results may differ.
     decorated_twice: HashSet<u64>,
@@ -2354,6 +2357,34 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .stack_argument_widths(address, convention)
+    }
+
+    /// As for `stack_argument_widths`.
+    fn low_arguments(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
+        let address = match self.bound_functions.get(&address) {
+            Some(&function) => function,
+            None if self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address) =>
+            {
+                return 0;
+            }
+            None => address,
+        };
+        let registers = (1u32 << calls::argument_registers(convention).len()) - 1;
+        let pointers = (convention == crate::ir::CallConvention::SysvAmd64)
+            .then(|| self.symbol_pointers.get(&address).copied())
+            .flatten()
+            .map_or(0, u32::from);
+        let (low, word) = self.reads.as_ref().map_or((0, 0), |reads| {
+            let import = |address: u64| self.import_kind(address, &keeps_registers);
+            let (wide, word) = reads.wide_arguments(address, convention, &import);
+            // Of one it does not read no bit matters.
+            let unread = self.argument_uses(address, convention).unread;
+            let low = registers & !pointers & (!wide | unread);
+            (low, low & word & !unread)
+        });
+        low | pointers << calls::POINTER_ARGUMENTS_SHIFT | word << calls::WORD_ARGUMENTS_SHIFT
     }
 
     /// As for `stack_argument_reads`: through a PLT entry or an import
@@ -4777,6 +4808,16 @@ impl Builder {
         } else {
             HashMap::new()
         };
+        let symbol_pointers = if itanium {
+            symbol_pointers(
+                self.candidates
+                    .iter()
+                    .filter(|(_, source, ..)| source.defines())
+                    .map(|(address, _, raw, _)| (*address, raw.as_str())),
+            )
+        } else {
+            HashMap::new()
+        };
         // Only an import stub's name is proof of what a call to it runs:
         // the loader binds it by that name. A function the image defines
         // may share its code with others (identical-code folding) whose
@@ -4900,6 +4941,7 @@ impl Builder {
             bound_functions,
             structor_twins,
             symbol_bounds,
+            symbol_pointers,
             decorated_twice,
             no_result,
             slot_no_result,
@@ -5052,6 +5094,26 @@ fn symbol_bounds<'a>(
         .into_iter()
         .filter_map(|(address, says)| Some((address, says?)))
         .collect()
+}
+
+/// The integer argument registers (by position, as a mask) every C++ symbol
+/// of a function says hold a pointer or a reference, of the names the image
+/// defines (`(address, raw symbol)`, any order). Where a symbol does not say
+/// whether a `this` comes first, a register counts when it is one both ways,
+/// past the last parameter being either; none after a parameter passed by
+/// value, which may take any number of registers.
+fn symbol_pointers<'a>(names: impl Iterator<Item = (u64, &'a str)>) -> HashMap<u64, u8> {
+    let mut found: HashMap<u64, u8> = HashMap::new();
+    for (address, raw) in names {
+        let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
+        let says = crate::classes::demangle::itanium_pointer_registers(symbol).unwrap_or(0);
+        found
+            .entry(address)
+            .and_modify(|known| *known &= says)
+            .or_insert(says);
+    }
+    found.retain(|_, mask| *mask != 0);
+    found
 }
 
 /// The addresses whose every name (`(address, raw symbol)`, any order) is
