@@ -2919,7 +2919,9 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// first instruction jumps below its entry (the warning says so). A target
 /// that the graph also reaches by a conditional branch or by
 /// falling through, from outside the target's own range, is not taken: a
-/// separated cold part of this function is entered that way. Whether the
+/// separated cold part of this function is entered that way. Nor is, on ELF,
+/// a target whose code reads a register no function is called with
+/// ([`reads_callers_registers`]). Whether the
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
@@ -3153,7 +3155,7 @@ fn select_tail_jumps(
                 && !range.contains(&other.address)
                 && other.successors.contains(&target)
         });
-        if !entered_otherwise {
+        if !entered_otherwise && (pe || !reads_callers_registers(graph, target, &range)) {
             let evidence = if declared {
                 "a function start the image declares"
             } else if thunk {
@@ -3175,6 +3177,126 @@ fn select_tail_jumps(
         }
     }
     found
+}
+
+/// Whether the code of `range`, entered at its start `target`, reads r10,
+/// r11 or more of rax than al where no path from there has written it. The
+/// System V convention passes nothing in them: rax has only the count of
+/// vector registers in al, r11 is the linker's and r10 the static chain of
+/// a nested function, which no call shown says. So the code goes on with
+/// what the jump's function left there: gcc moves the cold blocks of a
+/// function that keeps no frame to such a part, whose unwind row is a
+/// function's. Followed, a jump is right whichever it is; as a call it
+/// would lose the register.
+fn reads_callers_registers(
+    graph: &FunctionGraph,
+    target: u64,
+    range: &std::ops::Range<u64>,
+) -> bool {
+    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    const REGISTERS: [Register; 3] = [Register::RAX, Register::R10, Register::R11];
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| range.contains(&block.start))
+        .map(|(at, block)| (block.start, at))
+        .collect();
+    let Some(&first) = index.get(&target) else {
+        return false;
+    };
+    // Which of them some path to a block may have written; the sets only
+    // grow, so each block is visited at most four times.
+    let mut entered: BTreeMap<usize, [bool; 3]> = BTreeMap::from([(first, [false; 3])]);
+    let mut queue = VecDeque::from([first]);
+    let mut factory = InstructionInfoFactory::new();
+    let mut reads = BTreeMap::new();
+    while let Some(at) = queue.pop_front() {
+        let mut written = entered[&at];
+        let mut read = false;
+        for record in &graph.blocks[at].instructions {
+            let mut buffer = [0; 15];
+            let Some(bytes) = record_bytes(record, &mut buffer) else {
+                return false;
+            };
+            let instruction =
+                Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+            if instruction.is_invalid() {
+                return false;
+            }
+            // `push rax` keeps the stack aligned, `sbb eax, eax` reads the
+            // carry, `and eax, 0` and `or eax, -1` are constants.
+            let register = instruction.op0_kind() == OpKind::Register;
+            let same = register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register() == instruction.op1_register();
+            let idle = match instruction.mnemonic() {
+                Mnemonic::Push | Mnemonic::Nop => true,
+                Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb => same,
+                Mnemonic::And => {
+                    register
+                        && instruction.op1_kind() == OpKind::Immediate8to32
+                        && instruction.immediate(1) == 0
+                }
+                Mnemonic::Or => {
+                    register
+                        && matches!(
+                            instruction.op1_kind(),
+                            OpKind::Immediate8to32 | OpKind::Immediate8to64
+                        )
+                        && instruction.immediate(1) == u64::MAX
+                }
+                _ => false,
+            };
+            // (Not what an instruction reads besides: `xrstor [rdi]` takes a
+            // mask from eax.)
+            let named = |full: Register| {
+                (0..instruction.op_count()).any(|at| {
+                    instruction.op_kind(at) == OpKind::Register
+                        && instruction.op_register(at).full_register() == full
+                }) || [instruction.memory_base(), instruction.memory_index()]
+                    .iter()
+                    .any(|register| register.full_register() == full)
+            };
+            let mut now = written;
+            for used in factory.info(&instruction).used_registers() {
+                let full = used.register().full_register();
+                let Some(which) = REGISTERS.iter().position(|register| *register == full) else {
+                    continue;
+                };
+                let reading = matches!(
+                    used.access(),
+                    OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite
+                );
+                read |= reading
+                    && !idle
+                    && named(full)
+                    && !written[which]
+                    && used.register() != Register::AL;
+                now[which] |= !matches!(used.access(), OpAccess::Read | OpAccess::CondRead);
+            }
+            written = now;
+            if instruction.mnemonic() == Mnemonic::Call {
+                written = [true; 3];
+            }
+        }
+        reads.insert(at, read);
+        for next in &graph.blocks[at].successors {
+            let Some(&next) = index.get(next) else {
+                continue;
+            };
+            let before = entered.get(&next).copied();
+            let mut merged = before.unwrap_or_default();
+            for (merged, written) in merged.iter_mut().zip(written) {
+                *merged |= written;
+            }
+            if before != Some(merged) {
+                entered.insert(next, merged);
+                queue.push_back(next);
+            }
+        }
+    }
+    reads.values().any(|read| *read)
 }
 
 /// Most times one block is visited when following the stack pointer, past
@@ -5957,6 +6079,64 @@ mod tests {
             InstructionSet::X86,
         );
         assert!(none.is_empty());
+    }
+
+    /// gcc -O2 keeps `t` in r10 and jumps to the cold block, which has an
+    /// unwind row of its own and no frame: `if (n < 0) { note(t); ...`. A
+    /// call of 0x1040 would have no `t`. The registers a function is called
+    /// with, al of a variadic one and constants made from a register say
+    /// nothing.
+    #[test]
+    fn a_jump_to_code_that_reads_what_no_call_passes_is_followed() {
+        // 0x1000: mov r10d, edi; jmp 0x1040 (e9 rel32 = 0x1040 - 0x1008)
+        let tails = |code: &[u8], pe: bool| {
+            let mut bytes = vec![0xcc; 0x60];
+            bytes[..8].copy_from_slice(&[0x41, 0x89, 0xfa, 0xe9, 0x38, 0, 0, 0]);
+            bytes[0x40..0x40 + code.len()].copy_from_slice(code);
+            let end = 0x1040 + code.len() as u64;
+            let code = TestCode(bytes);
+            let graph = analyze_x64(&code, 0x1000, &BTreeMap::new());
+            let declared = BTreeMap::from([(0x1000, Some(0x1008)), (0x1040, Some(end))]);
+            let read = |address: u64| code.read_code(address, 1).ok();
+            let none = Leaving::default();
+            select_tail_jumps(&graph, &declared, pe, read, &none, InstructionSet::X86).len()
+        };
+        for (reads, code) in [
+            // mov eax, r10d; ret
+            (true, &[0x44, 0x89, 0xd0, 0xc3][..]),
+            // test edi, edi; je +3; mov eax, r11d; ret
+            (true, &[0x85, 0xff, 0x74, 3, 0x44, 0x89, 0xd8, 0xc3]),
+            // and eax, 7; ret
+            (true, &[0x83, 0xe0, 7, 0xc3]),
+            // mov eax, edi; ret
+            (false, &[0x89, 0xf8, 0xc3]),
+            // mov r10d, edi; mov eax, r10d; ret
+            (false, &[0x41, 0x89, 0xfa, 0x44, 0x89, 0xd0, 0xc3]),
+            // test edi, edi; je +3; mov r10d, edi; mov eax, r10d; ret: not
+            // set where edi is 0, as a variable without a first value
+            (
+                false,
+                &[
+                    0x85, 0xff, 0x74, 3, 0x41, 0x89, 0xfa, 0x44, 0x89, 0xd0, 0xc3,
+                ],
+            ),
+            // test al, al; ret; and movzx eax, al; ret
+            (false, &[0x84, 0xc0, 0xc3]),
+            (false, &[0x0f, 0xb6, 0xc0, 0xc3]),
+            // xor eax, eax; or eax, -1; and eax, 0; sbb eax, eax; push rax;
+            // pop rcx; ret, each alone
+            (false, &[0x31, 0xc0, 0xc3]),
+            (false, &[0x83, 0xc8, 0xff, 0xc3]),
+            (false, &[0x83, 0xe0, 0, 0xc3]),
+            (false, &[0x19, 0xc0, 0xc3]),
+            (false, &[0x50, 0x59, 0xc3]),
+            // xrstor [rdi]; ret
+            (false, &[0x0f, 0xae, 0x2f, 0xc3]),
+        ] {
+            assert_eq!(tails(code, false), usize::from(!reads), "{code:x?}");
+            // A PE image has a chained row for such a part.
+            assert_eq!(tails(code, true), 1, "{code:x?}");
+        }
     }
 
     /// The conditional tail jumps of the graph from 0x1000 of `code`
