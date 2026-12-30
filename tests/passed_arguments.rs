@@ -1,6 +1,6 @@
-//! What the text passes at a call, on `tests/fixtures/passed_arguments` and
-//! `tests/fixtures/kept_registers`: C++ built by MSVC and g++, its source
-//! beside it. The expected lists are the source's calls, and what
+//! What the text passes at a call, on `tests/fixtures/passed_arguments`,
+//! `tests/fixtures/kept_registers` and `tests/fixtures/low_words`: C++ built
+//! by MSVC and g++, its source beside it. The expected lists are the source's calls, and what
 //! `objdump -d` shows in the registers before each.
 
 use std::path::{Path, PathBuf};
@@ -91,6 +91,66 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+/// The readable headers of `low.cpp`. A parameter of 32 bits is declared so
+/// where the code adds whole registers and keeps 32 bits of the sum, and where
+/// the register goes on to a function that does so. One of 64 bits stays,
+/// whatever its low half is used for beside: a bit above it is returned,
+/// compared, stored, subtracted, shifted down, or read by a callee, a callee of that, a
+/// recursive one or one called through a pointer.
+#[test]
+fn a_parameter_whose_low_32_bits_matter_is_declared_so() {
+    // By parameter: `w` a word of 32 bits, `q` all 64, `p` a pointer, `?` a
+    // word of the source the code does not show to be one, `d` a pointer of
+    // which g++ subtracts all 64 bits and cl only 32.
+    let functions = [
+        ("scaled", "ww"),
+        ("turned", "ww"),
+        ("shifted", "ww"),
+        ("scaled_whole", "qq"),
+        ("shifted_whole", "qq"),
+        ("halves", "qw"),
+        ("also_compared", "qq"),
+        ("also_stored", "qwp"),
+        ("packed", "w?"),
+        ("distance", "ddp"),
+        ("hands_words", "ww"),
+        ("hands_through", "ww"),
+        ("only_hands", "ww"),
+        ("hands_joined", "ww"),
+        ("hands_whole", "qq"),
+        ("hands_deeper", "qq"),
+        ("hands_again", "qw"),
+        ("hands_outside", "q?"),
+        ("hands_pair", "wwq"),
+    ];
+    for file in ["low_o1.dll", "low_o2.dll", "low_o1.so", "low_o2.so"] {
+        let fixture = Fixture::of("low_words", file);
+        for (function, parameters) in functions {
+            let text = fixture.text(function, &["--readable"]);
+            let header = text
+                .lines()
+                .find(|line| line.contains(&format!(" {function}(")) && line.ends_with('{'))
+                .unwrap_or_else(|| panic!("{file} {function}: {text}"));
+            let list = &header[header.find('(').unwrap() + 1..header.rfind(')').unwrap()];
+            let types: Vec<(&str, &str)> = list
+                .split(", ")
+                .map(|parameter| parameter.rsplit_once(' ').unwrap())
+                .collect();
+            assert_eq!(types.len(), parameters.len(), "{file} {function}: {text}");
+            for ((ty, name), kind) in types.iter().zip(parameters.chars()) {
+                let right = match kind {
+                    'w' => matches!(*ty, "uint32_t" | "int32_t"),
+                    'q' => *ty == "uint64_t",
+                    'd' => file.ends_with("dll") || *ty == "uint64_t",
+                    'p' => name.starts_with('*') || *ty == "uint64_t",
+                    _ => true,
+                };
+                assert!(right, "{file} {function} {parameters}: {text}");
+            }
+        }
     }
 }
 

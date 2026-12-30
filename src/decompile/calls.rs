@@ -310,6 +310,12 @@ pub(super) fn objc_arc_calls(
 /// recovery: symbol names and declared prototypes. The default knows
 /// nothing, so a function decompiled without any index gets the same
 /// output wherever it is decompiled.
+/// Where the arguments a symbol says are pointers start in
+/// [`CalleeSource::low_arguments`].
+pub const POINTER_ARGUMENTS_SHIFT: u32 = 8;
+/// Where the arguments used past their low 16 bits start in the same answer.
+pub const WORD_ARGUMENTS_SHIFT: u32 = 16;
+
 pub trait CalleeSource {
     /// Whether `address` is an import with no body in the image: an import
     /// slot, a PLT entry or an import stub that no relocation binds to a
@@ -583,6 +589,18 @@ pub trait CalleeSource {
     /// only within their low 16 or 8 bits. `None` when nothing is known.
     fn stack_argument_widths(&self, _address: u64, _convention: CallConvention) -> Option<u64> {
         None
+    }
+
+    /// The integer argument registers of `convention` (by position) of
+    /// which the function of the image at `address`, and every one it hands
+    /// them on to, is proven to use no more than the low 32 bits
+    /// (`callee_reads::resolve_wide_arguments`): none where nothing is known.
+    /// From bit [`POINTER_ARGUMENTS_SHIFT`] on, those its symbol says are
+    /// pointers or references, which are none of the others; from bit
+    /// [`WORD_ARGUMENTS_SHIFT`] on, those of the first it is shown to use
+    /// one of the bits 16 to 31 of.
+    fn low_arguments(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
     }
 
     /// The signature the text of the function of the image at `address`

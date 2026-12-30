@@ -4137,6 +4137,7 @@ impl<'a> Builder<'a> {
                 joined_scalars: false,
                 rax_kept: false,
                 atomics: Vec::new(),
+                low_params: Vec::new(),
                 vector_result_read: false,
                 integer_result_bits: None,
                 entry_names: Vec::new(),

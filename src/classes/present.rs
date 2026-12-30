@@ -1749,7 +1749,13 @@ mod signature {
                         .then(|| taken_as(session, line, place))
                         .flatten()
                 };
-                if let Some(text) = declared::respell(&texts[at], &typing, long, taken) {
+                let low = |place: usize| {
+                    texts[at] == line.text
+                        && (line.tokens.iter()).any(|token| {
+                            token.start as usize == place && token.reads_low_register()
+                        })
+                };
+                if let Some(text) = declared::respell(&texts[at], &typing, long, taken, low) {
                     texts[at] = text;
                     changed.insert(at);
                 }

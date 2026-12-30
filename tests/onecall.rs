@@ -1735,7 +1735,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
     expect(
         "k_i3_tail",
         "complete",
-        &["uint64_t k_i3_tail(uint64_t rdi) {\n    return sub_1cd0(rdi); /* tail call */\n}"],
+        &["uint64_t k_i3_tail(uint32_t rdi) {\n    return sub_1cd0(rdi); /* tail call */\n}"],
         &[],
     );
     // sink reads d in XMM0. t_direct hands on the d it received, which the
@@ -1913,7 +1913,7 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         "after_call2",
         "complete",
         &[
-            "// return type: unknown (XMM0 may hold a double result, or RAX that of a call)\n/*?*/ double after_call2(uint64_t rdi) {\n",
+            "// return type: unknown (XMM0 may hold a double result, or RAX that of a call)\n/*?*/ double after_call2(uint32_t rdi) {\n",
             "    return /*?*/ ",
         ],
         &["auto "],
@@ -6293,7 +6293,7 @@ fn integer_idioms_print_as_the_source_operation() {
         ("shift_left", 0x1130, 0x10e0, "A << (B & 0x1f)", "__"),
         ("low_bits", 0x1140, 0x1040, "A & 0x80000003", "%"),
         ("half_down", 0x1150, 0x1020, "int32_t:A >> 1", "/ "),
-        ("two_values", 0x1160, 0x1130, "(A + B * 4)", "* 5"),
+        ("two_values", 0x1160, 0x1130, "A + B * 4", "* 5"),
     ];
     for (file, base, a, b) in [
         ("ints.so", None, "rdi", "rsi"),
@@ -13147,7 +13147,7 @@ fn registers_handed_on_past_a_gap_or_through_a_pushed_slot_are_arguments() {
         ("c_e11", "e11(rdi + 1, rsi)"),
         ("c_e12", "e12(rdi + 1, rsi, rdx)"),
         ("c_e13", "e13(rdi + 1, rsi, rdx)"),
-        ("c_e14", "e14(rdi + 1, rsi, rdx)"),
+        ("c_e14", "e14((uint64_t)rdi + 1, rsi, rdx)"),
         ("c_e15", "e15(rdi + 1, rsi)"),
         ("c_e16", "e16(rdi + 1, rsi)"),
         ("c_e17", "e17(rdi + 1, rsi)"),

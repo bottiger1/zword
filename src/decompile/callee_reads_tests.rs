@@ -1885,3 +1885,85 @@ fn setting_every_bit_of_a_register_is_not_a_read() {
     assert_eq!(of(with(Or, "r8", 0xff, 64)), 0b100);
     assert_eq!(of(with(And, "r8", 0xff, 64)), 0b100);
 }
+
+#[test]
+fn a_register_is_wide_where_a_function_it_reaches_uses_its_upper_half() {
+    // By function: what is used past the low 32 bits, what between, and
+    // where registers go on.
+    let uses = |wide, word, passed: &[(u64, u32, u32, bool)]| BodyReads {
+        uses: Some(RegisterUses {
+            wide,
+            word,
+            passed: passed.to_vec(),
+            ..RegisterUses::default()
+        }),
+        ..BodyReads::default()
+    };
+    let table = |address: u64| match address {
+        // 0xa hands RCX on as 0xb's RDX, RDX as its own and R8 to itself.
+        0xa => Some(uses(
+            0,
+            0b1,
+            &[
+                (0xb, 0b1, 0b10, false),
+                (0xc, 0b10, 0b10, true),
+                (0xa, 0b100, 0b100, false),
+            ],
+        )),
+        0xb => Some(uses(0b1, 0b10, &[])),
+        0xc => Some(uses(0b1, 0b10, &[(0xd, 0b10, 0b1, true)])),
+        0xd => Some(uses(0b1, 0, &[])),
+        // Round in a circle, RCX and RDX changing places.
+        0xe => Some(uses(0, 0b1, &[(0xe, 0b1, 0b10, false)])),
+        // To a body nobody has.
+        0xf => Some(uses(0, 0b11, &[(0x99, 0b1, 0b1, false)])),
+        _ => None,
+    };
+    let never = |_: u64, _: u8| false;
+    // RCX goes to a second argument of which 0xb uses bits 16 to 31 only;
+    // RDX reaches 0xd's first through 0xc, and that is used whole.
+    assert_eq!(resolve_wide_arguments(0xa, table, never), (0b10, 0b11));
+    assert_eq!(resolve_wide_arguments(0xb, table, never), (0b1, 0b10));
+    assert_eq!(resolve_wide_arguments(0xe, table, never), (0b1, 0b1));
+    assert_eq!(resolve_wide_arguments(0xf, table, never), (0b1, 0b11));
+    assert_eq!(resolve_wide_arguments(0x99, table, never), (u32::MAX, 0));
+    // A register a call may have left alone, and that is read after it.
+    let late = |_: u64| {
+        let mut reads = uses(0, 0, &[]);
+        reads.uses.as_mut().unwrap().late =
+            std::sync::Arc::new(super::super::register_flow::LateUses {
+                conditions: vec![(0x20, 8)],
+                facts: vec![(0b100, Late::Used, 1)],
+            });
+        Some(reads)
+    };
+    assert_eq!(resolve_wide_arguments(0xa, late, never), (0b100, 0));
+    // Unless the call destroys it.
+    let destroys = |callee: u64, register: u8| (callee, register) == (0x20, 8);
+    assert_eq!(resolve_wide_arguments(0xa, late, destroys), (0, 0));
+}
+
+#[test]
+fn the_bits_a_body_uses_of_its_arguments() {
+    let uses = |effects| {
+        let build = ssa_build::build(&program(effects), &BuildOptions::default()).expect("builds");
+        let uses =
+            register_uses(&build.function, CallConvention::MicrosoftX64, &[]).expect("known");
+        (uses.wide, uses.word)
+    };
+    let sum = || add(read("rcx"), read("rdx"));
+    let cut = |mask| Value::Binary {
+        op: crate::ir::BinaryOp::And,
+        left: Box::new(sum()),
+        right: Box::new(constant(mask)),
+        bits: 64,
+    };
+    let stored = |value| uses(vec![store(based("r8", 0), value), ret()]);
+    // 32 bits of the sum of two registers, stored where a third points.
+    assert_eq!(stored(cut(0xffff_ffff)), (0b100, 0b111));
+    // 16 bits of it: nothing from bit 16 to 31.
+    assert_eq!(stored(cut(0xffff)), (0b100, 0b100));
+    // Bit 40, which the bits below carry into, and all of it.
+    assert_eq!(stored(cut(1 << 40)), (0b111, 0b111));
+    assert_eq!(stored(sum()), (0b111, 0b111));
+}
