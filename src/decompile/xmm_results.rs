@@ -2804,14 +2804,6 @@ enum Reads {
     Every,
     /// The reads of instructions whose result something needs.
     Needed,
-    /// None: every value the function writes.
-    None,
-}
-
-/// Whether an instruction writes the XMM register `register` with a value
-/// that reaches a return ([`written_for_return`]).
-pub(crate) fn written_at_return(ir: &FunctionIr, register: u8) -> bool {
-    written_unread(ir, register, &BTreeSet::new(), Reads::None).is_some()
 }
 
 /// [`written_for_return`]: whether the value is computed.
@@ -2837,7 +2829,6 @@ fn written_unread(
             .iter()
             .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
         match step(instruction, ir.schema_version, &Sites::NONE) {
-            _ if count == Reads::None => 0,
             plain @ Step::Plain { reads, .. } if !partly => {
                 live_before(plain, after, Abi::SystemV)
                     | if count == Reads::Every { reads } else { 0 }
@@ -2846,9 +2837,6 @@ fn written_unread(
         }
     };
     let after_block = |block: &crate::ir::IrBlock, needed: &[u16]| {
-        if count == Reads::None {
-            return 0;
-        }
         let last = block
             .instructions
             .last()

@@ -1900,15 +1900,25 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
             &["// partial"],
         );
     }
-    for function in ["mix_entry", "mix_made"] {
-        expect(
-            &mixed,
-            function,
-            "partial",
-            &["// partial: floating-point return value is not rendered (at 0x"],
-            &["auto "],
-        );
-    }
+    expect(
+        &mixed,
+        "mix_made",
+        "partial",
+        &["// partial: floating-point return value is not rendered (at 0x"],
+        &["auto "],
+    );
+    // `if (x > 5) { ia(x); return d; } return db(x);`, `db` inlined.
+    expect(
+        &mixed,
+        "mix_entry",
+        "complete",
+        &[
+            "// return type: unknown (XMM0 may hold a double result, or RAX that of a call)\n/*?*/ double mix_entry(",
+            "        return /*?*/ _mm_cvtsd_f64((__m128d)xmm0);\n",
+            "    return /*?*/ v1 + v1;\n",
+        ],
+        &["auto "],
+    );
     expect(
         &mixed,
         "after_call2",

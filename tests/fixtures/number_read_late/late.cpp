@@ -40,3 +40,17 @@ EXPORT float before_a_call(Node *p) {
     float t = p->weight + p->load;
     return taken(drained(p), t);
 }
+
+EXPORT int converted_compared(Node *p, Node *q, float a, float w, int v, int n) {
+    int i = 0;
+    do {
+        float t = (float)v;
+        q->load = a;
+        if (p->level[1] > w || (v = p->kind[i]) > 2 || t < p->weight) {
+            q->weight = (float)v;
+            return i;
+        }
+        p = p->next;
+    } while (++i < n);
+    return i;
+}

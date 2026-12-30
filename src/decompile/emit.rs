@@ -1332,19 +1332,21 @@ fn certain_alone(function: &Function) -> bool {
 
 /// Whether the code settles that a function returns its result in XMM0:
 /// some path leaves there, at a return, a value made for it alone (`written`,
-/// [`super::xmm_results::written_for_return`]). A C function returns one type, so every other path returns what XMM0 holds
-/// as well: the function's first parameter unchanged, what a call returned,
+/// [`super::xmm_results::written_for_return`]). A C function returns one type,
+/// so every other path returns what XMM0 holds as well: the function's first parameter unchanged, what a call returned,
 /// a value also used otherwise. Nothing is settled where a return holds a
 /// value in RAX that may be the result: the two contend. Where every such
 /// value was made for something else (`rax_spent`,
 /// [`super::xmm_results::rax_spent`]), a computed number wins; a loaded one
 /// may be a volatile read, which settles nothing under System V, where every
-/// return observes XMM0 anyway. A System V function that leaves a value
-/// of its own in XMM1 (`second`) may return both, and one that sets RAX on
-/// every path may return that as well ([`rax_unset`]): nothing is settled.
-/// An argument left in XMM1 may be the second part all the same: a System V
-/// result is shown and marked, unless it is certain without this
-/// ([`certain_alone`]). A value that may be left of a loop (not `sure`) settles nothing beside one a call left in RAX.
+/// return observes XMM0 anyway. A System V function that leaves a value made
+/// for the return in XMM1 too (`second`) returns both, and one that sets RAX on
+/// every path, not each time for something else, may return that as well
+/// ([`rax_unset`]): nothing is settled. An argument, a loop's counter or a
+/// temporary left in RAX or XMM1 may be the second part all the same: a System
+/// V result is shown and marked, unless it is certain without this
+/// ([`certain_alone`]). A value that may be left of a loop (not `sure`) settles
+/// nothing beside one a call left in RAX.
 pub(crate) fn float_result(
     function: &Function,
     calls: &CallTable,
@@ -1356,7 +1358,11 @@ pub(crate) fn float_result(
     let rax_spent = rax_spent && computed;
     let sysv = function.sysv_float_returns;
     if function.rax_result.is_some()
-        || sysv && (!computed || second || !rax_unset(function, calls) || certain_alone(function))
+        || sysv
+            && (!computed
+                || second
+                || !rax_spent && !rax_unset(function, calls)
+                || certain_alone(function))
     {
         return None;
     }

@@ -5568,7 +5568,9 @@ fn native_keeping(
                         &function,
                         &table,
                         super::xmm_results::written_for_return(&ir, float_abi, 0, &fixed),
-                        sysv_float && super::xmm_results::written_at_return(&ir, 1),
+                        sysv_float
+                            && super::xmm_results::written_for_return(&ir, float_abi, 1, &fixed)
+                                .is_some(),
                         super::xmm_results::rax_spent(&ir),
                     );
                 }

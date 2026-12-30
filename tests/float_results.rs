@@ -814,3 +814,15 @@ fn a_number_made_for_something_else_is_no_sure_argument() {
         assert!(line.contains(number), "{line}");
     }
 }
+
+/// The counter left in RAX and the products left in XMM1 are needed by the
+/// loop, the sum in XMM0 by nothing: the sum is shown, marked, as it may be the
+/// first part of a structure.
+#[test]
+fn a_sum_beside_a_counter_is_shown() {
+    let store = fixtures::Scratch::new("float_results_counter");
+    let text = exports::body(&exports::decompile(&store.0, STRAY, "product", &[]));
+    assert!(text.contains("\n/*?*/ float product("), "{text}");
+    assert!(text.contains("// return type: unknown"), "{text}");
+    assert!(!text.contains("// partial"), "{text}");
+}

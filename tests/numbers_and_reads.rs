@@ -308,7 +308,7 @@ fn a_number_stays_before_the_condition_that_changes_what_it_is_of() {
     let text = exports::body(&exports::decompile(
         &store.0,
         "number_read_late/late.so",
-        "converted_first",
+        "converted_compared",
         &["--no-pdb", "--readable"],
     ));
     let (before, condition) = text
@@ -323,6 +323,32 @@ fn a_number_stays_before_the_condition_that_changes_what_it_is_of() {
         .1;
     assert!(
         before.contains(&format!("float {number} = (float){assigned};")),
+        "{text}"
+    );
+}
+
+/// The same with `t` returned: the number of the old `v`, set before the read
+/// that changes `v`, is what the function returns.
+#[test]
+fn a_number_returned_is_the_one_before_the_change() {
+    let store = fixtures::Scratch::new("number_read_returned");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        "number_read_late/late.so",
+        "converted_first",
+        &["--no-pdb", "--readable"],
+    ));
+    assert!(text.contains("/*?*/ float converted_first("), "{text}");
+    let (before, after) = text.split_once("+ 0x48);").expect(&text);
+    let changed = before
+        .rsplit_once(" = *")
+        .and_then(|(left, _)| left.rsplit_once(' '))
+        .expect(&text)
+        .1;
+    let (_, returned) = after.rsplit_once("return /*?*/ ").expect(&text);
+    let number = returned.split_once(';').expect(&text).0;
+    assert!(
+        before.contains(&format!("{number} = (float){changed};")),
         "{text}"
     );
 }
