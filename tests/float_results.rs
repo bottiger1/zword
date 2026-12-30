@@ -587,3 +587,92 @@ fn a_float_of_a_copied_function_leaves_the_text_complete() {
         }
     }
 }
+
+const RUNNING: [&str; 2] = [
+    "float_results/running_results.dll",
+    "float_results/running_results.so",
+];
+
+/// A running value only its own loop reads, a number stored as well as
+/// returned on another path, and one made from stored numbers: each is the
+/// result, though a counter is left in RAX.
+#[test]
+fn a_running_value_is_the_result() {
+    let store = fixtures::Scratch::new("float_results_running");
+    for image in RUNNING {
+        for (function, kind) in [
+            ("edge_sum", "float"),
+            ("spring_step", "float"),
+            ("root_between", "double"),
+            ("capped_sum", "float"),
+        ] {
+            let text = exports::body(&exports::decompile(&store.0, image, function, &[]));
+            assert!(
+                text.contains(&format!("\n{kind} {function}(")),
+                "{image}\n{text}"
+            );
+            assert!(!text.contains("// partial"), "{image}\n{text}");
+            assert!(!text.contains("return;"), "{image}\n{text}");
+        }
+        let text = exports::body(&exports::decompile(&store.0, image, "peak", &[]));
+        assert!(text.contains("float peak("), "{image}\n{text}");
+        assert!(!text.contains("// partial"), "{image}\n{text}");
+    }
+}
+
+/// The sum beside the count of `struct { double; long long; }` is half of the
+/// result, and three floats fill XMM0 and XMM1: neither is one sure number.
+#[test]
+fn half_of_a_structure_is_no_sure_result() {
+    let store = fixtures::Scratch::new("float_results_half");
+    let image = RUNNING[1];
+    for function in ["mean_of", "middle"] {
+        let text = exports::body(&exports::decompile(&store.0, image, function, &[]));
+        assert!(text.contains("// return type: unknown"), "{text}");
+        assert!(!text.contains(&format!("\nfloat {function}(")), "{text}");
+        assert!(!text.contains(&format!("\ndouble {function}(")), "{text}");
+    }
+}
+
+/// `smaller(larger(q, 0), 1)`: what the first call returned stays in XMM0,
+/// below the 1 written to XMM1 for the second.
+#[test]
+fn a_result_handed_to_the_next_call_is_an_argument() {
+    let store = fixtures::Scratch::new("float_results_nested");
+    for image in RUNNING {
+        let text = exports::body(&exports::decompile(&store.0, image, "clamped", &[]));
+        assert!(text.contains("\nfloat clamped("), "{image}\n{text}");
+        assert!(text.contains(" = __result_xmm0();"), "{image}\n{text}");
+        assert!(
+            text.contains("/*xmm0*/ v1, /*float*/ 1.0f"),
+            "{image}\n{text}"
+        );
+    }
+}
+
+/// cl keeps the computation of `x` and `y`, which nothing uses after the
+/// loops: the number it leaves in XMM0 is no sure result beside the int the
+/// call left in RAX.
+#[test]
+fn a_loop_nothing_uses_the_numbers_of_returns_none() {
+    let store = fixtures::Scratch::new("float_results_turned");
+    let text = exports::body(&exports::decompile(&store.0, RUNNING[0], "turned", &[]));
+    assert!(!text.contains("float turned("), "{text}");
+    let call = text.find("uint64_t v7 = sub_").expect("the call");
+    assert_eq!(
+        text[call..].matches("return /*?*/ v7;").count(),
+        2,
+        "{text}"
+    );
+}
+
+/// `tanf(acosf(x))`: the declarations of both say that they take the number,
+/// and nothing writes XMM0 between the calls.
+#[test]
+fn a_result_handed_to_a_library_function_is_its_argument() {
+    let store = fixtures::Scratch::new("float_results_slope");
+    let text = exports::body(&exports::decompile(&store.0, RUNNING[1], "slope", &[]));
+    assert!(text.contains("acosf(/*xmm0*/ xmm0);"), "{text}");
+    assert!(text.contains(" v1 = __result_xmm0();"), "{text}");
+    assert!(text.contains(" = tanf(/*xmm0*/ v1);"), "{text}");
+}

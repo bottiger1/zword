@@ -1250,15 +1250,15 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     let mut uncertain = false;
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
-            if function.sysv_float_returns {
+            if function.float_result.is_some() {
+                if !float_at_return(function, var, value) {
+                    return None;
+                }
+            } else if function.sysv_float_returns {
                 match sysv_float_result(function, var, value) {
                     FloatResult::None => return None,
                     FloatResult::Certain => {}
                     FloatResult::Uncertain => uncertain = true,
-                }
-            } else if function.float_result.is_some() {
-                if !float_at_return(function, var, value) {
-                    return None;
                 }
             } else if !returned_value(function, var, value) {
                 return None;
@@ -1293,20 +1293,22 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     }
 }
 
-/// What proves that a Microsoft x64 function returns a `float`, a `double`
-/// or a vector in XMM0 ([`float_result`]).
+/// What proves that a function returns a `float`, a `double` or a vector in
+/// XMM0 ([`float_result`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SettledFloat {
     /// A value the function computed is one, not only values it loaded: a
     /// volatile read nothing uses is made as well.
     pub computed: bool,
-    /// The function does not take RCX, so what XMM0 holds at the entry is
-    /// its first parameter.
+    /// What XMM0 holds at the entry is the function's first parameter: it
+    /// does not take RCX, or it is a System V function.
     pub parameter: bool,
+    /// The value may also be left of a loop whose result nothing uses
+    /// ([`super::xmm_results::Written::sure`]): shown, and marked.
+    pub unsure: bool,
 }
 
-/// Whether the code settles that a Microsoft x64 function returns its
-/// result in XMM0: some path leaves there, at a return, a value made for it
+/// Whether the code settles that a function returns its result in XMM0: some path leaves there, at a return, a value made for it
 /// alone (`written`, [`super::xmm_results::written_for_return`]). A C
 /// function returns one type, so every other path returns what XMM0 holds
 /// as well: the function's first parameter unchanged, what a call returned,
@@ -1314,16 +1316,21 @@ pub struct SettledFloat {
 /// value in RAX that may be the result: the two contend. Where every such
 /// value was made for something else (`rax_spent`,
 /// [`super::xmm_results::rax_spent`]), a computed number wins; a loaded one
-/// may be a volatile read.
+/// may be a volatile read, which settles nothing under System V, where every
+/// return observes XMM0 anyway. A System V function that also makes a value
+/// in XMM1 for the return (`second`) returns both. A value that may be left
+/// of a loop (not `sure`) settles nothing beside one a call left in RAX.
 pub(crate) fn float_result(
     function: &Function,
     calls: &CallTable,
-    written: Option<bool>,
+    written: Option<super::xmm_results::Written>,
+    second: Option<super::xmm_results::Written>,
     rax_spent: bool,
 ) -> Option<SettledFloat> {
-    let computed = written?;
+    let super::xmm_results::Written { computed, sure } = written?;
     let rax_spent = rax_spent && computed;
-    if function.sysv_float_returns || function.rax_result.is_some() {
+    let sysv = function.sysv_float_returns;
+    if function.rax_result.is_some() || sysv && (!computed || second.is_some()) {
         return None;
     }
     for block in &function.blocks {
@@ -1334,7 +1341,8 @@ pub(crate) fn float_result(
         } = &block.term
             && values.iter().any(|&(loc, value)| {
                 matches!(loc, RetLoc::Integer(var)
-                    if returned_value(function, var, value)
+                    if !sure && !computed_on_every_path(function, value)
+                        || returned_value(function, var, value)
                         && !super::calls::leftover(function, value, true)
                         && !rax_spent)
             })
@@ -1345,14 +1353,16 @@ pub(crate) fn float_result(
     let integer = |id: ValueId| matches!(function.value(id).op, Op::LiveIn(of) if function.var_name(of) == "rcx");
     Some(SettledFloat {
         computed,
-        parameter: !(0..function.values.len() as ValueId).any(|id| match &function.value(id).op {
-            Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| integer(input)),
-            Op::LiveIn(_) => integer(id) && super::calls::read_by_an_instruction(function, id),
-            _ => false,
-        }) && !calls
-            .calls
-            .iter()
-            .any(|call| call.args.iter().any(|arg| integer(arg.value))),
+        unsure: !sure,
+        parameter: sysv
+            || !(0..function.values.len() as ValueId).any(|id| match &function.value(id).op {
+                Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| integer(input)),
+                Op::LiveIn(_) => integer(id) && super::calls::read_by_an_instruction(function, id),
+                _ => false,
+            }) && !calls
+                .calls
+                .iter()
+                .any(|call| call.args.iter().any(|arg| integer(arg.value))),
     })
 }
 
@@ -1432,7 +1442,10 @@ pub(crate) enum FloatResult {
 /// fminf(x, m); return m;`). Under Microsoft x64, what a call left in XMM0
 /// that the function reads as a number (a [`Op::CallResult`] there) is a
 /// result handed on, as a value computed on another path is: the callee
-/// returned a floating-point value, so RAX after it is no result.
+/// returned a floating-point value, so RAX after it is no result. A join of
+/// joins the value is itself made of is a loop's, and cl.exe keeps a loop's
+/// numbers also where nothing uses them after it
+/// ([`super::xmm_results::Written::sure`]): possibly a result.
 pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId) -> FloatResult {
     let (mut computed, mut parameter, mut other, mut used) = (false, false, false, false);
     let mut handed = false;
@@ -1487,6 +1500,18 @@ pub(crate) fn sysv_float_result(function: &Function, var: VarId, value: ValueId)
         }
     }
     other |= handed && !computed;
+    if computed && !used && !function.sysv_float_returns {
+        let joins: Vec<ValueId> = (seen.iter().copied())
+            .filter(|&id| matches!(function.value(id).op, Op::Phi { .. }))
+            .collect();
+        used = joins.len() > 1
+            && seen.iter().any(|&id| {
+                !joins.contains(&id) && {
+                    let from = made_of(function, id);
+                    joins.iter().any(|join| from.contains(join))
+                }
+            });
+    }
     match (computed, parameter, other, used) {
         (false, false, _, _) => FloatResult::None,
         (true, false, false, false) if !function.sysv_float_shared => FloatResult::Certain,
@@ -2448,6 +2473,7 @@ pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)])
                 .is_some_and(|lane| lane != super::calls::FloatLane::Register);
     }
     function.sysv_float_returns
+        && function.float_result.is_none()
         && matches!(returned_at(function, values), Some((RetLoc::Vector(_), _)))
         && values.iter().any(|&(loc, value)| {
             matches!(loc, RetLoc::Vector(var)

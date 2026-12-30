@@ -1260,16 +1260,17 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &["    return /*?*/ (uint32_t)r8 + 1;\n"],
         &["/*double*/", "double sub_"],
     );
-    // A double loaded for one return: the other returns the one it stores.
+    // A constant loaded for one return: the other returns the double it stores.
     expect(
         &pe,
         "0x140001240",
         "complete",
         &[
-            "    if (rcx != 0) return /*?*/ 3.0 /* 0x140002008 */;\n",
-            "    g_140003000 = v1;\n    return /*?*/ v1;\n",
+            "double sub_140001240(uint32_t rcx, int32_t rdx) {\n",
+            "    if (rcx != 0) return 3.0 /* 0x140002008 */;\n",
+            "    g_140003000 = v1;\n    return v1;\n",
         ],
-        &["is not rendered"],
+        &["is not rendered", "/*?*/"],
     );
     // A double a callee that keeps XMM0 reads, still there at the return:
     // the double or the callee's result may be the result.
@@ -1899,15 +1900,26 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
             &["// partial"],
         );
     }
-    for function in ["mix_entry", "mix_made"] {
-        expect(
-            &mixed,
-            function,
-            "partial",
-            &["// partial: floating-point return value is not rendered (at 0x"],
-            &["auto "],
-        );
-    }
+    // `db` stands in the text; the sum it makes for the return settles that
+    // the other return hands back the function's own double.
+    expect(
+        &mixed,
+        "mix_entry",
+        "complete",
+        &[
+            "/*?*/ double mix_entry(uint64_t rdi, uint128_t xmm0) {\n",
+            "(rdi);\n        return /*?*/ _mm_cvtsd_f64((__m128d)xmm0);\n",
+            "    return /*?*/ v1 + v1;\n",
+        ],
+        &["auto "],
+    );
+    expect(
+        &mixed,
+        "mix_made",
+        "partial",
+        &["// partial: floating-point return value is not rendered (at 0x"],
+        &["auto "],
+    );
     expect(
         &mixed,
         "after_call2",
@@ -4929,7 +4941,7 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                     "0x10af",
                     "float v1 = rdi[8];",
                     "rdi[0xa] = v2;",
-                    "return /*?*/ v1;",
+                    "return v1;",
                 ),
             ][..],
         ),

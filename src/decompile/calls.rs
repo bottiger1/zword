@@ -1600,10 +1600,21 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
             }
             FloatLane::of_bits(*bits)
         }
-        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+        // Joins of joins, which a loop closes, are one join of what the paths
+        // wrote.
+        Op::Phi { .. } if depth < 4 => {
             let mut lane = None;
-            for &(_, input) in inputs.iter() {
-                if input == value {
+            let (mut seen, mut work) = (Vec::new(), vec![value]);
+            while let Some(input) = work.pop() {
+                if seen.contains(&input) {
+                    continue;
+                }
+                if seen.len() >= 64 {
+                    return None;
+                }
+                seen.push(input);
+                if let Op::Phi { inputs, .. } = &function.value(input).op {
+                    work.extend(inputs.iter().map(|&(_, input)| input));
                     continue;
                 }
                 let here = written_lane(function, input, depth + 1)?;
@@ -2655,8 +2666,10 @@ fn temporary_on_a_path(function: &Function, arg: &Arg) -> bool {
 /// by its own reads at entry: under Microsoft x64 a direct callee that
 /// reads XMM N as a number and not the integer register of position N
 /// ([`positional_reads`]), under System V a callee that reads XMM N as a
-/// number. A result an earlier call left in the register is handed on to
-/// such a callee (`xmm_results::Sites::results`).
+/// number. A library function takes the registers of the numbers it declares,
+/// and a System V callee those below one the function set for the call
+/// ([`handed_below`]). A result an earlier call left in the register is
+/// handed on to such a callee (`xmm_results::Sites::results`).
 pub(super) fn callee_takes_float(
     function: &Function,
     site: &CallSite,
@@ -2664,6 +2677,25 @@ pub(super) fn callee_takes_float(
     callees: &dyn CalleeSource,
 ) -> bool {
     let name = function.var_name(var);
+    let callee = match site.target {
+        Target::Direct { address } => Some(Callee::Address(address)),
+        Target::Indirect { value } => loaded_slot(function, value).map(Callee::Slot),
+    };
+    if callee
+        .and_then(|callee| callees.prototype(&callee))
+        .and_then(|prototype| prototype.numbers(site.convention?))
+        .is_some_and(|places| {
+            (places.iter()).any(|&(root, number)| root == name && number.is_some())
+        })
+    {
+        return true;
+    }
+    if (site.args.iter())
+        .find(|arg| arg.loc == ArgLoc::Register(var))
+        .is_some_and(|arg| handed_below(function, site, arg, callees))
+    {
+        return true;
+    }
     match site.convention {
         Some(CallConvention::MicrosoftX64) => {
             let Some(index) = super::xmm_results::argument_register(&name) else {
@@ -5667,7 +5699,8 @@ fn declared_arguments(
                     float: None,
                 });
             };
-            if float_held(function, arg) == Held::Unknown {
+            // What an earlier call left there is handed on.
+            if float_held(function, arg) == Held::Unknown && !left_by_a_call(function, arg) {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)
@@ -5868,12 +5901,17 @@ fn sysv_float_arguments(
                     Held::Unknown if reads & (1 << index) != 0 => {
                         Some((arg, arg.value, FloatLane::Register))
                     }
+                    Held::Unknown if handed_below(function, site, arg, callees) => {
+                        Some((arg, arg.value, FloatLane::Register))
+                    }
                     Held::Unknown => None,
                     // One the callee reads is its argument also where the width
                     // of its content is not known.
                     Held::Set => {
                         let (value, lane) = float_lane(function, arg.value).or_else(|| {
-                            (reads & (1 << index) != 0).then_some((arg.value, FloatLane::Register))
+                            moved_unknown(function, arg)
+                                .or((reads & (1 << index) != 0).then_some(FloatLane::Register))
+                                .map(|lane| (arg.value, lane))
                         })?;
                         Some((arg, value, lane))
                     }
@@ -5962,6 +6000,51 @@ fn sysv_float_arguments(
         });
     }
     args
+}
+
+/// Whether the result register `arg` holds what an earlier call left in it.
+fn left_by_a_call(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    matches!(function.value(arg.value).op, Op::Unknown { var: source, cause }
+    if source == var
+        && matches!(function.var_name(var).as_str(), "xmm0" | "xmm1")
+        && function.blocks.iter().flat_map(|block| &block.body).any(|&id| {
+            matches!(function.value(id).op, Op::Call(_))
+                && function.origins.members(function.value(id).origin) == [cause]
+        }))
+}
+
+/// Whether `arg` of the System V call `site` holds what an earlier call left
+/// in XMM0 or XMM1, below a register the function set for this one: it is
+/// handed on. Where the callee's code is known, it reads one above.
+fn handed_below(
+    function: &Function,
+    site: &CallSite,
+    arg: &Arg,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    let reads = reads_address(function, site, CallConvention::SysvAmd64)
+        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
+        .map_or(u64::MAX, |mask| {
+            u64::from(mask) >> super::callee_reads::FLOAT_READS_SHIFT
+        });
+    site.convention == Some(CallConvention::SysvAmd64)
+        && left_by_a_call(function, arg)
+        && (super::ssa_build::SYSV_FLOAT_ARGUMENTS.iter())
+            .position(|root| *root == function.var_name(var))
+            .is_some_and(|index| {
+                (index + 1..super::ssa_build::SYSV_FLOAT_ARGUMENTS.len())
+                    .any(|above| reads & (1 << above) != 0 && set_for_call(function, site, above))
+            })
+}
+
+/// Whether the function set the System V argument register XMM `index` for
+/// the call `site`: nothing has read it since.
+fn set_for_call(function: &Function, site: &CallSite, index: usize) -> bool {
+    register(function, super::ssa_build::SYSV_FLOAT_ARGUMENTS[index])
+        .and_then(|var| (site.args.iter()).find(|arg| arg.loc == ArgLoc::Register(var)))
+        .is_some_and(|arg| !arg.spare && float_held(function, arg) == Held::Set)
 }
 
 /// [`RecoveredCall::handed_on`] of a call with arguments `args`.
