@@ -1,6 +1,7 @@
 //! What a sweep stores can be read again: the documents a sweep keeps as
-//! digests only are derived on demand, and `diff --view pair` answers from a
-//! swept store what it answers without a sweep. On
+//! digests only are derived on demand, and `diff --view pair` and the lines of
+//! `decompile --evidence` are from a swept store what they are without a
+//! sweep. On
 //! `tests/fixtures/swept_documents`, whose functions read constants, strings
 //! and data of their image.
 
@@ -127,7 +128,22 @@ fn check(end: &str) {
         answer.as_object_mut().unwrap().remove("input");
         answer
     };
+    // `all` calls each of the other ten functions but `say` once.
+    let calls = |store: &str, function: &str| {
+        let arguments = ["decompile", old.to_str().unwrap(), function, "--evidence"];
+        folder.run(store, &arguments)["lines"].clone()
+    };
     for function in CHANGED.into_iter().chain(SAME) {
+        let lines = calls("readable", function);
+        if function == "all" {
+            let sites: std::collections::BTreeSet<_> = (lines.as_array().unwrap().iter())
+                .filter_map(|line| line["call_sites"].as_array())
+                .flatten()
+                .map(|site| site["address"].as_str().unwrap())
+                .collect();
+            assert_eq!(sites.len(), 10, "{end}: {lines:#}");
+        }
+        assert_eq!(lines, calls("never", function), "{end} {function}");
         let swept = pair("readable", function);
         // Without a change in the source: "identical", or "same_code" where
         // the code names data that may hold other values.

@@ -2538,80 +2538,8 @@ fn derive_document(
     if let Some(hit) = cached.filter(|_| !fresh) {
         return Ok(hit);
     }
-    let profile = profile::profile(manifest.semantic_profile)
-        .filter(|profile| !profile.is_legacy())
-        .context("a derived document needs the native profile that recorded it")?;
-    let (graph, _) = crate::store::load_function_graph(
-        root,
-        &manifest.binary_id,
-        manifest.address,
-        Some(&manifest.graph_artifact_id),
-        1 << 20,
-        1 << 16,
-    )
-    .context("loading the pinned graph to derive a semantic document")?;
     let mut hasher = Sha256::new();
-    // The stored detached documents are independent of the ordinary IR,
-    // SSA and HIR. Rebuild only those documents with the recorded answers.
-    let ordinary = if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
-        profile::native()
-    } else {
-        profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
-    };
-    let ordinary = if profile.has_call_site_evidence() {
-        profile::with_call_site_evidence(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.is_readable() {
-        profile::with_readable(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_explicit_call_arguments() {
-        profile::with_explicit_call_arguments(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_aarch64_signed_add() {
-        profile::with_aarch64_signed_add(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_precise_noreturn() {
-        profile::with_precise_noreturn(ordinary)
-    } else {
-        ordinary
-    };
-    let context = crate::decompile::pipeline::Context::for_profile(ordinary);
-    let output = match &manifest.callees {
-        Some(blob) => {
-            let bytes = storage.read_blob(blob)?;
-            hasher.update(&bytes);
-            let log = match CalleeLog::decode(&bytes, manifest.address) {
-                Ok(log) => log,
-                Err(error) if callee_log::other_version(&bytes) => {
-                    return Err(stale(
-                        manifest.semantic_profile,
-                        error.context(
-                            "decoding the recorded callee answers, which another build wrote",
-                        ),
-                    ));
-                }
-                Err(error) => return Err(error.context("decoding the recorded callee answers")),
-            };
-            let image = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
-            let replay = Replay {
-                log: &log,
-                image: image.as_ref(),
-            };
-            crate::decompile::pipeline::run_owned_with(graph, &context, &replay)
-        }
-        None => {
-            let callees = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
-            crate::decompile::pipeline::run_owned_with(graph, &context, callees.as_ref())
-        }
-    };
+    let output = derive_output(root, storage, manifest, &mut hasher)?;
     fn bytes_of<S: Serialize + ?Sized>(
         parts: &SemanticParts<'_, S>,
         document: SemanticDocument,
@@ -2682,6 +2610,148 @@ fn derive_document(
         }
     }
     found.context("the requested document is not derived")
+}
+
+/// Run the pipeline of the manifest's profile on its pinned graph with the
+/// answers the pack recorded, which are added to `hasher`.
+fn derive_output(
+    root: &Path,
+    storage: &mut BlobStorage,
+    manifest: &Manifest,
+    hasher: &mut Sha256,
+) -> Result<crate::decompile::pipeline::Output> {
+    let profile = profile::profile(manifest.semantic_profile)
+        .filter(|profile| !profile.is_legacy())
+        .context("a derived document needs the native profile that recorded it")?;
+    let (graph, _) = crate::store::load_function_graph(
+        root,
+        &manifest.binary_id,
+        manifest.address,
+        Some(&manifest.graph_artifact_id),
+        1 << 20,
+        1 << 16,
+    )
+    .context("loading the pinned graph to derive a semantic document")?;
+    // The stored detached documents are independent of the ordinary IR,
+    // SSA and HIR. Rebuild only those documents with the recorded answers.
+    let ordinary = if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
+        profile::native()
+    } else {
+        profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
+    };
+    let ordinary = if profile.has_call_site_evidence() {
+        profile::with_call_site_evidence(ordinary)
+    } else {
+        ordinary
+    };
+    let ordinary = if profile.is_readable() {
+        profile::with_readable(ordinary)
+    } else {
+        ordinary
+    };
+    let ordinary = if profile.has_explicit_call_arguments() {
+        profile::with_explicit_call_arguments(ordinary)
+    } else {
+        ordinary
+    };
+    let ordinary = if profile.has_aarch64_signed_add() {
+        profile::with_aarch64_signed_add(ordinary)
+    } else {
+        ordinary
+    };
+    let ordinary = if profile.has_precise_noreturn() {
+        profile::with_precise_noreturn(ordinary)
+    } else {
+        ordinary
+    };
+    let context = crate::decompile::pipeline::Context::for_profile(ordinary);
+    Ok(match &manifest.callees {
+        Some(blob) => {
+            let bytes = storage.read_blob(blob)?;
+            hasher.update(&bytes);
+            let log = match CalleeLog::decode(&bytes, manifest.address) {
+                Ok(log) => log,
+                Err(error) if callee_log::other_version(&bytes) => {
+                    return Err(stale(
+                        manifest.semantic_profile,
+                        error.context(
+                            "decoding the recorded callee answers, which another build wrote",
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error.context("decoding the recorded callee answers")),
+            };
+            let image = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
+            let replay = Replay {
+                log: &log,
+                image: image.as_ref(),
+            };
+            crate::decompile::pipeline::run_owned_with(graph, &context, &replay)
+        }
+        None => {
+            let callees = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
+            crate::decompile::pipeline::run_owned_with(graph, &context, callees.as_ref())
+        }
+    })
+}
+
+/// What [`derived_call_sites`] found.
+pub(crate) enum LineCalls {
+    /// The artifact's own lines say which calls they print, or its profile
+    /// is one of the first, whose lines are not made again.
+    Kept,
+    /// The calls of each line.
+    Derived(Vec<Vec<crate::decompile::CallSiteEvidence>>),
+    /// The decompilation made again has other lines.
+    OtherLines,
+}
+
+/// The calls each line of an artifact prints, where its profile does not keep
+/// them (a sweep's). The decompilation is made again from the pinned graph,
+/// and must have every line the artifact has, with the same text, source and
+/// tokens.
+pub(crate) fn derived_call_sites(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+) -> Result<LineCalls> {
+    let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
+    if profile::profile(manifest.semantic_profile)
+        .is_none_or(|profile| profile.is_legacy() || profile.has_call_site_evidence())
+    {
+        return Ok(LineCalls::Kept);
+    }
+    let output = crate::decompile::emit_text::with_call_sites(|| {
+        derive_output(root, &mut storage, &manifest, &mut Sha256::new())
+    })?;
+    let lines = output.decompilation.lines;
+    if lines.len() != manifest.line_count {
+        return Ok(LineCalls::OtherLines);
+    }
+    let mut at = 0;
+    for chunk in &manifest.chunks {
+        for stored in storage
+            .read_line_chunk(&chunk.blob, manifest.line_encoding)?
+            .iter()
+        {
+            let Some(line) = lines.get(at) else {
+                return Ok(LineCalls::OtherLines);
+            };
+            let stored = &stored.source;
+            if (&stored.text, &stored.source, &stored.tokens)
+                != (&line.text, &line.source, &line.tokens)
+            {
+                return Ok(LineCalls::OtherLines);
+            }
+            at += 1;
+        }
+    }
+    Ok(if at == lines.len() {
+        LineCalls::Derived(lines.into_iter().map(|line| line.call_sites).collect())
+    } else {
+        LineCalls::OtherLines
+    })
 }
 
 fn document_name(document: SemanticDocument) -> &'static str {
@@ -4914,15 +4984,16 @@ mod callee_log {
     }
 
     impl CalleeSource for Recording<'_> {
-        /// Not recorded: the answers decide only the text of a constant's
-        /// one token, never the derived documents a replay checks.
+        /// Not recorded, as the others marked so below: facts of the
+        /// image or of its other functions. The derived documents depend on
+        /// some of them, so [`Replay`] asks the stored binary again. This
+        /// one decides the text of a constant's token.
         fn constant_literals(&self) -> Option<&dyn crate::decompile::literals::LiteralSource> {
             self.inner.constant_literals()
         }
 
-        /// Not recorded either: as `constant_literals`, they decide only
-        /// the text of a call argument's one token (the string or the data
-        /// object it points at).
+        /// Not recorded. The string or the data object a call argument
+        /// points at.
         fn string_at(&self, address: u64) -> Option<(String, bool)> {
             self.inner.string_at(address)
         }
@@ -4931,8 +5002,8 @@ mod callee_log {
             self.inner.data_name(address)
         }
 
-        /// Not recorded either: it decides only the type a Microsoft x64
-        /// packed conversion's result is shown as.
+        /// Not recorded. It decides the type a Microsoft x64 packed
+        /// conversion's result is shown as.
         fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {
             self.inner.xmm0_vector_read(address, lane_bits)
         }
@@ -4942,26 +5013,24 @@ mod callee_log {
             self.inner.xmm0_vector_possible(address, lane_bits)
         }
 
-        /// Not recorded either: it decides only what the evidence of an
-        /// unknown return type says, for the readable view's guess.
+        /// Not recorded. It decides what the evidence of an unknown return
+        /// type says, for the readable view's guess.
         fn direct_reads(&self, address: u64) -> crate::decompile::return_uses::DirectReads {
             self.inner.direct_reads(address)
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token, as `constant_literals` does.
+        /// Not recorded. It decides the text of a constant's token.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {
             self.inner.function_start(address)
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token (the names layer).
+        /// Not recorded. The names layer's text of a constant's token.
         fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
             self.inner.address_name(address)
         }
 
-        /// Not recorded either: facts of the image alone, which decide
-        /// whether a constant's token is a name or a number.
+        /// Not recorded. It decides which constants are addresses, and so
+        /// also what the SSA document folds.
         fn address_model(&self) -> crate::decompile::address_constants::AddressModel {
             self.inner.address_model()
         }

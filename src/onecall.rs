@@ -6002,10 +6002,34 @@ fn decompile_function(
     let with_evidence = options.with_evidence || options.compact_evidence;
     let mut control_evidence = None;
     let mut control_attempted = false;
+    // A sweep's artifact does not keep the calls its lines print.
+    let mut call_sites = None;
+    let mut calls_unknown = None;
+    if with_evidence {
+        match decomp_store::derived_call_sites(
+            session.root,
+            session.binary_id,
+            entry,
+            &artifact.artifact_id,
+        ) {
+            Ok(decomp_store::LineCalls::Kept) => {}
+            Ok(decomp_store::LineCalls::Derived(sites)) => call_sites = Some(sites),
+            Ok(decomp_store::LineCalls::OtherLines) => {
+                calls_unknown = Some("it gave other lines".to_owned())
+            }
+            Err(error) => calls_unknown = Some(format!("{error:#}")),
+        }
+    }
     // The returned lines, kept for the read-time layers.
     let mut returned = Vec::new();
     'pages: loop {
-        for line in std::mem::take(&mut page.lines) {
+        for (index, mut line) in (page.offset..).zip(std::mem::take(&mut page.lines)) {
+            if let Some(sites) = call_sites
+                .as_mut()
+                .and_then(|calls: &mut Vec<Vec<_>>| calls.get_mut(index))
+            {
+                line.call_sites = std::mem::take(sites);
+            }
             if with_evidence && !control_attempted && ControlEvidence::origin(&line).is_some() {
                 control_attempted = true;
                 control_evidence = ControlEvidence::load(
@@ -6223,6 +6247,13 @@ fn decompile_function(
     }
     if with_evidence {
         result["lines"] = json!(evidence);
+        if let Some(reason) = calls_unknown {
+            result["call_sites_unknown"] = json!(format!(
+                "This decompilation does not keep the calls of each line, as one from a sweep, \
+                 and decompiling the function again did not tell them: {reason}. That a line has \
+                 no call_sites here does not mean that it calls nothing."
+            ));
+        }
     } else {
         result["pseudocode"] = json!(text);
     }
