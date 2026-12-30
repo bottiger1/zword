@@ -1819,6 +1819,55 @@ impl Context<'_> {
         self.past(&line.text, &sites, callee, after, signature)
     }
 
+    /// How many arguments the function at `callee` takes, `this` and the
+    /// pointer to a result in memory among them, where a PDB states it: by its
+    /// record of the function, if every function it names there has that
+    /// prototype, or by the one public name. Not a variadic one, nor one in
+    /// assembly.
+    fn stated_count(&self, callee: u64) -> Option<usize> {
+        let entry = (self.set).get(store::SIGNATURE, &annotations::address_key(callee));
+        let signature = match entry {
+            Some(entry) => {
+                let value = store::unpack(&entry.value);
+                let alone = value["one_prototype"] == true
+                    && value["source"] == store::DEBUG_INFO
+                    && value["assembly"] != true;
+                alone.then(|| flow::Stated::signature(self, callee))??
+            }
+            None => self.public_prototype(callee)?,
+        };
+        let hidden = self.hidden_return(&signature).ok()?;
+        (!signature.variadic).then(|| signature.params.len() + usize::from(hidden.is_some()))
+    }
+
+    /// The `?` that ends the list at `after` of `text`, with the comma before
+    /// it, where the direct call of `callee` shows an argument for each
+    /// parameter of the prototype a PDB states ([`Self::stated_count`]) and the
+    /// callee's code is seen to take no more. One that stands for a value the
+    /// caller did put somewhere (`? /* stack argument not shown */`) stays.
+    pub(super) fn surplus_mark(
+        &self,
+        text: &str,
+        after: usize,
+        callee: u64,
+    ) -> Option<(usize, usize)> {
+        let (spans, close) = argument_list(text, after)?;
+        let ((from, to), listed) = spans.split_last()?;
+        let bare = |&(from, to): &(usize, usize)| text[from..to].trim();
+        if text[*from..*to].trim() != "?"
+            || !text[*to..close].trim().is_empty()
+            || (listed.iter().map(bare)).any(|one| one.is_empty() || one.contains('?') && more(one))
+        {
+            return None;
+        }
+        let count = self
+            .stated_count(callee)
+            .filter(|&count| count == listed.len())?;
+        self.neighbours?
+            .takes_none_past(callee, self.abi.name, count, &|to| self.stated_count(to))
+            .then(|| (listed.last().map_or(*from, |last| last.1), close))
+    }
+
     /// [`Self::beyond`] of a call in `text` whose `callee` is known to have
     /// the prototype `signature`, under the name it has there.
     pub(super) fn past(

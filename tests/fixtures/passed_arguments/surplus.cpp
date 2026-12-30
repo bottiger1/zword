@@ -1,0 +1,73 @@
+// Calls of functions that take fewer arguments than registers, whose code
+// calls something else before it writes the registers past its parameters.
+// Build with ./build.sh msvc. The linker merges identical functions.
+#include <stdarg.h>
+#include <stddef.h>
+#define EXPORT extern "C" __declspec(dllexport) __declspec(noinline)
+#define NOINLINE __declspec(noinline)
+
+extern "C" int _fltused = 0;
+extern "C" __declspec(dllexport) void (*sink)(const char *, va_list) = 0;
+extern "C" __declspec(dllexport) int (*hook)(int, int, int, int) = 0;
+extern "C" __declspec(dllexport) int (*next_one)(int) = 0;
+extern "C" __declspec(dllexport) void *(*heap)(size_t) = 0;
+extern "C" __declspec(dllexport) int level = 0;
+
+struct Pair { int a, b; };
+struct Big { int a[6]; };
+
+NOINLINE void say(const char *format, ...) {
+    va_list list;
+    va_start(list, format);
+    sink(format, list);
+}
+// `say` keeps R8 and R9 as they came: nothing says which it was given.
+NOINLINE void tell() { if (level < 0) say("low\n"); }
+
+struct Thing {
+    int n;
+    Thing *next;
+    NOINLINE int none() { tell(); return hook(n, 5, 1, 2) + 1; }
+    NOINLINE int one(int k) { tell(); return hook(k, n, 1, 2) + 1; }
+    NOINLINE int two(int a, int b) { tell(); return hook(n, a, b, 2) + 1; }
+    NOINLINE int number(int *p, float x) { tell(); level = (int)x; return hook(*p, n, 1, 2) + 1; }
+    NOINLINE int pair(Pair p) { tell(); return hook(p.a, p.b, 1, 2) + 1; }
+    // Its result goes through a pointer after `this`.
+    NOINLINE Big big(int k) { tell(); Big b = {{hook(k, n, 1, 2), 1, 2, 3, 4, 5}}; return b; }
+    NOINLINE int again(int k) { if (next) return next->again(k) * 2; tell(); return n * k; }
+    // Hands R8 and R9 to `say` itself.
+    NOINLINE int says(int k) { say("says\n"); return n * k; }
+};
+NOINLINE void *make(size_t n) { tell(); return heap(n); }
+// Leaves by a jump through a pointer, R8 and R9 as they came.
+NOINLINE int leave(int n) { if (n < 0) { tell(); return 1; } return next_one(n); }
+// One function after the link, of two prototypes.
+NOINLINE int merged(int n) { tell(); return hook(n, 1, 1, 1) * 17; }
+NOINLINE int merged_too(int n, int) { tell(); return hook(n, 1, 1, 1) * 17; }
+// And of one.
+NOINLINE int same(int n) { tell(); return hook(n, 1, 1, 1) * 19; }
+NOINLINE int same_too(int n) { tell(); return hook(n, 1, 1, 1) * 19; }
+
+// All four registers are given to a function not known, which leaves anything
+// in them for the next call.
+#define BEFORE hook(3, 4, 5, 6);
+EXPORT int call_none(Thing *t, int a, int b) { BEFORE return t->none() + 1; }
+EXPORT int call_one(Thing *t, int a, int b) { BEFORE return t->one(a) + 1; }
+EXPORT int call_two(Thing *t, int a, int b) { BEFORE return t->two(a, b) + 1; }
+EXPORT int call_number(Thing *t, int a, int b, float f) { BEFORE return t->number(&a, f) + 1; }
+EXPORT int call_pair(Thing *t, int a, int b) { BEFORE Pair p = {a, b}; return t->pair(p) + 1; }
+EXPORT int call_big(Thing *t, int a, int b) { BEFORE Big r = t->big(a); return r.a[0] + r.a[1]; }
+EXPORT int call_again(Thing *t, int a, int b) { BEFORE return t->again(a) + 1; }
+EXPORT int call_make(Thing *t, int a, int b) { BEFORE return make(24) != 0; }
+EXPORT int call_says(Thing *t, int a, int b) { BEFORE return t->says(a) + 1; }
+EXPORT int call_leave(Thing *t, int a, int b) { BEFORE return leave(a) + 1; }
+EXPORT int call_merged(Thing *t, int a, int b) { BEFORE return merged(a) + 1; }
+EXPORT int call_merged_too(Thing *t, int a, int b) { BEFORE return merged_too(a, b) + 2; }
+EXPORT int call_same(Thing *t, int a, int b) { BEFORE return same(a) + 1; }
+EXPORT int told(Thing *t, int a, int b) { BEFORE say("got %d\n", a); return ++level; }
+EXPORT int told_two(Thing *t, int a, int b) { BEFORE say("%s: %d\n", "x", b); return ++level; }
+EXPORT int told_none(Thing *t, int a, int b) { BEFORE say("done\n"); return ++level; }
+// A value given beyond the conversions, and a format nobody knows here.
+EXPORT int told_more(Thing *t, int a, int b) { BEFORE say("only %d\n", a, b); return ++level; }
+extern "C" __declspec(dllexport) const char *format = 0;
+EXPORT int told_any(Thing *t, int a, int b) { BEFORE say(format, a); return ++level; }

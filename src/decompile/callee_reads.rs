@@ -5670,6 +5670,82 @@ pub(crate) fn unread_may_take(
     false
 }
 
+/// Whether the function at `entry` may take an argument from position `first`
+/// on, under Microsoft x64: its code, or that of a function it hands one on to,
+/// reads its register or stack slot before anything is written there, or is not
+/// known. A function called or jumped to on the way may be answered for by its
+/// prototype, `stated`: how many arguments it takes. A jump through a pointer
+/// with the register as it came hands it to nobody knows whom. What a call
+/// leaves in an argument register is no argument of the caller's any more.
+///
+/// [`unread_may_take`] asks more: that nothing can see what is there at all.
+pub(crate) fn takes_past(
+    entry: u64,
+    first: usize,
+    body: impl Fn(u64) -> Option<BodyReads>,
+    stated: &dyn Fn(u64) -> Option<usize>,
+) -> bool {
+    const REGISTERS: usize = 4;
+    let both = |mask: u32| mask | mask << FLOAT_READS_SHIFT;
+    let registers = (first..REGISTERS).fold(0u32, |mask, at| mask | 1 << at);
+    // Slot `k` is the argument at position `4 + k`.
+    let slots = u32::MAX
+        .checked_shl(first.saturating_sub(REGISTERS) as u32)
+        .unwrap_or(0);
+    let mut seen: HashMap<u64, (u32, u32)> = HashMap::new();
+    let mut work = vec![(entry, registers, slots)];
+    while let Some((at, registers, slots)) = work.pop() {
+        let known = seen.get(&at).copied().unwrap_or((0, 0));
+        if registers & !known.0 == 0 && slots & !known.1 == 0 && seen.contains_key(&at) {
+            continue;
+        }
+        if !seen.contains_key(&at) && seen.len() == MAX_BODIES {
+            return true;
+        }
+        let (registers, slots) = (registers | known.0, slots | known.1);
+        seen.insert(at, (registers, slots));
+        let Some(reads) = body(at) else {
+            return true;
+        };
+        if reads.direct & both(registers) != 0
+            || reads.stack & slots != 0
+            || reads.variadic_registers != 0
+            || reads.variadic_saves != 0
+            || reads.handed_unknown & registers != 0
+            || reads.stack_handed.iter().any(|&(_, bit, _)| bit & registers != 0)
+            // The destination may load a stack argument, where the function
+            // has some of its own.
+            || reads.unknown_exit && first >= REGISTERS
+        {
+            return true;
+        }
+        let handed = (reads.forwarded.iter().map(|&(to, bits)| (to, bits, bits)))
+            .chain(reads.moved.iter().copied());
+        for (to, from, bits) in handed {
+            for index in 0..REGISTERS {
+                let bit = 1u32 << index;
+                // The register of the entry value goes in that of `bits`:
+                // where the two are masks, each in its own.
+                let taken = if from == bits {
+                    from & both(bit & registers) != 0
+                } else {
+                    bits & both(bit) != 0 && from & both(registers) != 0
+                };
+                if taken && stated(to).is_none_or(|count| index < count) {
+                    work.push((to, bit, 0));
+                }
+            }
+        }
+        // A function that takes stack arguments finds this one's there.
+        for &to in &reads.stack_forwarded {
+            if stated(to).is_none_or(|count| count > REGISTERS) {
+                work.push((to, 0, !reads.stack_stored));
+            }
+        }
+    }
+    false
+}
+
 /// What a fixed slot points to, for [`unread_may_take`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bound {

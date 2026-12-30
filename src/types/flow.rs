@@ -4176,6 +4176,19 @@ pub(crate) trait World {
     ) -> Option<ParametersRead> {
         None
     }
+    /// Whether the code of the function at `entry` is seen to take no
+    /// argument from position `first` on
+    /// (`callee_reads::takes_past`; Microsoft x64). `stated`: how many
+    /// arguments a function's prototype says it takes, where one is known.
+    fn takes_none_past(
+        &self,
+        _entry: u64,
+        _abi: &str,
+        _first: usize,
+        _stated: &dyn Fn(u64) -> Option<usize>,
+    ) -> bool {
+        false
+    }
     /// The registers a compiler counts as lost over a call of the function
     /// at `entry` under the ABI named `abi`, as `decompile::argument_losses`
     /// has them: none when that is not shown.
@@ -5334,6 +5347,24 @@ impl World for Stored<'_> {
             registers: read,
             whole,
         })
+    }
+
+    fn takes_none_past(
+        &self,
+        entry: u64,
+        abi: &str,
+        first: usize,
+        stated: &dyn Fn(u64) -> Option<usize>,
+    ) -> bool {
+        const CONVENTION: CallConvention = CallConvention::MicrosoftX64;
+        let read = |address| {
+            let read = |large| {
+                self.body_reads(address, CONVENTION, large)
+                    .filter(|(_, whole)| *whole)
+            };
+            Some(read(false).or_else(|| read(true))?.0)
+        };
+        abi == "win64" && !callee_reads::takes_past(entry, first, read, stated)
     }
 
     fn lost_over_call(&self, entry: u64, abi: &str) -> u32 {

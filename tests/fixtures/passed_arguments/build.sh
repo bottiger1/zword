@@ -95,6 +95,13 @@ msvc)
         /PDBALTPATH:chosen_o1.pdb /Brepro /NOENTRY /NODEFAULTLIB \
         /INCREMENTAL:NO /OPT:NOICF /OPT:REF
     rm -f chosen.obj chosen_types.pdb chosen_o1.lib chosen_o1.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Gy /Zi /LD /GS- /GR- /Brepro surplus.cpp /Fe:surplus_o$level.dll \
+            /Fd:surplus_types.pdb /link /DEBUG /PDB:surplus_o$level.pdb \
+            /PDBALTPATH:surplus_o$level.pdb /Brepro /NOENTRY /NODEFAULTLIB \
+            /INCREMENTAL:NO /OPT:ICF /OPT:REF
+    done
+    rm -f surplus.obj surplus_types.pdb surplus_o*.lib surplus_o*.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp

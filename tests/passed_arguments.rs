@@ -833,3 +833,56 @@ fn a_left_over_register_with_a_pointer_is_left_out_whole() {
     let passed = line("passed", " both(");
     assert!(passed.contains(", 0 - (uint64_t)v"), "{passed}");
 }
+
+/// The function called before each call left something in every register, and
+/// `tell`, which most callees call first, hands them all to `say`. How many the
+/// callee takes its prototype says, where its own code hands none on.
+#[test]
+fn a_prototype_ends_the_list_of_a_callee_that_takes_no_more() {
+    for file in ["surplus_o1.dll", "surplus_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for (function, callee, wanted) in [
+            ("call_none", "Thing::none", "t"),
+            ("call_one", "Thing::one", "t, a"),
+            ("call_two", "Thing::two", "t, a, b"),
+            ("call_pair", "Thing::pair", "t, home_20"),
+            // `&r`, where the result goes, is the second.
+            ("call_big", "Thing::big", "t, &r, a"),
+            ("call_again", "Thing::again", "t, a"),
+            ("call_make", "make", "0x18"),
+            // Merged with a function of the same prototype.
+            ("call_same", "same", "a"),
+            ("told", "say", "\"got %d\\n\", a"),
+            ("told_two", "say", "\"%s: %d\\n\", \"x\", b"),
+            // It hands R8 and R9 to a function of `...`.
+            ("call_says", "Thing::says", "t, a, ?"),
+            // It jumps through a pointer with RDX, R8 and R9 as they came.
+            ("call_leave", "leave", "a, ?"),
+            // `say` may be a function that joins strings, and is given more
+            // than the format takes, and a format nobody knows.
+            ("told_none", "say", "\"done\\n\", ?"),
+            ("told_more", "say", "\"only %d\\n\", a, b, ?"),
+            ("told_any", "say", "format, a, ?"),
+        ] {
+            let text = fixture.typed_text(function);
+            let list = lists(&text, callee).remove(0).join(", ");
+            let list = list.replace("(uint32_t)", "");
+            assert_eq!(list, wanted, "{file} {function}: {text}");
+        }
+        let number = fixture.typed_text("call_number");
+        let list = lists(&number, "Thing::number").remove(0);
+        assert_eq!(
+            list,
+            ["t", "home.home_10", "/*xmm2*/ f"],
+            "{file}: {number}"
+        );
+        // One function of two prototypes: neither says how many it takes.
+        for (function, given) in [
+            ("call_merged", "a, ?) + 1"),
+            ("call_merged_too", "a, b, ?) + 2"),
+        ] {
+            let text = fixture.typed_text(function).replace("(uint32_t)", "");
+            assert!(text.contains(given), "{file} {function}: {text}");
+        }
+    }
+}

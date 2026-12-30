@@ -4,7 +4,8 @@
 //! many arguments it takes, and those it may not take are marked `/*?*/`. The
 //! conversions of a format literal say it. This is decided on the text as it is
 //! shown: `...` converts nothing, so an `int` for a `%I64d` passes 32 bits of the
-//! 64 the callee reads, whatever the stored line converted it to.
+//! 64 the callee reads, whatever the stored line converted it to. A `?` behind
+//! the last conversion goes with them.
 
 use super::{
     references::{Shown, shown},
@@ -15,14 +16,18 @@ use super::{
 use crate::types::signs::{self, Int, Type};
 
 const MARK: &str = "/*?*/ ";
+/// What says at the end of a list that the callee may take more.
+const SURPLUS: &str = ", ?)";
 /// Longer functions keep their marks.
 const MAX_LINES: usize = 20_000;
 
-/// A mark that may go: its line, where it starts, and where its argument ends.
+/// What may go: a mark, by its line, where it starts, and where its argument
+/// ends; or, with `surplus`, all of that, a `?` behind the last conversion.
 struct Marked {
     line: usize,
     start: usize,
     end: usize,
+    surplus: bool,
     /// The callee takes 64 bits.
     wide: bool,
 }
@@ -67,7 +72,9 @@ impl Context<'_> {
         let texts: Vec<Shown> = (lines.iter().zip(&*edits))
             .map(|(line, edits)| shown(line, edits))
             .collect();
-        if !(texts[header + 1..].iter()).any(|shown| shown.text.contains(MARK)) {
+        if !(texts[header + 1..].iter())
+            .any(|shown| shown.text.contains(MARK) || shown.text.contains(SURPLUS))
+        {
             return out;
         }
         let called = called_names(lines, edits, &texts, header + 1);
@@ -113,6 +120,9 @@ impl Context<'_> {
         // Each value an argument may be, with its mark.
         let mut values = Vec::new();
         for (index, mark) in marked.iter().enumerate() {
+            if mark.surplus {
+                continue;
+            }
             let mut found = Vec::new();
             arms(
                 text.lines[mark.line],
@@ -149,9 +159,13 @@ impl Context<'_> {
             if kept.contains(&index) {
                 continue;
             }
+            let end = match mark.surplus {
+                true => mark.end,
+                false => mark.start + MARK.len(),
+            };
             new.entry(mark.line)
                 .or_insert_with(|| text.lines[mark.line].to_owned())
-                .replace_range(mark.start..mark.start + MARK.len(), "");
+                .replace_range(mark.start..end, "");
         }
         for (line, new) in new {
             out.insert(text.lines[line].to_owned(), new);
@@ -164,7 +178,8 @@ impl Context<'_> {
     /// stand for a conversion of the format before them. `signature`, the
     /// callee's prototype, ends in a `char *` and `...`. Those past the last
     /// conversion are not among them: a function of that prototype may join
-    /// strings, and takes them all.
+    /// strings, and takes them all. A `?` there shows no value: it goes where
+    /// every conversion has its argument.
     fn format_arguments(
         &self,
         text: &str,
@@ -201,6 +216,7 @@ impl Context<'_> {
         if taken.contains(&Taken::Doubtful) || spans.len() < last + 1 + taken.len() {
             return;
         }
+        let count = taken.len();
         for (&(from, end), taken) in spans.iter().skip(last + 1).zip(taken) {
             let start = end - text[from..end].trim_start().len();
             let Some(value) = text[start..end].strip_prefix(MARK) else {
@@ -214,9 +230,28 @@ impl Context<'_> {
                     line,
                     start,
                     end,
+                    surplus: false,
                     wide,
                 });
             }
+        }
+        // A format without a conversion may as well be the first of the
+        // strings a function joins. One the text shows by its address alone
+        // does not let a reader count.
+        let all = last + 1 + count;
+        if count != 0
+            && placeholder(&text[from..to]).is_none()
+            && spans.len() == all + 1
+            && text[spans[all - 1].1..].starts_with(SURPLUS)
+            && (spans[last + 1..all].iter()).all(|&(from, to)| text[from..to].trim() != "?")
+        {
+            out.push(Marked {
+                line,
+                start: spans[all - 1].1,
+                end: spans[all].1,
+                surplus: true,
+                wide: false,
+            });
         }
     }
 }

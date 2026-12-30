@@ -4832,6 +4832,7 @@ impl Context<'_> {
                         }
                         if let Some(callee) = callee {
                             let routine = self.assembly_prototype(callee);
+                            let kept = removed.len();
                             self.call_prototype(
                                 text,
                                 start + original.len(),
@@ -4840,6 +4841,12 @@ impl Context<'_> {
                                 &mut prototyped,
                                 &mut removed,
                             );
+                            let after = start + original.len();
+                            if removed.len() == kept
+                                && !self.beyond_prototype.borrow().keys().any(|at| *at >= after)
+                            {
+                                removed.extend(self.surplus_mark(text, after, callee));
+                            }
                         }
                     } else if !header {
                         self.constructor_enumerators(

@@ -1885,3 +1885,94 @@ fn setting_every_bit_of_a_register_is_not_a_read() {
     assert_eq!(of(with(Or, "r8", 0xff, 64)), 0b100);
     assert_eq!(of(with(And, "r8", 0xff, 64)), 0b100);
 }
+
+/// Positions from the second on, asked of bodies known by address and of the
+/// numbers of arguments prototypes state.
+#[test]
+fn a_jump_to_unknown_code_hands_on_what_a_call_does_not() {
+    let takes = |bodies: &[(u64, BodyReads)], stated: &[(u64, usize)], first: usize| {
+        takes_past(
+            0x1000,
+            first,
+            |at| {
+                (bodies.iter())
+                    .find(|(address, _)| *address == at)
+                    .map(|(_, reads)| reads.clone())
+            },
+            &|at| {
+                (stated.iter())
+                    .find(|(address, _)| *address == at)
+                    .map(|&(_, count)| count)
+            },
+        )
+    };
+    let body = BodyReads::default;
+    // RCX alone is read.
+    let one = BodyReads {
+        direct: 1,
+        ..body()
+    };
+    assert!(!takes(&[(0x1000, one.clone())], &[], 1));
+    assert!(takes(&[(0x1000, one)], &[], 0));
+    // Code that is not known.
+    assert!(takes(&[], &[], 1));
+    // A number in XMM2 is the third argument.
+    let number = BodyReads {
+        direct: 4 << FLOAT_READS_SHIFT,
+        ..body()
+    };
+    assert!(takes(&[(0x1000, number.clone())], &[], 2));
+    assert!(!takes(&[(0x1000, number)], &[], 3));
+    // `jmp [table]` with R9 as it came.
+    let jump = BodyReads {
+        handed_unknown: 8,
+        unknown_exit: true,
+        ..body()
+    };
+    assert!(takes(&[(0x1000, jump.clone())], &[], 3));
+    // One with R8 and R9 written before it.
+    let written = BodyReads {
+        handed_unknown: 3,
+        unknown_exit: true,
+        ..body()
+    };
+    assert!(!takes(&[(0x1000, written)], &[], 2));
+    // It may load the caller's fifth argument.
+    let fifth = BodyReads {
+        unknown_exit: true,
+        ..body()
+    };
+    assert!(takes(&[(0x1000, fifth)], &[], 4));
+    let loads = BodyReads { stack: 2, ..body() };
+    assert!(takes(&[(0x1000, loads.clone())], &[], 5));
+    assert!(!takes(&[(0x1000, loads)], &[], 6));
+    // Handed to a function by address: its code or its prototype says.
+    for forwarded in [8, 8 << FLOAT_READS_SHIFT] {
+        let hands = BodyReads {
+            forwarded: vec![(0x2000, forwarded)],
+            ..body()
+        };
+        let reads = BodyReads {
+            direct: 8,
+            ..body()
+        };
+        assert!(takes(&[(0x1000, hands.clone())], &[], 3));
+        assert!(!takes(&[(0x1000, hands.clone())], &[(0x2000, 3)], 3));
+        assert!(takes(&[(0x1000, hands.clone())], &[(0x2000, 4)], 3));
+        assert!(takes(&[(0x1000, hands.clone()), (0x2000, reads)], &[], 3));
+        assert!(!takes(&[(0x1000, hands), (0x2000, body())], &[], 3));
+    }
+    // R9 handed on as RDX.
+    let moved = BodyReads {
+        moved: vec![(0x2000, 8, 2)],
+        ..body()
+    };
+    assert!(takes(&[(0x1000, moved.clone())], &[(0x2000, 2)], 3));
+    assert!(!takes(&[(0x1000, moved)], &[(0x2000, 1)], 3));
+    // `...`.
+    let variadic = BodyReads {
+        variadic_saves: 14,
+        ..body()
+    };
+    assert!(takes(&[(0x1000, variadic)], &[], 1));
+}
