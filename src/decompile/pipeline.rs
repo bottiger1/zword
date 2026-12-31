@@ -131,6 +131,10 @@ pub struct GraphSideInfo {
     /// the preserved registers. Not stored.
     #[serde(skip)]
     pub(crate) protected_calls: Vec<u64>,
+    /// Where the landing pads of an x86-64 ELF function go back into its body
+    /// (`handler_entries`). Not stored.
+    #[serde(skip)]
+    pub(crate) handler_entries: Vec<super::handler_entries::HandlerEntry>,
     /// The routine is an x86-64 ELF landing pad's, or code only such pads
     /// reach: it lists no register parameters (`pad_entry`). Not stored.
     #[serde(skip)]
@@ -503,6 +507,7 @@ impl GraphSideInfo {
                 .collect(),
             float_sites: Default::default(),
             protected_calls: Vec::new(),
+            handler_entries: Vec::new(),
             landing_pad: false,
             continuation: false,
             pad_entry: None,
@@ -530,6 +535,7 @@ impl GraphSideInfo {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
             side.protected_calls = pe_catch::protected_calls(graph);
+            side.handler_entries = super::handler_entries::of(graph, profile.ir_schema, callees);
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
                 // (`with_exception_continuations`), each with the warnings
@@ -1681,6 +1687,10 @@ fn run_lifted(
         observe_preserved: side
             .as_ref()
             .map(|side| side.protected_calls.clone())
+            .unwrap_or_default(),
+        handler_entries: side
+            .as_ref()
+            .map(|side| side.handler_entries.clone())
             .unwrap_or_default(),
         ..BuildOptions::default()
     };

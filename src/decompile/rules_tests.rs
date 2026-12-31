@@ -56,6 +56,7 @@ impl Sketch {
                 routine_exits: Vec::new(),
                 source_gap: None,
                 assumed_noreturn: Vec::new(),
+                handler_entries: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 rax_result: None,

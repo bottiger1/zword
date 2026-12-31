@@ -32,6 +32,7 @@ use crate::ssa::Variable;
 use super::calls::ObjcArcRegister;
 use super::dom::{self, DomTree};
 use super::eval::{mask, right_is_count, root_bits};
+use super::handler_entries::HandlerEntry;
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, Block, BlockId, BlockKind, CallSite, Class, CondCode,
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
@@ -75,6 +76,8 @@ pub struct BuildOptions {
     /// exception table protects. The registers are live there, as the
     /// landing pad may read them.
     pub observe_preserved: Vec<u64>,
+    /// Where landing pads' routines go on in this body, ascending.
+    pub handler_entries: Vec<HandlerEntry>,
 }
 
 /// The registers a call records in `CallSite::preserved`.
@@ -90,6 +93,7 @@ impl Default for BuildOptions {
             list_unknown_arguments: false,
             aarch64_ccmp_flags: false,
             observe_preserved: Vec::new(),
+            handler_entries: Vec::new(),
         }
     }
 }
@@ -227,7 +231,7 @@ pub(super) fn build_with_float_sites(
         return Err(BuildError::UnsupportedSchema);
     }
     let mut budget = Budget::new(options.work_budget);
-    let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+    let cfg = Cfg::build(ir, &options.handler_entries, &mut budget).map_err(stop_error)?;
     let mut builder = Builder::new(
         ir,
         options,
@@ -244,6 +248,7 @@ pub(super) fn build_with_float_sites(
     builder.function.result_pair = float_sites.pair;
     builder.collect().map_err(stop_error)?;
     builder.solve().map_err(BuildError::Limit)?;
+    builder.enter_handlers();
     builder.place_phis().map_err(BuildError::Limit)?;
     builder.rename().map_err(stop_error)?;
     builder.finish().map_err(BuildError::Limit)
@@ -447,7 +452,8 @@ struct Cfg {
 }
 
 impl Cfg {
-    fn build(ir: &FunctionIr, budget: &mut Budget) -> Result<Self, Stop> {
+    /// `cuts`: instructions that start a node of their own.
+    fn build(ir: &FunctionIr, cuts: &[HandlerEntry], budget: &mut Budget) -> Result<Self, Stop> {
         budget.enter(Stage::Cfg);
         if ir.blocks.len() > MAX_BLOCKS {
             return Err(budget.limit().into());
@@ -471,9 +477,10 @@ impl Cfg {
                 if effects > MAX_EFFECTS {
                     return Err(budget.limit().into());
                 }
-                if position + 1 < block.instructions.len()
-                    && control_of(instruction) != Control::None
-                {
+                if block.instructions.get(position + 1).is_some_and(|next| {
+                    control_of(instruction) != Control::None
+                        || cuts.iter().any(|cut| cut.address == next.address)
+                }) {
                     segments.push(Segment {
                         ir_block: index as u32,
                         first: first as u32,
@@ -574,9 +581,10 @@ impl Cfg {
                         },
                     }
                 }
-                // A cut segment always ends in a control effect.
-                Control::None => NodeExit::Unresolved {
-                    targets: Vec::new(),
+                // Cut where a landing pad's routine goes on.
+                Control::None => NodeExit::Jump {
+                    node: Some(index as u32 + 1),
+                    address: segments[index + 1].start,
                 },
                 Control::Jump(address) if !last_of_block || explained(&[address]) => {
                     NodeExit::Jump {
@@ -2948,6 +2956,38 @@ pub(crate) fn x86_float_valid(
     widths && integer && register && !op.is_x87() && op != crate::ir::X86FloatOp::PackedBlend
 }
 
+/// The registers `instruction` writes, one that is no call; `None` when that
+/// is not known.
+pub(crate) fn written_registers(instruction: &InstructionIr) -> Option<Vec<String>> {
+    if unknowns_of(instruction) != Unknowns::None {
+        return None;
+    }
+    let mut written = Vec::new();
+    for effect in &instruction.effects {
+        let writes = match effect {
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => {
+                written.push(slice.root.to_string());
+                continue;
+            }
+            Effect::Write { .. }
+            | Effect::Flags { .. }
+            | Effect::Branch { .. }
+            | Effect::Return { .. }
+            | Effect::Nop
+            | Effect::X86Endbranch => continue,
+            _ => effect_access(effect).ok()?.1,
+        };
+        written.extend(writes.into_iter().filter_map(|variable| match variable {
+            Variable::Register { root } => Some(root.to_string()),
+            _ => None,
+        }));
+    }
+    Some(written)
+}
+
 fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
     let mut reads = BTreeSet::new();
     let mut writes = Vec::new();
@@ -4117,6 +4157,7 @@ impl<'a> Builder<'a> {
                 routine_exits: Vec::new(),
                 source_gap: None,
                 assumed_noreturn: Vec::new(),
+                handler_entries: options.handler_entries.clone(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 rax_result: None,
@@ -5052,6 +5093,232 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The entry of a landing pad's routine at the start of `block`.
+    fn handler_entry(&self, block: usize) -> Option<usize> {
+        let start = self.instructions(block).first()?.address;
+        self.options
+            .handler_entries
+            .iter()
+            .position(|entry| entry.address == start)
+    }
+
+    /// Whether what `var` holds where a routine goes on may be the routine's.
+    fn may_be_handed(&self, entry: usize, var: usize) -> bool {
+        let Variable::Register { root } = &self.vars.list[var].variable else {
+            return false;
+        };
+        let entry = &self.options.handler_entries[entry];
+        !STACK_POINTERS.contains(&root.as_str())
+            && (OBSERVED_PRESERVED.contains(&root.as_str()) || entry.writes(root))
+    }
+
+    /// Each register read behind a place where a landing pad's routine goes on
+    /// is written there, for the phis of its values.
+    fn enter_handlers(&mut self) {
+        for block in 0..self.cfg.nodes.len() {
+            let Some(entry) = self.handler_entry(block) else {
+                continue;
+            };
+            for var in 0..self.vars.list.len() {
+                let live = self.live.as_ref().expect("liveness is solved first");
+                if live.live_in.get(block, var) && self.may_be_handed(entry, var) {
+                    self.defs.set(block, var);
+                }
+            }
+        }
+    }
+
+    /// At the start of `block`, a new value for each register a routine that
+    /// goes on there may leave in it. A register that holds what a call left
+    /// has no value the text could give the body's own way.
+    fn hand_over(&mut self, block: usize) -> Result<(), Stop> {
+        let Some(entry) = self.handler_entry(block) else {
+            return Ok(());
+        };
+        self.current = self.block_first[block];
+        self.origin = self.function.origins.single(self.current);
+        for var in 0..self.vars.list.len() {
+            let live = self.live.as_ref().expect("liveness is solved first");
+            if !live.live_in.get(block, var)
+                || !self.may_be_handed(entry, var)
+                || matches!(
+                    self.stacks[var].last(),
+                    Some(Reach::Lazy { .. } | Reach::Dropped(_))
+                )
+            {
+                continue;
+            }
+            let var = var as VarId;
+            let held = self.materialize(var)?;
+            let name = self.function.intrinsics.len() as IntrinsicId;
+            self.function.intrinsics.push(IntrinsicDef::Handed {
+                at: self.options.handler_entries[entry].address,
+                var,
+            });
+            let held = self.val(held);
+            let handed = self.emit(
+                Op::Intrinsic {
+                    name,
+                    args: Box::new([held.id]),
+                },
+                held.bits,
+                held.class,
+                Basis::Derived,
+            )?;
+            self.push_definition(var, Reach::Value(handed.id));
+        }
+        Ok(())
+    }
+
+    /// Take out the values of [`Self::hand_over`] that are the body's own on
+    /// every way: no routine that goes on there writes the register, and it
+    /// holds the same at each call whose exception leads there.
+    fn drop_kept_registers(&mut self) -> Result<(), LimitHit> {
+        if self.options.handler_entries.is_empty() {
+            return Ok(());
+        }
+        let argument = |function: &Function, id: ValueId| match &function.values[id as usize].op {
+            Op::Intrinsic { args, .. } => args[0],
+            _ => id,
+        };
+        // What each call recorded.
+        let mut recorded: HashMap<u64, Vec<(VarId, ValueId)>> = HashMap::new();
+        for value in &self.function.values {
+            let Op::Call(site) = &value.op else {
+                continue;
+            };
+            if let [insn] = self.function.origins.members(value.origin)
+                && let Some(insn) = self.function.insns.get(*insn as usize)
+            {
+                let held = site.preserved.iter().map(|arg| {
+                    let super::hir::ArgLoc::Register(var) = arg.loc;
+                    (var, arg.value)
+                });
+                recorded.insert(insn.address, held.collect());
+            }
+        }
+        let handed = |function: &Function, id: ValueId| match &function.values[id as usize].op {
+            Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
+                Some(&IntrinsicDef::Handed { at, var }) => Some((at, var)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let reached: HashSet<u64> = (self.function.insns.iter().map(|insn| insn.address)).collect();
+        let mut kept: Vec<(usize, ValueId)> = Vec::new();
+        for id in 0..self.function.values.len() as ValueId {
+            let Some((at, var)) = handed(&self.function, id) else {
+                continue;
+            };
+            let entries = &self.options.handler_entries;
+            let Some(entry) = entries.iter().position(|entry| entry.address == at) else {
+                continue;
+            };
+            let Variable::Register { root } = &self.function.vars[usize::from(var)].variable else {
+                continue;
+            };
+            if entries[entry].calls.is_some() && !entries[entry].writes(root) {
+                kept.push((entry, id));
+            }
+        }
+        let phis: Vec<ValueId> = self
+            .function
+            .blocks
+            .iter()
+            .flat_map(|block| block.phis.iter().copied())
+            .collect();
+        // Take each of `kept` for its argument, and withdraw what the calls
+        // then contradict.
+        let same = loop {
+            let mut same: Vec<ValueId> = (0..self.function.values.len() as ValueId).collect();
+            for &(_, id) in &kept {
+                same[id as usize] = argument(&self.function, id);
+            }
+            let find = |same: &[ValueId], mut id: ValueId| {
+                for _ in 0..same.len() {
+                    let next = same[id as usize];
+                    if next == id {
+                        break;
+                    }
+                    id = next;
+                }
+                id
+            };
+            loop {
+                let mut changed = false;
+                for &phi in &phis {
+                    self.budget.spend(1)?;
+                    if same[phi as usize] != phi {
+                        continue;
+                    }
+                    let Op::Phi { inputs, .. } = &self.function.values[phi as usize].op else {
+                        continue;
+                    };
+                    let mut only = None;
+                    let mut one = true;
+                    for &(_, input) in inputs {
+                        self.budget.spend(1)?;
+                        let input = find(&same, input);
+                        if input != phi {
+                            one &= only.is_none_or(|only| only == input);
+                            only = Some(input);
+                        }
+                    }
+                    if let Some(only) = only.filter(|_| one) {
+                        same[phi as usize] = only;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let before = kept.len();
+            let mut work = 0u64;
+            kept.retain(|&(entry, id)| {
+                let var = handed(&self.function, id).map(|(_, var)| var);
+                let own = find(&same, id);
+                let calls = self.options.handler_entries[entry].calls.as_deref();
+                calls.unwrap_or_default().iter().all(|call| {
+                    work += 1;
+                    match recorded.get(call) {
+                        Some(held) => held
+                            .iter()
+                            .any(|&(at, value)| Some(at) == var && find(&same, value) == own),
+                        // A call the body does not reach throws nothing.
+                        None => !reached.contains(call),
+                    }
+                })
+            });
+            self.budget.spend(work)?;
+            if kept.len() == before {
+                break same
+                    .iter()
+                    .map(|&id| find(&same, id))
+                    .collect::<Vec<ValueId>>();
+            }
+        };
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let map = |id: ValueId| same.get(id as usize).copied().unwrap_or(id);
+        for value in &mut self.function.values {
+            value.op.map_operands(map);
+        }
+        let gone = |id: &ValueId| same[*id as usize] != *id;
+        for block in &mut self.function.blocks {
+            block.term.map_operands(map);
+            block.phis.retain(|id| !gone(id));
+            block.body.retain(|id| !gone(id));
+        }
+        for (id, &by) in same.iter().enumerate() {
+            if by != id as ValueId {
+                self.function.values[id].op = Op::constant(0);
+            }
+        }
+        Ok(())
+    }
+
     fn publish_writes(&mut self, writes: Vec<(VarId, Reach)>) {
         for (var, reach) in writes {
             if let Some(bindings) = &mut self.bindings {
@@ -5171,6 +5438,7 @@ impl<'a> Builder<'a> {
         let mut control = ControlValues::default();
         let mut control_failed = false;
         self.body = Vec::new();
+        self.hand_over(block)?;
         for (offset, instruction) in instructions.iter().enumerate() {
             self.current = first + offset as InsnIx;
             self.origin = self.function.origins.single(self.current);
@@ -5985,6 +6253,7 @@ impl<'a> Builder<'a> {
         self.budget.enter(Stage::Taint);
         self.resolve_phis()?;
         self.drop_unread_unknowns()?;
+        self.drop_kept_registers()?;
         self.function
             .recount_charging(|steps| self.budget.spend(steps))?;
 

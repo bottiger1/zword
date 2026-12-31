@@ -1631,7 +1631,7 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
                     .get(usize::from(index))
                     .is_some_and(|&var| cx.is_variable(var, &Variable::Nzcv))
         }
-        IntrinsicDef::Value { .. } => false,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Handed { .. } => false,
     };
     compares.then_some(())?;
     let pred = conditions::float_recipe(code)?;
@@ -1656,7 +1656,7 @@ fn effect_of(
             writes,
             ..
         } => Some((effect.as_ref().clone(), reads.clone(), writes.clone(), args)),
-        IntrinsicDef::Value { .. } => None,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Handed { .. } => None,
     }
 }
 
@@ -1771,7 +1771,7 @@ fn cond_x86_bit_test(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
             ),
             _ => return None,
         },
-        IntrinsicDef::Value { .. } => return None,
+        IntrinsicDef::Value { .. } | IntrinsicDef::Handed { .. } => return None,
     };
     if !matches!(bits, 16 | 32 | 64) || usize::from(slice.bits) != usize::from(bits) {
         return None;

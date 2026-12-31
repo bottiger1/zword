@@ -287,6 +287,7 @@ impl Listing<'_> {
                             .unwrap_or(text.len());
                         text[..end].to_ascii_lowercase()
                     }
+                    Some(IntrinsicDef::Handed { at, .. }) => format!("handed 0x{at:x}"),
                     None => "invalid".to_owned(),
                 };
                 format!(
