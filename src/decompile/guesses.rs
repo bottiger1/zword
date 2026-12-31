@@ -775,6 +775,9 @@ fn rewrite(
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
         super::quiet::mark_empty_arms(lines);
         seen(lines, Step::Rewrite);
+        // The passes above read `T v = x;`.
+        super::crossed::apply(lines);
+        seen(lines, Step::Rewrite);
         if let Some(part) = stack.and_then(|stack| stack.part.as_deref()) {
             declare_part(lines, part);
         }
