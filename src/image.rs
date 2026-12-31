@@ -5802,6 +5802,34 @@ impl Image {
         )
     }
 
+    /// Every part of another function the image's unwind tables name, with the
+    /// function: a chained AMD64 PE row, an x86-64 ELF cold part.
+    pub(crate) fn parts_of_functions(&self) -> BTreeMap<u64, u64> {
+        if self.info.format == "elf" && self.info.architecture == "x86_64" {
+            return (self.elf_x64_cold_owners().iter())
+                .map(|(&part, cold)| (part, cold.owner))
+                .collect();
+        }
+        self.pe_x64_chained_owners().cloned().unwrap_or_default()
+    }
+
+    /// The function the code at `address` is a part of
+    /// ([`Self::parts_of_functions`]).
+    pub(crate) fn part_owner(&self, address: u64) -> Option<u64> {
+        self.pe_x64_chained_owner(address)
+            .or_else(|| Some(self.elf_x64_cold_part_owner(address)?.owner))
+    }
+
+    /// The code of the unwind row that covers `address` in an AMD64 PE image,
+    /// or that starts there in an x86-64 ELF one.
+    pub(crate) fn unwind_row_range(&self, address: u64) -> Option<(u64, u64)> {
+        if self.info.format == "elf" && self.info.architecture == "x86_64" {
+            let end = *self.unwind_facts().ranges.get(&address)?;
+            return Some((address, end));
+        }
+        self.pe_x64_row_range(address)
+    }
+
     /// Whether every row of the AMD64 PE exception directory was read for
     /// [`Self::pe_x64_chained_owner`], so that a row it does not name is not
     /// chained. `true` for other images, which have no such rows.

@@ -1728,18 +1728,40 @@ impl CallerIndex {
         let Some(rows) = self.rows_of.get(&entry) else {
             return false;
         };
+        rows.iter()
+            .all(|&row| self.entered_from(entry, row, |target| target == entry))
+    }
+
+    /// Whether every direct call and jump to an address from `start` to `end`
+    /// that `open` does not take is in the rows of the function at `entry`.
+    fn entered_from(
+        &self,
+        entry: u64,
+        (start, end): (u64, u64),
+        open: impl Fn(u64) -> bool,
+    ) -> bool {
         // A call is listed by its return address, five bytes past it.
-        rows.iter().all(|&(start, end)| {
-            [(&self.calls, 5), (&self.jumps, 0)]
-                .into_iter()
-                .all(|(list, back)| {
-                    let from = list.partition_point(|&(target, _)| target < start);
-                    let to = list.partition_point(|&(target, _)| target < end);
-                    list[from..to].iter().all(|&(target, site)| {
-                        target == entry || self.owner(site.wrapping_sub(back)) == Some(entry)
-                    })
+        [(&self.calls, 5), (&self.jumps, 0)]
+            .into_iter()
+            .all(|(list, back)| {
+                let from = list.partition_point(|&(target, _)| target < start);
+                let to = list.partition_point(|&(target, _)| target < end);
+                list[from..to].iter().all(|&(target, site)| {
+                    open(target) || self.owner(site.wrapping_sub(back)) == Some(entry)
                 })
-        })
+            })
+    }
+
+    /// Whether nothing in the image but the function at `entry` goes to the
+    /// code from `start` to `end`, one of its rows: no direct call or jump from
+    /// outside its rows lands there, and nothing takes an address there.
+    pub fn only_its_own(&self, entry: u64, (start, end): (u64, u64)) -> bool {
+        let taken = self.taken.partition_point(|&address| address < start);
+        self.rows_of
+            .get(&entry)
+            .is_some_and(|rows| rows.contains(&(start, end)))
+            && self.taken.get(taken).is_none_or(|&address| address >= end)
+            && self.entered_from(entry, (start, end), |_| false)
     }
 
     /// The entry's [`Local`], computed once.

@@ -14887,7 +14887,13 @@ fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
         for (index, (address, parts)) in functions.iter().enumerate() {
             let shown = ok(
                 &store,
-                &["decompile", cold.path.as_str(), address, "--readable"],
+                &[
+                    "decompile",
+                    cold.path.as_str(),
+                    address,
+                    "--readable",
+                    "--assume-entry",
+                ],
             )["pseudocode"]
                 .as_str()
                 .unwrap()
@@ -14925,7 +14931,20 @@ fn the_header_of_a_part_ends_at_the_last_slot_its_text_reads() {
             })
     };
     for (file, view) in [("rows.tsv", &[][..]), ("readable.tsv", &["--readable"])] {
-        let rows = sweep_export_with(&cold, "store", file, view);
+        let mut rows = sweep_export_with(&cold, "store", file, view);
+        // The own text of a part that the text of `bare`, `middle` or `given`
+        // prints.
+        for (address, _, text, _) in rows.iter_mut().filter(|row| row.1 == "part") {
+            let part = [
+                "decompile",
+                cold.path.as_str(),
+                address,
+                "--readable",
+                "--assume-entry",
+            ];
+            let own = ok(&cold.store("store"), &part);
+            own["pseudocode"].as_str().unwrap().clone_into(text);
+        }
         // Whose code it is, its headers in the order of the code, and what
         // the text of each reads highest in the frame.
         for (owner, parts) in [
@@ -15031,4 +15050,31 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
         );
         assert_eq!(excerpt["partial"].is_string(), types, "{found}");
     }
+}
+
+/// `tests/fixtures/part_rows/parts.dll` (see its README): over MCP a part its
+/// owner prints is one line, and `assume_entry` gets its own text.
+#[test]
+fn the_mcp_server_names_the_owner_of_a_part_it_prints() {
+    let scratch = fixtures::Scratch::new("onecall-part");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/part_rows");
+    let store = scratch.0.join("store");
+    fs::create_dir_all(&store).unwrap();
+    let mut server = Server::start(&store, &root, &[]);
+    let mut ask = |entry: bool| {
+        let path = root.join("parts.dll");
+        let arguments = json!({
+            "path": path, "address": "0x180001188", "readable": true, "assume_entry": entry,
+        });
+        server.call("decompile", arguments).to_string()
+    };
+    let named = ask(false);
+    assert!(
+        named.contains("// part of walk (0x180001170), printed there"),
+        "{named}"
+    );
+    assert!(named.contains("assume_entry: true"), "{named}");
+    assert!(!named.contains("over the limit"), "{named}");
+    let own = ask(true);
+    assert!(own.contains("over the limit"), "{own}");
 }

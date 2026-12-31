@@ -108,6 +108,16 @@ impl<'a> Presenter<'a> {
         self.layers.readable
     }
 
+    /// The name an annotation gives the function at `address`, as texts print
+    /// it, where the rows show annotations.
+    pub(super) fn annotated_name(&self, address: u64) -> Option<String> {
+        if !self.layers.annotations {
+            return None;
+        }
+        let set = crate::annotations::load(self.session.root, self.session.binary_id).ok()?;
+        crate::annotations::present::function_shown(&set, address)
+    }
+
     /// The text of each stored line of a whole decompilation as `zword
     /// decompile` shows it, one per line, and the lines the class layer
     /// prints before the function (the definition of the structure of the
@@ -297,14 +307,15 @@ fn row_line<'l>(
 
 /// The quiet lines of a row of the `--readable` view, before its guesses:
 /// [`row_lines`] without the private stores
-/// (`crate::decompile::private_stores`), and the slots of those.
+/// (`crate::decompile::private_stores`), and the slots of those; before
+/// them the place in `lines` of the stored line each of these shows.
 pub(super) fn readable_lines(
     session: &Session<'_>,
     lines: &[SourceLine],
     shown: Option<&[String]>,
     partial: Option<&str>,
     definition: &[String],
-) -> (Vec<String>, Vec<i64>) {
+) -> crate::decompile::private_stores::Shown {
     let projected = lines
         .iter()
         .enumerate()
@@ -312,7 +323,7 @@ pub(super) fn readable_lines(
             row_line(line, shown, position, true).map(std::borrow::Cow::into_owned)
         })
         .collect();
-    let body = crate::decompile::private_stores::leave_out(
+    let mut body = crate::decompile::private_stores::leave_out(
         lines,
         projected,
         &|store, register, offset| session.saves_register(store, register, offset),
@@ -320,7 +331,14 @@ pub(super) fn readable_lines(
     let head = partial.map(str::to_owned).into_iter();
     let texts = head
         .chain(definition.iter().cloned())
-        .chain(body.lines)
+        .chain(std::mem::take(&mut body.lines))
         .collect();
-    (texts, body.slots)
+    let places = std::iter::repeat_n(None, usize::from(partial.is_some()) + definition.len())
+        .chain(std::mem::take(&mut body.places))
+        .collect();
+    crate::decompile::private_stores::Shown {
+        lines: texts,
+        places,
+        ..body
+    }
 }

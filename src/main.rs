@@ -470,6 +470,10 @@ struct OneCallTarget {
     /// (`--quiet`, or `--readable`).
     #[arg(skip)]
     quiet: bool,
+    /// A decompile answer: whether it keeps the text of a part of another
+    /// function, which `--assume-entry` and `--evidence` ask for.
+    #[arg(skip)]
+    own_text: bool,
 }
 
 impl OneCallTarget {
@@ -621,11 +625,22 @@ impl OneCallTarget {
             };
             result = zword::annotations::present::finish_view(&session, result, view, shape);
             zword::classes::present::show_definitions(&session, &mut result);
+            let layers = zword::sweep::ReadLayers {
+                annotations: view.annotations,
+                types: view.types,
+                classes,
+                names: view.names,
+                class_header: false,
+                readable: readable && !self.own_text,
+                workers: 1,
+            };
+            let part = tool == onecall::Tool::Decompile
+                && zword::sweep::stand_in(&session, layers, &mut result);
             zword::annotations::present::cut_page(&session, &mut result);
             if !classes && result["next_call"].is_object() {
                 result["next_call"]["arguments"]["classes"] = serde_json::json!(false);
             }
-            if tool == onecall::Tool::Decompile {
+            if tool == onecall::Tool::Decompile && !part {
                 zword::tables::show::attach(&session, &mut result);
             }
             if self.verbose == Some(true) {
@@ -4576,6 +4591,7 @@ fn run(command: Command) -> Result<()> {
             target.verbose = Some(verbose);
             target.readable = readable;
             target.quiet = quiet;
+            target.own_text = assume_entry || evidence;
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 zword::annotations::present::by_name(session, &subject, annotated, |subject| {
@@ -5511,6 +5527,9 @@ fn print_sweep_export(
             // are of the stored texts, which hold none.
             "partial_under_types": exported.map(|exported| exported.partial_under_types),
             "complete_under_types": exported.map(|exported| exported.complete_under_types),
+            // Rows with one line that names the function their code is
+            // printed in, which `sweep` counts by their own texts.
+            "parts": exported.map(|exported| exported.parts),
             "prepare_ms": prepare_ms,
             "sweep_ms": sweep_ms,
             "export_ms": export_ms,

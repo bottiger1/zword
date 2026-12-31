@@ -141,7 +141,7 @@ The seven tools answer briefly unless the call passes `detail: "full"` (CLI: `--
 
 | Key | Meaning |
 | --- | --- |
-| `status` | `complete` or `partial` for an answer; `not_found`, `ambiguous`, `preparing`, `unsupported` and `failed` answers are sent as in full, without the index summary |
+| `status` | `complete` or `partial` for an answer; `part` for `decompile` with `readable` when the address is a part of another function that prints its code: the text is one line naming it, `part_of` its address, and `assume_entry: true` gets the part's own text; `not_found`, `ambiguous`, `preparing`, `unsupported` and `failed` answers are sent as in full, without the index summary |
 | `analysis_status` | for a native `decompile` answer, the most severe state among the decompilation, IR, SSA and graph; `status: "complete"` can coexist with `analysis_status: "partial"` because the requested text was returned while semantic analysis remains incomplete |
 | `detail` | `"brief"`: provenance was left out and `detail: "full"` returns it |
 | `partial` | for a `partial` answer, the incomplete sources: `function_index`, `reference_index`, `string_index` or `decompilation` |

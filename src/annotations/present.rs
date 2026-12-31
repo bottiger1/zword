@@ -129,7 +129,7 @@ pub(super) fn hex(address: u64) -> String {
     onecall::hex(address)
 }
 
-fn parse_hex(value: &Value) -> Option<u64> {
+pub(crate) fn parse_hex(value: &Value) -> Option<u64> {
     let text = value.as_str()?;
     let digits = text.strip_prefix("0x")?;
     if digits.is_empty() || digits.len() > 16 {

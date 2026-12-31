@@ -68,8 +68,13 @@ impl FrameStore {
 /// A text of which stores were left out.
 pub struct Shown {
     pub lines: Vec<String>,
+    /// For each of `lines`, the place of the stored line it shows; `None` for
+    /// one added here.
+    pub places: Vec<Option<usize>>,
     /// The entry stack offsets of the slots of the first routine's.
     pub slots: Vec<i64>,
+    /// The places of the stored lines whose store was left out here.
+    pub left_out: Vec<usize>,
 }
 
 /// The lines of a whole text without its private stores: `shown` is what the
@@ -83,6 +88,7 @@ pub fn leave_out(
 ) -> Shown {
     let mut added: Vec<(usize, String)> = Vec::new();
     let mut slots = Vec::new();
+    let was: Vec<bool> = shown.iter().map(Option::is_some).collect();
     let mut start = 0;
     while start < stored.len() && stored.len() == shown.len() {
         // One routine: up to the brace that closes it.
@@ -102,15 +108,31 @@ pub fn leave_out(
         }
         start = end;
     }
+    let left_out = (stored.iter().zip(&shown).zip(was).enumerate())
+        .filter(|(_, ((line, shown), was))| {
+            *was && shown.is_none() && line.frame_store.as_ref().is_some_and(FrameStore::is_store)
+        })
+        .map(|(at, _)| at)
+        .collect();
     let mut lines = Vec::with_capacity(shown.len() + added.len());
+    let mut places = Vec::with_capacity(shown.len() + added.len());
     let mut added = added.into_iter().peekable();
     for (at, line) in shown.into_iter().enumerate() {
         while let Some((_, header)) = added.next_if(|(before, _)| *before == at) {
             lines.push(header);
+            places.push(None);
         }
-        lines.extend(line);
+        if let Some(line) = line {
+            lines.push(line);
+            places.push(Some(at));
+        }
     }
-    Shown { lines, slots }
+    Shown {
+        lines,
+        places,
+        slots,
+        left_out,
+    }
 }
 
 fn routine(

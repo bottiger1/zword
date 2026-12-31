@@ -106,6 +106,7 @@ mod layout_tests;
 mod left_over;
 pub mod library_types;
 pub mod limits;
+pub(crate) mod line_trace;
 pub mod listing;
 pub mod literals;
 pub mod liveness;

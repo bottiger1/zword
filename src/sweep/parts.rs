@@ -1,0 +1,373 @@
+//! One line in the place of a part's text (`--readable`).
+//!
+//! A part of another function (a later row of a PE x64 function's unwind
+//! chain, an x86-64 ELF cold part) has a text of its own, and its owner's
+//! text mostly shows the same code again. The readable view prints only
+//! `// part of f (0x...), printed there` for a part where the owner's
+//! readable text is shown to hold it: every instruction of the part's unwind
+//! row that the part's text cites is cited by a line of the owner's whose
+//! content the text as printed still has. `decompile::line_trace` follows the
+//! lines through the passes that rewrite them, and a store in the frame that
+//! the view leaves out counts by the record of the rule that does so
+//! (`decompile::private_stores`). Where that is not shown, for whatever
+//! reason, the part keeps its text, as it does when code outside its owner
+//! enters it, or when its text is complete and the owner's is partial. The
+//! store holds both texts whole.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
+
+use serde_json::{Value, json};
+
+use super::export::{RowSource, read_row_text};
+use super::view::{Presenter, ReadLayers};
+use crate::decompile::line_trace::Fate;
+use crate::decompile::private_stores::FrameStore;
+use crate::decompile::return_uses::CallerIndex;
+use crate::decompile::{DecompilationStatus, SourceLine};
+use crate::image::Image;
+use crate::onecall::Session;
+
+/// What a readable text shows of its function's instructions.
+#[derive(Debug, Default)]
+pub(super) struct ShownCode {
+    pub(super) status: Option<DecompilationStatus>,
+    /// The instructions of a line whose content the text as printed has, and
+    /// of the stores in the frame it leaves out by the rule for those
+    /// (`decompile::private_stores`).
+    printed: BTreeSet<u64>,
+    /// Those of a line whose content it may have.
+    cited: BTreeSet<u64>,
+    /// A line whose instructions are not all known: an origin cut to its
+    /// size bound, or a call that names none.
+    unknown: bool,
+}
+
+impl ShownCode {
+    /// What `lines` cite, where `texts` are the lines of the view before its
+    /// guesses, `fates` what became of each, `places` which of `lines` each
+    /// shows, and `left_out` which of `lines` are stores the view leaves out.
+    pub(super) fn of(
+        row: &RowSource<'_>,
+        lines: &[SourceLine],
+        texts: &[String],
+        fates: &[Fate],
+        places: &[Option<usize>],
+        left_out: &[usize],
+    ) -> Option<Self> {
+        const MAX_BYTES: u64 = 64 << 20;
+        if texts.len() != places.len() || texts.len() != fates.len() {
+            return None;
+        }
+        let provenance = crate::decomp_store::read_provenance_for_evidence(
+            row.root,
+            row.binary_id,
+            row.address,
+            row.pin,
+            MAX_BYTES,
+        )
+        .ok()??;
+        let cut: BTreeSet<u32> = provenance.truncated_origins.iter().copied().collect();
+        let mut code = Self::default();
+        for ((text, place), &fate) in texts.iter().zip(places).zip(fates) {
+            let Some(line) = place.and_then(|at| lines.get(at)) else {
+                continue;
+            };
+            if fate == Fate::Unread {
+                continue;
+            }
+            let text = text.trim();
+            // A type may leave the value of a `return` out, whose
+            // instructions the stored line still cites.
+            let printed = fate == Fate::Shown && (text != "return;" || line.text.trim() == text);
+            let mut any = false;
+            for token in &line.tokens {
+                code.unknown |= token.origin_truncated || cut.contains(&token.origin);
+                for &at in provenance.members(token.origin) {
+                    let Some(&(address, ..)) = provenance.instructions.get(at as usize) else {
+                        code.unknown = true;
+                        continue;
+                    };
+                    any = true;
+                    code.cited.insert(address);
+                    if printed {
+                        code.printed.insert(address);
+                    }
+                }
+            }
+            code.unknown |= !any
+                && !text.starts_with("//")
+                && !text.starts_with("extern ")
+                && text.ends_with(';')
+                && text.contains('(');
+        }
+        // The one store of such a line, not what made its value: the one the
+        // rule names, or the only instruction the line cites.
+        for line in left_out.iter().filter_map(|&at| lines.get(at)) {
+            let store = match &line.frame_store {
+                Some(FrameStore::SavedRegister { store, .. }) => Some(*store),
+                _ => {
+                    let cited: BTreeSet<u64> = (line.tokens.iter())
+                        .flat_map(|token| provenance.members(token.origin))
+                        .filter_map(|&at| Some(provenance.instructions.get(at as usize)?.0))
+                        .collect();
+                    (cited.len() == 1)
+                        .then(|| cited.into_iter().next())
+                        .flatten()
+                }
+            };
+            code.printed.extend(store);
+        }
+        Some(code)
+    }
+
+    /// Whether this text of an owner holds the code of the part `row` whose
+    /// own text is `part`.
+    pub(super) fn holds(&self, part: &Self, row: (u64, u64)) -> bool {
+        let mut own = part.cited.range(row.0..row.1).peekable();
+        // The text of a row that only saves registers shows what follows it.
+        let shown = match own.peek() {
+            Some(_) => own.all(|address| self.printed.contains(address)),
+            None => !part.cited.is_empty() && part.cited.is_subset(&self.printed),
+        };
+        !part.unknown
+            && shown
+            // A complete text does not give way to a partial one.
+            && (part.status != Some(DecompilationStatus::Complete)
+                || self.status == Some(DecompilationStatus::Complete))
+    }
+}
+
+/// The parts of an image and their owners, with what each owner's text shows
+/// once it was read.
+#[derive(Default)]
+pub(super) struct Parts {
+    owners: BTreeMap<u64, u64>,
+    shown: HashMap<u64, OnceLock<Option<Arc<ShownCode>>>>,
+}
+
+impl Parts {
+    pub(super) fn of(image: &Image) -> Self {
+        Self::from(image.parts_of_functions())
+    }
+
+    fn from(owners: BTreeMap<u64, u64>) -> Self {
+        let shown = owners
+            .values()
+            .map(|&owner| (owner, OnceLock::new()))
+            .collect();
+        Self { owners, shown }
+    }
+
+    pub(super) fn is_part(&self, address: u64) -> bool {
+        self.owners.contains_key(&address)
+    }
+
+    /// Whether what the text of the function at `address` shows is asked for:
+    /// an owner's, or that of a part which may give way to its owner's.
+    pub(super) fn concerns(
+        &self,
+        image: &Image,
+        address: u64,
+        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+    ) -> bool {
+        self.shown.contains_key(&address) || self.own_row(image, address, callers).is_some()
+    }
+
+    /// The unwind row of the part at `address` with its owner, where nothing
+    /// else goes there or may: others need the part's own text.
+    fn own_row(
+        &self,
+        image: &Image,
+        address: u64,
+        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+    ) -> Option<(u64, (u64, u64))> {
+        let owner = *self.owners.get(&address)?;
+        let row = (image.unwind_row_range(address)).filter(|row| row.0 == address)?;
+        (callers()?.only_its_own(owner, row)).then_some((owner, row))
+    }
+
+    /// Note what the text of `owner` shows; nothing for another function.
+    pub(super) fn note(&self, owner: u64, code: &Arc<ShownCode>) {
+        if let Some(slot) = self.shown.get(&owner) {
+            slot.get_or_init(|| Some(code.clone()));
+        }
+    }
+
+    /// The owner whose text holds the part at `address`, whose own text shows
+    /// `code`, with the status of the owner's text. `read` reads an owner's
+    /// text where none was noted, and `callers` gives the image's calls and
+    /// jumps: a part that code outside its owner goes to, or whose address
+    /// something takes, is no one line.
+    pub(super) fn printed_in(
+        &self,
+        image: &Image,
+        address: u64,
+        code: &ShownCode,
+        read: impl FnOnce(u64) -> Option<Arc<ShownCode>>,
+        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+    ) -> Option<Place> {
+        let (owner, row) = self.own_row(image, address, callers)?;
+        let shown = self
+            .shown
+            .get(&owner)?
+            .get_or_init(|| read(owner))
+            .as_ref()?;
+        shown.holds(code, row).then(|| Place {
+            owner,
+            status: shown.status.unwrap_or(DecompilationStatus::Partial),
+        })
+    }
+}
+
+/// Where the code of a part is printed.
+pub(super) struct Place {
+    pub(super) owner: u64,
+    pub(super) status: DecompilationStatus,
+}
+
+impl Place {
+    /// The line that stands for the part's text; `texts` are the lines of that
+    /// text, which name the owner as the store does. The `// partial:` line of
+    /// a partial text stays above it.
+    pub(super) fn line(&self, texts: &[String], presenter: &Presenter<'_>) -> String {
+        let named = texts.iter().find_map(|line| {
+            let (name, _) = line.strip_prefix("// part of ")?.split_once(": ")?;
+            Some(name.to_owned())
+        });
+        let name = (presenter.annotated_name(self.owner))
+            .or(named)
+            .unwrap_or_else(|| format!("sub_{:x}", self.owner));
+        let partial = if self.status == DecompilationStatus::Complete {
+            ""
+        } else {
+            " (partial)"
+        };
+        let head = texts.first().filter(|line| line.starts_with("// partial:"));
+        let head = head.map(|line| format!("{line}\n")).unwrap_or_default();
+        format!(
+            "{head}// part of {name} ({:#x}), printed there{partial}",
+            self.owner
+        )
+    }
+
+    pub(super) fn json(&self) -> Value {
+        json!({"address": format!("{:#x}", self.owner), "status": self.status})
+    }
+}
+
+/// Put one line in the place of the text of an answer of `decompile
+/// --readable` for a part of another function, where that function's text,
+/// in the view `layers` give, prints the part's code: what the row of an
+/// export has. A second line says how to get the part's own text. `false`
+/// where the answer keeps its text. For an answer `finish_view` made that is
+/// not cut to its page yet.
+pub fn stand_in(session: &Session<'_>, layers: ReadLayers, answer: &mut Value) -> bool {
+    found_in(session, layers, answer).is_some_and(|(place, line)| {
+        answer["pseudocode"] = json!(format!("{line}\n{OWN_TEXT}\n"));
+        answer["status"] = json!("part");
+        answer["part_of"] = place.json();
+        session.asked_page.replace(None);
+        session.shown_lines.replace(None);
+        true
+    })
+}
+
+/// How the part's own text is asked for.
+const OWN_TEXT: &str = "// the part's own text: --assume-entry (assume_entry: true over MCP)";
+
+fn found_in(session: &Session<'_>, layers: ReadLayers, answer: &Value) -> Option<(Place, String)> {
+    if !layers.readable
+        || !answer["pseudocode"].is_string()
+        || !crate::decompile::guesses::is_whole(answer)
+        || (session.asked_page.borrow().as_ref()).is_some_and(|asked| asked.offset != 0)
+    {
+        return None;
+    }
+    let address = crate::annotations::present::parse_hex(&answer["address"])?;
+    let (_, image) = session.kept_image().ok()?.as_ref().ok()?;
+    let owner = image.part_owner(address)?;
+    let pins = |answer: &Value| {
+        let decompilation = &answer["decompilation"];
+        let graph = (answer["graph"]["artifact_id"].as_str())
+            .or_else(|| decompilation["graph_artifact_id"].as_str())?;
+        Some((
+            decompilation["artifact_id"].as_str()?.to_owned(),
+            graph.to_owned(),
+        ))
+    };
+    let own = pins(answer)?;
+    // Sessions of their own: this one's answer is being shown.
+    let mut other = Session::new(session.root, session.binary_id, session.open);
+    other.cache = session.cache;
+    let options = crate::onecall::DecompileOptions::default();
+    let whole = crate::onecall::Subject::Address(owner);
+    let theirs = pins(&crate::onecall::decompile(&other, &whole, options).ok()?)?;
+    let cache = crate::onecall::IndexCache::default();
+    let cache = session.cache.unwrap_or(&cache);
+    let presenter = Presenter::new(session.root, session.binary_id, session.open, cache, layers);
+    let read = |address: u64, (pin, graph): &(String, String)| {
+        let row = RowSource {
+            root: session.root,
+            binary_id: session.binary_id,
+            address,
+            graph: Some(graph),
+            pin,
+        };
+        let (_, texts, code) = read_row_text(&row, &presenter, true, true).ok()?;
+        Some((texts, code?))
+    };
+    let (texts, code) = read(address, &own)?;
+    let parts = Parts::from(BTreeMap::from([(address, owner)]));
+    let place = parts.printed_in(
+        image,
+        address,
+        &code,
+        |owner| Some(read(owner, &theirs)?.1),
+        || crate::classes::propagate::caller_index(session),
+    )?;
+    let line = place.line(&texts, &presenter);
+    Some((place, line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(status: DecompilationStatus, printed: &[u64], cited: &[u64]) -> ShownCode {
+        ShownCode {
+            status: Some(status),
+            printed: printed.iter().copied().collect(),
+            cited: cited.iter().copied().collect(),
+            unknown: false,
+        }
+    }
+
+    #[test]
+    fn a_part_is_held_only_where_each_instruction_it_cites_is_printed() {
+        use DecompilationStatus::{Complete, Partial};
+        let row = (0x20, 0x30);
+        let part = |status| code(status, &[], &[0x20, 0x24, 0x40]);
+        let owner = |status| code(status, &[0x10, 0x20, 0x24], &[0x10, 0x20, 0x24]);
+        // 0x40 is code of another row.
+        assert!(owner(Complete).holds(&part(Complete), row));
+        assert!(owner(Complete).holds(&part(Partial), row));
+        assert!(owner(Partial).holds(&part(Partial), row));
+        // A complete text does not give way to a partial one.
+        assert!(!owner(Partial).holds(&part(Complete), row));
+        // Cited by a line that the readable text leaves out.
+        let hidden = code(Complete, &[0x10, 0x20], &[0x10, 0x20, 0x24]);
+        assert!(!hidden.holds(&part(Complete), row));
+        // The part's instructions are not all known: a set was cut.
+        let cut = ShownCode {
+            unknown: true,
+            ..part(Complete)
+        };
+        assert!(!owner(Complete).holds(&cut, row));
+        // Nothing of the row is cited: then all the text shows is asked for.
+        let other = |cited: &[u64]| code(Complete, &[], cited);
+        assert!(!owner(Complete).holds(&other(&[0x10, 0x40]), row));
+        assert!(owner(Complete).holds(&other(&[0x10]), row));
+        assert!(!owner(Complete).holds(&other(&[]), row));
+    }
+}

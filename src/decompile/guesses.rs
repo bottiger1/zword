@@ -107,6 +107,7 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+use super::line_trace::{LineTrace, Step};
 use crate::types::register_locals::{Named, Names};
 
 /// The comment every guess carries.
@@ -492,14 +493,45 @@ pub fn apply_framed_with(
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
 ) -> Guesses {
+    let trace = None;
+    apply_traced(lines, whole, prior, stack, convention, private_slots, trace)
+}
+
+/// [`apply_framed_with`], noting in `trace` where the lines go.
+pub(crate) fn apply_traced(
+    lines: &mut Vec<String>,
+    whole: bool,
+    prior: &Guesses,
+    stack: Option<&super::stack_floor::StackFacts>,
+    convention: Option<crate::ir::CallConvention>,
+    private_slots: &[i64],
+    mut trace: Option<&mut LineTrace>,
+) -> Guesses {
     let plain = super::maybe_more::without(lines);
-    let guesses = rewrite(lines, whole, prior, stack, convention, private_slots);
+    let mut other = (plain.as_ref()).and(trace.as_deref().cloned());
+    let step = trace.as_deref_mut();
+    let guesses = rewrite(lines, whole, prior, stack, convention, private_slots, step);
     // The note of the arguments a call may have on the stack is read as part
     // of a line, and makes it longer. The text is what it is without one.
     if let Some(mut plain) = plain {
-        let others = rewrite(&mut plain, whole, prior, stack, convention, private_slots);
+        if let Some(other) = &mut other {
+            other.step(&plain, Step::Rewrite);
+        }
+        let step = other.as_mut();
+        let others = rewrite(
+            &mut plain,
+            whole,
+            prior,
+            stack,
+            convention,
+            private_slots,
+            step,
+        );
         if guesses != others || !super::maybe_more::same_text(lines, &plain) {
             *lines = plain;
+            if let Some((trace, other)) = trace.zip(other) {
+                *trace = other;
+            }
             return others;
         }
     }
@@ -514,7 +546,14 @@ fn rewrite(
     stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
+    mut trace: Option<&mut LineTrace>,
 ) -> Guesses {
+    // After each pass, so that its change is seen on its own.
+    let mut seen = |lines: &[String], step: Step| {
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.step(lines, step);
+        }
+    };
     let mut guesses = prior.clone();
     let written = match whole {
         true => write_references(lines, &prior.references),
@@ -522,6 +561,7 @@ fn rewrite(
     };
     // No line of the function: a member read where its copy was used.
     lines.retain(|line| line.trim_start() != crate::types::present::READ_IN_PLACE);
+    seen(lines, Step::Rewrite);
     if !whole {
         drop_other_result(lines);
     }
@@ -530,23 +570,34 @@ fn rewrite(
     let mut variables = (Vec::new(), 0);
     if whole {
         crate::types::present::wide::own_lines(lines);
+        seen(lines, Step::Split);
         split_results(lines);
+        seen(lines, Step::Split);
         tidy_declarations(lines);
+        seen(lines, Step::Split);
         own_types(lines);
+        seen(lines, Step::Rewrite);
         super::low_lane::numbers(lines);
+        seen(lines, Step::Rewrite);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::InferredReturn, inferred_return(lines));
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::ByteResult, byte_result(lines));
+        seen(lines, Step::Rewrite);
         // `mov rax, rsp` of a prologue, once no return shows what is left of
         // it.
         if stack.is_some() && lines.iter().any(|line| line.ends_with(" = rsp;")) {
             super::unread_text::drop_unread_values(lines);
         }
+        seen(lines, Step::Rewrite);
         if let Some(at) = declaration(lines) {
             super::stack_objects::join_buffers(lines, at);
         }
+        seen(lines, Step::Rewrite);
         let mut frame = false;
         if let Some(mut stack) = stack.cloned() {
             let typed;
@@ -558,6 +609,7 @@ fn rewrite(
                 variables = (made.variables, made.guessed);
             }
         }
+        seen(lines, Step::Rewrite);
         let unordered = unordered_operands(lines);
         let mut compares = 0;
         for line in lines.iter_mut() {
@@ -567,6 +619,7 @@ fn rewrite(
             }
         }
         guesses.add(Candidate::NoNanCompare, compares);
+        seen(lines, Step::Rewrite);
         let mut arguments = 0;
         for line in lines.iter_mut() {
             if let Some((text, count)) = int_arguments(line) {
@@ -575,6 +628,7 @@ fn rewrite(
             }
         }
         guesses.add(Candidate::IntArgument, arguments);
+        seen(lines, Step::Rewrite);
         guesses.add(
             Candidate::LeftoverArgument,
             leftover_arguments(lines, convention),
@@ -584,21 +638,30 @@ fn rewrite(
             compared_targets(lines, convention),
         );
         guesses.add(Candidate::LibraryName, library_names(lines));
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::FloatResult, float_results(lines));
+        seen(lines, Step::Rewrite);
         drop_other_result(lines);
         let (count, callees) = past_prototypes(lines);
         guesses.add(Candidate::PrototypeArguments, count);
         guesses.bounded_callees = callees;
+        seen(lines, Step::Rewrite);
         super::unread_text::drop_unread_values(lines);
+        seen(lines, Step::Rewrite);
         if super::known_flags::apply(lines) {
             super::unread_text::drop_unread_values(lines);
         }
+        seen(lines, Step::Rewrite);
         super::unread_text::drop_last_return(lines);
+        seen(lines, Step::Fall);
         super::switch_text::as_written(lines);
+        seen(lines, Step::Rewrite);
         // The header says it.
         lines.retain(|line| line != crate::types::present::STATED_VOID);
         drop_joined_reads(lines);
+        seen(lines, Step::Rewrite);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -611,39 +674,56 @@ fn rewrite(
             Candidate::CalledParameter,
             super::called_parameters::apply(lines),
         );
+        seen(lines, Step::Rewrite);
         super::copies::apply(lines, &prior.locals);
+        seen(lines, Step::Rewrite);
         for line in lines.iter_mut() {
             super::plain_numbers::drop_addresses(line);
         }
         super::set_once::apply(lines);
+        seen(lines, Step::Rewrite);
         super::fold_loads::apply(
             lines,
             stack.is_some_and(|stack| stack.entered_by_call),
             frame,
             stack.is_none_or(|stack| stack.guarded),
         );
+        seen(lines, Step::Rewrite);
         join_unnamed(lines);
+        seen(lines, Step::Rewrite);
         super::tail_copies::drop_jumps_to_next(lines);
+        seen(lines, Step::Fall);
         let marks = |lines: &[String]| -> usize {
             lines.iter().map(|line| line.matches(MARKER).count()).sum()
         };
         let before = marks(lines);
         super::tail_copies::apply(lines);
+        seen(lines, Step::Fall);
         guesses.written_again = marks(lines).saturating_sub(before);
         super::known_flags::apply(lines);
+        seen(lines, Step::Rewrite);
         super::flag_values::apply(lines);
+        seen(lines, Step::Rewrite);
         // A value written out where it was read (`set_once`, `fold_loads`) has
         // no reader any more.
         super::unread_text::drop_unread_values(lines);
+        seen(lines, Step::Rewrite);
         super::value_groups::split(lines, &prior.bools);
+        seen(lines, Step::Rewrite);
         super::truth::apply(lines, &prior.bools);
+        seen(lines, Step::Rewrite);
         super::value_groups::settle(lines);
+        seen(lines, Step::Rewrite);
         super::loop_blocks::apply(lines);
+        seen(lines, Step::Rewrite);
         super::comment_only::apply(lines);
+        seen(lines, Step::Rewrite);
         let before = marks(lines);
         guesses.joined_writes = super::equal_ends::apply(lines, &prior.bools, &prior.calls);
+        seen(lines, Step::Join);
         guesses.joined = before.saturating_sub(marks(lines));
         super::switch_text::bare_selectors(lines);
+        seen(lines, Step::Rewrite);
         if !prior.signed {
             guesses.add(Candidate::PointerResult, pointer_result(lines));
         }
@@ -654,6 +734,7 @@ fn rewrite(
     }
     if whole {
         super::case_values::apply(lines);
+        seen(lines, Step::Rewrite);
     }
     for name in written {
         if let Some(at) = declaration(lines)
@@ -663,6 +744,7 @@ fn rewrite(
             lines[at].remove(place - 1);
         }
     }
+    seen(lines, Step::Rewrite);
     let (variables, guessed) = variables;
     if variables.is_empty() || !super::stack_objects::name_variables(lines, &variables) {
         guesses.add(Candidate::StackFrame, guessed);
@@ -676,21 +758,28 @@ fn rewrite(
     // Every pass above reads `x = x + 1`.
     if whole {
         super::signed_halves::apply(lines);
+        seen(lines, Step::Rewrite);
         super::signed_halves::complements(lines);
+        seen(lines, Step::Rewrite);
         if let Some(header) = super::truth::header(lines) {
             crate::types::signs::complements(lines, header);
         }
         super::chosen::apply(lines, &mut guesses.joined_writes);
+        seen(lines, Step::Choose);
         super::chosen::hand_on(lines, |name| {
             prior.locals.iter().any(|local| local.was == name)
         });
+        seen(lines, Step::Rewrite);
         super::compound::apply(lines);
+        seen(lines, Step::Rewrite);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
         super::quiet::mark_empty_arms(lines);
+        seen(lines, Step::Rewrite);
         if let Some(part) = stack.and_then(|stack| stack.part.as_deref()) {
             declare_part(lines, part);
         }
     }
+    seen(lines, Step::Rewrite);
     guesses
 }
 

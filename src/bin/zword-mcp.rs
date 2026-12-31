@@ -5033,6 +5033,11 @@ impl Zword {
         // view leaves out those nearly every function repeats.
         let readable = tool == "decompile" && arguments["readable"] == true;
         let quiet = readable;
+        // What asks for the text of a part of another function itself.
+        let own_text = arguments["assume_entry"] == true
+            || arguments["with_evidence"] == true
+            || arguments["compact_evidence"] == true
+            || arguments.get("instruction_limit").is_some();
         let verbose = tool == "decompile" && arguments["verbose"] == true;
         // decompile finds a PE's PDB first and loads it only when pdb is
         // true (pdb false skips the search).
@@ -5261,8 +5266,18 @@ impl Zword {
                 value =
                     zword::annotations::present::finish_view(&session, value, view, shape_answer);
                 zword::classes::present::show_definitions(&session, &mut value);
+                let layers = zword::sweep::ReadLayers {
+                    annotations: view.annotations,
+                    types: view.types,
+                    classes,
+                    names: view.names,
+                    class_header: false,
+                    readable: view.readable && !own_text,
+                    workers: 1,
+                };
+                let part = zword::sweep::stand_in(&session, layers, &mut value);
                 zword::annotations::present::cut_page(&session, &mut value);
-                if shape.is_some_and(|(tool, _)| tool == onecall::Tool::Decompile) {
+                if !part && shape.is_some_and(|(tool, _)| tool == onecall::Tool::Decompile) {
                     zword::tables::show::attach(&session, &mut value);
                 }
                 if verbose {

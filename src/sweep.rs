@@ -49,6 +49,7 @@ mod complete;
 mod export;
 mod in_flight;
 mod inventory;
+mod parts;
 mod view;
 
 pub use in_flight::{MAX_SWEEP_RESTARTS, SWEEP_CHILD_ENV, Supervised, crashed, supervise};
@@ -64,6 +65,7 @@ pub use export::{
     ExportText, ExportedRows, ReadLayers, StagedPseudocodeExport, export_pseudocode,
     export_pseudocode_as,
 };
+pub use parts::stand_in;
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
 /// Maximum number of result batches that can share a pack and directory barrier.
