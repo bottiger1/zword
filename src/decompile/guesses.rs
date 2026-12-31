@@ -2431,6 +2431,10 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     if rest.starts_with("/*xmm0*/ ") {
         return 0;
     }
+    // They give two registers: the callers took one.
+    if rest.starts_with("zw_") {
+        return 0;
+    }
     let Some(ty) = return_type_line(&lines[..at])
         .and_then(|line| line.strip_prefix("inferred "))
         .and_then(|inferred| inferred.split(' ').next())
@@ -2440,9 +2444,15 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     let ty = match ty {
         "void" => "void",
         "integer" => "uint64_t",
-        // The callers' read says XMM0; the text may show a `float` there.
-        "double" if rest.starts_with("float ") => "float",
-        "double" => "double",
+        // Where the returns show RAX, the text has no number to return.
+        "float" if rest.starts_with("float ") || rest.starts_with("auto ") => "float",
+        "double"
+            if ["double ", "auto ", "/*double*/ "]
+                .iter()
+                .any(|shown| rest.starts_with(shown)) =>
+        {
+            "double"
+        }
         _ => return 0,
     };
     let Some(name) = declared_name(&rest) else {

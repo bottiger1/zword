@@ -1775,6 +1775,44 @@ pub(crate) fn from_a_load(function: &Function, value: ValueId) -> bool {
     false
 }
 
+/// Whether some source of `value`, through joins, is two 32-bit values put
+/// side by side in 64 bits: `struct { float x, y; }` in XMM0 is made so, and
+/// a `double` is not computed so.
+pub(crate) fn two_halves(function: &Function, value: ValueId) -> bool {
+    let half = |id: ValueId| match function.value(id).op {
+        Op::Ext { signed: false, v } => function.value(v).bits == 32,
+        _ => function.value(id).bits == 32,
+    };
+    let upper = |id: ValueId| match function.value(id).op {
+        Op::Bin(BinaryOp::ShiftLeft, a, count) => {
+            half(a) && matches!(function.value(count).op, Op::Const(by) if by.get() == 32)
+        }
+        _ => false,
+    };
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(id);
+        match function.value(id).op {
+            Op::Phi { ref inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } if function.value(v).bits == 64 => {
+                work.push(v);
+            }
+            Op::Bin(BinaryOp::Or, a, b) if half(a) && upper(b) || half(b) && upper(a) => {
+                return true;
+            }
+            Op::Insert { lo: 32, into, v } if half(into) && function.value(v).bits == 32 => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `value` is a constant or a load, whole or as a register's lane.
 pub(super) fn loaded_or_constant(function: &Function, value: ValueId) -> bool {
     let op = &function.value(value).op;
@@ -2634,7 +2672,8 @@ pub fn float_return_uncertain(function: &Function, values: &[(RetLoc, ValueId)])
         && values.iter().any(|&(loc, value)| {
             matches!(loc, RetLoc::Vector(var)
                 if function.var_name(var) == "xmm0"
-                    && sysv_float_result(function, var, value) == FloatResult::Uncertain)
+                    && (sysv_float_result(function, var, value) == FloatResult::Uncertain
+                        || two_halves(function, value)))
         })
 }
 
@@ -2681,51 +2720,13 @@ pub fn pair_returned(
 
 /// Whether every return of a proven two-register result
 /// (`Function::result_pair`) shows what the code leaves in both registers.
-/// A function that loads from the stack where a store of another width or
-/// place overlaps the load shows no such result: the text keeps the stored
-/// part in a variable of its own, which the load does not read (`-O0` code
-/// that stores the parts of a structure one by one and loads it whole),
-/// and the loaded value may reach a register by way of other slots.
 pub fn pair_shown(function: &Function) -> bool {
-    let both = function.blocks.iter().all(|block| {
+    function.blocks.iter().all(|block| {
         let Terminator::Return { target, values, .. } = &block.term else {
             return true;
         };
         target.is_some() || pair_returned(function, values).is_some()
-    });
-    if !both {
-        return false;
-    }
-    let sp = function
-        .vars
-        .iter()
-        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
-        .map(|sp| sp as VarId);
-    let Some(sp) = sp else {
-        return true;
-    };
-    let bytes = |id: ValueId| i64::from(function.value(id).bits.div_ceil(8));
-    let stores: Vec<(i64, i64)> = function
-        .values
-        .iter()
-        .filter_map(|value| match value.op {
-            Op::Store { addr, v, .. } => Some((entry_stack_offset(function, addr, sp)?, bytes(v))),
-            _ => None,
-        })
-        .collect();
-    let split = function.values.iter().enumerate().any(|(id, value)| {
-        let Op::Load { addr, .. } = value.op else {
-            return false;
-        };
-        let Some(offset) = entry_stack_offset(function, addr, sp) else {
-            return false;
-        };
-        let size = bytes(id as ValueId);
-        stores.iter().any(|&(at, width)| {
-            at < offset + size && offset < at + width && (at, width) != (offset, size)
-        })
-    });
-    !split
+    })
 }
 
 /// The lane of the XMM0 value a return statement shows.

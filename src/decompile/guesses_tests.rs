@@ -418,7 +418,7 @@ fn an_inferred_return_type_keeps_the_whole_name() {
 #[test]
 fn an_inferred_result_in_xmm0_keeps_the_float_the_text_shows() {
     let (shown, guesses) = readable(
-        "// return type: inferred double (XMM0 may hold a double result; 2 call sites read XMM0)\n\
+        "// return type: inferred float (XMM0 may hold a double result; 2 call sites read XMM0)\n\
          /*?*/ float f(float *rdi) {\n\
          \x20   return /*?*/ rdi[1];\n\
          }",

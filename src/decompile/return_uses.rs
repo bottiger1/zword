@@ -91,7 +91,7 @@ use std::ops::Range;
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    OpAccess, OpKind, Register, RflagsBits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +135,16 @@ pub struct UnreadResult {
     /// answered only if it never writes those registers itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub float_handed_on: bool,
+    /// The calls after which XMM0, as the function left it, is an argument
+    /// of the next call: the function called next reads it
+    /// (`g(f(x))`, `Outcome::passed`), ascending. It is the function's
+    /// result only where the function changes XMM0: a compiler that sees it
+    /// does not (`-fipa-ra`) keeps a value of the caller's own there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_passed: Vec<u64>,
+    /// How wide the callers take the number in XMM0 to be.
+    #[serde(default, skip_serializing_if = "Width::unknown")]
+    pub float_width: Width,
     /// The ELF lifecycle array slots that hold the entry, ascending: the
     /// loader calls it from each and ignores the result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +273,36 @@ impl Registrars {
     }
 }
 
+/// The scalar widths at which code reads a number: a `float`, a `double`,
+/// both (paths differ) or neither (`movaps`, which copies the register).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Width {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub float: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double: bool,
+}
+
+impl Width {
+    fn unknown(&self) -> bool {
+        !self.float && !self.double
+    }
+
+    /// 32 or 64 where every read whose width is known has that one.
+    pub fn bits(self) -> Option<u16> {
+        match (self.float, self.double) {
+            (true, false) => Some(32),
+            (false, true) => Some(64),
+            _ => None,
+        }
+    }
+
+    fn join(&mut self, other: Self) {
+        self.float |= other.float;
+        self.double |= other.double;
+    }
+}
+
 impl UnreadResult {
     /// Whether no caller reads the result: the call sites (and lifecycle
     /// slots) read nothing of it.
@@ -274,9 +314,9 @@ impl UnreadResult {
 /// Which result registers the call sites of a function read, every call
 /// site and jump to its entry being known (see [`CallerIndex::result_use`]):
 /// the addresses of the calls after which some path reads RAX or RDX
-/// (`integer`) or XMM0, XMM1 or ST0 (`float`) first, and of the calls and
-/// jumps whose code hands the result on to its own callers (`handed_on`: a
-/// return or a tail call, which may pass on either).
+/// (`integer`) or XMM0 (`float`), or XMM1 or ST0 and not XMM0 (`beside`), and
+/// of the calls and jumps whose code hands the result on to its own callers
+/// (`handed_on`: a return or a tail call, which may pass on either).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultReads {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -288,6 +328,8 @@ pub struct ResultReads {
     pub registers: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub float: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_on: Vec<u64>,
 }
@@ -453,6 +495,9 @@ struct Local {
     /// function's own decoded instructions can say it is its own.
     open_jumps: bool,
     float_handed_on: bool,
+    /// As [`UnreadResult::float_passed`].
+    float_passed: Vec<u64>,
+    float_width: Width,
     /// The functions the result is handed on to, the function itself
     /// included when it calls or jumps to itself.
     via: std::collections::BTreeSet<u64>,
@@ -1389,6 +1434,8 @@ impl CallerIndex {
             calls: root.calls.clone(),
             jumps: root.jumps.clone(),
             float_handed_on: root.float_handed_on,
+            float_passed: root.float_passed.clone(),
+            float_width: root.float_width,
             lifecycle: root.lifecycle.clone(),
             via: root
                 .via
@@ -1424,6 +1471,8 @@ impl CallerIndex {
                     calls: Vec::new(),
                     jumps,
                     float_handed_on: false,
+                    float_passed: Vec::new(),
+                    float_width: Width::default(),
                     lifecycle: Vec::new(),
                     via: Vec::new(),
                     reads: None,
@@ -1479,6 +1528,8 @@ impl CallerIndex {
                 calls: Vec::new(),
                 jumps: Vec::new(),
                 float_handed_on: false,
+                float_passed: Vec::new(),
+                float_width: Width::default(),
                 lifecycle,
                 via: Vec::new(),
                 reads: None,
@@ -1492,13 +1543,17 @@ impl CallerIndex {
         }
         let mut reads = ResultReads::default();
         let mut calls = Vec::with_capacity(sites.len());
+        let mut passed = Vec::new();
+        let mut width = Width::default();
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = Callees::default();
         for &(_, next) in sites {
             let call = next - 5;
             let outcome =
                 self.walk(next, LIVE_ALL, Mode::Readers, 0, &mut factory, &mut callees)?;
-            if outcome.read != 0
+            let mut read = outcome.read;
+            width.join(outcome.width);
+            if read != 0
                 && let Some(all) = self.walk(
                     next,
                     LIVE_ALL,
@@ -1509,12 +1564,20 @@ impl CallerIndex {
                 )
             {
                 reads.registers |= all.read & (RAX | RDX | XMM0 | XMM1);
+                // `addss xmm1, xmm2` before `movaps [m], xmm0`: both.
+                read |= all.read & XMM0;
+                width.join(all.width);
             }
             if outcome.read & (RAX | RDX) != 0 {
                 reads.integer.push(call);
             }
-            if outcome.read & (XMM0 | XMM1 | ST0) != 0 {
+            if read & XMM0 != 0 {
                 reads.float.push(call);
+            } else if read & (XMM1 | ST0) != 0 {
+                reads.beside.push(call);
+            }
+            if outcome.passed {
+                passed.push(call);
             }
             if !outcome.returns.is_empty() || outcome.float_handed_on {
                 reads.handed_on.push(call);
@@ -1537,6 +1600,8 @@ impl CallerIndex {
             &mut listed,
             &mut reads.integer,
             &mut reads.float,
+            &mut reads.beside,
+            &mut passed,
             &mut reads.handed_on,
         ] {
             list.sort_unstable();
@@ -1546,6 +1611,8 @@ impl CallerIndex {
             calls,
             jumps: listed,
             float_handed_on: false,
+            float_passed: passed,
+            float_width: width,
             lifecycle,
             via: Vec::new(),
             reads: Some(reads),
@@ -1567,7 +1634,7 @@ impl CallerIndex {
             .take(MAX_JUMPS)
             .flat_map(|&(_, jump)| targeted(&self.calls, jump));
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = Callees::default();
         let mut answer = DirectReads::NoCall;
         for (at, &(_, next)) in targeted(&self.calls, entry)
             .iter()
@@ -1790,10 +1857,16 @@ impl CallerIndex {
         let mut via = std::collections::BTreeSet::new();
         let mut calls = Vec::with_capacity(sites.len());
         let mut float_handed_on = false;
+        let mut float_passed = Vec::new();
+        let mut float_width = Width::default();
         for &(_, next) in sites {
             let call = next - 5;
             let outcome = self.after_call(next)?;
             float_handed_on |= outcome.float_handed_on;
+            float_width.join(outcome.width);
+            if outcome.passed {
+                float_passed.push(call);
+            }
             if !outcome.returns.is_empty() {
                 // The result reaches the callers of the function the call
                 // is in, when the returns are that function's too.
@@ -1811,6 +1884,8 @@ impl CallerIndex {
         }
         calls.sort_unstable();
         calls.dedup();
+        float_passed.sort_unstable();
+        float_passed.dedup();
         let own = self.owner(entry);
         let mut open_jumps = false;
         let mut listed = Vec::new();
@@ -1836,6 +1911,8 @@ impl CallerIndex {
             jumps: listed,
             open_jumps,
             float_handed_on,
+            float_passed,
+            float_width,
             via,
         })
     }
@@ -2088,7 +2165,7 @@ impl CallerIndex {
     /// follow is a read.
     pub fn after_call(&self, next: u64) -> Option<Outcome> {
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = Callees::default();
         self.walk(next, LIVE_ALL, Mode::Caller, 0, &mut factory, &mut callees)
     }
 
@@ -2107,18 +2184,28 @@ impl CallerIndex {
         mode: Mode,
         depth: usize,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut Callees,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
-        let mut work: Vec<(u64, u8)> = vec![(start, live)];
+        let mut seen: HashSet<(u64, u8, Beside)> = HashSet::new();
+        let beside = Beside {
+            above: 0,
+            low: 0,
+            no_al: live & NO_AL != 0,
+        };
+        // An instruction met again with another `Beside` is not one more.
+        let mut counted: HashSet<(u64, u8)> = HashSet::new();
+        let mut work: Vec<(u64, u8, Beside)> = vec![(start, live & !NO_AL, beside)];
         let mut steps = 0usize;
-        while let Some((mut address, mut live)) = work.pop() {
+        while let Some((mut address, mut live, mut beside)) = work.pop() {
+            // The flags are those of `test al, al`.
+            let mut tested = false;
             loop {
-                if live == 0 || !seen.insert((address, live)) {
+                beside.keep_for(live);
+                if live == 0 || !seen.insert((address, live, beside)) {
                     break;
                 }
-                steps += 1;
+                steps += usize::from(counted.insert((address, live)));
                 if steps > MAX_STEPS {
                     // A callee too long to follow may keep RAX.
                     return match mode {
@@ -2127,6 +2214,7 @@ impl CallerIndex {
                             outcome.keeps = true;
                             Some(outcome)
                         }
+                        Mode::Argument => Some(outcome),
                     };
                 }
                 let bytes = self.code_at(address)?;
@@ -2136,43 +2224,78 @@ impl CallerIndex {
                 if instruction.code() == Code::INVALID {
                     return None;
                 }
-                live = match step(factory, &instruction, live) {
+                live = match step(factory, &instruction, live, beside) {
                     Some(live) => live,
-                    None if mode == Mode::Readers => {
-                        outcome.read |= read_bits(factory, &instruction, live);
+                    None if matches!(mode, Mode::Readers | Mode::Argument) => {
+                        let read = read_bits(factory, &instruction, live, beside);
+                        outcome.read |= read;
+                        if read & XMM0 != 0 {
+                            outcome.width.join(self.width_read(&instruction));
+                        }
                         break;
                     }
                     None if mode == Mode::AllReads => {
-                        let read = read_bits(factory, &instruction, live);
+                        let read = read_bits(factory, &instruction, live, beside);
                         outcome.read |= read;
-                        match step(factory, &instruction, live & !read) {
+                        if read & XMM0 != 0 {
+                            outcome.width.join(self.width_read(&instruction));
+                        }
+                        match step(factory, &instruction, live & !read, beside) {
                             Some(live) => live,
                             None => break,
                         }
                     }
                     None => return None,
                 };
+                let no_al = beside.no_al;
+                let zero = tested && no_al;
+                tested = tests_al(&instruction)
+                    || tested && instruction.rflags_modified() & RflagsBits::ZF == 0;
+                live = beside.after(factory, &instruction, live);
                 match instruction.flow_control() {
                     FlowControl::Next => address = instruction.next_ip(),
+                    // A function that takes `...` stores XMM0 to XMM7 where
+                    // AL, the number of them in use, is not 0.
+                    FlowControl::ConditionalBranch
+                        if zero && instruction.mnemonic() == Mnemonic::Je =>
+                    {
+                        address = near_target(&instruction)?;
+                    }
                     FlowControl::ConditionalBranch => {
-                        work.push((near_target(&instruction)?, live));
+                        work.push((near_target(&instruction)?, live, beside));
                         address = instruction.next_ip();
                     }
                     FlowControl::UnconditionalBranch => address = near_target(&instruction)?,
                     // A trap ends the path; ud2 and int3 have no
                     // continuation.
                     FlowControl::Exception => break,
-                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    FlowControl::Interrupt
+                        if instruction.mnemonic() == Mnemonic::Int3 || fails_fast(&instruction) =>
+                    {
+                        break;
+                    }
                     FlowControl::Call | FlowControl::IndirectCall => {
                         // The convention lets every callee overwrite the
                         // result registers. A direct call of the image's
                         // own code is followed: it may keep RAX.
+                        let target = near_target(&instruction)
+                            .filter(|target| self.code_at(*target).is_some());
+                        if live & XMM0 != 0
+                            && let Some(target) = target
+                            && let Some(width) =
+                                self.takes_xmm0(target, no_al, depth, factory, callees)
+                        {
+                            outcome.width.join(width);
+                            if mode == Mode::Argument {
+                                outcome.read |= XMM0;
+                                break;
+                            }
+                            outcome.passed = true;
+                        }
                         let keeps = live & RAX != 0
-                            && match near_target(&instruction)
-                                .filter(|target| self.code_at(*target).is_some())
-                            {
+                            && match target {
                                 Some(target) if depth < MAX_CALL_DEPTH => {
-                                    let known = callees.get(&target).copied();
+                                    let known = callees.keep.get(&target).copied();
                                     let found = match known {
                                         Some(found) => found,
                                         None => {
@@ -2186,7 +2309,7 @@ impl CallerIndex {
                                                     callees,
                                                 )
                                                 .map(|inner| inner.keeps);
-                                            callees.insert(target, found);
+                                            callees.keep.insert(target, found);
                                             found
                                         }
                                     };
@@ -2212,6 +2335,7 @@ impl CallerIndex {
                                 }
                             }
                             Mode::Callee => outcome.keeps |= live & RAX != 0,
+                            Mode::Argument => {}
                         }
                         break;
                     }
@@ -2234,7 +2358,271 @@ impl CallerIndex {
         }
         Some(outcome)
     }
+
+    /// Whether the function at `target` is shown to read XMM0 as its caller
+    /// left it: a floating-point argument. `no_al`: the call has AL at 0.
+    /// The answer is how wide it reads the number. Code that cannot be
+    /// followed shows nothing.
+    fn takes_xmm0(
+        &self,
+        target: u64,
+        no_al: bool,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        callees: &mut Callees,
+    ) -> Option<Width> {
+        if depth >= MAX_CALL_DEPTH {
+            return None;
+        }
+        if let Some(&known) = callees.takes.get(&(target, no_al)) {
+            return known;
+        }
+        // A cycle of calls shows no read.
+        callees.takes.insert((target, no_al), None);
+        let live = if no_al { XMM0 | NO_AL } else { XMM0 };
+        let found = self
+            .walk(target, live, Mode::Argument, depth + 1, factory, callees)
+            .filter(|inner| inner.read & XMM0 != 0)
+            .map(|inner| inner.width);
+        callees.takes.insert((target, no_al), found);
+        found
+    }
+
+    /// How wide `instruction`, which reads XMM0, takes the number there to
+    /// be; where it copies the register, how wide the code after it takes
+    /// the copy to be, up to the next jump.
+    fn width_read(&self, instruction: &Instruction) -> Width {
+        let width = scalar_read(instruction, Register::XMM0);
+        let copy = instruction.op0_register();
+        if !width.unknown()
+            || !matches!(
+                instruction.mnemonic(),
+                Mnemonic::Movaps | Mnemonic::Movapd | Mnemonic::Movdqa
+            )
+            || !copy.is_xmm()
+        {
+            return width;
+        }
+        let mut address = instruction.next_ip();
+        let mut factory = InstructionInfoFactory::new();
+        for _ in 0..MAX_COPY_STEPS {
+            let Some(next) = self
+                .code_at(address)
+                .map(|bytes| Decoder::with_ip(64, bytes, address, DecoderOptions::NONE).decode())
+            else {
+                break;
+            };
+            if next.code() == Code::INVALID
+                || !matches!(
+                    next.flow_control(),
+                    FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+                )
+            {
+                break;
+            }
+            let width = scalar_read(&next, copy);
+            if !width.unknown() {
+                return width;
+            }
+            let touched = (factory.info(&next).used_registers().iter())
+                .any(|used| used.register().full_register() == copy.full_register());
+            if touched {
+                break;
+            }
+            address = next.next_ip();
+        }
+        Width::default()
+    }
 }
+
+/// What the walk found of the functions the code calls.
+#[derive(Debug, Default)]
+struct Callees {
+    /// Whether the function may leave RAX as it found it.
+    keep: HashMap<u64, Option<bool>>,
+    /// Whether the function reads XMM0 as an argument, by whether the call
+    /// has AL at 0 ([`CallerIndex::takes_xmm0`]).
+    takes: HashMap<(u64, bool), Option<Width>>,
+}
+
+/// What the walk follows beside the result registers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Beside {
+    /// How many values the code pushed on the x87 stack after the call: the
+    /// ST0 of the function called is that far down.
+    above: u8,
+    /// AL is 0.
+    no_al: bool,
+    /// How many of the low bits of RAX the code has written since: 0, 8 (AL)
+    /// or 16 (AX).
+    low: u8,
+}
+
+impl Beside {
+    /// Forget what says nothing of the registers in `live`.
+    fn keep_for(&mut self, live: u8) {
+        if live & ST0 == 0 {
+            self.above = 0;
+        }
+        if live & (XMM0 | XMM1) == 0 {
+            self.no_al = false;
+        }
+        if live & RAX == 0 {
+            self.low = 0;
+        }
+    }
+
+    /// The result register of `live` that a read of `register` reads, as
+    /// its bit; 0 for a part of RAX the code wrote itself and for another
+    /// place of the x87 stack.
+    fn result_bit(self, register: Register) -> u8 {
+        if register.is_st() {
+            let depth = register as u32 - Register::ST0 as u32;
+            return if depth == u32::from(self.above) {
+                ST0
+            } else {
+                0
+            };
+        }
+        let own = match register {
+            Register::AL => self.low >= 8,
+            Register::AX | Register::AH => self.low >= 16,
+            _ => false,
+        };
+        if own { 0 } else { result_bit(register) }
+    }
+
+    /// The state after `instruction`, and the registers of `live` it leaves:
+    /// a pop below the function's own ST0 takes that off the stack.
+    fn after(
+        &mut self,
+        factory: &mut InstructionInfoFactory,
+        instruction: &Instruction,
+        live: u8,
+    ) -> u8 {
+        if zeroing_idiom(instruction) == Some(Register::RAX)
+            && instruction.op0_register() != Register::AH
+        {
+            self.no_al = true;
+        } else if self.no_al {
+            self.no_al = !matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) && !factory
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    used.register().full_register() == Register::RAX
+                        && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                });
+        }
+        for used in factory.info(instruction).used_registers() {
+            if used.access() == OpAccess::Write {
+                self.low = match used.register() {
+                    Register::AL => self.low.max(8),
+                    Register::AX => 16,
+                    _ => self.low,
+                };
+            }
+        }
+        if live & ST0 == 0 {
+            return live;
+        }
+        // A push has the increment -1.
+        let above = i32::from(self.above) - instruction.fpu_stack_increment_info().increment();
+        match u8::try_from(above) {
+            Ok(above) => {
+                self.above = above.min(8);
+                live
+            }
+            Err(_) => {
+                self.above = 0;
+                live & !ST0
+            }
+        }
+    }
+}
+
+/// How wide `instruction` reads the number in the low lane of `register`,
+/// where it is an instruction for one number. `movq` and `movlps` move 64
+/// bits that may be two `float`s, and are none.
+fn scalar_read(instruction: &Instruction, register: Register) -> Width {
+    let reads = (0..instruction.op_count()).any(|operand| {
+        instruction.op_kind(operand) == OpKind::Register
+            && instruction.op_register(operand) == register
+            && (operand != 0 || !writes_only_first(instruction.mnemonic()))
+    });
+    let mut width = Width::default();
+    if !reads {
+        return width;
+    }
+    match instruction.mnemonic() {
+        Mnemonic::Movss
+        | Mnemonic::Addss
+        | Mnemonic::Subss
+        | Mnemonic::Mulss
+        | Mnemonic::Divss
+        | Mnemonic::Minss
+        | Mnemonic::Maxss
+        | Mnemonic::Sqrtss
+        | Mnemonic::Ucomiss
+        | Mnemonic::Comiss
+        | Mnemonic::Cmpss
+        | Mnemonic::Cvtss2sd
+        | Mnemonic::Cvtss2si
+        | Mnemonic::Cvttss2si => width.float = true,
+        Mnemonic::Movsd
+        | Mnemonic::Addsd
+        | Mnemonic::Subsd
+        | Mnemonic::Mulsd
+        | Mnemonic::Divsd
+        | Mnemonic::Minsd
+        | Mnemonic::Maxsd
+        | Mnemonic::Sqrtsd
+        | Mnemonic::Ucomisd
+        | Mnemonic::Comisd
+        | Mnemonic::Cmpsd
+        | Mnemonic::Cvtsd2ss
+        | Mnemonic::Cvtsd2si
+        | Mnemonic::Cvttsd2si => width.double = true,
+        _ => {}
+    }
+    width
+}
+
+/// Whether an instruction for one number writes its first operand without
+/// reading a number there.
+fn writes_only_first(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::Sqrtss
+            | Mnemonic::Sqrtsd
+            | Mnemonic::Cvtss2sd
+            | Mnemonic::Cvtsd2ss
+            | Mnemonic::Movss
+            | Mnemonic::Movsd
+    )
+}
+
+/// `int 0x29`, `__fastfail`: the process ends, for the reason in ECX.
+fn fails_fast(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Int && instruction.immediate8() == 0x29
+}
+
+/// `test al, al`.
+fn tests_al(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Test
+        && instruction.op_count() == 2
+        && (0..2).all(|operand| {
+            instruction.op_kind(operand) == OpKind::Register
+                && instruction.op_register(operand) == Register::AL
+        })
+}
+
+/// How many instructions after `movaps xmm1, xmm0` a read of the copy is
+/// looked for.
+const MAX_COPY_STEPS: usize = 32;
 
 /// How deep the walk follows direct calls of the image's own code.
 const MAX_CALL_DEPTH: usize = 2;
@@ -2252,6 +2640,9 @@ enum Mode {
     AllReads,
     /// The body of a function that code calls.
     Callee,
+    /// As `Callee`, with the argument register XMM0 alone live: whether the
+    /// body reads it (`Outcome::read`).
+    Argument,
 }
 
 /// What a walk found, when it found no read.
@@ -2263,11 +2654,16 @@ pub struct Outcome {
     /// may still hold what the function left there: a caller returning a
     /// floating-point value would hand the function's on.
     pub float_handed_on: bool,
+    /// A path of a caller comes to a direct call with XMM0 as the function
+    /// left it, and the function called there reads it as an argument.
+    pub passed: bool,
     /// The returns of a caller reached with RAX as the function left it:
     /// the caller hands the result on.
     pub returns: Vec<u64>,
     /// In `Mode::Readers`: the result registers some path read first.
     pub read: u8,
+    /// How wide the reads of XMM0 take the number in it to be.
+    width: Width,
 }
 
 /// The rows of a sorted `(target, site)` list whose target is `entry`.
@@ -2294,12 +2690,11 @@ const XMM0: u8 = 4;
 const XMM1: u8 = 8;
 const ST0: u8 = 16;
 const LIVE_ALL: u8 = RAX | RDX | XMM0 | XMM1 | ST0;
+/// Not a register: with it the walk starts with AL at 0 ([`Beside::no_al`]).
+const NO_AL: u8 = 32;
 
 /// The bit of a register the walk follows.
 fn result_bit(register: Register) -> u8 {
-    if register.is_st() {
-        return ST0;
-    }
     match register.full_register() {
         Register::RAX => RAX,
         Register::RDX => RDX,
@@ -2321,12 +2716,56 @@ fn overwritten_bit(register: Register) -> u8 {
     }
 }
 
+/// The register an instruction names as its operand and fills with a value
+/// that does not depend on what it held: all bits set (`pcmpeqd xmm0, xmm0`,
+/// `or eax, -1`), or 0 (`and eax, 0`).
+fn same_whatever_it_held(instruction: &Instruction) -> Option<Register> {
+    let register = |operand: u32| {
+        (instruction.op_kind(operand) == OpKind::Register).then(|| instruction.op_register(operand))
+    };
+    let filled = register(0)?;
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let immediate = || {
+        matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate8
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32
+                | OpKind::Immediate32to64
+        )
+        .then(|| instruction.immediate(1))
+    };
+    let ones = match filled.size() {
+        4 => u64::from(u32::MAX),
+        8 => u64::MAX,
+        16 => 0,
+        _ => return None,
+    };
+    let fills = match instruction.mnemonic() {
+        Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd | Mnemonic::Pcmpeqq => {
+            register(1) == Some(filled)
+        }
+        Mnemonic::Or => immediate().is_some_and(|value| value & ones == ones),
+        Mnemonic::And => immediate() == Some(0),
+        _ => false,
+    };
+    fills.then_some(filled)
+}
+
 /// The result registers still live after one instruction; `None` when it
 /// reads one of them, or may.
-fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u8) -> Option<u8> {
+fn step(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    live: u8,
+    beside: Beside,
+) -> Option<u8> {
     let mnemonic = instruction.mnemonic();
     // A `nop` with a memory operand accesses nothing.
-    if matches!(mnemonic, Mnemonic::Nop) {
+    if matches!(mnemonic, Mnemonic::Nop) || fails_fast(instruction) {
         return Some(live);
     }
     // The system call number is in RAX; whatever `syscall` reads, it is a
@@ -2337,10 +2776,17 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
     ) {
         return None;
     }
+    // The low 128 bits stay as they are.
+    if mnemonic == Mnemonic::Vzeroupper {
+        return Some(live);
+    }
+    if let Some(register) = same_whatever_it_held(instruction) {
+        return Some(live & !overwritten_bit(register));
+    }
     let info = factory.info(instruction);
     let mut after = live;
     for used in info.used_registers() {
-        if result_bit(used.register()) & live == 0 {
+        if beside.result_bit(used.register()) & live == 0 {
             continue;
         }
         match used.access() {
@@ -2356,7 +2802,12 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
 
 /// The result registers of `live` that `instruction` reads (or may), for
 /// one [`step`] found reading: a system call reads them all.
-fn read_bits(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u8) -> u8 {
+fn read_bits(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    live: u8,
+    beside: Beside,
+) -> u8 {
     if matches!(
         instruction.mnemonic(),
         Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
@@ -2369,7 +2820,7 @@ fn read_bits(factory: &mut InstructionInfoFactory, instruction: &Instruction, li
             used.access(),
             OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         ) {
-            read |= result_bit(used.register()) & live;
+            read |= beside.result_bit(used.register()) & live;
         }
     }
     read

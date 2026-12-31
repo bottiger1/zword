@@ -731,9 +731,11 @@ pub(crate) fn classify(
                     } else if function.sysv_float_returns {
                         match super::emit::sysv_float_result(function, var, value) {
                             // A load is made for a volatile read nothing
-                            // uses as well.
+                            // uses as well, and two numbers side by side
+                            // are no `double`.
                             super::emit::FloatResult::Certain
-                                if super::emit::from_a_load(function, value) =>
+                                if super::emit::from_a_load(function, value)
+                                    || super::emit::two_halves(function, value) =>
                             {
                                 if !unrendered
                                     && (double == Double::No || double == Double::Argument)
@@ -1002,8 +1004,9 @@ pub(crate) fn classify(
     }
     // A pair whose text cannot show both registers, or a second register
     // cleared for hardening, leaves the same: the result may be the pair.
-    let pair = if let Some(declined) = function.pair_declined {
-        Some(declined.name())
+    let known = (function.result_pair.map(|proof| proof.pair)).or(function.pair_declined);
+    let pair = if let Some(known) = known {
+        Some(known.name())
     } else if function.sysv_float_returns {
         super::return_uses::second_result_register(ir)
             .or_else(|| super::return_uses::hardened_second_register(ir))
@@ -1066,13 +1069,29 @@ pub(crate) fn classify(
             .iter()
             .all(|jump| function.insns.iter().any(|insn| insn.address == *jump))
     });
+    // XMM0 handed to the next function called as its argument (`g(f(x))`):
+    // the function's result, where the function does not leave the register
+    // as it was (`UnreadResult::float_passed`).
+    let passed = match answer {
+        Some(answer)
+            if matches!(double, Double::Value | Double::CallLeft(_))
+                && xmm0.is_none_or(|xmm0| !keeps(function, xmm0)) =>
+        {
+            answer.float_passed.len()
+        }
+        _ => 0,
+    };
     let unread = answer.is_some_and(|answer| {
         answer.unread()
+            && passed == 0
             // A caller returning with XMM0 as the function left it would
             // hand on a double the function wrote there.
             && !(answer.float_handed_on && super::return_uses::writes_float_result(ir))
     });
-    let reads = answer.and_then(|answer| answer.reads.as_ref());
+    let nothing_else = super::return_uses::ResultReads::default();
+    let reads = answer
+        .and_then(|answer| answer.reads.as_ref())
+        .or((passed != 0).then_some(&nothing_else));
     // A caller that reads XMM0 first and RAX after it. Where the function
     // leaves XMM0 as it was, a compiler that sees that (`-fipa-ra`) reads the
     // caller's own value there; where it changes XMM0, the read is of the
@@ -1094,6 +1113,18 @@ pub(crate) fn classify(
     // RAX and another does not, or one the IR does not model), leaves the
     // type unknown, not guessed.
     let rax_set = super::return_uses::writes_dedicated_result(ir);
+    // The result is, or may be, in XMM0 and a second register: callers that
+    // read XMM0 alone take one part of it (`f(x).a`).
+    // So do those of `struct { float x, y; }`, whole in XMM0.
+    let two = pair.is_some_and(|pair| pair != super::return_uses::ResultPair::RaxRdx.name())
+        || xmm0.is_some_and(|xmm0| {
+            function.blocks.iter().any(|block| {
+                matches!(&block.term, Terminator::Return { values, target: None, .. }
+                if values.iter().any(|&(loc, value)| {
+                    loc == RetLoc::Vector(xmm0) && super::emit::two_halves(function, value)
+                }))
+            })
+        });
     let (status, ty, callers) = if unread {
         let registers = if shown { "RAX, RDX or XMM0" } else { "XMM0" };
         // The loader ignores what the functions of its lifecycle arrays
@@ -1112,8 +1143,21 @@ pub(crate) fn classify(
             (ReturnTypeStatus::Inferred, Some("void"), callers)
         }
     } else if let Some(reads) = reads {
-        let (int_read, float_read) = (!reads.integer.is_empty(), !reads.float.is_empty());
+        let (int_read, float_read) = (
+            !reads.integer.is_empty(),
+            !reads.float.is_empty() || (passed != 0 && reads.integer.is_empty()),
+        );
         match (int_read, float_read) {
+            // XMM1 or ST0 alone read after a call: some result, not this
+            // text's.
+            (false, false) if !reads.beside.is_empty() => {
+                (ReturnTypeStatus::Unknown, None, String::new())
+            }
+            (false, true) if two => (
+                ReturnTypeStatus::Unknown,
+                None,
+                float_sites(reads.float.len(), passed),
+            ),
             // RAX shows nothing: only XMM0 may be the result, and no
             // caller reads it or hands it on.
             (false, false) if !shown && !rax_set && reads.handed_on.is_empty() => (
@@ -1136,11 +1180,14 @@ pub(crate) fn classify(
                 Some("integer"),
                 "a call site reads RAX, and the function leaves XMM0 as it was".to_owned(),
             ),
-            (false, true) if double != Double::No => (
-                ReturnTypeStatus::Inferred,
-                Some("double"),
-                sites(reads.float.len(), "XMM0"),
-            ),
+            (false, true) if double != Double::No => {
+                let callers = float_sites(reads.float.len(), passed);
+                let width = answer.and_then(|answer| answer.float_width.bits());
+                match number_type(function, width, shows_float) {
+                    Some(number) => (ReturnTypeStatus::Inferred, Some(number), callers),
+                    None => (ReturnTypeStatus::Unknown, None, callers),
+                }
+            }
             _ => (ReturnTypeStatus::Unknown, None, String::new()),
         }
     } else {
@@ -1186,7 +1233,7 @@ pub(crate) fn classify(
         }
         Double::No => String::new(),
         Double::Argument if !shown => match ty {
-            Some("double") => "its first double argument unchanged".to_owned(),
+            Some("double" | "float") => "its first double argument unchanged".to_owned(),
             Some(_) => "or its first double argument unchanged".to_owned(),
             None => "void, or its first double argument unchanged".to_owned(),
         },
@@ -1361,6 +1408,63 @@ fn sites(count: usize, register: &str) -> String {
         format!("1 call site reads {register}")
     } else {
         format!("{count} call sites read {register}")
+    }
+}
+
+/// `float` or `double`, for a function whose callers read XMM0: as wide as
+/// the numbers its returns show there and as the callers read it
+/// (`callers`). `None` where the two differ or neither says.
+fn number_type(
+    function: &Function,
+    callers: Option<u16>,
+    shows_float: bool,
+) -> Option<&'static str> {
+    let mut shown = None;
+    if shows_float {
+        for block in &function.blocks {
+            let Terminator::Return {
+                values,
+                target: None,
+                ..
+            } = &block.term
+            else {
+                continue;
+            };
+            let Some(value) = super::emit::float_returned(function, values) else {
+                continue;
+            };
+            let Some((_, lane)) = super::emit::shown_float_lane(function, value) else {
+                continue;
+            };
+            if lane == super::calls::FloatLane::Register {
+                continue;
+            }
+            if shown.is_some_and(|bits| bits != lane.bits()) {
+                return None;
+            }
+            shown = Some(lane.bits());
+        }
+    }
+    match (shown, callers) {
+        (Some(shown), Some(callers)) if shown != callers => None,
+        (Some(32), _) | (None, Some(32)) => Some("float"),
+        (Some(64), _) | (None, Some(64)) => Some("double"),
+        _ => None,
+    }
+}
+
+/// The call sites that read XMM0, and those that hand it to the next
+/// function called.
+fn float_sites(read: usize, passed: usize) -> String {
+    let passed = match passed {
+        0 => None,
+        1 => Some("1 call site passes XMM0 on as an argument".to_owned()),
+        count => Some(format!("{count} call sites pass XMM0 on as an argument")),
+    };
+    match (read, passed) {
+        (0, Some(passed)) => passed,
+        (_, None) => sites(read, "XMM0"),
+        (_, Some(passed)) => format!("{}, {passed}", sites(read, "XMM0")),
     }
 }
 
