@@ -1,4 +1,4 @@
-//! Variables a jump comes past (the readable view).
+//! Variables a jump comes past.
 //!
 //! ```c
 //! if (n == 0) goto done;
@@ -10,7 +10,8 @@
 //! C++ has no jump into the scope of a variable with an initialiser, and a
 //! `case` label behind one in its `switch` is such a jump. The variable is
 //! declared without a value before the first of these jumps, in the block that
-//! holds them all, and its line gives it the value:
+//! holds them all, and its line gives it the value (the readable view; the
+//! printer declares it at the top of the function, [`names`]):
 //!
 //! ```c
 //! uint32_t v3;
@@ -102,16 +103,9 @@ pub(super) fn apply(lines: &mut Vec<String>) {
         }
         let mut left = MOST;
         for line in range {
-            let Some(found) = declared(&lines[line], &body.code[line], line) else {
+            let Some((found, own)) = come_past(&lines[line], &body, &jumps, line) else {
                 continue;
             };
-            let own = Scope {
-                block: body.inside[line],
-                from: line + 1,
-            };
-            if !jumps.iter().any(|jump| body.past(own, jump)) {
-                continue;
-            }
             if left == 0 {
                 return;
             }
@@ -159,6 +153,37 @@ pub(super) fn apply(lines: &mut Vec<String>) {
     *lines = new;
 }
 
+/// The names of the variables jumps come past in `lines`, the lines between
+/// the braces of a function. The printer declares these at its top.
+pub(super) fn names<T: AsRef<str>>(lines: &[T]) -> Vec<String> {
+    let jumps = |line: &T| line.as_ref().contains("goto ") || line.as_ref().contains("case ");
+    if !lines.iter().any(jumps) {
+        return Vec::new();
+    }
+    let body = Body::of(lines, 0..lines.len());
+    let Some((body, jumps)) = body.and_then(|body| {
+        let jumps = jumps_of(&body, 0..lines.len())?;
+        Some((body, jumps))
+    }) else {
+        return Vec::new();
+    };
+    (0..lines.len())
+        .filter_map(|line| come_past(lines[line].as_ref(), &body, &jumps, line))
+        .map(|(found, _)| body.code[found.line][found.name].to_owned())
+        .collect()
+}
+
+/// The variable `line` declares and its scope, if a jump comes past it.
+fn come_past(text: &str, body: &Body, jumps: &[Jump], line: usize) -> Option<(Declared, Scope)> {
+    let own = Scope {
+        block: body.inside[line],
+        from: line + 1,
+    };
+    let past = |jump| body.past(own, jump);
+    let found = declared(text, &body.code[line], line)?;
+    jumps.iter().any(past).then_some((found, own))
+}
+
 /// `uint32_t v3, v5;`: one line for each type, in the order they come.
 fn declarations(lines: &[String], all: &[Declared]) -> Vec<String> {
     let mut texts: Vec<(&str, String)> = Vec::new();
@@ -186,7 +211,7 @@ fn declarations(lines: &[String], all: &[Declared]) -> Vec<String> {
 
 impl Body {
     /// `None` where the brackets of the lines `range` do not match.
-    fn of(lines: &[String], range: Range<usize>) -> Option<Self> {
+    fn of<T: AsRef<str>>(lines: &[T], range: Range<usize>) -> Option<Self> {
         let mut body = Self {
             code: vec![String::new(); lines.len()],
             inside: vec![None; lines.len()],
@@ -196,7 +221,7 @@ impl Body {
         };
         let mut open = Vec::new();
         for at in range {
-            let mut code = Scan::of(&lines[at]).code();
+            let mut code = Scan::of(lines[at].as_ref()).code();
             code.truncate(code.find("//").unwrap_or(code.len()));
             let text = code.trim();
             if text.starts_with('}') {

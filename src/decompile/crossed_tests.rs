@@ -1,7 +1,7 @@
 //! Expected texts are written by hand from C++: a jump may not come into the
 //! scope of a variable past its initialiser ([stmt.dcl]).
 
-use super::apply;
+use super::{apply, names};
 
 fn function(body: &str) -> Vec<String> {
     let mut lines = vec!["uint32_t f(uint32_t n, uint32_t *p) {".to_owned()];
@@ -370,4 +370,33 @@ done:
 done:
     return 0;",
     );
+}
+
+#[test]
+fn the_printer_is_told_the_names() {
+    let text = function(
+        "
+    uint64_t v9 = p[0];
+    switch (n) {
+    case 1:
+        uint32_t v1 = p[1];
+        p[2] = v1;
+        break;
+    default:
+        uint32_t v2 = p[3];
+        p[4] = v2;
+        if (v2 == 0) goto done;
+        break;
+    }
+    if (n == 7) {
+        uint32_t v3 = p[5];
+        p[6] = v3;
+    }
+    uint32_t v4 = p[7];
+done:
+    return v9;",
+    );
+    assert_eq!(names(&text[1..text.len() - 1]), ["v1", "v4"]);
+    // The brace that ends the function matches none of its lines.
+    assert!(names(&text[1..]).is_empty());
 }

@@ -1300,6 +1300,25 @@ impl Printer<'_> {
         }
     }
 
+    /// Have the variables a jump comes past (`crossed`) declared at the top
+    /// too: C++ has no jump past an initialiser into the scope behind it.
+    fn note_crossed(&mut self) {
+        // The last line is the brace that ends the function.
+        let end = self.lines.len().saturating_sub(1);
+        let body: Vec<&str> = (self.lines.get(self.header_end..end).into_iter().flatten())
+            .map(|line| line.text.as_str())
+            .collect();
+        let numbers: std::collections::HashSet<u32> = super::crossed::names(&body)
+            .iter()
+            .filter_map(|name| name.strip_prefix('v')?.parse().ok())
+            .collect();
+        for (slot, number) in self.names.iter().enumerate() {
+            if *number != 0 && numbers.contains(number) {
+                self.escaped[slot] = true;
+            }
+        }
+    }
+
     /// Declare a join or hoisted variable after the header, unless the
     /// text already declared it.
     fn declare_at_top(&mut self, var: VarIx) {
@@ -1468,9 +1487,9 @@ impl Printer<'_> {
         let info = self.tree.vars[var as usize];
         // A variable declared once for the whole function is declared at
         // its first assignment when that is the first time the text names
-        // it and stands in the function's own block; anywhere else it is
-        // declared after the header.
-        if self.open_blocks.len() > 1 {
+        // it and stands in the function's own block; anywhere else, and
+        // where a jump comes past it, it is declared after the header.
+        if self.open_blocks.len() > 1 || self.hoisted.get(var as usize) == Some(&true) {
             self.declare_at_top(var);
         }
         self.named(var);
@@ -10962,6 +10981,7 @@ fn emit_tree(
     if !printer.ride_failed.is_empty() {
         return Ok(Printed::Unridden(printer.ride_failed));
     }
+    printer.note_crossed();
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
         let (hoisted, plan) = {
