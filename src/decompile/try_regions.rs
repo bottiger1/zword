@@ -35,11 +35,14 @@ use super::tokens::TokenKind;
 /// Types named in one region's description, at most.
 const MAX_NAMED: usize = 8;
 
+/// What [`Region::keyword`] may be.
+pub(crate) const KEYWORDS: [&str; 3] = ["try", "__try", "catch-all"];
+
 /// One protected region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Region {
     pub number: usize,
-    /// `try` or `__try`.
+    /// `try`, `__try` or `catch-all`, one of [`KEYWORDS`].
     pub keyword: &'static str,
     pub ranges: Vec<Range<u64>>,
     /// Where exceptions from its calls go, for the marker lines.

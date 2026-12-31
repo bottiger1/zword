@@ -1642,10 +1642,19 @@ const WITH_PAD: [&str; 2] = [
 
 #[track_caller]
 fn with_pads(pads: &[&str], changes: bool) {
+    copies_with_pads("h(b);", pads, changes);
+}
+
+/// [`with_pads`] where `call` is the end of both arms.
+#[track_caller]
+fn copies_with_pads(call: &str, pads: &[&str], changes: bool) {
     const HEAD: &str = "uint32_t f(uint32_t a, uint32_t b) {";
     // A label stands one level out.
     let text = |body: &str| {
-        let mut lines = function(HEAD, &body.replace("    L_30:", "L_30:"));
+        let mut lines = function(
+            HEAD,
+            &body.replace("    L_30:", "L_30:").replace("h(b);", call),
+        );
         lines.extend(pads.iter().flat_map(|code| pad(code)));
         lines
     };
@@ -1667,29 +1676,44 @@ fn a_landing_pad_that_names_nothing_of_the_function_stays_behind_it() {
 }
 
 #[test]
-fn a_landing_pad_that_names_something_of_the_function_keeps_the_text() {
+fn a_landing_pad_that_names_what_the_copies_name_keeps_the_text() {
     // The value the function left in its variable.
-    with_pads(&["    drop(v1);"], false);
-    with_pads(&["    drop(rbx);", "    drop(v1);"], false);
+    copies_with_pads("h(v1);", &["    drop(v1);"], false);
+    copies_with_pads("h(v1);", &["    drop(rbx);", "    drop(v1);"], false);
     // One routine's own `v1` is none of the next, nor one in a block of the
     // code behind that.
-    with_pads(
+    copies_with_pads(
+        "h(v1);",
         &["    uint64_t v1 = rax;\n    drop(v1);", "    drop(v1);"],
         false,
     );
-    with_pads(
+    copies_with_pads(
+        "h(v1);",
         &[
             "    if (rbx != 0) {\n        uint64_t v1 = rax;\n        drop(v1);\n    }\n    drop(v1);",
         ],
         false,
     );
-    with_pads(&["    drop(v1);\n    uint64_t v1 = rax;"], false);
+    copies_with_pads("h(v1);", &["    drop(v1);\n    uint64_t v1 = rax;"], false);
     // One place of the frame, though both declare it.
-    with_pads(&["    uint32_t local_40;\n    drop(local_40);"], false);
+    copies_with_pads(
+        "h(local_40);",
+        &["    uint32_t local_40;\n    drop(local_40);"],
+        false,
+    );
     // A parameter with another value than the caller's.
     with_pads(&["    drop(b);"], false);
     // A jump back into the function.
     with_pads(&["    goto L_30;"], false);
+}
+
+/// The lines that name the variable stay as they are and where they are: at
+/// each call it holds what it held.
+#[test]
+fn a_landing_pad_may_name_a_variable_whose_lines_stay() {
+    with_pads(&["    drop(v1);"], true);
+    with_pads(&["    uint32_t local_40;\n    drop(local_40);"], true);
+    with_pads(&["    drop(v1);", "    drop(rbx);"], true);
 }
 
 /// Two calls whose exceptions run different cleanups stay two calls, the

@@ -29,11 +29,14 @@
 //!   same loop or `switch`;
 //! * of at most [`MAX_TAIL`] lines, none of them a loop, a `switch`, a jump, a
 //!   label or a line of its own for a remark;
-//! * where each name in it is the same variable at both places.
+//! * where each name in it is the same variable at both places, and each call
+//!   stands in the same marked regions ([`super::region_marks`]).
 
 use std::collections::HashMap;
 
 use super::guesses::{closing, code_ranges, declaration, ident_byte, in_code};
+use super::region_marks;
+use super::unread_text::parameter_names;
 
 /// Lines of a tail written again.
 const MAX_TAIL: usize = 6;
@@ -98,13 +101,38 @@ pub(super) fn apply(lines: &mut Vec<String>) {
     if lines.len() > MAX_LINES || !lines.iter().any(|line| line.contains("goto ")) {
         return;
     }
+    in_front_of_pads(lines, rewritten);
+}
+
+/// Put what `rewrite` makes of the header and body of the function `lines` in
+/// place of the body, where the landing pads behind it allow it
+/// ([`super::equal_ends::Shared`]).
+fn in_front_of_pads(
+    lines: &mut Vec<String>,
+    rewrite: impl Fn(&str, &[String]) -> Option<Vec<String>>,
+) {
     let Some(at) = declaration(lines) else {
         return;
     };
-    if let Some(body) = rewritten(&lines[at], &lines[at + 1..]) {
+    let Some(end) = lines[at..].iter().position(|line| line == "}") else {
+        return;
+    };
+    let behind = lines.split_off(at + end + 1);
+    let header = &lines[at];
+    let old = &lines[at + 1..];
+    let body = rewrite(header, old).filter(|new| {
+        behind.is_empty()
+            || tree_of(header, old)
+                .and_then(|tree| {
+                    super::equal_ends::Shared::of(&tree, &parameter_names(header), &behind)
+                })
+                .is_some_and(|shared| shared.kept(old, new))
+    });
+    if let Some(body) = body {
         lines.truncate(at + 1);
         lines.extend(body);
     }
+    lines.extend(behind);
 }
 
 /// Leave out each `goto L;` behind which control runs on to `L:` anyway, over
@@ -114,13 +142,7 @@ pub(super) fn drop_jumps_to_next(lines: &mut Vec<String>) {
     if lines.len() > MAX_LINES || !lines.iter().any(|line| line.contains("goto ")) {
         return;
     }
-    let Some(at) = declaration(lines) else {
-        return;
-    };
-    if let Some(body) = without_jumps_to_next(&lines[at], &lines[at + 1..]) {
-        lines.truncate(at + 1);
-        lines.extend(body);
-    }
+    in_front_of_pads(lines, without_jumps_to_next);
 }
 
 fn without_jumps_to_next(header: &str, lines: &[String]) -> Option<Vec<String>> {
@@ -185,7 +207,11 @@ pub(super) fn tree_of(header: &str, lines: &[String]) -> Option<Vec<Item>> {
 }
 
 fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
-    let mut tree = tree_of(header, lines)?;
+    let mut lines = lines.to_vec();
+    if !region_marks::mark(&mut lines) {
+        return None;
+    }
+    let mut tree = tree_of(header, &lines)?;
     let mut jumps = HashMap::new();
     count_jumps(&tree, &mut jumps);
     let mut labels = Vec::new();
@@ -203,6 +229,7 @@ fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
     let done = |tree: &[Item]| {
         let mut out = printed(tree);
         out.push("}".to_owned());
+        out.iter_mut().for_each(region_marks::unmark);
         out
     };
     let copied = copied(&tree, gives_nothing(header));
@@ -220,9 +247,9 @@ fn copied(tree: &[Item], void: bool) -> Option<Vec<Item>> {
     for _ in 0..jumps.values().sum() {
         let mut sites = Vec::new();
         find_jumps(&tree, &mut Vec::new(), &mut sites);
-        tree = sites
-            .iter()
-            .find_map(|(path, index, label)| replaced(&tree, path, *index, label, void))?;
+        tree = sites.iter().find_map(|(path, index, label)| {
+            replaced(&tree, path, *index, label, void).filter(|next| region_marks::held(next))
+        })?;
         if printed(&tree).len() + 1 > most {
             return None;
         }

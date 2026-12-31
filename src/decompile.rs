@@ -151,6 +151,7 @@ pub mod quiet;
 mod quiet_tests;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
+mod region_marks;
 pub(crate) mod register_flow;
 pub mod remainder_branches;
 pub(crate) mod resource_calls;

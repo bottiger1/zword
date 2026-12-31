@@ -370,7 +370,7 @@ fn calls(
 
 /// The callees of the calls in the code of `line`, each with the place behind
 /// its `(`, or none for a call without one.
-fn callees(line: &str) -> Vec<(String, Option<usize>)> {
+pub(super) fn callees(line: &str) -> Vec<(String, Option<usize>)> {
     let ranges = code_ranges(line);
     let bytes = line.as_bytes();
     let mut found = Vec::new();

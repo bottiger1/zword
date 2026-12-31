@@ -804,3 +804,65 @@ L_10:
         );
     }
 }
+
+/// A function with landing pads: the texts behind it stay, and a tail is not
+/// written again where they name a variable of it or the label.
+#[test]
+fn a_tail_is_written_again_in_front_of_landing_pads() {
+    const BEFORE: &str = "
+    uint32_t v1, v2;
+    if (a != 0) {
+        v1 = g(a);
+        if (v1 == 0xffff) goto L_10;
+        h(v1);
+        v2 = 1;
+    } else {
+        v1 = 7;
+    L_10:
+        k(b);
+        v2 = 2;
+    }
+    return v2;
+";
+    const AFTER: &str = "
+    uint32_t v1, v2;
+    if (a != 0) {
+        v1 = g(a);
+        if (v1 == 0xffff) {
+            k(b);
+            v2 = 2;
+        } else {
+            h(v1);
+            v2 = 1;
+        }
+    } else {
+        v1 = 7;
+        k(b);
+        v2 = 2;
+    }
+    return v2;
+";
+    let with = |body: &str, code: &str| {
+        let mut lines = function(INT, body);
+        lines.push("// landing pad 0x40 (cleanup)".to_owned());
+        lines.extend(function(
+            "void landing_pad_40() {",
+            &format!("\n    {code}"),
+        ));
+        lines
+    };
+    let check = |code: &str, after: &str| {
+        let mut lines = with(BEFORE, code);
+        apply(&mut lines);
+        assert_eq!(lines, with(after, code), "{code}");
+    };
+    check("drop(rbx);", AFTER);
+    // Its own `v2`.
+    check("uint64_t v2 = drop(rbx);", AFTER);
+    // What `v2 = 2;` writes, twice then.
+    check("drop(v2);", BEFORE);
+    // `if (v1 == 0xffff) {` is another line than the one with the jump.
+    check("drop(v1);", BEFORE);
+    check("goto L_10;", BEFORE);
+    check("__continue_in_body(0x10);", BEFORE);
+}

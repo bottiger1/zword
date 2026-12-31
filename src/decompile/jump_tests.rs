@@ -73,7 +73,7 @@ fn joined_by(tree: &mut Vec<Item>, late: Late<'_>) -> bool {
                 join.late = late;
                 join.room = LATE;
             }
-            made(tree, path, *index, &join)
+            made(tree, path, *index, &join).filter(|next| super::region_marks::held(next))
         });
         let Some(next) = next else {
             break;
