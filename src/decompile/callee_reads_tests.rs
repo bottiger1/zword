@@ -2020,7 +2020,7 @@ fn a_way_without_a_call_hands_a_register_on() {
             ir.blocks.push(one);
         }
         ir.entry = blocks[0].0;
-        let found = register_flow::passed_on(&ir, X64);
+        let found = register_flow::passed_on(&ir, X64, |_| None);
         assert!(!found.open && found.lost == 0);
         found.to
     };
@@ -2092,11 +2092,13 @@ fn a_way_without_a_call_hands_a_register_on() {
     assert!(takes(Destination::Function(0x4000), None, None));
     assert!(takes(Destination::Function(0x3000), None, None));
     // Through a pointer to a function of three, of two, of three whose last is a
-    // number in XMM2, of a type not known.
+    // number in XMM2.
     let slot = Destination::Slot(0x7000);
     assert!(takes(slot, None, Some(7)) && !takes(slot, None, Some(3)));
     assert!(!takes(slot, None, Some(3 | 4 << FLOAT_READS_SHIFT)));
-    assert!(!takes(slot, None, None) && !takes(Destination::Unknown, None, None));
+    // One at a known place of which nothing says what it takes, and one from
+    // nowhere known.
+    assert!(takes(slot, None, None) && !takes(Destination::Unknown, None, None));
     // It points to a function that reads the third register, or to an import
     // that is declared to take three arguments, or two.
     assert!(takes(slot, Some(Bound::Function(0x4000)), None));
@@ -2134,7 +2136,8 @@ fn a_format_says_what_a_variadic_function_takes_of_a_callee() {
                 })
             },
             |_| None,
-            &|_| None,
+            // Of 0x3000 the prototype says that the first parameter is named.
+            &|to| (to == Destination::Function(0x3000)).then_some(14 | 14 << FLOAT_READS_SHIFT),
             |at| asked.filter(|_| at == TEXT),
         )
     };
@@ -2144,6 +2147,67 @@ fn a_format_says_what_a_variadic_function_takes_of_a_callee() {
     assert!(takes(0x1000, None, None) && takes(0x1000, Some(TEXT), None));
     // The function that is called gives it to the variadic one itself.
     assert!(takes(0x2000, Some(TEXT), Some(0)));
+
+    // `say(int, const char *, ...)`: the second is the format, and a text in
+    // the first or the third register says nothing where that is not known.
+    let second = |texts: [Option<u64>; 4], named: u32| {
+        let hands = BodyReads {
+            passed_on: PassedOn {
+                to: vec![(Destination::Function(0x3000), 8, 8)],
+                texts: vec![(0x3000, texts)],
+                ..PassedOn::default()
+            },
+            ..BodyReads::default()
+        };
+        takes_past(
+            0x1000,
+            3,
+            |at| {
+                Some(match at {
+                    0x1000 => BodyReads {
+                        forwarded: vec![(0x2000, 8)],
+                        ..BodyReads::default()
+                    },
+                    0x2000 => hands.clone(),
+                    _ => BodyReads {
+                        variadic_registers: 15,
+                        variadic_saves: 15,
+                        ..BodyReads::default()
+                    },
+                })
+            },
+            |_| None,
+            &|to| (to == Destination::Function(0x3000)).then_some(15 & !((1 << named) - 1)),
+            |at| Some((at - TEXT) as usize).filter(|&count| count < 9),
+        )
+    };
+    let text = |count: u64| Some(TEXT + count);
+    assert!(!second([None, text(0), None, None], 2) && !second([None, text(1), None, None], 2));
+    assert!(second([None, text(2), None, None], 2));
+    assert!(second([text(0), None, None, None], 2) && second([None, None, text(0), None], 2));
+    assert!(second([text(9), text(0), None, None], 2));
+    // Nothing says which parameter is the format.
+    assert!(second([text(0), None, None, None], 0));
+}
+
+/// A format of characters of two bytes asks for what it says, not for what its
+/// first byte does.
+#[test]
+fn a_wide_format_is_read_as_one() {
+    let wide = |text: &str| -> Vec<u8> {
+        (text.encode_utf16().chain([0]))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    assert_eq!(text_conversions(&wide("%d %d")), Some(2));
+    assert_eq!(text_conversions(&wide("no")), Some(0));
+    assert_eq!(text_conversions(b"%d %d %s\0\0\0\0"), Some(3));
+    assert_eq!(text_conversions(b"x\0\0\0"), Some(0));
+    // U+6162 is "ba" as one byte each.
+    assert_eq!(text_conversions(&wide("\u{6162} %d")), Some(1));
+    // Neither ends, and no text of one byte.
+    assert_eq!(text_conversions(b"%d"), None);
+    assert_eq!(text_conversions(b"\xff\xfe%\0\0\0"), None);
 }
 
 /// The places a pointer that is called may come from.
@@ -2169,7 +2233,11 @@ fn a_pointer_loaded_first_is_known_by_its_place() {
             ir.blocks.push(one);
         }
         ir.entry = blocks[0].0;
-        let found = register_flow::passed_on(&ir, CallConvention::MicrosoftX64);
+        let found = register_flow::passed_on(&ir, CallConvention::MicrosoftX64, |to| match to {
+            Destination::Slot(0x8000) => Some(Guard::Dispatch),
+            Destination::Slot(0x8008) => Some(Guard::Check),
+            _ => None,
+        });
         assert!(!found.open);
         (found.to.iter())
             .filter(|(_, from, _)| *from == 4)
@@ -2196,6 +2264,14 @@ fn a_pointer_loaded_first_is_known_by_its_place() {
     // the pointer there points to, at no known place.
     let member = through(&[(0x1000, &["488b0500010000", "488b4008", "ffe0"], &[])]);
     assert_eq!(member, [Destination::Unknown]);
+    // lea rax, [rip + 0x100]; call rax: the function itself.
+    let itself = through(&[(0x1000, &["488d0500010000", "ffe0"], &[])]);
+    assert!(itself.contains(&Destination::Function(0x1107)));
+    // mov rax, [rip + 0x100]; jmp [0x8000], the dispatch slot of Control Flow
+    // Guard: the jump is one through RAX, and none to what the slot holds.
+    let guarded = through(&[(0x1000, &["488b0500010000", "ff25f36f0000"], &[])]);
+    assert!(guarded.contains(&slot(0x1107)) && guarded.contains(&Destination::Unknown));
+    assert!(!guarded.contains(&slot(0x8000)), "{guarded:?}");
 }
 
 #[test]

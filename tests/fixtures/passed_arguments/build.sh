@@ -102,6 +102,13 @@ msvc)
             /INCREMENTAL:NO /OPT:ICF /OPT:REF
     done
     rm -f surplus.obj surplus_types.pdb surplus_o*.lib surplus_o*.exp
+    for level in 1 2; do
+        cl /nologo /O$level /Gy /Zi /LD /GS- /GR- /guard:cf /Brepro guarded.cpp \
+            /Fe:guarded_o$level.dll /Fd:guarded_types.pdb /link /DEBUG \
+            /PDB:guarded_o$level.pdb /PDBALTPATH:guarded_o$level.pdb /Brepro /NOENTRY \
+            /NODEFAULTLIB /INCREMENTAL:NO /OPT:ICF /OPT:REF
+    done
+    rm -f guarded.obj guarded_types.pdb guarded_o*.lib guarded_o*.exp
     cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
     cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
     rm -f numbers.obj numbers*.lib numbers*.exp

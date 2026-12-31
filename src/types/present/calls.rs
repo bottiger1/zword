@@ -1854,14 +1854,20 @@ impl Context<'_> {
     }
 
     /// The argument registers a call that goes `to` there hands over, bits as in
-    /// `BodyReads::direct`: all to a function whose prototype ends in `...`, of
-    /// any other its code says; through a pointer by the type a PDB gives the
-    /// global there, a table or a structure that holds the pointer included.
+    /// `BodyReads::direct`: those past the named parameters to a function whose
+    /// prototype ends in `...`, of any other its code says; through a pointer by
+    /// the type a PDB gives the global there, a table or a structure that holds
+    /// the pointer included. `None` where that is not known.
     fn stated_taken(&self, to: Destination) -> Option<u32> {
         let slot = match to {
             Destination::Function(callee) => {
-                let variadic = self.stated_signature(callee)?.variadic;
-                return variadic.then_some(u32::MAX);
+                const REGISTERS: usize = 4;
+                let signature = self.stated_signature(callee)?;
+                let named = (self.hidden_return(&signature))
+                    .map(|hidden| signature.params.len() + usize::from(hidden.is_some()))
+                    .unwrap_or(0);
+                let open = (named..REGISTERS).fold(0, |all, at| all | 1 << at);
+                return (signature.variadic).then_some(open | open << FLOAT_READS_SHIFT);
             }
             Destination::Slot(slot) => slot,
             Destination::Unknown => return None,
@@ -1872,7 +1878,8 @@ impl Context<'_> {
     }
 
     /// See [`Self::stated_taken`]: what any of the pointers `offset` bytes into
-    /// a `ty` takes, which are several in a union.
+    /// a `ty` takes, which are several in a union; `None` where one is of no
+    /// type that says so.
     fn taken_through(&self, ty: &Ty, offset: u64, depth: usize) -> Option<u32> {
         const REGISTERS: usize = 4;
         const MAX_DEPTH: usize = 16;
@@ -1888,11 +1895,11 @@ impl Context<'_> {
                     return Some(u32::MAX);
                 }
                 // A result in memory goes by an address in the first register.
-                let hidden = self.hidden_return(&signature).ok()?.map(|_| false);
-                let numbers = signature.params.iter().map(|(_, ty)| self.floating(ty));
-                Some(
-                    (hidden
-                        .into_iter()
+                // Where it is not known to, the registers of both count.
+                let hidden = self.hidden_return(&signature);
+                let taken = |hidden: bool| {
+                    let numbers = signature.params.iter().map(|(_, ty)| self.floating(ty));
+                    ((hidden.then_some(false).into_iter())
                         .chain(numbers)
                         .take(REGISTERS)
                         .enumerate())
@@ -1904,8 +1911,12 @@ impl Context<'_> {
                                 0
                             }
                     })
-                    .fold(0, |all, one: u32| all | one),
-                )
+                    .fold(0, |all, one: u32| all | one)
+                };
+                Some(match hidden {
+                    Ok(hidden) => taken(hidden.is_some()),
+                    Err(()) => taken(false) | taken(true),
+                })
             }
             Ty::Array { of, .. } => {
                 let size = self.size_of(&of).filter(|&size| size > 0)?;
@@ -1917,8 +1928,8 @@ impl Context<'_> {
                     let size = self.size_of(&field.ty);
                     size.is_none_or(|size| offset - field.offset < size)
                 })
-                .filter_map(|field| self.taken_through(&field.ty, offset - field.offset, depth + 1))
-                .reduce(|all, one| all | one),
+                .map(|field| self.taken_through(&field.ty, offset - field.offset, depth + 1))
+                .reduce(|all, one| Some(all? | one?))?,
             _ => None,
         }
     }

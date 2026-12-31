@@ -1025,3 +1025,36 @@ fn values_past_a_prototype_are_no_arguments() {
         assert_eq!(given, read, "{file}: {whole}");
     }
 }
+
+/// A call by Control Flow Guard's dispatch routine is a call through the pointer
+/// in RAX, and a wide format has the conversions it shows: the third value the
+/// source gives is used by the callees named `gives_`, not by the others.
+#[test]
+fn a_guarded_call_and_a_wide_format_take_what_they_are_given() {
+    for file in ["guarded_o1.dll", "guarded_o2.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for flags in [&["--readable"][..], &[]] {
+            let given = |function: String, callee: String| {
+                let text = fixture.typed(&function, flags);
+                let mut given = lists(&text, &callee);
+                assert_eq!(given.len(), 1, "{file} {function}: {text}");
+                (given.remove(0).len(), text)
+            };
+            for name in [
+                "loaded", "tail", "element", "entry", "kept", "untyped", "chain", "wide",
+            ] {
+                let (count, text) = given(format!("gives_{name}"), format!("past_{name}"));
+                let told = !flags.is_empty()
+                    && text.lines().any(|line| {
+                        line.starts_with("// assumes:")
+                            && line.contains("though their code does not show it: past_")
+                    });
+                assert!(count >= 3 || told, "{file} {name} {flags:?}: {text}");
+            }
+            for name in ["pair", "brief"] {
+                let (count, text) = given(format!("leaves_{name}"), format!("past_{name}"));
+                assert_eq!(count, 2, "{file} {name} {flags:?}: {text}");
+            }
+        }
+    }
+}

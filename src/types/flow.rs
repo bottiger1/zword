@@ -5370,14 +5370,24 @@ impl World for Stored<'_> {
             };
             Some(read(false).or_else(|| read(true))?.0)
         };
-        let slot = |slot| self.slot_target(slot, CONVENTION);
+        // The compiler had the declaration of an import that nothing here
+        // knows, and would have given it what it takes.
+        let imported = |slot| {
+            let Ok(Ok((_, image))) = self.session.image() else {
+                return false;
+            };
+            image
+                .pe_import_index()
+                .is_ok_and(|index| index.is_some_and(|index| index.get(&slot).is_some()))
+        };
+        let slot = |slot| {
+            self.slot_target(slot, CONVENTION)
+                .or_else(|| imported(slot).then_some(callee_reads::Bound::Takes(0)))
+        };
         let conversions = |address| {
             const LONGEST: usize = 4096;
             let (bytes, _) = self.string_at(address, LONGEST)?;
-            let end = bytes.iter().position(|&byte| byte == 0)?;
-            Some(crate::decompile::calls::conversions(
-                std::str::from_utf8(&bytes[..end]).ok()?,
-            ))
+            callee_reads::text_conversions(&bytes)
         };
         abi == "win64" && !callee_reads::takes_past(entry, first, read, slot, stated, conversions)
     }

@@ -116,7 +116,7 @@ pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention)
 /// jumps to a pointer in RAX through: the loader's slot, a stub that jumps
 /// through it, or `jmp rax`, which the slot holds in the file. Its callers
 /// know nothing of the target.
-fn dispatches_pointer(image: &Image, at: u64) -> bool {
+pub(super) fn dispatches_pointer(image: &Image, at: u64) -> bool {
     if image.info.format != "pe" {
         return false;
     }

@@ -1212,6 +1212,20 @@ pub struct PassedOn {
     /// An instruction does not decode, or more addresses than are followed
     /// stand for the pointers called through: nothing is known.
     pub open: bool,
+    /// Registers that every way hands to Control Flow Guard's dispatch routine
+    /// by a jump to its address.
+    pub dispatched: u32,
+}
+
+/// A routine of Control Flow Guard, for [`passed_on`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// Goes on to the function in RAX with everything else as it came: a call
+    /// of it is that function's.
+    Dispatch,
+    /// Looks at the pointer in RCX and returns with every argument register as
+    /// it came.
+    Check,
 }
 
 /// Addresses of data followed in one function ([`Pointers`]).
@@ -1381,8 +1395,13 @@ impl Pointers {
 /// call on another way, round a loop, through one case of a switch. A call is
 /// taken to leave nothing in the registers `convention` lets it destroy,
 /// so a value counts only where a way without a call before leads to the place
-/// (or it was kept in a register that calls preserve).
-pub fn passed_on(ir: &FunctionIr, convention: CallConvention) -> PassedOn {
+/// (or it was kept in a register that calls preserve). What `guard` knows as
+/// Control Flow Guard's is no destination of its own.
+pub fn passed_on(
+    ir: &FunctionIr,
+    convention: CallConvention,
+    guard: impl Fn(Destination) -> Option<Guard>,
+) -> PassedOn {
     const COUNT: usize = 24;
     let mut found = PassedOn::default();
     let general = argument_registers(convention);
@@ -1420,13 +1439,27 @@ pub fn passed_on(ir: &FunctionIr, convention: CallConvention) -> PassedOn {
     held_in[first] = Some((entry, Sources::default()));
     let mut pointers = Pointers::new();
     let mut work = vec![first];
+    let destination = |step: &Step<'_>, successors: &[u64]| match &step.call {
+        Some((Callee::Direct(address), _)) => Some(Destination::Function(*address)),
+        Some((Callee::Slot(slot), _)) => Some(Destination::Slot(*slot)),
+        Some((Callee::Unseen, _)) => Some(Destination::Unknown),
+        None => leaves(step, successors, &inside).map(|to| match to {
+            Some(address) => Destination::Function(address),
+            None if step.decoded.is_ip_rel_memory_operand() => {
+                Destination::Slot(step.decoded.ip_rel_memory_address())
+            }
+            None => Destination::Unknown,
+        }),
+    };
+    let mut guards = BTreeMap::new();
     // Only a call or jump through a register or a computed address asks.
-    let asked = (code.iter().zip(&ir.blocks)).any(|(steps, block)| {
-        steps.iter().any(|step| match &step.call {
-            Some((callee, _)) => matches!(callee, Callee::Unseen),
-            None => leaves(step, &block.successors, &inside) == Some(None),
-        })
-    });
+    let mut asked = false;
+    for (steps, block) in code.iter().zip(&ir.blocks) {
+        for to in (steps.iter()).filter_map(|step| destination(step, &block.successors)) {
+            let guard = *guards.entry(to).or_insert_with(|| guard(to));
+            asked |= to == Destination::Unknown || guard == Some(Guard::Dispatch);
+        }
+    }
     // Bits are only ever added to what a block starts with.
     while let Some(position) = work.pop() {
         let Some((mut held, mut sources)) = held_in[position] else {
@@ -1435,22 +1468,33 @@ pub fn passed_on(ir: &FunctionIr, convention: CallConvention) -> PassedOn {
         let block = &ir.blocks[position];
         let mut given = [None; COUNT];
         for step in &code[position] {
-            let out = match &step.call {
-                Some((Callee::Direct(address), _)) => Some(Destination::Function(*address)),
-                Some((Callee::Slot(slot), _)) => Some(Destination::Slot(*slot)),
-                Some((Callee::Unseen, _)) => Some(Destination::Unknown),
-                None => leaves(step, &block.successors, &inside).map(|to| match to {
-                    Some(address) => Destination::Function(address),
-                    None if step.decoded.is_ip_rel_memory_operand() => {
-                        Destination::Slot(step.decoded.ip_rel_memory_address())
-                    }
-                    None => Destination::Unknown,
-                }),
+            let mut out = destination(step, &block.successors);
+            let guard = out.and_then(|to| guards.get(&to).copied().flatten());
+            if guard == Some(Guard::Check) && step.call.is_some() {
+                // It looks at the pointer in RCX, and leaves every argument
+                // register as it is for the call that follows.
+                given = [None; COUNT];
+                continue;
+            }
+            let through = match guard {
+                // The call is one through RAX.
+                Some(Guard::Dispatch) => {
+                    out = Some(Destination::Unknown);
+                    Some((sources.loaded[0], sources.addresses[0]))
+                }
+                _ if out == Some(Destination::Unknown) => {
+                    let register = (step.decoded.op0_kind() == OpKind::Register)
+                        .then(|| general_number(step.decoded.op0_register()))
+                        .flatten();
+                    let from = pointers.through(&step.decoded, &sources);
+                    Some((from, register.map_or(0, |at| sources.addresses[at])))
+                }
+                _ => None,
             };
             let mut goes = Vec::from_iter(out);
-            if out == Some(Destination::Unknown) {
-                let from = pointers.through(&step.decoded, &sources);
+            if let Some((from, itself)) = through {
                 goes.extend(pointers.listed(from).map(Destination::Slot));
+                goes.extend(pointers.listed(itself).map(Destination::Function));
             }
             for callee in goes {
                 to.extend(

@@ -286,6 +286,7 @@ struct FunctionEvidence {
     macho_preview_fixups: OnceLock<Option<crate::macho_fixups::FixupTable>>,
     macho_early_stack_failure_slots: OnceLock<BTreeMap<u64, u64>>,
     pe_guard_dispatch: OnceLock<Option<(u64, u64, u64)>>,
+    pe_guard_check: OnceLock<Option<(u64, u64, u64)>>,
     /// ARM64X, ARM64EC or x86 CHPE metadata, read once (`pe_hybrid`).
     pe_hybrid: OnceLock<Result<Option<pe_hybrid::PeHybrid>, String>>,
     /// The loader fixups of a standalone Mach-O image, decoded once (see
@@ -4073,10 +4074,22 @@ impl Image {
         *self
             .function_evidence
             .pe_guard_dispatch
-            .get_or_init(|| self.read_pe_guard_dispatch_slot().ok().flatten())
+            .get_or_init(|| self.read_pe_guard_slot(120).ok().flatten())
     }
 
-    fn read_pe_guard_dispatch_slot(&self) -> Result<Option<(u64, u64, u64)>> {
+    /// The slot `GuardCFCheckFunctionPointer` (offset 112) declares: guarded
+    /// code calls through it with an indirect target in RCX and calls the
+    /// target after it, every argument register as it was. Read once.
+    pub(crate) fn pe_guard_check_slot(&self) -> Option<u64> {
+        self.function_evidence
+            .pe_guard_check
+            .get_or_init(|| self.read_pe_guard_slot(112).ok().flatten())
+            .map(|(slot, ..)| slot)
+    }
+
+    /// The slot the load configuration declares at offset `field`, with the
+    /// file offsets [`Self::pe_guard_dispatch_slot`] gives.
+    fn read_pe_guard_slot(&self, field: usize) -> Result<Option<(u64, u64, u64)>> {
         if self.info.format != "pe" {
             return Ok(None);
         }
@@ -4105,23 +4118,22 @@ impl Image {
         let bytes = sections
             .pe_data_at(&bounded, rva)
             .context("PE load configuration outside section data")?;
-        const FIELD: usize = 120;
         let declared = u32::from_le_bytes(
             bytes
                 .get(..4)
                 .context("short PE load configuration")?
                 .try_into()?,
         ) as usize;
-        if FIELD + 8 > declared.min(bytes.len()) {
+        if field + 8 > declared.min(bytes.len()) {
             return Ok(None);
         }
-        let slot = u64::from_le_bytes(bytes[FIELD..FIELD + 8].try_into()?);
+        let slot = u64::from_le_bytes(bytes[field..field + 8].try_into()?);
         let Some(slot_file_offset) = mapped_file_offset(&self.info.segments, slot, 8, false) else {
             return Ok(None);
         };
         Ok(Some((
             slot,
-            u64::from(directory_offset) + FIELD as u64,
+            u64::from(directory_offset) + field as u64,
             slot_file_offset,
         )))
     }

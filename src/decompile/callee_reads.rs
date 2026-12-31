@@ -59,7 +59,7 @@ use super::calls::{
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
-use super::register_flow::{Late, LateUses, PassedOn, Registers, Writes};
+use super::register_flow::{Guard, Late, LateUses, PassedOn, Registers, Writes};
 use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -4059,7 +4059,18 @@ fn analyze_within(
         }
     }
     if convention == CallConvention::MicrosoftX64 {
-        reads.passed_on = super::register_flow::passed_on(&ir, convention);
+        let guard = |to| guard_routine(image, to);
+        reads.passed_on = super::register_flow::passed_on(&ir, convention, guard);
+        // Where a jump on every way goes to the dispatch routine by its own
+        // address, it is one to a pointer.
+        reads.passed_on.dispatched = (reads.forwarded.iter())
+            .filter(|(to, _)| guard(Destination::Function(*to)) == Some(Guard::Dispatch))
+            .fold(0, |all, (_, bits)| all | bits);
+        // What is counted from the start of the image is no function yet.
+        (reads.passed_on.to).retain(|(to, ..)| match to {
+            Destination::Function(at) => image.is_executable_address(*at),
+            _ => true,
+        });
     }
     if abi.is_some()
         && let Some(late) = super::register_flow::late_reads(&ir, convention)
@@ -5934,6 +5945,28 @@ pub(crate) fn unread_may_take(
     false
 }
 
+/// What a call or jump `to` there is of Control Flow Guard: the loader's slots
+/// by the load configuration, a stub that jumps through one, `jmp rax`, and a
+/// slot that holds the address of that in the file.
+fn guard_routine(image: &Image, to: Destination) -> Option<Guard> {
+    let dispatches = |at| super::argument_losses::dispatches_pointer(image, at);
+    let checks = |slot| image.pe_guard_check_slot() == Some(slot);
+    match to {
+        Destination::Function(at) if dispatches(at) => Some(Guard::Dispatch),
+        Destination::Function(at) => crate::analysis::x86_64_stub_slot(image, at)
+            .is_some_and(checks)
+            .then_some(Guard::Check),
+        Destination::Slot(slot) if dispatches(slot) => Some(Guard::Dispatch),
+        Destination::Slot(slot) if checks(slot) => Some(Guard::Check),
+        Destination::Slot(slot) => {
+            let held = image.read_mapped_prefix(slot, 8).ok()?.bytes;
+            let held = u64::from_le_bytes(held.try_into().ok()?);
+            (image.is_executable_address(held) && dispatches(held)).then_some(Guard::Dispatch)
+        }
+        Destination::Unknown => None,
+    }
+}
+
 /// Whether the function at `entry` may take an argument from position `first`
 /// on, under Microsoft x64: its code, or that of a function it hands one on to,
 /// reads its register or stack slot before anything is written there, or is not
@@ -5941,10 +5974,12 @@ pub(crate) fn unread_may_take(
 /// prototype: that may leave out what its code hands on. It counts where it
 /// finds the register as it came on whatever way leads there
 /// ([`BodyReads::passed_on`]). One through a pointer counts where the pointer
-/// may have been read from a fixed address or a table there, and `slot`, what
-/// it points to, or `stated`, the registers its type has parameters in, says
-/// that it takes the register: of any other nothing says that it does, and the
-/// function's own prototype says that nobody gave it one. Only a jump of
+/// may have been read from a fixed address or a table there, unless `stated`,
+/// the registers its type has parameters in, or `slot`, what it points to, says
+/// that it does not take the register. Of a pointer from anywhere else nothing
+/// says that it does, and the function's own prototype says that nobody gave it
+/// one; an import without a known declaration is one of those for the caller's
+/// `slot`. A call by Control Flow Guard is the call it makes. Only a jump of
 /// `entry` itself that finds the register so on every way hands it on whatever
 /// it goes to. At most [`MAX_BODIES`] functions are asked; where there are
 /// more, one may take it. What a call leaves in an argument register is no
@@ -5990,7 +6025,8 @@ pub(crate) fn takes_past(
             || variadic & registers != 0
             || variadic != 0 && slots != 0
             // Further on, a jump through such a pointer is what a call is.
-            || at == entry && reads.handed_unknown & registers != 0
+            || at == entry
+                && (reads.handed_unknown | reads.passed_on.dispatched) & registers != 0
             || reads.stack_handed.iter().any(|&(_, bit, _)| bit & registers != 0)
             // The destination may load a stack argument, where the function
             // has some of its own.
@@ -6010,14 +6046,17 @@ pub(crate) fn takes_past(
             match to {
                 Destination::Function(to) => found.push((to, from, bit)),
                 Destination::Slot(at) => {
-                    if stated(to).is_some_and(|taken| taken & bit != 0) {
+                    let stated = stated(to);
+                    if stated.is_some_and(|taken| taken & bit != 0) {
                         return true;
                     }
                     match slot(at) {
                         Some(Bound::Function(to)) => found.push((to, from, bit)),
-                        Some(Bound::Takes(taken)) if taken & bit != 0 => return true,
-                        Some(Bound::Any) => return true,
-                        _ => {}
+                        Some(Bound::Takes(taken)) if taken & bit == 0 => {}
+                        Some(Bound::Takes(_) | Bound::Any) => return true,
+                        // Nothing is known of what it points to.
+                        None if stated.is_none() => return true,
+                        None => {}
                     }
                 }
                 Destination::Unknown => {}
@@ -6027,23 +6066,30 @@ pub(crate) fn takes_past(
         // that is given one directly may be one that joins strings, for all its
         // prototype says; that keeps every register here.
         let most = |to: u64| {
-            let variadic = || {
-                stated(Destination::Function(to)).is_some()
-                    || body(to).is_some_and(|reads| reads.variadic_saves != 0)
-            };
-            if at == entry || !variadic() {
+            if at == entry {
                 return u32::MAX;
             }
+            // The format is the last parameter before the `...`.
+            let named = match stated(Destination::Function(to)) {
+                Some(open) => open.trailing_zeros() as usize,
+                None => return u32::MAX,
+            };
+            if !(1..REGISTERS).contains(&named) {
+                return u32::MAX;
+            }
+            let asks = |texts: &[Option<u64>]| {
+                texts[named - 1]?;
+                let mut count = named;
+                for &text in texts[..named].iter().flatten() {
+                    count = count.max(named.saturating_add(conversions(text)?));
+                }
+                Some(both(
+                    (0..count.min(REGISTERS)).fold(0, |mask, at| mask | 1 << at),
+                ))
+            };
             (sometimes.texts.iter())
                 .filter(|(callee, _)| *callee == to)
-                .map(|(_, texts)| {
-                    (texts.iter().enumerate())
-                        .filter_map(|(index, text)| Some(index + 1 + conversions((*text)?)?))
-                        .max()
-                        .map_or(u32::MAX, |count| {
-                            both((0..count.min(REGISTERS)).fold(0, |mask, at| mask | 1 << at))
-                        })
-                })
+                .map(|(_, texts)| asks(texts).unwrap_or(u32::MAX))
                 .reduce(|all, one| all | one)
                 .unwrap_or(u32::MAX)
         };
@@ -6071,6 +6117,21 @@ pub(crate) fn takes_past(
     false
 }
 
+/// The most arguments the format at the start of `bytes` asks for, whether its
+/// characters are of one byte or of two; `None` where it does not end there as
+/// both, or is no text of one byte.
+pub(crate) fn text_conversions(bytes: &[u8]) -> Option<usize> {
+    let end = bytes.iter().position(|&byte| byte == 0)?;
+    // Two bytes that are zero end a wide text; one of one byte ends before.
+    let units: Vec<u16> = (bytes.chunks_exact(2))
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let wide = String::from_utf16_lossy(&units[..units.iter().position(|&unit| unit == 0)?]);
+    let narrow = std::str::from_utf8(&bytes[..end]).ok()?;
+    let count = super::calls::conversions;
+    Some(count(narrow).max(count(&wide)))
+}
+
 /// What a fixed slot points to, for [`unread_may_take`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bound {
@@ -6080,7 +6141,8 @@ pub(crate) enum Bound {
     /// argument registers, bits as in [`BodyReads::direct`], and nothing on
     /// the stack.
     Takes(u32),
-    /// Another image's, declared with `...`.
+    /// Another image's, declared with `...` or more parameters than there are
+    /// registers.
     Any,
 }
 
@@ -6128,7 +6190,10 @@ pub(crate) fn declared_import(
     } else {
         0
     };
-    (parameters <= registers).then_some(Bound::Takes(taken | numbers))
+    Some(match parameters <= registers {
+        true => Bound::Takes(taken | numbers),
+        false => Bound::Any,
+    })
 }
 
 /// The stack parameter slots the function at `entry` reads: those its
