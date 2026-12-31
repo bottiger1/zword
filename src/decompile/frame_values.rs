@@ -24,6 +24,22 @@ pub(super) struct FrameValues {
     anywhere: bool,
 }
 
+/// A store of a frame address in the frame.
+struct Kept {
+    /// Where, by entry offset; None where that is no constant.
+    at: Option<i64>,
+    bytes: i64,
+    value: ValueId,
+}
+
+impl Kept {
+    /// Whether it leaves the `bytes` at `at` alone.
+    fn misses(&self, at: i64, bytes: i64) -> bool {
+        self.at
+            .is_some_and(|to| to >= at + bytes || to + self.bytes <= at)
+    }
+}
+
 impl FrameValues {
     /// Every value computed from the stack pointer `sp` or a value of
     /// `known`: a sum, a join, a choice, one half of a vector, anything but
@@ -133,7 +149,16 @@ impl FrameValues {
     /// A move counts when the address of some access comes from it and it
     /// starts from a value that may be a frame address but is not `certain`.
     pub(super) fn moved_down(&self, function: &Function, sp: VarId) -> i64 {
-        let mut stores: Vec<(ValueId, ValueId)> = Vec::new();
+        let mut moves: Vec<(ValueId, i128)> = (0..function.values.len() as ValueId)
+            .filter(|&id| self.contains(id))
+            .filter_map(|id| Some((id, self.step(function, id)?)))
+            .filter(|&(_, step)| step < 0)
+            .filter(|&(id, _)| entry_stack_offset(function, id, sp).is_none())
+            .collect();
+        if moves.is_empty() {
+            return 0;
+        }
+        let mut stores: Vec<Kept> = Vec::new();
         // What an access takes as its address is its own offset, which
         // `lowest_kept_access` reads; every other use is a move.
         let mut moved: HashSet<ValueId> = HashSet::new();
@@ -142,7 +167,11 @@ impl FrameValues {
                 Op::Store { addr, v, .. } if self.contains(*v) => {
                     moved.insert(*v);
                     if self.contains(*addr) {
-                        stores.push((*addr, *v));
+                        stores.push(Kept {
+                            at: entry_stack_offset(function, *addr, sp),
+                            bytes: i64::from(function.value(*v).bits.div_ceil(8)),
+                            value: *v,
+                        });
                     }
                 }
                 op => {
@@ -155,15 +184,7 @@ impl FrameValues {
                 }
             }
         }
-        let moves: Vec<(ValueId, i128)> = (0..function.values.len() as ValueId)
-            .filter(|&id| self.contains(id))
-            .filter_map(|id| Some((id, self.step(function, id)?)))
-            .filter(|&(id, step)| step == i128::from(ANY_BELOW) || step < 0 && moved.contains(&id))
-            .filter(|&(id, _)| entry_stack_offset(function, id, sp).is_none())
-            .collect();
-        if moves.is_empty() {
-            return 0;
-        }
+        moves.retain(|&(id, step)| step == i128::from(ANY_BELOW) || moved.contains(&id));
         let certain = self.certain(function, sp, &stores);
         let sources = self.access_sources(function, sp, &stores);
         let mut below: i128 = 0;
@@ -221,9 +242,9 @@ impl FrameValues {
     /// The values that are constant frame addresses whichever way the function
     /// ran, also through a slot: `reloaded` in `inferred_types.rs` follows
     /// these with their offsets.
-    fn certain(&self, function: &Function, sp: VarId, stores: &[(ValueId, ValueId)]) -> Vec<bool> {
+    fn certain(&self, function: &Function, sp: VarId, stores: &[Kept]) -> Vec<bool> {
         let place = |addr: ValueId| entry_stack_offset(function, addr, sp);
-        let placed = stores.iter().all(|&(addr, _)| place(addr).is_some());
+        let placed = stores.iter().all(|store| store.at.is_some());
         let mut certain: Vec<bool> = (0..function.values.len())
             .map(|id| self.related[id])
             .collect();
@@ -243,11 +264,8 @@ impl FrameValues {
                         Op::Phi { inputs, .. } => inputs.iter().all(|&(_, input)| of(input)),
                         Op::Load { addr, .. } if value.bits == 64 && placed => place(*addr)
                             .is_some_and(|at| {
-                                stores.iter().all(|&(addr, v)| {
-                                    let bytes = i64::from(function.value(v).bits.div_ceil(8));
-                                    place(addr).is_some_and(|to| {
-                                        to >= at + 8 || to + bytes <= at || (to == at && of(v))
-                                    })
+                                stores.iter().all(|store| {
+                                    store.misses(at, 8) || (store.at == Some(at) && of(store.value))
                                 })
                             }),
                         _ => false,
@@ -269,7 +287,7 @@ impl FrameValues {
         &self,
         function: &Function,
         sp: VarId,
-        stores: &[(ValueId, ValueId)],
+        stores: &[Kept],
     ) -> HashMap<ValueId, Vec<ValueId>> {
         let mut work: Vec<ValueId> = function
             .values
@@ -289,13 +307,12 @@ impl FrameValues {
             if let Op::Load { addr, .. } = value.op {
                 let bytes = i64::from(value.bits.div_ceil(8));
                 let at = entry_stack_offset(function, addr, sp);
-                from.extend(stores.iter().filter_map(|&(to, v)| {
-                    let size = i64::from(function.value(v).bits.div_ceil(8));
-                    match (at, entry_stack_offset(function, to, sp)) {
-                        (Some(at), Some(to)) if to >= at + bytes || to + size <= at => None,
-                        _ => Some(v),
-                    }
-                }));
+                from.extend(
+                    stores
+                        .iter()
+                        .filter(|store| at.is_none_or(|at| !store.misses(at, bytes)))
+                        .map(|store| store.value),
+                );
             } else {
                 carried(&value.op, |operand| from.push(operand));
             }
