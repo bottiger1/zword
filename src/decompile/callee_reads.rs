@@ -361,6 +361,10 @@ pub struct FloatResults {
     /// Registers every return holds unchanged from entry: after a call,
     /// the register holds what it held before.
     pub kept: u8,
+    /// The bits, 32 or 64, of the scalar the function's own code leaves in
+    /// XMM0 at every return ([`super::xmm_results::ResultPaths::lane`]);
+    /// None where that is not known.
+    pub lane: Option<u16>,
 }
 
 /// System V and Microsoft x64: the bit of [`BodyReads::direct`] for XMM0.
@@ -5770,6 +5774,11 @@ pub fn resolve_float_results(
             Fact::Kept => results.kept |= 1 << register,
             Fact::NoReturn | Fact::Unknown => {}
         }
+    }
+    if results.written & 1 != 0 {
+        results.lane = (limited(entry))
+            .and_then(|body| body.results)
+            .and_then(|[xmm0, _]| xmm0.lane);
     }
     answered.then_some(results)
 }

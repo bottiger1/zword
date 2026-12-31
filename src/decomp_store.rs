@@ -4022,7 +4022,7 @@ mod callee_log {
                 let answers = read_keyed(input, entry, |input| {
                     let answer = input.byte()?;
                     ensure!(
-                        answer < 16 && answer & (answer >> 2) == 0,
+                        answer < 48 && answer & (answer >> 2) & 3 == 0,
                         "callee answer has an invalid float result"
                     );
                     Ok(answer)
@@ -4816,7 +4816,12 @@ mod callee_log {
             let answer = *self.extension.float_results.get(&address)?;
             Some(FloatResults {
                 written: answer & 3,
-                kept: answer >> 2,
+                kept: answer >> 2 & 3,
+                lane: match answer >> 4 {
+                    1 => Some(32),
+                    2 => Some(64),
+                    _ => None,
+                },
             })
         }
 
@@ -5373,11 +5378,15 @@ mod callee_log {
         fn float_results(&self, address: u64, convention: CallConvention) -> Option<FloatResults> {
             let answer = self.inner.float_results(address, convention);
             if let Some(results) = answer {
-                self.log
-                    .borrow_mut()
-                    .extension
-                    .float_results
-                    .insert(address, (results.written & 3) | (results.kept & 3) << 2);
+                let lane = match results.lane {
+                    Some(32) => 1 << 4,
+                    Some(64) => 2 << 4,
+                    _ => 0,
+                };
+                self.log.borrow_mut().extension.float_results.insert(
+                    address,
+                    (results.written & 3) | (results.kept & 3) << 2 | lane,
+                );
             }
             answer
         }
@@ -5790,6 +5799,7 @@ mod callee_log_tests {
                     0x9000 => Some(FloatResults {
                         written: 0b01,
                         kept: 0b10,
+                        lane: Some(64),
                     }),
                     0x0800 => Some(FloatResults::default()),
                     _ => None,

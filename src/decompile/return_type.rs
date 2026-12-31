@@ -40,7 +40,7 @@ pub enum ReturnTypeStatus {
 pub struct ReturnType {
     pub status: ReturnTypeStatus,
     /// The type the evidence gives where the text does not claim it
-    /// (`void`, `integer`, `double`).
+    /// (`void`, `integer`, `float`, `double`).
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub ty: Option<String>,
     /// What the code allows and what the callers show.
@@ -1136,11 +1136,18 @@ pub(crate) fn classify(
                 Some("integer"),
                 "a call site reads RAX, and the function leaves XMM0 as it was".to_owned(),
             ),
-            (false, true) if double != Double::No => (
-                ReturnTypeStatus::Inferred,
-                Some("double"),
-                sites(reads.float.len(), "XMM0"),
-            ),
+            (false, true) if double != Double::No => {
+                // The function's own instructions leave a `float` at every
+                // return. That the callers use 32 bits is no proof: they may
+                // hand the register on, or keep half of a `double`.
+                let single = (convention)
+                    .and_then(|convention| callees.float_results(ir.entry, convention))
+                    .is_some_and(|results| results.lane == Some(32))
+                    && !callees.xmm0_vector_read(ir.entry, 32);
+                let ty = if single { "float" } else { "double" };
+                let sites = sites(reads.float.len(), "XMM0");
+                (ReturnTypeStatus::Inferred, Some(ty), sites)
+            }
             _ => (ReturnTypeStatus::Unknown, None, String::new()),
         }
     } else {
@@ -1216,6 +1223,10 @@ pub(crate) fn classify(
                 format!("XMM0 may hold a double result{second}")
             }
         },
+    };
+    let allows = match ty {
+        Some("float") => allows.replace("double", "float"),
+        _ => allows,
     };
     let allows = match pair {
         Some(pair) if allows.is_empty() => format!("{pair} {PAIR_EVIDENCE}"),

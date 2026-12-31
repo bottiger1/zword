@@ -33,6 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::callee_reads::FloatResults;
 use super::calls::{CalleeSource, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::origin::{Basis, InsnIx};
@@ -184,18 +185,25 @@ pub(super) fn name_extra_results_with_objc_arc(
     one_value_a_result(function, &mut named);
     let mut count = 0;
     // The callees that leave a scalar in XMM0, asked once each.
+    let mut asked_of: BTreeSet<u64> = BTreeSet::new();
     let mut scalars: BTreeSet<u64> = BTreeSet::new();
     for &(_, call, _, var) in &named {
         if let Op::Call(site) = &function.value(call).op
             && let Target::Direct { address } = site.target
             && function.var_name(var) == "xmm0"
             && let Some(callees) = callees
-            && asked.get(&address).is_some_and(|written| written & 1 != 0)
-            && scalars.insert(address)
+            && let Some(results) = asked.get(&address)
+            && results.written & 1 != 0
+            && asked_of.insert(address)
         {
             for bits in [32, 64] {
                 if !callees.xmm0_vector_read(address, bits) {
-                    function.scalar_results.push((address, bits));
+                    scalars.insert(address);
+                    // A caller may take the low half of a `double`: that is
+                    // not the callee's value.
+                    if results.lane.is_none_or(|lane| lane == bits) {
+                        function.scalar_results.push((address, bits));
+                    }
                 }
             }
         }
@@ -210,7 +218,7 @@ pub(super) fn name_extra_results_with_objc_arc(
                 && matches!(&function.value(call).op, Op::Call(site)
                 if site.convention == Some(CallConvention::MicrosoftX64)
                     && matches!(site.target, Target::Direct { address }
-                        if function.scalar_results.iter().any(|&(of, _)| of == address)))
+                        if scalars.contains(&address)))
                 && function.var_name(var) == "xmm0"
         })
         .map(|&(_, call, _, _)| call)
@@ -551,7 +559,7 @@ fn callee_writes(
     call: ValueId,
     root: &str,
     callees: Option<&dyn CalleeSource>,
-    asked: &mut HashMap<u64, u8>,
+    asked: &mut HashMap<u64, FloatResults>,
 ) -> bool {
     let bit = match root {
         "xmm0" => 1,
@@ -572,12 +580,10 @@ fn callee_writes(
     ) {
         return true;
     }
-    let written = *asked.entry(address).or_insert_with(|| {
-        callees
-            .float_results(address, convention)
-            .map_or(0, |results| results.written)
-    });
-    written & bit != 0
+    let results = asked
+        .entry(address)
+        .or_insert_with(|| (callees.float_results(address, convention)).unwrap_or_default());
+    results.written & bit != 0
 }
 
 /// Whether `value` is what a call or an instruction the IR does not model

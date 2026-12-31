@@ -2420,13 +2420,13 @@ impl CalleeSource for CalleeNames {
             Some(Import::Convention) => {
                 return Some(super::callee_reads::FloatResults {
                     written: 0b11,
-                    kept: 0,
+                    ..Default::default()
                 });
             }
             Some(Import::StackProbe) => {
                 return Some(super::callee_reads::FloatResults {
-                    written: 0,
                     kept: 0b11,
+                    ..Default::default()
                 });
             }
             None => {}

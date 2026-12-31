@@ -170,7 +170,7 @@ impl CalleeSource for Writes {
     ) -> Option<FloatResults> {
         Some(FloatResults {
             written: 0b11,
-            kept: 0,
+            ..Default::default()
         })
     }
 }
@@ -1821,8 +1821,8 @@ impl CalleeSource for Keeps {
         _convention: crate::ir::CallConvention,
     ) -> Option<FloatResults> {
         Some(FloatResults {
-            written: 0,
             kept: 0b11,
+            ..Default::default()
         })
     }
 }

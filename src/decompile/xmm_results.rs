@@ -1895,6 +1895,9 @@ pub struct ResultPaths {
     /// slots) it calls or jumps through. What such a call leaves is the
     /// import's, which only the import's name tells.
     pub slots: Vec<u64>,
+    /// Of XMM0 and the whole function: the bits of the scalar every return
+    /// leaves there ([`returned_lanes`]).
+    pub lane: Option<u16>,
 }
 
 /// Distinct functions one [`ResultPaths`] names in `via` at most.
@@ -1911,6 +1914,7 @@ impl ResultPaths {
         writes: false,
         callees: Vec::new(),
         slots: Vec::new(),
+        lane: None,
     };
     const ENTRY: Self = Self {
         written: false,
@@ -1920,6 +1924,7 @@ impl ResultPaths {
         writes: false,
         callees: Vec::new(),
         slots: Vec::new(),
+        lane: None,
     };
     const UNKNOWN: Self = Self {
         written: false,
@@ -1929,6 +1934,7 @@ impl ResultPaths {
         writes: false,
         callees: Vec::new(),
         slots: Vec::new(),
+        lane: None,
     };
 
     fn via(address: u64) -> Self {
@@ -2269,7 +2275,152 @@ pub(crate) fn result_paths(
     if !settled {
         return with_writes(unknown);
     }
-    with_writes(out)
+    let mut paths = with_writes(out);
+    paths[0].lane = match returned_lanes(ir, abi, &index, moved) {
+        FLOAT_LANE => Some(32),
+        DOUBLE_LANE => Some(64),
+        _ => None,
+    };
+    paths
+}
+
+const FLOAT_LANE: u8 = 1;
+const DOUBLE_LANE: u8 = 1 << 1;
+/// No scalar is known to be in the register.
+const NO_LANE: u8 = 1 << 2;
+
+/// The scalars the instructions of `ir` leave in XMM0 at its returns:
+/// [`FLOAT_LANE`] for `addss`, `movss` and their like, [`DOUBLE_LANE`] for
+/// `cvtss2sd`, `movsd`, through copies between the registers. A zero is
+/// either and adds nothing. [`NO_LANE`] where a call or anything else wrote
+/// the register on some path, or the function also leaves by a jump. `index`
+/// gives the blocks by address, `moved` the returns that go elsewhere.
+fn returned_lanes(
+    ir: &FunctionIr,
+    abi: Abi,
+    index: &BTreeMap<u64, usize>,
+    moved: &BTreeMap<u64, bool>,
+) -> u8 {
+    let mut held_in: Vec<Option<[u8; 16]>> = vec![None; ir.blocks.len()];
+    held_in[entry_block(ir)] = Some([NO_LANE; 16]);
+    let mut work = vec![entry_block(ir)];
+    let mut out = 0;
+    let mut steps = 0;
+    while let Some(position) = work.pop() {
+        steps += 1;
+        if steps > MAX_PASSES * ir.blocks.len() {
+            return out | NO_LANE;
+        }
+        let block = &ir.blocks[position];
+        let mut held = held_in[position].unwrap_or([NO_LANE; 16]);
+        for instruction in &block.instructions {
+            match step(instruction, ir.schema_version, &Sites::NONE) {
+                Step::Plain { writes, .. } if instruction.status == LiftStatus::Exact => {
+                    if writes != 0 {
+                        let lane = scalar_lane(instruction, writes, &held);
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            if writes & (1 << register) != 0 {
+                                *slot = lane;
+                            }
+                        }
+                    }
+                }
+                Step::Call { .. } => {
+                    for (register, slot) in held.iter_mut().enumerate() {
+                        if abi.volatile() & (1 << register) != 0 {
+                            *slot = NO_LANE;
+                        }
+                    }
+                }
+                _ => held = [NO_LANE; 16],
+            }
+        }
+        if let Some(last) = block.instructions.last() {
+            for effect in &last.effects {
+                match effect {
+                    Effect::Return { .. } => {
+                        let elsewhere = moved.contains_key(&last.address)
+                            || overwrites_return_address(&block.instructions);
+                        out |= if elsewhere { NO_LANE } else { held[0] };
+                    }
+                    Effect::Branch {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    } if !index.contains_key(address) => out |= NO_LANE,
+                    Effect::Branch {
+                        target: ControlTarget::Indirect { .. },
+                        ..
+                    } if block.successors.is_empty() => out |= NO_LANE,
+                    _ => {}
+                }
+            }
+        }
+        for next in (block.successors.iter()).filter_map(|start| index.get(start).copied()) {
+            let before = held_in[next];
+            let mut joined = before.unwrap_or_default();
+            for (slot, value) in joined.iter_mut().zip(&held) {
+                *slot |= value;
+            }
+            if before != Some(joined) {
+                held_in[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    out
+}
+
+/// What `instruction`, which writes the XMM registers `writes`, leaves in
+/// them; 0 is a zero.
+/// `held` is what the registers hold before it.
+fn scalar_lane(instruction: &InstructionIr, writes: u16, held: &[u8; 16]) -> u8 {
+    use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+    let Some(bytes) = (0..instruction.bytes.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(instruction.bytes.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()
+    else {
+        return NO_LANE;
+    };
+    if writes.count_ones() != 1 {
+        return NO_LANE;
+    }
+    let decoded = Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE).decode();
+    let register = |operand: u32| {
+        let register = (operand < decoded.op_count()
+            && decoded.op_kind(operand) == OpKind::Register)
+            .then(|| decoded.op_register(operand))?;
+        register
+            .is_xmm()
+            .then(|| register as usize - Register::XMM0 as usize)
+            .filter(|&number| number < 16)
+    };
+    let last = decoded.op_count().saturating_sub(1);
+    use iced_x86::Mnemonic::*;
+    match decoded.mnemonic() {
+        // The bits above the one written stay, or come from a third register.
+        Movss | Movsd | Vmovss | Vmovsd if register(last).is_some() => {
+            match (register(0), register(last)) {
+                (Some(own), Some(from)) if last == 1 && held[own] == held[from] => held[own],
+                _ => NO_LANE,
+            }
+        }
+        Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu | Vmovaps | Vmovapd | Vmovups
+        | Vmovupd | Vmovdqa | Vmovdqu => register(last).map_or(NO_LANE, |from| held[from]),
+        Xorps | Xorpd | Pxor if register(0) == register(1) && register(1).is_some() => 0,
+        Vxorps | Vxorpd | Vpxor if register(1) == register(2) && register(1).is_some() => 0,
+        // `fabs` and a change of the sign.
+        Andps | Andpd | Xorps | Xorpd if register(1).is_none() => {
+            register(0).map_or(NO_LANE, |own| held[own])
+        }
+        Movss | Vmovss | Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Cvtsd2ss
+        | Cvtpd2ps | Cvtsi2ss | Vaddss | Vsubss | Vmulss | Vdivss | Vsqrtss | Vminss | Vmaxss
+        | Vcvtsd2ss | Vcvtsi2ss => FLOAT_LANE,
+        Movsd | Vmovsd | Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Cvtss2sd
+        | Cvtsi2sd | Cvtps2pd | Vaddsd | Vsubsd | Vmulsd | Vdivsd | Vsqrtsd | Vminsd | Vmaxsd
+        | Vcvtss2sd | Vcvtsi2sd => DOUBLE_LANE,
+        _ => NO_LANE,
+    }
 }
 
 /// The returns of `ir` that go through a return address their block
@@ -3668,6 +3819,60 @@ mod tests {
                 "{instructions:02x?}"
             );
         }
+    }
+
+    /// The last write of XMM0 says how wide the number is, whichever register
+    /// it was made in; what a call or a vector operation leaves is no scalar.
+    #[test]
+    fn the_scalar_a_function_leaves_has_the_width_of_its_last_operation() {
+        let single: &[u8] = &[0xf3, 0x0f, 0x59, 0xc1]; // mulss xmm0, xmm1
+        let double: &[u8] = &[0xf2, 0x0f, 0x10, 0x01]; // movsd xmm0, [rcx]
+        let widen: &[u8] = &[0xf3, 0x0f, 0x5a, 0xc0]; // cvtss2sd xmm0, xmm0
+        let narrow: &[u8] = &[0xf2, 0x0f, 0x5a, 0xc0]; // cvtsd2ss xmm0, xmm0
+        let other: &[u8] = &[0xf2, 0x0f, 0x58, 0xd1]; // addsd xmm2, xmm1
+        let copy: &[u8] = &[0x0f, 0x28, 0xc2]; // movaps xmm0, xmm2
+        let part: &[u8] = &[0xf3, 0x0f, 0x10, 0xc2]; // movss xmm0, xmm2
+        let clear: &[u8] = &[0x0f, 0x57, 0xc0]; // xorps xmm0, xmm0
+        let vector: &[u8] = &[0x0f, 0x58, 0xc1]; // addps xmm0, xmm1
+        let call: &[u8] = &[0xe8, 0, 0x10, 0, 0]; // call
+        let ret: &[u8] = &[0xc3];
+        let leaves = |ir: &FunctionIr| {
+            let index = (ir.blocks.iter().enumerate())
+                .map(|(position, block)| (block.start, position))
+                .collect();
+            returned_lanes(ir, Abi::Microsoft, &index, &BTreeMap::new())
+        };
+        for (instructions, expected) in [
+            (vec![single, ret], FLOAT_LANE),
+            (vec![double, ret], DOUBLE_LANE),
+            (vec![single, widen, ret], DOUBLE_LANE),
+            (vec![double, narrow, ret], FLOAT_LANE),
+            (vec![other, single, ret], FLOAT_LANE),
+            (vec![other, single, copy, ret], DOUBLE_LANE),
+            (vec![double, part, ret], NO_LANE),
+            (vec![clear, ret], 0),
+            (vec![double, vector, ret], NO_LANE),
+            (vec![double, call, ret], NO_LANE),
+            (vec![call, single, ret], FLOAT_LANE),
+            (vec![ret], NO_LANE),
+        ] {
+            let ir = lifted(&instructions);
+            assert_eq!(leaves(&ir), expected, "{instructions:02x?}");
+        }
+        // Two returns, one of a `double` and one of what a call leaves.
+        let mut ir = lifted(&[double, ret, call, ret]);
+        let mut first = ir.blocks.remove(0);
+        let mut second = first.clone();
+        second.instructions = first.instructions.split_off(2);
+        second.start = second.instructions[0].address;
+        let mut head = first.clone();
+        head.start = 0x900;
+        head.instructions.clear();
+        head.successors = vec![first.start, second.start];
+        ir.entry = head.start;
+        first.successors.clear();
+        ir.blocks = vec![head, first, second];
+        assert_eq!(leaves(&ir), DOUBLE_LANE | NO_LANE);
     }
 
     /// The issues of one block of a PE32+ x86-64 graph at 0x1000 with

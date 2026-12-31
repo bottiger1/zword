@@ -2479,6 +2479,7 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
         // The callers' read says XMM0; the text may show a `float` there.
         "double" if rest.starts_with("float ") => "float",
         "double" => "double",
+        "float" => "float",
         _ => return 0,
     };
     let Some(name) = declared_name(&rest) else {

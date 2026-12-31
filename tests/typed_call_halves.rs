@@ -227,3 +227,88 @@ fn a_half_behind_a_condition_is_read_there() {
         }
     }
 }
+
+/// Without types the callee's own code says how wide its result is: 8 bytes,
+/// of which these callers keep 4.
+#[test]
+fn a_callee_that_leaves_a_double_gives_no_float() {
+    for (image, function) in [
+        ("arms_c1.dll", "one_armed"),
+        ("arms_c2.dll", "one_armed"),
+        ("halves.dll", "half_broad"),
+        ("halves.dll", "scaled_broad"),
+        ("order_c1.dll", "in_arm"),
+        ("order_c2.dll", "in_arm"),
+    ] {
+        for (_, text) in texts(image, false, &[function]) {
+            assert!(!text.contains(" = sub_"), "{image} {text}");
+            assert!(text.contains("__result_xmm0()"), "{image} {text}");
+        }
+    }
+    // The readable view joins the two where the callee has a name, marked.
+    for (image, function, callee) in [
+        ("arms_g1.so", "one_armed", "deep"),
+        ("pairs_g2.so", "in_sum", "wide_two"),
+        ("halves.so", "scaled_broad", "broad"),
+    ] {
+        for (_, text) in texts(image, false, &[function]) {
+            let joined = format!(" = {callee}(");
+            for line in text.lines().filter(|line| line.contains(&joined)) {
+                assert!(line.ends_with(" /*~*/;"), "{line}\n{text}");
+            }
+        }
+    }
+}
+
+/// A function whose own instructions leave a `float` at every return gives one,
+/// one that leaves a `double` returns it whatever the callers take.
+#[test]
+fn a_float_the_function_leaves_is_inferred_as_one() {
+    for (function, ty) in [
+        ("slim_one", "float"),
+        ("slim_two", "float"),
+        ("wide_one", "double"),
+        ("wide_two", "double"),
+    ] {
+        for (_, text) in texts("pairs_g2.so", false, &[function]) {
+            let line = format!("// return type: inferred {ty} (");
+            assert!(text.contains(&line), "{text}");
+            assert!(text.contains(&format!("\n{ty} {function}(")), "{text}");
+        }
+    }
+}
+
+/// `sink(k, tailed(body, k))` copies XMM0 to the next argument, and `use_halved`
+/// keeps 4 bytes: neither says that the result, which another function's call
+/// left, is a `float`.
+#[test]
+fn a_result_handed_on_or_halved_is_no_float() {
+    for image in ["handed_c1.dll", "handed_c2.dll"] {
+        for (callee, ty) in [
+            ("tailed", "double"),
+            ("pointed", "double"),
+            ("signs", "double"),
+            ("halved", "double"),
+            ("slim", "float"),
+        ] {
+            let caller = texts(image, false, &[&format!("use_{callee}")]);
+            // The callee is the first function the text names.
+            let caller = &caller[1].1;
+            let at = caller.find("sub_").unwrap_or_else(|| panic!("{caller}"));
+            let digits = caller[at + 4..].split('(').next().unwrap();
+            for (_, text) in texts(image, false, &[&format!("0x{digits}")]) {
+                let header = text
+                    .lines()
+                    .find(|line| line.contains(&format!("sub_{digits}(")) && line.ends_with('{'))
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert!(!text.contains("inferred float"), "{callee}: {text}");
+                // The default view claims no type where only the callers tell.
+                assert!(
+                    header.starts_with(&format!("{ty} ")) || header.starts_with("/*?*/ "),
+                    "{callee}: {text}"
+                );
+                assert!(ty == "float" || !header.contains("float sub_"), "{text}");
+            }
+        }
+    }
+}

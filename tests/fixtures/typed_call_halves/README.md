@@ -3,7 +3,8 @@
 `halves.cpp` built by `build.sh`: `halves.dll` with `halves.pdb` by MSVC 14.50 (cl.exe, x64, `/O2`)
 under Wine with msvc-wine, without the C runtime, and `halves.so` by g++ 13 (`-O2`, DWARF).
 `order.cpp` the same at `/O1`, `/O2` (`order_c1`, `order_c2`), `-O1` and `-O2` (`order_g1`, `order_g2`),
-`pairs.cpp` too (`pairs_c1`, `pairs_c2`, `pairs_g1`, `pairs_g2`), and `arms.cpp` (`arms_c1`, `arms_c2`, `arms_g1`, `arms_g2`).
+`pairs.cpp` too (`pairs_c1`, `pairs_c2`, `pairs_g1`, `pairs_g2`), `arms.cpp` (`arms_c1`, `arms_c2`, `arms_g1`, `arms_g2`) and
+`handed.cpp` (`handed_c1`, `handed_c2`, `handed_g1`, `handed_g2`).
 Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
@@ -29,9 +30,16 @@ Synthetic names only; neither is ever run. SHA-256:
 | `arms_c2.pdb` | `e7eb7cd240da290276ab95a9971f08ed70f1d02c9d14e92431adf56a1a26aca7` |
 | `arms_g1.so` | `374be070ef648b4da2a5b9b0be7bee9ebd6246942883600f103858cb891268c7` |
 | `arms_g2.so` | `c6a45ebc970cb86bef8c13d9f092d488015be6c7a0eb18d3c8c744176ad26f79` |
+| `handed_c1.dll` | `a9f7d6bee8eb50b6cab606cfe245a0ac5efbd8489a29d97e9b8e441eef79dcc7` |
+| `handed_c1.pdb` | `2fa9cf4c95722431ac1ec4d729745f23c5be2a72dbe57ff7f884cd015839193d` |
+| `handed_c2.dll` | `db2fb5371b05ff69ccd4a6cf84d5b958853c78f38bf1fdb9cadcc9f24d256523` |
+| `handed_c2.pdb` | `41d1163855ec2944f6332abca99312bf08e0a9e244a1438f04e9bfed3e713826` |
+| `handed_g1.so` | `68f8688bfa6dc0eddda8c6834b0d183016feb30ea86c735fc92b39e105b97c17` |
+| `handed_g2.so` | `7348d3cf2349043b81b6d4941f6ec1a385b4ce366e7ab024aabd3733191835ec` |
 
 Callers that keep the low 4 bytes of a `double` result, callers that keep a whole result, of the
 fixture's own functions and of C library functions without types (`runtime.cpp`). In
 `order.cpp` another call stands before such a call, or the variable takes a half again in a loop; in `pairs.cpp` the
-text declares the variables together; in `arms.cpp` the call stands behind a condition. Read by
+text declares the variables together; in `arms.cpp` the call stands behind a condition; in `handed.cpp` the callee's
+own code does not show the width, and callers hand the result on. Read by
 `tests/typed_call_halves.rs`.

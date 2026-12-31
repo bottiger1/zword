@@ -1256,6 +1256,7 @@ fn float_results_are_kept_only_where_nothing_uses_the_register() {
                 writes,
                 callees: callees.to_vec(),
                 slots: Vec::new(),
+                lane: None,
             }
         };
     let body = |xmm0: ResultPaths| BodyReads {
