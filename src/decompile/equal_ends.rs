@@ -116,9 +116,12 @@ fn body(
         return none;
     };
     let own = parameter_names(&held[0]);
-    if names_an_object(&tree, &own) || named_behind(&tree, &own, behind) {
+    if names_an_object(&tree, &own) {
         return none;
     }
+    let Some(shared) = Shared::of(&tree, &own, behind) else {
+        return none;
+    };
     let first = super::jump_tests::joined_late(&mut tree, &own, bools);
     let before = tree.clone();
     let blocks = super::once_blocks::apply(&mut tree, &own, bools);
@@ -147,6 +150,9 @@ fn body(
     for line in &mut body {
         release(line);
         call_pads::unmark(line);
+    }
+    if !shared.kept(&lines[at + 1..], &body) {
+        return none;
     }
     let mut writes = all_writes(&lines[at..]);
     lines.truncate(at + 1);
@@ -185,53 +191,86 @@ fn names_an_object(tree: &[Item], own: &[String]) -> bool {
     (read.iter()).any(|name| !made.contains(name) || objects.contains(name))
 }
 
-/// Whether the texts `behind` a function, which run in its frame when an
-/// exception leaves it, name what the rules here may move, rename or drop: a
-/// label or a variable of `tree`, or a parameter of `own` that it writes. A
-/// `v1` that such a text declares itself is another variable; a `local_40`
-/// of both is one place of the frame.
-fn named_behind(tree: &[Item], own: &[String], behind: &[String]) -> bool {
-    if behind.is_empty() {
-        return false;
+/// What the texts behind a function, its landing pads, name of it. They run in
+/// its frame when an exception leaves it, and read what the call that threw
+/// left in a variable.
+#[derive(Default)]
+pub(super) struct Shared {
+    names: BTreeSet<String>,
+}
+
+fn words(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+impl Shared {
+    /// The variables of `tree`, and the parameters of `own` that it writes,
+    /// that the texts `behind` it name; none where they name a label of it.
+    /// A `v1` that such a text declares itself is another variable; a
+    /// `local_40` of both is one place of the frame.
+    pub(super) fn of(tree: &[Item], own: &[String], behind: &[String]) -> Option<Self> {
+        let mut shared = Self::default();
+        if behind.is_empty() {
+            return Some(shared);
+        }
+        let mut names = BTreeSet::new();
+        let mut places = Vec::new();
+        super::tail_copies::names(tree, &mut places);
+        // (`__continue_in_body(0x1240);` goes to `L_1240:`.)
+        let addresses: Vec<String> = (places.iter())
+            .filter_map(|label| Some(format!("0x{}", label.strip_prefix("L_")?)))
+            .collect();
+        places.extend(addresses);
+        for line in printed(tree) {
+            names.extend(
+                (own.iter())
+                    .filter(|name| tests_again::writes(&line, name))
+                    .cloned(),
+            );
+            if !line.trim_start().starts_with("extern ") {
+                names.extend(declared_in(&line));
+            }
+        }
+        // What the routine at hand declares, and how far in.
+        let mut made: Vec<(String, usize)> = Vec::new();
+        for line in behind {
+            let depth = line.len() - line.trim_start().len();
+            if !line.is_empty() {
+                made.retain(|(_, declared)| *declared <= depth);
+            }
+            if depth > 0 {
+                made.extend(declared_in(line).map(|name| (name, depth)));
+            }
+            // (In a remark too.)
+            for word in words(line) {
+                if places.iter().any(|place| place == word) {
+                    return None;
+                }
+                if names.contains(word)
+                    && (!numbered(word) || !made.iter().any(|(name, _)| name == word))
+                {
+                    shared.names.insert(word.to_owned());
+                }
+            }
+        }
+        Some(shared)
     }
-    let mut names = BTreeSet::new();
-    let mut labels = Vec::new();
-    super::tail_copies::names(tree, &mut labels);
-    // (`__continue_in_body(0x1240);` goes to `L_1240:`.)
-    names.extend(
-        (labels.iter()).filter_map(|label| Some(format!("0x{}", label.strip_prefix("L_")?))),
-    );
-    names.extend(labels);
-    for line in printed(tree) {
-        names.extend(
-            (own.iter())
-                .filter(|name| tests_again::writes(&line, name))
-                .cloned(),
-        );
-        if !line.trim_start().starts_with("extern ") {
-            names.extend(declared_in(&line));
-        }
+
+    /// Whether each line that names such a variable stands in the text `new`
+    /// as often as in `old`. Statements keep their order on every path, so
+    /// the variables then hold at each call what they held.
+    pub(super) fn kept(&self, old: &[String], new: &[String]) -> bool {
+        let naming = |lines: &[String]| {
+            let mut found: Vec<String> = (lines.iter())
+                .map(|line| line.trim())
+                .filter(|line| words(line).any(|word| self.names.contains(word)))
+                .map(str::to_owned)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        self.names.is_empty() || naming(old) == naming(new)
     }
-    // What the routine at hand declares, and how far in.
-    let mut made: Vec<(String, usize)> = Vec::new();
-    for line in behind {
-        let depth = line.len() - line.trim_start().len();
-        if !line.is_empty() {
-            made.retain(|(_, declared)| *declared <= depth);
-        }
-        if depth > 0 {
-            made.extend(declared_in(line).map(|name| (name, depth)));
-        }
-        // (In a remark too.)
-        let named = line
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|word| names.contains(*word))
-            .any(|word| !numbered(word) || !made.iter().any(|(name, _)| name == word));
-        if named {
-            return true;
-        }
-    }
-    false
 }
 
 /// The variables that a line declares, whatever their types are.
