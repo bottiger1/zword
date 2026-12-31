@@ -12,15 +12,22 @@
 //! The lines stay where a comment stands in or between the arms, where the
 //! conditional would be long or hold another one, and beside a second `if` of
 //! the same condition, which a reader takes in as one choice of two values.
+//!
+//! `uint32_t v2 = c ? 0x1fff : (uint16_t)v1;` with `p[v2]` in the next line
+//! and nowhere else is `p[c ? 0x1fff : (uint16_t)v1]` there ([`hand_on`]).
 
 use std::collections::BTreeMap;
 
+use super::fold_loads::HARMLESS;
 use super::guesses::{closing, code_ranges, ident_byte, identifier_places};
+use super::scan::Scan;
 use super::truth::{header, masked};
 use super::unread_text::mentions;
 
 /// No longer than this, its indentation aside.
 const LONGEST: usize = 100;
+/// Nor the line a choice was put into.
+const LONGEST_READER: usize = 120;
 
 /// Writes the choices of the text `lines` as conditional expressions. `joined`
 /// gets one more for a variable where two of its assignments become one.
@@ -41,6 +48,209 @@ pub(super) fn apply(lines: &mut Vec<String>, joined: &mut BTreeMap<String, usize
         }
         at += 1;
     }
+}
+
+/// Puts a choice that only the next line reads into that line, where it is a
+/// whole index, argument, right side or result there, and drops the variable.
+/// Not one of `kept`: a name of the program's waits for it.
+///
+/// Nothing runs between the two lines, and what the reader does before it has
+/// the value is no store and no call. The choice itself calls nothing and
+/// assigns nothing, and the reader takes the value whatever a condition in it
+/// says, so each part runs as often as before. The number is the same as long
+/// as neither the one type of both arms nor the type of the variable changes
+/// it; an argument also keeps its width.
+pub(super) fn hand_on(lines: &mut Vec<String>, kept: impl Fn(&str) -> bool) {
+    let Some(header) = header(lines) else {
+        return;
+    };
+    let mut at = header + 1;
+    while at + 1 < lines.len() {
+        match handed_on(lines, header, at, &kept) {
+            Some(line) => {
+                lines[at + 1] = line;
+                lines.remove(at);
+            }
+            None => at += 1,
+        }
+    }
+}
+
+/// The line after `at` with the choice of the line `at` in it.
+fn handed_on(
+    lines: &[String],
+    header: usize,
+    at: usize,
+    kept: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let (line, next) = (&lines[at], &lines[at + 1]);
+    let text = line.trim_start().strip_suffix(';')?;
+    let (left, value) = text.split_once(" = ")?;
+    let start = left.rfind([' ', '*'])? + 1;
+    let name = &left[start..];
+    if !line.contains(" ? ")
+        || !super::literals::generated_name(name)
+        || kept(name)
+        || indent(next) != indent(line)
+        || named(next, name) != 1
+        || lines.iter().map(|line| named(line, name)).sum::<usize>() != 2
+        || value.contains("//")
+    {
+        return None;
+    }
+    let types = Types { lines, header };
+    let target = spelled(&declaration_of(left, name)?)?;
+    let code = String::from_utf8(masked(value)).ok()?;
+    let (question, colon) = parts(&code)?;
+    if has_assignment(&code)
+        || code.contains([';', '{'])
+        || !Scan::of(value).acts_on_nothing(&HARMLESS)
+    {
+        return None;
+    }
+    let first = types.of(&value[question + 3..colon]);
+    let second = types.of(&value[colon + 3..]);
+    let bits = same_number(&target, &first, &second)?;
+    let place = identifier_places(next, name, &code_ranges(next));
+    let &[place] = &place[..] else {
+        return None;
+    };
+    let shown = String::from_utf8(masked(next)).ok()?;
+    let (before, after) = (&shown[..place], shown[place + name.len()..].trim());
+    let statement = shown.trim();
+    let condition = condition(next).is_some();
+    if shown.contains(" ? ")
+        || ["&&", "||"].iter().any(|it| before.contains(it))
+        || shown.contains("++")
+        || shown.contains("--")
+        || shown.contains('{') && !condition
+        || shown.matches(';').count() != usize::from(!condition)
+        || !(condition || statement.ends_with(';'))
+        || ["case ", "default", "do ", "else", "for (", "goto ", "}", "while ("]
+            .iter()
+            .any(|word| statement.starts_with(word))
+        || !condition && statement.starts_with("if ")
+        // An assignment before the value is read, or around it.
+        || has_assignment(&shown.replacen(" = ", "   ", 1))
+        || condition && has_assignment(&shown)
+    {
+        return None;
+    }
+    let scan = Scan::of(next);
+    // Another call may write what the choice reads, before or after it.
+    if (scan.calls(&HARMLESS)?.iter()).any(|call| !call.contains(&place)) {
+        return None;
+    }
+    let argument = || {
+        let open = opened(before)?;
+        let ends = before.ends_with(['(', ' ']) && before.trim_end().ends_with(['(', ',']);
+        (ends && after.starts_with([',', ')']) && scan.lists().contains(&open)).then_some(())
+    };
+    let index = before.ends_with('[') && after.starts_with(']');
+    let whole = after == ";"
+        && !condition
+        && (before.ends_with(" = ") || matches!(before.trim(), "return"));
+    if !index && !whole {
+        argument()?;
+        if !bits {
+            return None;
+        }
+    }
+    let new = format!("{}{value}{}", &next[..place], &next[place + name.len()..]);
+    (new.len() - indent(&new) <= LONGEST_READER).then_some(new)
+}
+
+/// How often `line` names `name`, in its comments as well.
+fn named(line: &str, name: &str) -> usize {
+    line.match_indices(name)
+        .filter(|&(at, _)| {
+            let bytes = line.as_bytes();
+            !(at > 0 && ident_byte(bytes[at - 1]))
+                && !bytes.get(at + name.len()).copied().is_some_and(ident_byte)
+        })
+        .count()
+}
+
+/// Where the ` ? ` and the ` : ` of `code` stand, one choice and nothing
+/// around it.
+fn parts(code: &str) -> Option<(usize, usize)> {
+    let mut depth = 0;
+    let (mut question, mut colon) = (None, None);
+    for (at, byte) in code.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'?' if question.is_some() || depth != 0 => return None,
+            b'?' => question = Some(at.checked_sub(1)?),
+            b',' if depth == 0 => return None,
+            b':' if depth == 0 && code[..at].ends_with(' ') && code[at + 1..].starts_with(' ') => {
+                if question.is_none() || colon.is_some() {
+                    return None;
+                }
+                colon = Some(at - 1);
+            }
+            _ => {}
+        }
+    }
+    let (question, colon) = (question?, colon?);
+    (code[question..].starts_with(" ? ") && question + 3 < colon).then_some((question, colon))
+}
+
+/// Where the innermost bracket open at the end of `before` stands, if it is
+/// a `(`.
+fn opened(before: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (at, byte) in before.bytes().enumerate().rev() {
+        match byte {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' if depth > 0 => depth -= 1,
+            b'(' => return Some(at),
+            b'[' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `c ? a : b` is of the width `target` is passed in, where it is the
+/// same number as a variable of the type `target` that was given it. `None`
+/// where it may be another number, or the text does not show the types.
+fn same_number(target: &Shown, a: &Shown, b: &Shown) -> Option<bool> {
+    use Shown::*;
+    let integer = |shown: &Shown| match *shown {
+        Integer { signed, bits } | Constant { signed, bits, .. } => Some((signed, bits)),
+        _ => None,
+    };
+    if let (Some(first), Some(second)) = (integer(a), integer(b)) {
+        let Integer { signed, bits } = *target else {
+            return None;
+        };
+        let (into_signed, into) = common(first, second);
+        let holds = |shown: &Shown, signed: bool, bits: u32| match *shown {
+            Constant { value, .. } => value <= u64::MAX >> (64 - bits + u32::from(signed)),
+            Integer {
+                signed: from,
+                bits: size,
+            } => size < bits && (signed || !from) || size == bits && signed == from,
+            _ => false,
+        };
+        // A `bool` is 1 for every other number.
+        let same = bits > 1
+            && [a, b]
+                .iter()
+                .all(|arm| holds(arm, into_signed, into) && holds(arm, signed, bits));
+        return same.then_some(bits.max(32) == into);
+    }
+    let same = match (a, b) {
+        (Float | FloatConstant, Float | FloatConstant) => *target == Float,
+        (Double | DoubleConstant, Double | DoubleConstant) => *target == Double,
+        (Other(ty), Constant { value: 0, .. }) | (Constant { value: 0, .. }, Other(ty)) => {
+            ty.ends_with('*') && target == &Other(ty.clone())
+        }
+        (Other(one), Other(other)) => one == other && target == &Other(one.clone()),
+        _ => false,
+    };
+    same.then_some(true)
 }
 
 fn indent(line: &str) -> usize {

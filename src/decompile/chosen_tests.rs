@@ -214,3 +214,181 @@ fn the_variable_is_declared_there_only_where_its_block_ends_with_it() {
         ]
     );
 }
+
+const HANDED: &str = "    int32_t i;\n    uint32_t u;\n    uint16_t h;\n    uint64_t w;\n    \
+                      struct s *p, *q;\n    struct t *r;\n    float f;\n    double d;\n    uint16_t *e;";
+
+/// Whether the choice `ty v1 = rcx == 0 ? a : b;` went into `reader`, the
+/// statement behind it; the lines are otherwise as they were.
+fn hands_with(ty: &str, value: &str, reader: &str, rest: &str) -> bool {
+    let mut lines: Vec<String> = std::iter::once("int f(uint32_t rcx, int32_t rdx) {")
+        .chain(HANDED.lines())
+        .map(str::to_owned)
+        .chain([format!("    {ty}v1 = {value};"), format!("    {reader}")])
+        .chain(rest.lines().map(str::to_owned))
+        .chain(["}".to_owned()])
+        .collect();
+    let old = lines.clone();
+    super::chosen::hand_on(&mut lines, |name| name == "v9");
+    if lines == old {
+        return false;
+    }
+    let at = HANDED.lines().count() + 1;
+    let mut new = old.clone();
+    new.remove(at);
+    new[at] = format!("    {}", reader.replace("v1", value));
+    assert_eq!(lines, new);
+    true
+}
+
+fn hands(ty: &str, a: &str, b: &str, reader: &str) -> bool {
+    hands_with(ty, &format!("rcx == 0 ? {a} : {b}"), reader, "")
+}
+
+/// The next statement takes the value as a whole, once and always.
+#[test]
+fn a_choice_goes_into_the_statement_behind_it() {
+    for reader in [
+        "g_1 = e[v1];",
+        "e[v1] = 3;",
+        "struct s *v2 = &q->field_8[v1];",
+        "g_1 = v1;",
+        "uint64_t v2 = v1;",
+        "return v1;",
+        "return /*?*/ v1;",
+        "f(v1);",
+        "f(rdx, v1, 2);",
+        "g_1 = f(v1 /* rsi? */);",
+        "if (f(v1)) {",
+        "if (f(v1) && g_1) {",
+    ] {
+        assert!(
+            hands("uint32_t ", "0x1fff", "(uint16_t)u", reader),
+            "{reader}"
+        );
+    }
+}
+
+#[test]
+fn a_choice_stays_where_the_statement_does_other_things_with_it() {
+    for reader in [
+        // Not always, or in an operation the choice would need brackets in.
+        "if (g_1 && f(v1)) {",
+        "if (g_1) f(v1);",
+        "while (f(v1)) {",
+        "for (v2 = v1; v2; v2--) {",
+        "g_1 = v1 + 1;",
+        "g_1 = (uint16_t)v1;",
+        "g_1 = -v1;",
+        "f(&v1);",
+        "g_1 = rdx ? v1 : 3;",
+        // Another call, which may write what the choice reads.
+        "g_1 = f(2) + e[v1];",
+        "f(g(), v1);",
+        "f(v1)(g());",
+        // Another step or assignment.
+        "e[v1] = u++;",
+        "e[v1] = g_1 = 2;",
+        "v1 = 3;",
+        "g_1 += v1;",
+        // Twice, or named in a comment.
+        "e[v1] = v1;",
+        "e[v1] = 3; // v1",
+        "f(v1 /* v1? */);",
+        "g_1 = 3;",
+    ] {
+        assert!(
+            !hands("uint32_t ", "0x1fff", "(uint16_t)u", reader),
+            "{reader}"
+        );
+    }
+    let value = "rcx == 0 ? 0x1fff : (uint16_t)u";
+    assert!(!hands_with("uint32_t ", value, "f(v1);", "    g(v1);"));
+    assert!(!hands_with(
+        "uint32_t ",
+        value,
+        "f(v1);",
+        "    // v1 is one"
+    ));
+    assert!(!hands_with("uint32_t ", value, "g_1 = 1;", "    f(v1);"));
+    // It calls, or steps; a comment ends its line.
+    for value in [
+        "g(rcx) ? 0x1fff : (uint16_t)u",
+        "rcx == 0 ? 0x1fff : (uint16_t)g()",
+        "rcx++ == 0 ? 0x1fff : (uint16_t)u",
+        "(rcx ? 1 : 2) ? 0x1fff : (uint16_t)u",
+    ] {
+        assert!(!hands_with("uint32_t ", value, "f(v1);", ""), "{value}");
+    }
+    // Longer than a line is to be.
+    let long = "field_".repeat(15);
+    assert!(hands("uint32_t ", "0x1fff", "(uint16_t)u", "f(v1);"));
+    assert!(!hands(
+        "uint32_t ",
+        "0x1fff",
+        "(uint16_t)u",
+        &format!("p->{long}[v1] = 1;")
+    ));
+}
+
+/// What `?:` gives is the number the variable had: neither the one type of
+/// both arms nor the variable's own type changed it. An argument is passed in
+/// the width of its type.
+#[test]
+fn a_choice_goes_on_as_the_same_number() {
+    let index = "g_1 = e[v1];";
+    let argument = "f(v1);";
+    for (ty, a, b, indexes, passes) in [
+        ("uint32_t ", "h", "0x1fff", true, true),
+        ("uint32_t ", "u", "7", true, true),
+        ("int32_t ", "i", "7", true, true),
+        // 32 bits are passed where the variable had 64.
+        ("uint64_t ", "u", "7", true, false),
+        ("uint64_t ", "h", "0x1fff", true, false),
+        ("uint64_t ", "w", "7", true, true),
+        // `u` as an `int`, and `i` as a large number.
+        ("int32_t ", "u", "7", false, false),
+        ("uint32_t ", "i", "7", false, false),
+        ("uint64_t ", "i", "7", false, false),
+        ("int64_t ", "i", "u", false, false),
+        // The variable took the low bits, or whether there is one.
+        ("uint16_t ", "u", "7", false, false),
+        ("uint8_t ", "0x100", "7", false, false),
+        ("bool ", "u", "0", false, false),
+        // What it is does not stand in the text.
+        ("uint32_t ", "p->field_8", "0", false, false),
+        ("uint64_t ", "p", "0", false, false),
+    ] {
+        assert_eq!(hands(ty, a, b, index), indexes, "{ty}{a} {b}");
+        assert_eq!(hands(ty, a, b, argument), passes, "{ty}{a} {b}");
+    }
+    for (ty, a, b, passes) in [
+        ("struct s *", "p", "0", true),
+        ("struct s *", "p", "q", true),
+        ("struct s *", "r", "0", false),
+        ("void *", "p", "0", false),
+        ("float ", "f", "1.5f", true),
+        ("double ", "f", "1.5f", false),
+        ("float ", "d", "1.5f", false),
+        ("double ", "d", "1.5", true),
+    ] {
+        assert_eq!(hands(ty, a, b, argument), passes, "{ty}{a} {b}");
+    }
+}
+
+/// A variable the records name waits for its name.
+#[test]
+fn a_choice_with_a_name_to_come_keeps_its_line() {
+    let of = |name: &str| {
+        let mut lines: Vec<String> = [
+            "int f(uint32_t rcx) {".to_owned(),
+            format!("    uint32_t {name} = rcx == 0 ? 1 : 2;"),
+            format!("    f({name});"),
+            "}".to_owned(),
+        ]
+        .into();
+        super::chosen::hand_on(&mut lines, |name| name == "v9");
+        lines.len()
+    };
+    assert_eq!((of("v8"), of("v9"), of("index")), (3, 4, 4));
+}

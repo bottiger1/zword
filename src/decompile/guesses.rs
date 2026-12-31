@@ -681,6 +681,9 @@ fn rewrite(
             crate::types::signs::complements(lines, header);
         }
         super::chosen::apply(lines, &mut guesses.joined_writes);
+        super::chosen::hand_on(lines, |name| {
+            prior.locals.iter().any(|local| local.was == name)
+        });
         super::compound::apply(lines);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
         super::quiet::mark_empty_arms(lines);

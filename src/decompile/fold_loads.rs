@@ -48,7 +48,7 @@ const TABLE_NOTE: &str = "not passed: table pointer";
 const PURE: [&str; 4] = ["sqrtf", "sqrt", "fabsf", "fabs"];
 
 /// What calls nothing of the program, though it is spelled as a call.
-const HARMLESS: [&str; 8] = [
+pub(super) const HARMLESS: [&str; 8] = [
     PURE[0],
     PURE[1],
     PURE[2],

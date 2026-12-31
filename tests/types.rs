@@ -3573,11 +3573,15 @@ fn a_number_for_variable_arguments_is_no_register() {
         for text in both_images_as(&scratch.0.join(view), "spread", readable) {
             for name in ["either_constant", "later_number", "changed_sign"] {
                 let text = text(name);
-                // The variable holds a `double` and nothing else.
-                assert!(
-                    text.contains(" double v") && !text.contains("uint128_t"),
-                    "{view}:\n{text}"
-                );
+                // The variable holds a `double` and nothing else. The readable
+                // view needs none for the choice of two constants.
+                let chosen = [
+                    "__double_bits(k <= 2 ? 2.0 : 1.0)",
+                    "__double_bits(k > 2 ? 1.0 : 2.0)",
+                ];
+                let number = text.contains(" double v")
+                    || readable && chosen.iter().any(|choice| text.contains(choice));
+                assert!(number && !text.contains("uint128_t"), "{view}:\n{text}");
             }
             // What the program passes as an integer stays one.
             let text = text("whole_number");
