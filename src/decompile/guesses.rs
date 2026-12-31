@@ -295,7 +295,7 @@ impl Candidate {
             Self::CountedLoop => "counted loop",
             Self::IntArgument => "int argument",
             Self::VirtualTarget => "virtual call target",
-            Self::InheritedName => "name after an inferred base",
+            Self::InheritedName => "name after an inferred base or one of several classes",
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
             Self::LeftoverArgument => "left over argument",

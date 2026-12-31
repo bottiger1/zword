@@ -29,7 +29,7 @@ use super::{
     tools::{self, Target},
 };
 use crate::{
-    annotations::{self, Applied, Edit, address_key, load, tools::Writer},
+    annotations::{self, Applied, Edit, address_key, load, one_of, tools::Writer},
     onecall::Session,
 };
 
@@ -906,7 +906,16 @@ fn convert_entries(
     let mut returns: HashMap<u64, Vec<Ty>> = HashMap::new();
     // And the types of their parameters.
     let mut parameters: HashMap<u64, Vec<(Vec<&Ty>, bool)>> = HashMap::new();
+    // And their names, with what each takes first where that is a pointer.
+    let mut names: HashMap<u64, Vec<(&str, Option<&Ty>)>> = HashMap::new();
     for function in functions {
+        let takes = (function.signature.params.first())
+            .map(|(_, ty)| ty)
+            .filter(|ty| matches!(ty, Ty::Pointer { .. } | Ty::Qualified { .. }));
+        let named = names.entry(function.low).or_default();
+        if !named.contains(&(function.name.as_str(), takes)) {
+            named.push((&function.name, takes));
+        }
         parameters.entry(function.low).or_default().push((
             function.signature.params.iter().map(|(_, ty)| ty).collect(),
             function.signature.variadic,
@@ -966,6 +975,38 @@ fn convert_entries(
                 .is_some_and(|all| all.iter().any(|params| *params != all[0]))
             {
                 value["folded_params_differ"] = json!(true);
+            }
+        }
+        if let Some(named) = names.get(&function.low) {
+            // The symbols' names say more only where they are more.
+            let described = at.get(&function.low).map_or(0, Vec::len);
+            let others = (function.other_names.iter())
+                .filter(|_| function.publics.is_some_and(|publics| publics > described))
+                .map(String::as_str);
+            let all = named.iter().map(|(name, _)| *name).chain(others);
+            if let Some(names) = one_of::different(all) {
+                value["one_of_names"] = names;
+            }
+            if named.len() > 1 && named.len() <= one_of::MAX_NAMES {
+                value["one_of"] = json!(
+                    (named.iter())
+                        .map(|(name, takes)| json!({
+                            "name": name,
+                            "takes": takes.map(store::ty_to_json),
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                // A PDB lists the symbols of functions it has no record of,
+                // but for a static one's.
+                let known: std::collections::HashSet<String> =
+                    named.iter().map(|(name, _)| one_of::plain(name)).collect();
+                if (function.publics).is_some_and(|publics| {
+                    publics <= described.min(one_of::MAX_NAMES)
+                        && (function.other_names.iter())
+                            .all(|name| known.contains(&one_of::plain(name)))
+                }) {
+                    value["one_of_all"] = json!(true);
+                }
             }
         }
         // Every function a PDB names there has the same prototype.
@@ -1155,6 +1196,9 @@ fn convert_entries(
             "names": function.names,
             "debug_file": debug_file,
         });
+        if let Some(names) = one_of::different(function.other_names.iter().map(String::as_str)) {
+            value["one_of_names"] = names;
+        }
         // The name states an x64 function's; what it says of a structure
         // is not used.
         if abi.name == "win64"
@@ -1997,6 +2041,7 @@ mod section_budget_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            other_names: Vec::new(),
             assembly: false,
             held: Default::default(),
         };
@@ -2129,6 +2174,7 @@ mod section_budget_tests {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                other_names: Vec::new(),
                 assembly: false,
                 held: Default::default(),
             }],
@@ -2616,6 +2662,7 @@ mod fold_tests {
                 ],
                 public_functions: (functions.iter())
                     .map(|address| PublicFunction {
+                        other_names: Vec::new(),
                         name: "named".into(),
                         linkage_name: "named".into(),
                         address: *address,
@@ -2743,6 +2790,7 @@ mod fold_tests {
                     params_unpaired: false,
                     param_records: None,
                     publics: Some(0),
+                    other_names: Vec::new(),
                     assembly: false,
                     held: Default::default(),
                 }],
@@ -2789,6 +2837,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics,
+            other_names: Vec::new(),
             assembly: false,
             held: Default::default(),
         };
@@ -2845,6 +2894,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            other_names: Vec::new(),
             assembly: false,
             held: Default::default(),
         };
@@ -2915,6 +2965,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: Some(2),
             publics: None,
+            other_names: Vec::new(),
             assembly: false,
             held: Default::default(),
         };

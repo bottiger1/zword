@@ -2000,7 +2000,7 @@ fn a_call_marks_the_name_after_an_inferred_base() {
         assert!(text.contains("Pet::slot_1("), "{text}");
         assert_eq!(answer["classes"]["inherited_names"], 1, "{answer}");
         assert_eq!(
-            text.contains("name after an inferred base 1"),
+            text.contains("name after an inferred base or one of several classes 1"),
             !view.is_empty(),
             "{text}"
         );
@@ -2010,6 +2010,30 @@ fn a_call_marks_the_name_after_an_inferred_base() {
         let text = answer["pseudocode"].as_str().unwrap();
         assert!(text.contains(" Shape::slot_1("), "{text}");
         assert!(text.contains("or the same code of Square, Round"), "{text}");
+    }
+}
+
+/// `tests/fixtures/base_names/apart.cpp`: gold folds `Lamp::light` and
+/// `Pump::push`, whose classes have nothing in common. `use_push` calls the
+/// second; the name after the first is a guess in both views.
+#[test]
+fn a_call_marks_the_name_after_the_first_of_unrelated_classes() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base_names/apart.so");
+    let path = path.to_str().unwrap();
+    let scratch = fixtures::Scratch::new("classes-base-apart");
+    let root = scratch.0.join("store");
+    for view in [&[][..], &["--readable"]] {
+        let shown = |address| {
+            let mut arguments = vec!["decompile", path, address];
+            arguments.extend(view);
+            let answer = zword(&root, &arguments);
+            answer["pseudocode"].as_str().unwrap().to_owned()
+        };
+        let text = shown("0x460");
+        assert!(text.contains("::slot_0/*~*/("), "{text}");
+        let text = shown("0x410");
+        assert!(text.contains("// class: one of Lamp, Pump ("), "{text}");
+        assert!(text.contains("::slot_0("), "{text}");
     }
 }
 

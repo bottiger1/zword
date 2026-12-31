@@ -19463,8 +19463,13 @@ mod tests {
             assert_eq!(whole["next_offset"], Value::Null);
             assert_eq!(whole["complete_text"], true);
             let text = whole["pseudocode"].as_str().unwrap();
+            // `helper` of the ELF image has two other names, one exported,
+            // and the line that lists them is none of the stored text.
+            let names = text
+                .lines()
+                .filter(|line| line.starts_with("// name: one of "));
             assert_eq!(
-                text.lines().count() as u64,
+                (text.lines().count() - names.count()) as u64,
                 whole["decompilation"]["line_count"].as_u64().unwrap()
             );
             assert!(!text.is_empty());

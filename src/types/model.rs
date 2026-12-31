@@ -467,6 +467,9 @@ pub struct Function {
     /// functions there where identical code folding merged one without type
     /// information. None in any other debug file.
     pub publics: Option<usize>,
+    /// The names of the symbols at its address, where a PDB has more of them
+    /// than functions it describes there.
+    pub other_names: Vec<String>,
     /// Its module is one an assembler made, whose record says `void f(void)`
     /// of every routine: no prototype.
     pub assembly: bool,
@@ -543,6 +546,8 @@ pub struct PublicFunction {
     pub address: u64,
     /// The symbols there: more than one where the linker merged functions.
     pub names: usize,
+    /// The names of those, where there are several.
+    pub other_names: Vec<String>,
     /// The prototype its one name states ([`super::decorated`]).
     pub signature: Option<Signature>,
 }

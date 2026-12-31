@@ -110,9 +110,11 @@ mod globals;
 mod groups;
 mod members;
 mod mirrors;
+pub(crate) use globals::places_of;
 pub(crate) mod noted;
 mod numberless;
 mod once;
+pub(crate) mod one_of;
 mod overlaps;
 mod own;
 mod parked;
@@ -455,6 +457,8 @@ pub struct Applied {
     void_values: BTreeSet<usize>,
     /// See [`Context::register_calls`], by the index of the line.
     register_calls: BTreeSet<(usize, usize)>,
+    /// The functions the text names, for the marks at one of several.
+    pub one_of: one_of::Shown,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -2128,6 +2132,7 @@ fn apply_under(
             rests: travelled.solved.rests.clone(),
             void_values: BTreeSet::new(),
             register_calls: BTreeSet::new(),
+            one_of: Default::default(),
         });
     }
     let void = kept == Header::Prototype
@@ -2572,6 +2577,7 @@ fn apply_under(
     // where the lines are a page of it.
     let prototype = prototype.unwrap_or((header_done, header_done || return_shown));
     let mut referred = true;
+    let one_of = context.settle_callees(lines, &mut edits, function.len() == lines.len());
     let sig = signature.as_ref().map(|(_, sig, _)| sig);
     let names = match sig {
         Some(sig) if prototype.0 => context.reference_names(sig),
@@ -2776,6 +2782,7 @@ fn apply_under(
                 .collect::<Vec<_>>()
             })
             .collect(),
+        one_of,
     })
 }
 

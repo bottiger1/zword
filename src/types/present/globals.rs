@@ -49,6 +49,13 @@ impl Labels {
         self.given.insert(start, label.clone());
         label
     }
+
+    /// Whether the text has `name` for something else than what is at
+    /// `address`.
+    pub(super) fn names_another(&self, name: &str, address: u64) -> bool {
+        self.others.contains(name)
+            || (self.given.iter()).any(|(at, given)| *at != address && given == name)
+    }
 }
 
 /// How the whole text of a function names globals and functions, for a page
@@ -116,7 +123,7 @@ fn place_of_line(line: &SourceLine) -> (String, Option<u64>) {
 }
 
 /// Where `text` has `name`, not as a part of another.
-fn places_of<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn places_of<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices(name)
         .map(|(at, _)| at)

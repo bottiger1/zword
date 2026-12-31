@@ -945,13 +945,21 @@ fn a_prototype_ends_the_list_of_a_callee_that_takes_no_more() {
             ["t", "(int *)home.home_10", "/*xmm2*/ f"],
             "{file}: {number}"
         );
-        // One function of two prototypes: neither says how many it takes.
-        for (function, given) in [
-            ("call_merged", "a, ?) + 1"),
-            ("call_merged_too", "a, b, ?) + 2"),
+        // One function of two names and prototypes: neither says how many it
+        // takes.
+        for (function, callee, given) in [
+            ("call_merged", "merged", "a, ?) /* or "),
+            ("call_merged_too", "merged_too", "a, b, ?) /* or "),
         ] {
             let text = fixture.typed_text(function).replace("(uint32_t)", "");
             assert!(text.contains(given), "{file} {function}: {text}");
+            // The text has the source's name, as the callee or in the mark.
+            assert!(
+                [format!(" {callee}("), format!("/* or {callee} */")]
+                    .iter()
+                    .any(|name| text.contains(name)),
+                "{file} {function}: {text}"
+            );
         }
     }
 }

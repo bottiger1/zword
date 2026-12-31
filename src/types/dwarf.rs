@@ -3598,6 +3598,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                other_names: Vec::new(),
                 assembly: false,
                 held,
             });

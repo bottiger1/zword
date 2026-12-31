@@ -315,6 +315,10 @@ pub fn finish_view(
     session.given_way.replace(None);
     session.local_names.take();
     session.planned_locals.take();
+    session.one_of.take();
+    let marked = (!view.rows)
+        .then(|| super::one_of::Page::of(&answer))
+        .flatten();
     let answer = if view.annotations {
         super::value_names::give_way(session, answer, view.types)
     } else {
@@ -405,6 +409,14 @@ pub fn finish_view(
         if let (Some(quiet), Some(text)) = (quiet, shaped["pseudocode"].as_str()) {
             note_rewritten(session, &quiet, text);
         }
+    }
+    if let Some(marked) = marked
+        && let Some(before) = shaped["pseudocode"].as_str().map(str::to_owned)
+        && let Some(after) = marked.apply(session, &before)
+        && before != after
+    {
+        note_rewritten(session, &before, &after);
+        shaped["pseudocode"] = json!(after);
     }
     if view.annotations && !view.rows {
         say_open_reviews(session, &mut shaped);
@@ -1647,6 +1659,11 @@ pub(super) fn rewrite_decompilation(
     } else {
         None
     };
+    if let (Some(session), Some(applied)) = (session, &applied) {
+        session
+            .one_of
+            .replace(Some((entry, applied.one_of.clone())));
+    }
     let (stated, targets) = super::call_targets::of_page(
         session,
         set,

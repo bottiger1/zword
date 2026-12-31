@@ -3108,6 +3108,7 @@ impl<'a> Ctx<'a> {
                             params_unpaired: false,
                             param_records: None,
                             publics: Some(0),
+                            other_names: Vec::new(),
                             assembly: self.assembly,
                             held: Default::default(),
                         },
@@ -3826,6 +3827,8 @@ fn read_bounded(
     let mut untyped: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
     let mut unrecorded: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
     let mut names_at: HashMap<u64, usize> = HashMap::new();
+    // The symbols of code, by address.
+    let mut code_names: HashMap<u64, Vec<&[u8]>> = HashMap::new();
     // The linker may place one literal for two of the same bytes.
     let mut literals: BTreeMap<u64, Option<(u64, bool)>> = BTreeMap::new();
     for (raw, flags, off, seg) in publics {
@@ -3840,6 +3843,9 @@ fn read_bounded(
             }
         }
         ctx.info.symbols.push(address);
+        if func_at.contains_key(&address) || flags & PUBLIC_CODE != 0 {
+            code_names.entry(address).or_default().push(raw);
+        }
         let name = ctx.name(raw);
         if let Some(&i) = func_at.get(&address) {
             *names_at.entry(address).or_default() += 1;
@@ -3885,8 +3891,23 @@ fn read_bounded(
             _ => None,
         })
         .collect();
+    let mut described: HashMap<u64, usize> = HashMap::new();
+    for function in &ctx.info.functions {
+        *described.entry(function.low).or_default() += 1;
+    }
+    let other_names = |address: u64| -> Vec<String> {
+        (code_names.get(&address).into_iter().flatten())
+            .take(crate::annotations::one_of::MAX_NAMES)
+            .map(|raw| crate::annotations::one_of::source_name(&String::from_utf8_lossy(raw)))
+            .collect()
+    };
     for function in &mut ctx.info.functions {
-        function.publics = Some(names_at.get(&function.low).copied().unwrap_or(0));
+        let publics = names_at.get(&function.low).copied().unwrap_or(0);
+        function.publics = Some(publics);
+        let functions = described.get(&function.low).copied().unwrap_or(0);
+        if functions > 1 || publics > functions {
+            function.other_names = other_names(function.low);
+        }
     }
     // Decoded whole: the shown names are cut after a bound.
     let raw: Vec<String> = (untyped.values().chain(unrecorded.values()))
@@ -3930,6 +3951,10 @@ fn read_bounded(
             name,
             address,
             names,
+            other_names: match names {
+                1 => Vec::new(),
+                _ => other_names(address),
+            },
             // Merged functions may have other prototypes.
             signature: signature.filter(|_| names == 1),
         });

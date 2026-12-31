@@ -80,7 +80,8 @@ const NOTE: &str = "Virtual calls resolved from the class model (RTTI, vtables) 
     class may run instead (listed as overriders). Pass classes false for the answer without them.";
 
 const INHERITED_NOTE: &str = "Class::slot_N/*~*/ names a function after a base class that several \
-    classes may have it from; it may also be functions of those classes with the same code. \
+    classes may have it from, or after one of several classes whose vtables hold it; it may \
+    also be functions of those classes with the same code. \
     Decompile the function for the classes.";
 
 /// Add class facts to a one-call answer. `shape` turns the full answer
@@ -292,13 +293,18 @@ fn short_name(index: &FunctionIndex, address: u64, macho: bool) -> Option<String
 }
 
 /// The name the text of the function at `entry` gives the slot function at
-/// `address`, which has none of its own. A name after an inferred base has the
-/// mark of a guess, `Shape::slot_1/*~*/`, in every view: the line that says
-/// what it rests on is only before the function itself, whose own name in its
-/// text needs no mark.
+/// `address`, which has none of its own. A name after an inferred base, and
+/// one after the first of several classes, has the mark of a guess,
+/// `Shape::slot_1/*~*/`, in every view: the line that says what it rests on is
+/// only before the function itself, whose own name in its text needs no mark.
 fn called_name(model: &ClassModel, entry: u64, address: u64) -> Option<String> {
     let mut name = model.function_name(address)?;
-    if address != entry && matches!(model.naming(address)?, super::Naming::Base(..)) {
+    let guess = match model.naming(address)? {
+        super::Naming::Table(..) => false,
+        super::Naming::Base(..) => true,
+        super::Naming::First(..) => virtual_calls::classes_of_holders(model, address).len() > 1,
+    };
+    if address != entry && guess {
         name.push_str(crate::decompile::guesses::MARKER);
     }
     Some(name)

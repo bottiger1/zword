@@ -1010,6 +1010,9 @@ pub struct Session<'a> {
     pub(crate) local_names: RefCell<crate::types::register_locals::Names>,
     /// The locals of the text last typed, by its function and artifact.
     pub(crate) planned_locals: RefCell<Option<PlannedLocals>>,
+    /// The functions the text last typed names, by its function
+    /// (`crate::types::present::Applied::one_of`).
+    pub(crate) one_of: RefCell<Option<(u64, crate::types::present::one_of::Shown)>>,
     /// Which lines of the text last shown are stored ones; `None` before a
     /// view shows a text.
     pub shown_lines: RefCell<Option<shown_lines::ShownLines>>,
@@ -1165,6 +1168,7 @@ impl<'a> Session<'a> {
             given_way: RefCell::new(None),
             local_names: RefCell::default(),
             planned_locals: RefCell::default(),
+            one_of: RefCell::default(),
             shown_lines: RefCell::new(None),
             asked_page: RefCell::new(None),
         }

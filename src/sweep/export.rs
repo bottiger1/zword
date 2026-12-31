@@ -1694,6 +1694,7 @@ pub(super) fn read_row_text<'a>(
         texts = rows.map(std::borrow::Cow::into_owned).collect();
         crate::annotations::present::declare_in(&mut texts, &variables);
     }
+    crate::annotations::one_of::mark(&presenter.session, address, &lines.lines, &mut texts, true);
     let status = if typed.is_some() {
         DecompilationStatus::Partial
     } else if settled {
