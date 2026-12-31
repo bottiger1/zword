@@ -112,6 +112,7 @@ use std::ops::Range;
 use serde_json::{Value, json};
 
 use super::line_trace::{LineTrace, Step};
+use super::unread_text::{own_values, with_marks};
 use crate::types::register_locals::{Named, Names};
 
 /// The comment every guess carries.
@@ -593,10 +594,13 @@ fn rewrite(
         );
         seen(lines, Step::Rewrite);
         if !sets_result {
-            guesses.add(Candidate::LikelyVoid, likely_void(lines));
+            guesses.add(Candidate::LikelyVoid, with_marks(lines, likely_void));
         }
         seen(lines, Step::Rewrite);
-        guesses.add(Candidate::ByteResult, byte_result(lines));
+        guesses.add(
+            Candidate::ByteResult,
+            with_marks(lines, |lines| byte_result(lines)),
+        );
         seen(lines, Step::Rewrite);
         // `mov rax, rsp` of a prologue, once no return shows what is left of
         // it.
@@ -641,15 +645,21 @@ fn rewrite(
         seen(lines, Step::Rewrite);
         guesses.add(
             Candidate::LeftoverArgument,
-            leftover_arguments(lines, convention),
+            with_marks(lines, |lines| leftover_arguments(lines, convention)),
         );
         guesses.add(
             Candidate::LeftoverArgument,
             compared_targets(lines, convention),
         );
-        guesses.add(Candidate::LibraryName, library_names(lines));
+        guesses.add(
+            Candidate::LibraryName,
+            with_marks(lines, |lines| library_names(lines)),
+        );
         seen(lines, Step::Rewrite);
-        guesses.add(Candidate::ByteArgument, byte_arguments(lines));
+        guesses.add(
+            Candidate::ByteArgument,
+            with_marks(lines, |lines| byte_arguments(lines)),
+        );
         seen(lines, Step::Rewrite);
         guesses.add(Candidate::FloatResult, float_results(lines));
         seen(lines, Step::Rewrite);
@@ -1107,11 +1117,12 @@ fn resembling(lines: &[String]) -> Vec<(String, String, Declared)> {
 /// The call of `line` whose name ends before `open`, its arguments past
 /// the `parameters` a prototype declares moved into a comment
 /// (`f(a, b /*~ c, d */)`). `None` where there is no call, no argument
-/// past them, or one that cannot move into a comment. Nor where one past
-/// them is a value an XMM register passes (`/*double*/ v1`): System V
-/// lists those after the integer ones, so a spurious integer argument
-/// would push a real one past the count.
-fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
+/// past them, or one that cannot move into a comment: a call, or a read of
+/// memory, which a comment does not make. Nor where one past them is a value
+/// an XMM register passes (`/*double*/ v1`): System V lists those after the
+/// integer ones, so a spurious integer argument would push a real one past
+/// the count.
+fn trimmed_call(line: &str, open: usize, parameters: usize, own: &[String]) -> Option<String> {
     if line.as_bytes().get(open) != Some(&b'(') {
         return None;
     }
@@ -1134,14 +1145,42 @@ fn trimmed_call(line: &str, open: usize, parameters: usize) -> Option<String> {
     if past.iter().any(|argument| !commentable(argument)) {
         return None;
     }
-    let kept = shown[..parameters].join(", ");
+    let reading = reading_arguments(&past, own);
+    let named = |argument: &String| super::unread_text::undeclared(argument, own);
+    if !reading.is_empty() && !past.iter().any(named) {
+        return None;
+    }
+    let mut kept: Vec<&str> = shown[..parameters].to_vec();
+    kept.extend(reading.iter().map(String::as_str));
+    let kept = kept.join(", ");
     let space = if kept.is_empty() { "" } else { " " };
-    Some(format!(
-        "{}({kept}{space}/*~ {} */{}",
-        &line[..open],
-        past.join(", "),
-        &line[close..]
-    ))
+    let moved = match past[reading.len()..].join(", ") {
+        moved if moved.is_empty() => moved,
+        moved => format!("{space}/*~ {moved} */"),
+    };
+    Some(format!("{}({kept}{moved}{}", &line[..open], &line[close..]))
+}
+
+/// Those of the arguments `past`, which a callee does not take, that stay for
+/// the memory they read, and the ones before them. Of one that names a
+/// register the text does not declare the read alone stays. None where the
+/// text would still name one: then all go into a comment.
+fn reading_arguments(past: &[String], own: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    for argument in past {
+        match super::unread_text::separate_reads(argument, own).as_deref() {
+            Some([read]) => kept.push((true, read.clone())),
+            Some([]) => kept.push((false, argument.trim().to_owned())),
+            _ => return Vec::new(),
+        }
+    }
+    let count = kept.iter().rposition(|(reads, _)| *reads);
+    kept.truncate(count.map_or(0, |last| last + 1));
+    let kept: Vec<String> = kept.into_iter().map(|(_, text)| text).collect();
+    match (kept.iter()).any(|argument| super::unread_text::undeclared(argument, own)) {
+        true => Vec::new(),
+        false => kept,
+    }
 }
 
 /// Whether a call's argument is one an XMM register passes: the text
@@ -1167,6 +1206,7 @@ fn xmm_passed(argument: &str) -> bool {
 /// uses is left alone. Returns the number of callees named.
 fn library_names(lines: &mut [String]) -> usize {
     let mut named = 0;
+    let own = own_values(lines);
     for (callee, name, prototype) in resembling(lines) {
         let used = lines.iter().any(|line| {
             !line.starts_with("//")
@@ -1183,7 +1223,8 @@ fn library_names(lines: &mut [String]) -> usize {
                 line.replace_range(at..at + callee.len(), &shown);
                 found = true;
                 if !prototype.variadic
-                    && let Some(text) = trimmed_call(line, at + shown.len(), prototype.parameters)
+                    && let Some(text) =
+                        trimmed_call(line, at + shown.len(), prototype.parameters, &own)
                 {
                     *line = text;
                 }
@@ -1277,8 +1318,8 @@ fn compared_targets(lines: &mut [String], convention: Option<crate::ir::CallConv
 
 /// Move the last arguments the header's [`UNREAD`] and [`BASES`] clauses
 /// name into a comment at each call that lists them (see the module's
-/// documentation). An argument that is itself a call stays, and so does
-/// everything before it. Returns the number of calls changed.
+/// documentation). An argument that is itself a call or reads memory stays,
+/// and so does everything before it. Returns the number of calls changed.
 fn leftover_arguments(
     lines: &mut [String],
     convention: Option<crate::ir::CallConvention>,
@@ -1318,6 +1359,7 @@ fn leftover_arguments(
         })
         .collect();
     let bases: Vec<&str> = bases.split(", ").filter(|base| !base.is_empty()).collect();
+    let own = own_values(lines);
     let mut changed = 0;
     for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
         if !unread
@@ -1393,15 +1435,27 @@ fn leftover_arguments(
                             .iter()
                             .any(|base| argument.contains(&format!("/* {base} */")))
             });
+            let first = shown.len() - unread;
+            let past: Vec<String> = shown[first..]
+                .iter()
+                .map(|argument| without_notes(argument))
+                .collect();
+            let reading = reading_arguments(&past, &own);
+            let unread = unread - reading.len();
             let (count, reason) = if unread >= base {
                 (unread, "not read by the callee")
             } else {
                 (base, "left over")
             };
-            if count == 0 {
+            let kept = shown.len() - count;
+            // What a kept argument reads, without the rest of it.
+            let alone: Vec<(usize, String)> = (first..kept)
+                .zip(reading)
+                .filter(|(index, read)| without_notes(shown[*index]).trim() != read)
+                .collect();
+            if count == 0 && alone.is_empty() {
                 continue;
             }
-            let kept = shown.len() - count;
             let moved: Vec<String> = shown
                 .iter()
                 .enumerate()
@@ -1410,12 +1464,19 @@ fn leftover_arguments(
                     format!("{} {}", registers[index], without_notes(argument).trim())
                 })
                 .collect();
-            let list = shown[..kept].join(", ");
+            let mut list: Vec<&str> = shown[..kept].to_vec();
+            for (index, read) in &alone {
+                list[*index] = read;
+            }
+            let list = list.join(", ");
             let space = if list.is_empty() { "" } else { " " };
+            let moved = match moved.join(", ") {
+                moved if moved.is_empty() => moved,
+                moved => format!("{space}/*~ {reason}: {moved} */"),
+            };
             let text = format!(
-                "{}({list}{space}/*~ {reason}: {} */{}{}",
+                "{}({list}{moved}{}{}",
                 &line[..open],
-                moved.join(", "),
                 open_end.map_or(String::new(), |end| format!(", {end}")),
                 &line[close..]
             );
@@ -2539,9 +2600,14 @@ fn constant(expression: &str) -> bool {
 /// nothing and holds no comment.
 pub(super) fn commentable(expression: &str) -> bool {
     let bytes = expression.as_bytes();
+    // `f(x)`, `(*f)(x)`, `f<int>(x)`, `v1[2](x)`; `operator delete[](x)` and
+    // the like need no name before the bracket.
     let calls = bytes.iter().enumerate().any(|(at, &byte)| {
-        byte == b'(' && at > 0 && (ident_byte(bytes[at - 1]) || bytes[at - 1] == b')')
-    });
+        byte == b'('
+            && at > 0
+            && (ident_byte(bytes[at - 1]) || matches!(bytes[at - 1], b')' | b']' | b'>'))
+    }) || !identifier_places(expression, "operator", &code_ranges(expression))
+        .is_empty();
     !calls
         && !expression.contains("/*")
         && !expression.contains("*/")
@@ -2554,6 +2620,17 @@ pub(super) fn commentable(expression: &str) -> bool {
             let next = bytes.get(at + 1).copied();
             !matches!(previous, Some(b'=' | b'!' | b'<' | b'>')) && next != Some(b'=')
         })
+}
+
+/// Whether `expression` may go, or move into a comment, and the text still
+/// does what it did: it is [`commentable`] and reads no memory. A compiler
+/// keeps a read nobody uses only for its effect (a volatile one). One that
+/// names a register the text does not declare goes too, as code with it does
+/// not compile. `own` are the function's [`own_values`].
+fn passive(expression: &str, own: &[String]) -> bool {
+    commentable(expression)
+        && (!super::unread_text::reads(expression, own)
+            || super::unread_text::undeclared(expression, own))
 }
 
 /// Starts the line that says what a return type rests on.
@@ -2823,19 +2900,36 @@ fn likely_void(lines: &mut Vec<String>) -> usize {
         return 0;
     }
     lines[at] = format!("void {MARKER} {rest}");
-    for line in &mut lines[body] {
+    let own = own_values(lines);
+    let mut out = Vec::with_capacity(body.len());
+    for line in &lines[body.clone()] {
         let found = returns(line);
+        let several = found.len() > 1;
         let mut text = line.clone();
+        let mut read = None;
         for (returned, range) in found.into_iter().rev() {
             if let Returned::Value(expression) = returned {
                 let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
-                if commentable(expression) {
+                if !commentable(expression) {
+                    continue;
+                }
+                let alone = super::unread_text::read_alone(expression, &own);
+                let stays = alone.is_some();
+                read = alone
+                    .filter(|_| !several)
+                    .and_then(|read| super::unread_text::stated(line, range.clone(), &read));
+                let named = super::unread_text::undeclared(expression, &own);
+                if read.is_none() && (!stays || named) {
                     text.replace_range(range, &format!(" /*~ {expression} */"));
                 }
             }
         }
-        *line = text;
+        match read {
+            Some(lines) => out.extend(lines),
+            None => out.push(text),
+        }
     }
+    lines.splice(body, out);
     1
 }
 
@@ -2865,15 +2959,17 @@ const INFERRED: &str = " /* arguments inferred */";
 /// `(upper & 0xffffffffffffff00) | low` (`mov r9b, 1`, `setcc dl`), is that
 /// byte: `low /*~ low byte; upper bits of upper kept */`. Only at a call
 /// whose arguments are inferred or not known (`?`): no prototype gives
-/// the parameter's width, and only where `upper` has no effect of its own to drop. A
-/// compiler writes only the low byte of a `bool` or `char` argument, and
-/// both x86-64 conventions leave the bits above it undefined; the callee
+/// the parameter's width, and only where `upper` has no effect of its own to
+/// drop: a call, or a read of memory. A compiler writes only the low byte of
+/// a `bool` or `char` argument, and both x86-64 conventions leave the bits
+/// above it undefined; the callee
 /// may still see them, which the comment says. So is a variable given such a
 /// value, `v5 = (unknown_rdx_X & 0xffffffffffffff00) | 1;`, whose upper bits
 /// an earlier call left in an argument register: no source says what they
 /// are. Returns the number of values changed.
 fn byte_arguments(lines: &mut [String]) -> usize {
     let mut changed = bytes_over_unknown(lines);
+    let own = own_values(lines);
     for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
         let ranges = code_ranges(line);
         let bytes = line.as_bytes();
@@ -2902,7 +2998,7 @@ fn byte_arguments(lines: &mut [String]) -> usize {
                 let Some((upper, low)) = byte_merge(argument) else {
                     continue;
                 };
-                if !commentable(upper) {
+                if !passive(upper, &own) {
                     continue;
                 }
                 let at = argument.as_ptr() as usize - line.as_ptr() as usize;
@@ -3028,7 +3124,10 @@ fn below_0x100(expression: &str) -> bool {
     compares || expression.starts_with('!') && !operators
 }
 
-/// The byte-result guess on the whole function `lines`: 1 when made.
+/// The byte-result guess on the whole function `lines`: 1 when made. A return
+/// whose upper bits come from memory keeps its expression: the read has an
+/// effect of its own where nothing else uses it, and C takes the low byte of
+/// it for the declared type.
 fn byte_result(lines: &mut [String]) -> usize {
     let Some(at) = declaration(lines) else {
         return 0;
@@ -3047,6 +3146,7 @@ fn byte_result(lines: &mut [String]) -> usize {
         return 0;
     };
     let body = at + 1..at + 1 + end;
+    let own = own_values(lines);
     let mut merges = 0;
     let mut edits: Vec<(usize, Range<usize>, String)> = Vec::new();
     for index in body.clone() {
@@ -3070,7 +3170,10 @@ fn byte_result(lines: &mut [String]) -> usize {
                             return 0;
                         }
                         merges += 1;
-                        format!(" {low}")
+                        match passive(&without_notes(upper), &own) {
+                            true => format!(" {low}"),
+                            false => format!(" {expression}"),
+                        }
                     } else if !expression.is_empty() && expression.bytes().all(ident_byte) {
                         match super::unread_text::held_as_byte(&lines[body.clone()], expression) {
                             Some(true) => {

@@ -73,3 +73,21 @@ EX u8 global_element(void) {
     (void)armed_twice[1];
     return 8;
 }
+
+EX void leave(volatile u32 *status, int skip) {
+    if (skip) {
+        armed = 2;
+        return;
+    }
+    (void)status[3];
+}
+
+// Only the low byte of the register is written.
+EX void leave_byte(volatile u8 *status, int skip) {
+    if (skip) {
+        armed = skip;
+        return;
+    }
+    armed = 2;
+    (void)*status;
+}

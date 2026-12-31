@@ -56,3 +56,82 @@ fn a_function_of_a_narrow_result_keeps_the_reads_of_its_source() {
         }
     }
 }
+
+/// Without types `--readable` guesses the byte result, and that a function
+/// returning nothing on one path has none: the read is there all the same,
+/// and in no comment.
+#[test]
+fn a_guessed_result_keeps_the_reads_of_the_source() {
+    for image in ["dropped_reads/dropped_reads_os.so", PE] {
+        let store = fixtures::Scratch::new("dropped_reads_untyped");
+        for function in [
+            "less",
+            "one",
+            "yes",
+            "word",
+            "through",
+            "member",
+            "element",
+            "global",
+            "global_yes",
+            "global_element",
+            "leave",
+        ] {
+            let text = exports::body(&exports::decompile(
+                &store.0,
+                image,
+                function,
+                &["--readable"],
+            ));
+            let reads = text
+                .lines()
+                .filter(|line| line.starts_with(' ') && !line.contains("extern "))
+                .map(without_comments)
+                .any(|line| match function {
+                    // The store of the other path names `armed`.
+                    "leave" => line.contains("[3]") || line.contains("+ 0xc)"),
+                    _ => line.contains('*') || line.contains('[') || line.contains("g_"),
+                });
+            assert!(reads, "{image} {function}\n{text}");
+        }
+    }
+}
+
+/// `mov al, [rdi]` leaves the other bits of RAX alone. They are no part of the
+/// read, and nothing in the text declares them.
+#[test]
+fn a_read_of_a_byte_left_in_the_result_names_no_register_beside_it() {
+    for image in ["dropped_reads/dropped_reads_os.so", PE] {
+        let store = fixtures::Scratch::new("dropped_reads_byte");
+        let text = exports::body(&exports::decompile(
+            &store.0,
+            image,
+            "leave_byte",
+            &["--readable"],
+        ));
+        let code: Vec<String> = text
+            .lines()
+            .filter(|line| !line.starts_with("//"))
+            .map(without_comments)
+            .collect();
+        let read = code.iter().any(|line| {
+            let line = line.trim();
+            line.starts_with("(void)*") && line.ends_with(';')
+        });
+        assert!(read, "{image}\n{text}");
+        assert!(
+            !code.iter().any(|line| line.contains("rax")),
+            "{image}\n{text}"
+        );
+    }
+}
+
+fn without_comments(line: &str) -> String {
+    let mut code = String::new();
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once("/*") {
+        code.push_str(before);
+        rest = after.split_once("*/").map_or("", |(_, after)| after);
+    }
+    code + rest
+}

@@ -4336,8 +4336,8 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
                 "{file} {address}"
             );
         }
-        // A path that returns nothing: likely void, the other path's value
-        // kept in a comment.
+        // A path that returns nothing: likely void. The code of the other
+        // path reads the second field, and so does the text.
         let text = decompile(counted, false)["pseudocode"]
             .as_str()
             .unwrap()
@@ -4356,16 +4356,15 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             "{file}: {shown}"
         );
         assert!(shown.contains("field_0 == 0) return;"), "{file}: {shown}");
-        assert!(shown.contains("return /*~ "), "{file}: {shown}");
-        assert!(shown.contains("->field_8 */;"), "{file}: {shown}");
+        assert!(shown.contains("\n    (void)r"), "{file}: {shown}");
+        assert!(shown.contains("->field_8;\n}"), "{file}: {shown}");
         // Undone, the guesses give the default text back.
         let undone: String = shown
             .lines()
             .filter(|line| !line.starts_with("// guesses: "))
             .map(|line| {
                 line.replace("void /*~*/ ", &format!("{unclaimed}uint64_t "))
-                    .replace("return /*~ ", &format!("return {unclaimed}"))
-                    .replace(" */;", ";")
+                    .replace("(void)", &format!("return {unclaimed}"))
                     + "\n"
             })
             .collect();

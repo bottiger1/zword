@@ -16,6 +16,7 @@
 //! [`super::unread_tables`].
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::guesses::{
     Returned, UNCLAIMED, byte_merge, closing, code_ranges, commentable, ident_byte,
@@ -218,7 +219,7 @@ fn drop_marked_results(lines: &mut Vec<String>, at: usize) -> bool {
         return false;
     };
     let mut body = lines[at + 1..at + 1 + end].to_vec();
-    let Some(returned) = plain_returns(&mut body) else {
+    let Some(returned) = plain_returns(&mut body, &own_values(lines)) else {
         return false;
     };
     let own = parameters(&lines[at]);
@@ -239,16 +240,17 @@ fn drop_marked_results(lines: &mut Vec<String>, at: usize) -> bool {
 
 /// Take the values out of the returns of `body`: a variable's name is
 /// handed back (and stays in a comment until [`drop_unread`] knows whether
-/// it goes), a call becomes a statement before the return, anything else
-/// moves into a comment. `None` for a return this does not read.
-fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
+/// it goes), a call or a read of memory becomes a statement before the return,
+/// anything else moves into a comment. `None` for a return this does not
+/// read. `own` are the function's [`own_values`].
+fn plain_returns(body: &mut Vec<String>, own: &[String]) -> Option<Vec<String>> {
     let mut variables: Vec<String> = Vec::new();
     let mut at = 0;
     while at < body.len() {
         let line = body[at].clone();
         let found = returns(&line);
         let mut text = line.clone();
-        let mut call = None;
+        let mut statement = None;
         let several = found.len() > 1;
         for (returned, range) in found.into_iter().rev() {
             if matches!(returned, Returned::Nothing) {
@@ -260,7 +262,12 @@ fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
                 .unwrap_or(expression)
                 .trim();
             let value = uncast(expression);
-            if identifier(value) {
+            if let Some(read) = read_alone(expression, own) {
+                if several {
+                    return None;
+                }
+                statement = Some((range, read));
+            } else if identifier(value) {
                 if !variables.iter().any(|known| known == value) {
                     variables.push(value.to_owned());
                 }
@@ -268,43 +275,151 @@ fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
             } else if commentable(&without_notes(expression)) {
                 let value = without_notes(expression);
                 text.replace_range(range, &format!(" /*~ {value} */"));
-            } else if single_call(unwrapped(value)) && !several {
-                call = Some((range, unwrapped(value).to_owned()));
+            } else if single_call(&plain_callee(unwrapped(value))) && !several {
+                statement = Some((range, unwrapped(value).to_owned()));
             } else {
                 return None;
             }
         }
-        if let Some((range, value)) = call {
-            let start = range.start.checked_sub("return".len())?;
-            let (before, after) = (&line[..start], line[range.end + 1..].trim());
-            // A note on the call (`/* arguments inferred */`) stays with it.
-            let after = if after.is_empty() {
-                String::new()
-            } else if after.starts_with("/*") && after.ends_with("*/") {
-                format!(" {after}")
-            } else {
-                return None;
-            };
-            let indent = &line[..line.len() - line.trim_start().len()];
-            if before.trim().is_empty() {
-                body[at] = format!("{indent}{value};{after}");
-                body.insert(at + 1, format!("{indent}return;"));
-                at += 2;
-            } else if guard(before.trim()) {
-                body[at] = format!("{indent}{} {{", before.trim());
-                body.insert(at + 1, format!("{indent}    {value};{after}"));
-                body.insert(at + 2, format!("{indent}    return;"));
-                body.insert(at + 3, format!("{indent}}}"));
-                at += 4;
-            } else {
-                return None;
-            }
+        if let Some((range, value)) = statement {
+            let lines = stated(&line, range, &value)?;
+            let count = lines.len();
+            body.splice(at..=at, lines);
+            at += count;
             continue;
         }
         body[at] = text;
         at += 1;
     }
     Some(variables)
+}
+
+/// The statement that does what the value `expression` of a return does where
+/// the function has no result, `(void)rdi[1]`: `None` where that is nothing,
+/// or a call, or where the read needs a name the text does not declare. A
+/// compiler keeps a read nothing uses only for its effect (a volatile one),
+/// and a comment reads nothing.
+pub(super) fn read_alone(expression: &str, own: &[String]) -> Option<String> {
+    let statements: Vec<String> = separate_reads(expression, own)?
+        .iter()
+        .map(|value| match top_level(value, b' ') {
+            true => format!("(void)({value})"),
+            false => format!("(void){}", uncast(value)),
+        })
+        .collect();
+    (!statements.is_empty()).then(|| statements.join("; "))
+}
+
+/// What `expression`, which calls nothing, reads, without the names the text
+/// does not declare: `rdi[1]` of `(rax & 0xffffffffffffff00) | rdi[1]`, and
+/// the whole of it where it names none. Empty where it reads nothing, `None`
+/// where a read cannot do without such a name.
+pub(super) fn separate_reads(expression: &str, own: &[String]) -> Option<Vec<String>> {
+    let value = without_notes(expression);
+    let value = value.trim();
+    if !commentable(value) || !reads(value, own) {
+        return Some(Vec::new());
+    }
+    if !undeclared(value, own) {
+        return Some(vec![value.to_owned()]);
+    }
+    let bare = unwrapped(bare_value(value).trim_start_matches(['~', '-', '!']));
+    if bare.len() < value.len() {
+        return separate_reads(bare, own);
+    }
+    let parts = operands(bare).filter(|parts| parts.len() > 1)?;
+    let mut found = Vec::new();
+    for part in &parts {
+        found.extend(separate_reads(unwrapped(part), own)?);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// The operands of `value`, all of which it evaluates: of `a | (b + c)` `a`
+/// and `(b + c)`. `None` for a choice, and for a division, which may fault.
+fn operands(value: &str) -> Option<Vec<&str>> {
+    let ranges = code_ranges(value);
+    let mut depth = 0usize;
+    let mut spaces = Vec::new();
+    for (at, byte) in value.bytes().enumerate() {
+        match byte {
+            _ if !in_code(&ranges, at) => {}
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            b' ' if depth == 0 => spaces.push(at),
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for pair in spaces.chunks(2) {
+        let &[before, after] = pair else {
+            return None;
+        };
+        if !matches!(
+            &value[before + 1..after],
+            "|" | "&" | "^" | "+" | "-" | "*" | "<<" | ">>" | "==" | "!=" | "<" | ">" | "<=" | ">="
+        ) {
+            return None;
+        }
+        parts.push(&value[from..before]);
+        from = after + 1;
+    }
+    parts.push(&value[from..]);
+    Some(parts)
+}
+
+/// Whether `value` names a register the text does not declare: what one holds
+/// where the function starts and no parameter says, or after a call.
+pub(super) fn undeclared(value: &str, own: &[String]) -> bool {
+    words(value).any(|(at, word)| {
+        (register(word) || word.starts_with("unknown_"))
+            && !value[..at].ends_with(['.', '>'])
+            && !own.iter().any(|name| name == word)
+    })
+}
+
+/// Whether `value` reads memory or may fault, whatever pointer types it is
+/// cast to: the address of a member (`&v1->next`, `&home.home_18`) does not.
+pub(super) fn reads(value: &str, own: &[String]) -> bool {
+    let value = without_notes(value);
+    let value = bare_value(&value);
+    let place = value
+        .strip_prefix('&')
+        .is_some_and(|place| place.split('.').all(identifier));
+    !place && !address_only(value, own) && loads(value, own)
+}
+
+/// The lines for `line`, whose return of `range` gives a value of a function
+/// without a result: `value` as a statement, then the return. `None` where the
+/// line is more than that return and the condition of an `if`.
+pub(super) fn stated(line: &str, range: Range<usize>, value: &str) -> Option<Vec<String>> {
+    let start = range.start.checked_sub("return".len())?;
+    let (before, after) = (line[..start].trim(), line[range.end + 1..].trim());
+    // A note on the call (`/* arguments inferred */`) stays with it.
+    let after = if after.is_empty() {
+        String::new()
+    } else if after.starts_with("/*") && after.ends_with("*/") {
+        format!(" {after}")
+    } else {
+        return None;
+    };
+    let indent = &line[..line.len() - line.trim_start().len()];
+    if before.is_empty() {
+        Some(vec![
+            format!("{indent}{value};{after}"),
+            format!("{indent}return;"),
+        ])
+    } else if guard(before) {
+        Some(vec![
+            format!("{indent}{before} {{"),
+            format!("{indent}    {value};{after}"),
+            format!("{indent}    return;"),
+            format!("{indent}}}"),
+        ])
+    } else {
+        None
+    }
 }
 
 /// Starts the note of the arguments a callee does not use
@@ -775,6 +890,18 @@ fn without_template_arguments(text: &str) -> String {
     }
     out.push_str(&text[from..]);
     out
+}
+
+/// The call `text` with a name of one word for its callee: without template
+/// arguments, and `operator_delete(x)` for `operator delete[](x)`.
+fn plain_callee(text: &str) -> String {
+    let mut plain = without_template_arguments(text);
+    for word in ["new", "delete"] {
+        for name in [format!("operator {word}[]"), format!("operator {word}")] {
+            plain = plain.replace(&format!("{name}("), &format!("operator_{word}("));
+        }
+    }
+    plain
 }
 
 /// `line` as [`use_of`] reads it: without template arguments and `::`, which
@@ -1570,6 +1697,63 @@ pub(super) fn parameters(header: &str) -> Vec<String> {
         .flat_map(words)
         .map(|(_, word)| word.to_owned())
         .collect()
+}
+
+/// The names whose value the function `lines` has without a read of memory
+/// another could see: its parameters, the variables its body declares and the
+/// functions it takes the address of. Only the printer notes the address of
+/// what a name stands for behind the bare name (`less /* 0x5328 */`): an
+/// object has a `&` before it, or an `extern` line and no note.
+pub(super) fn own_values(lines: &[String]) -> Vec<String> {
+    let Some(at) = super::guesses::declaration(lines) else {
+        return Vec::new();
+    };
+    let mut names = parameter_names(&lines[at].replace("(__cdecl *", "(*"));
+    for line in lines[at + 1..].iter().filter(|line| *line != "}") {
+        names.extend(declared_variables(line).map(str::to_owned));
+        for (note, open) in line.match_indices(" /* 0x") {
+            let address =
+                line[note + open.len()..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+            let before = &line[..note];
+            let start = crate::ident::after_last(before, |c: char| {
+                !(c.is_ascii_alphanumeric() || c == '_')
+            });
+            if address.starts_with(" */")
+                && identifier(&before[start..])
+                && !before[..start].ends_with(['&', '.', '>', ':'])
+            {
+                names.push(before[start..].to_owned());
+            }
+        }
+    }
+    let objects: Vec<&str> = lines.iter().filter_map(|l| declared_object(l)).collect();
+    names.retain(|name| !objects.contains(&name.as_str()));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// The variables `line` declares, `i` of `for (uint32_t i = 0; ...` and `a`,
+/// `b` of `uint64_t a, b;`: none where it is any other statement.
+fn declared_variables(line: &str) -> impl Iterator<Item = &str> {
+    let text = line.trim_start();
+    let text = text.strip_prefix("for (").unwrap_or(text);
+    let end = text.find(" = ").or_else(|| text.find(';')).unwrap_or(0);
+    let list = &text[..end.min(text.find(';').unwrap_or(end))];
+    let typed = words(list).count() > 1
+        && list
+            .bytes()
+            .all(|byte| ident_byte(byte) || matches!(byte, b' ' | b'*' | b',' | b'[' | b']'))
+        && !words(list).any(|(_, word)| {
+            matches!(
+                word,
+                "return" | "goto" | "else" | "do" | "case" | "extern" | "static"
+            )
+        });
+    list.split(',')
+        .filter(move |_| typed)
+        .filter_map(|declared| words(declared.split('[').next()?).last())
+        .map(|(_, word)| word)
 }
 
 /// The names of the parameters the declaration `header` lists, but of those

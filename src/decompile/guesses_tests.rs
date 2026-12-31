@@ -554,7 +554,7 @@ fn a_declaration_claiming_no_type_is_likely_void_too() {
          // guesses: 1 marked /*~*/ (likely void 1)\n\
          void /*~*/ f(uint64_t *rdi) {\n\
          \x20   if (*rdi == 0) return;\n\
-         \x20   return /*~ rdi[1] */;\n\
+         \x20   (void)rdi[1];\n\
          }"
     );
     assert_eq!(guesses.count(Candidate::LikelyVoid), 1);
@@ -591,10 +591,346 @@ fn a_function_writing_only_the_result_s_low_byte_returns_a_byte() {
          \x20   if (v1 == 0) return v1;\n\
          \x20   if (rcx[1] != 0) return 1;\n\
          \x20   if (rcx[2] != 0) return 0;\n\
-         \x20   return (rcx[4] != 0);\n\
+         \x20   return ((uint64_t)rcx[3] /* 0x18 bytes */ & 0xffffffffffffff00) | (rcx[4] != 0);\n\
          }"
     );
     assert_eq!(guesses.count(Candidate::ByteResult), 1);
+}
+
+/// The body `text` shows, without its header and what precedes it.
+fn body_shown(text: &str) -> (Vec<String>, Guesses) {
+    let (shown, guesses) = readable(text);
+    let lines: Vec<String> = shown.lines().map(str::to_owned).collect();
+    let at = lines.iter().position(|line| line.ends_with('{')).unwrap();
+    (lines[at + 1..lines.len() - 1].to_vec(), guesses)
+}
+
+/// `(void)*status; return 1;` leaves the value read in the register whose
+/// low byte then holds the result: the read is an effect of the function, and
+/// no other line makes it.
+#[test]
+fn a_byte_result_keeps_what_the_bits_above_it_read() {
+    for upper in [
+        "*rdi",
+        "(uint64_t)*(uint32_t*)rdi",
+        "rdi[2]",
+        "((struct S *)rdi)->field_8",
+        "g_5000",
+        "g_5000[1]",
+        // An object of the program, called like the printer's variables.
+        "(uint64_t)armed",
+        "rdi / rsi",
+    ] {
+        let line = format!("    return (({upper}) & 0xffffffffffffff00) | 1;");
+        let (body, guesses) = body_shown(&format!(
+            "uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n{line}\n}}"
+        ));
+        assert_eq!(body, [line]);
+        assert_eq!(guesses.count(Candidate::ByteResult), 1);
+    }
+    // What a register holds reads nothing, nor does an address.
+    for upper in ["rsi", "(uint64_t)rdi + 8", "(uint64_t)&g_5000"] {
+        let (body, _) = body_shown(&format!(
+            "uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n    \
+             return (({upper}) & 0xffffffffffffff00) | 1;\n}}"
+        ));
+        assert_eq!(body, ["    return 1;"], "{upper}");
+    }
+    let (body, _) = body_shown(
+        "uint64_t f() {\n    extern uint32_t v8;\n    \
+         return (v8 & 0xffffffffffffff00) | 1;\n}",
+    );
+    assert!(body[1].contains("v8 & 0xffffffffffffff00"), "{body:?}");
+}
+
+/// A comment reads nothing: the value a function without a result leaves in
+/// RAX is read by a statement of its own.
+#[test]
+fn a_function_guessed_void_still_makes_the_read_it_returned() {
+    let header = "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+                  /*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {\n";
+    for (value, statement) in [
+        ("*rdi", "(void)*rdi;"),
+        ("rdi[1]", "(void)rdi[1];"),
+        ("(uint64_t)*(uint32_t*)rdi", "(void)*(uint32_t*)rdi;"),
+        ("rdi[1] + 1", "(void)(rdi[1] + 1);"),
+        ("rdi[1] /* 8 bytes */", "(void)rdi[1];"),
+        ("g_5000", "(void)g_5000;"),
+    ] {
+        let (body, guesses) = body_shown(&format!(
+            "{header}    *rdi = 1;\n    return /*?*/ {value};\n}}"
+        ));
+        assert_eq!(
+            body,
+            ["    *rdi = 1;".to_owned(), format!("    {statement}")]
+        );
+        assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+        // On a path of its own.
+        let (body, _) = body_shown(&format!(
+            "{header}    if (rsi != 0) return /*?*/ {value};\n    sub_1000();\n    return;\n}}"
+        ));
+        let text = body.join("\n");
+        assert!(text.contains(&format!("    {statement}\n")), "{text}");
+        assert!(text.contains("sub_1000();"), "{text}");
+        // The guess a path returning nothing makes.
+        let (body, guesses) = body_shown(&format!(
+            "/*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n\
+             \x20   if (rsi == 0) return;\n    return /*?*/ {value};\n}}"
+        ));
+        assert_eq!(guesses.count(Candidate::LikelyVoid), 1);
+        let text = body.join("\n");
+        let kept = text.contains(&format!("    {statement}"))
+            // A value with a note in it stays as it is.
+            || text.contains(&format!("    return /*?*/ {value};"));
+        assert!(kept, "{text}");
+    }
+}
+
+/// `mov al, [rdi]` keeps the bits of RAX above the byte, which no parameter
+/// holds and the text does not declare: only the byte is read.
+#[test]
+fn a_statement_that_keeps_a_read_names_no_register_the_text_does_not_declare() {
+    for (value, shown) in [
+        (
+            "(rax & 0xffffffffffffff00) | *(uint8_t*)rdi",
+            "(void)*(uint8_t*)rdi;",
+        ),
+        (
+            "(rax & 0xffffffffffff0000) | rdi->field_2",
+            "(void)rdi->field_2;",
+        ),
+        (
+            "(rax & 0xffffffffffffff00) | (*rdi != 0)",
+            "(void)(*rdi != 0);",
+        ),
+        (
+            "((uint32_t)rax + *rdi) + rdi[1]",
+            "(void)*rdi; (void)rdi[1];",
+        ),
+        (
+            "(unknown_rax_1010 & 0xffffffffffffff00) | rdi[rsi]",
+            "(void)rdi[rsi];",
+        ),
+        // The register the function was given is declared.
+        (
+            "(rsi & 0xffffffffffffff00) | *rdi",
+            "(void)((rsi & 0xffffffffffffff00) | *rdi);",
+        ),
+    ] {
+        let header = "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+                      /*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {\n";
+        let (body, _) = body_shown(&format!(
+            "{header}    *rdi = 1;\n    return /*?*/ {value};\n}}"
+        ));
+        assert_eq!(body, ["    *rdi = 1;".to_owned(), format!("    {shown}")]);
+        let (body, _) = body_shown(&format!(
+            "/*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n\
+             \x20   if (rsi == 0) return;\n    return /*?*/ {value};\n}}"
+        ));
+        assert!(body.contains(&format!("    {shown}")), "{body:?}");
+    }
+    // Where the read itself needs the register, or stands behind a test of
+    // it, nothing is left to print: the value stays in the comment.
+    for value in [
+        "*(uint8_t*)rax",
+        "rdi[rax]",
+        "rdi[2] + rdi[rax]",
+        "rax != 0 && *rdi != 0",
+        "*rdi / rax",
+    ] {
+        for text in [
+            format!(
+                "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+                 /*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n    *rdi = 1;\n    \
+                 return /*?*/ {value};\n}}"
+            ),
+            format!(
+                "/*?*/ uint64_t f(uint64_t *rdi, uint64_t rsi) {{\n    \
+                 if (rsi == 0) return;\n    return /*?*/ {value};\n}}"
+            ),
+        ] {
+            let (body, _) = body_shown(&text);
+            let last = format!("    return /*~ {value} */;");
+            assert_eq!(body.last(), Some(&last), "{body:?}");
+        }
+    }
+    // The bits above a byte result.
+    let (body, _) = body_shown(
+        "uint64_t f(uint64_t *rdi) {\n    \
+         return ((rax + *rdi) & 0xffffffffffffff00) | 1;\n}",
+    );
+    assert_eq!(body, ["    return 1;"]);
+}
+
+/// Nor does an argument its callee does not take.
+#[test]
+fn an_argument_kept_for_its_read_names_no_register_the_text_does_not_declare() {
+    let (body, _) = body_shown(&format!(
+        "// assumes: microsoft_x64 at 4 calls with inferred arguments; {}: sub_10 r8 r9\n\
+         void f(uint64_t *rcx, uint64_t rdx) {{\n\
+         \x20   sub_10(rcx, 2, (unknown_r8_10 & 0xffffffffffffff00) | *(uint8_t*)rcx);\n\
+         \x20   sub_10(rcx, 2, *rcx, unknown_r9_10);\n\
+         \x20   sub_10(rcx, 2, unknown_r8_10, *rcx);\n\
+         \x20   sub_10(rcx, 2, rcx[unknown_r8_10]);\n\
+         }}",
+        super::guesses::UNREAD,
+    ));
+    assert_eq!(
+        body,
+        [
+            "    sub_10(rcx, 2, *(uint8_t*)rcx);",
+            "    sub_10(rcx, 2, *rcx /*~ not read by the callee: r9 unknown_r9_10 */);",
+            "    sub_10(rcx, 2 /*~ not read by the callee: r8 unknown_r8_10, r9 *rcx */);",
+            "    sub_10(rcx, 2 /*~ not read by the callee: r8 rcx[unknown_r8_10] */);",
+        ]
+    );
+    let (body, _) = body_shown(
+        "// assumes: callees whose code resembles library code without an exact match (not \
+         named): sub_10 ~ lsx_fill (set lib, prototype: 2 parameters)\n\
+         void f(uint64_t *rcx) {\n\
+         \x20   sub_10(rcx, 0, (r8 & 0xffffffffffffff00) | *(uint8_t*)rcx, r9);\n\
+         \x20   sub_10(rcx, 0, r8, *rcx);\n\
+         }",
+    );
+    assert_eq!(
+        body,
+        [
+            "    lsx_fill/*~*/(rcx, 0, *(uint8_t*)rcx /*~ r9 */);",
+            "    lsx_fill/*~*/(rcx, 0 /*~ r8, *rcx */);",
+        ]
+    );
+    // A pointer to a function is a parameter like any other.
+    let (body, _) = body_shown(
+        "void f(struct R *r, void (__cdecl *g)(int, int)) {\n    \
+         g(1, ((uint64_t)g & 0xffffffffffffff00) | 2) /* arguments inferred */;\n}",
+    );
+    assert_eq!(
+        body,
+        ["    g(1, 2 /*~ low byte; upper bits of (uint64_t)g kept */) /* arguments inferred */;"]
+    );
+}
+
+/// So is a call, however its callee is named.
+#[test]
+fn a_function_guessed_void_still_makes_the_call_it_returned() {
+    for call in [
+        "sub_1000(rdi)",
+        "operator delete[](rdi)",
+        "operator delete(rdi)",
+        "Pool<char *>::~Pool<char *>(rdi)",
+        "release<struct item>(rdi, 1)",
+        "(**(uint64_t*)(*rdi + 8))(rdi)",
+    ] {
+        let (body, guesses) = body_shown(&format!(
+            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+             /*?*/ uint64_t f(uint64_t *rdi) {{\n    *rdi = 1;\n    return /*?*/ {call};\n}}"
+        ));
+        assert_eq!(body, ["    *rdi = 1;".to_owned(), format!("    {call};")]);
+        assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+        // Nor does an argument no callee takes, or the bits above a byte.
+        let line = format!("    sub_10(1, {call}) /* arguments inferred */;");
+        let (body, _) = body_shown(&format!(
+            "// assumes: sysv_amd64 at 1 call with inferred arguments; {}: sub_10 rsi\n\
+             void f(uint64_t *rdi) {{\n{line}\n}}",
+            super::guesses::UNREAD,
+        ));
+        assert_eq!(body, [line]);
+        let line = format!("    return ({call} & 0xffffffffffffff00) | 1;");
+        let (body, _) = body_shown(&format!("uint64_t f(uint64_t *rdi) {{\n{line}\n}}"));
+        assert_eq!(body, [line]);
+    }
+}
+
+/// The value of a variable of the function's, whatever its name, and the
+/// address of a function are no read: they go into a comment.
+#[test]
+fn variables_and_functions_a_void_function_leaves_are_no_reads() {
+    let body = |more: &str| {
+        body_shown(&format!(
+            "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+             /*?*/ uint64_t f(uint64_t *rdi) {{\n{more}}}"
+        ))
+        .0
+    };
+    let left = |more: &str| body(more).last().unwrap().clone();
+    assert_eq!(
+        left(
+            "    rdi[1] = (uint64_t)less /* 0x5328 */;\n    return /*?*/ (uint64_t)less /* 0x5328 */;\n"
+        ),
+        "    return /*~ (uint64_t)less */;"
+    );
+    assert_eq!(
+        left("    uint64_t len = sub_1000();\n    rdi[1] = len;\n    return /*?*/ len + 1;\n"),
+        "    return /*~ len + 1 */;"
+    );
+    // An object of the program called like one of them.
+    assert_eq!(
+        left("    extern uint64_t len;\n    rdi[1] = 0;\n    return /*?*/ len + 1;\n"),
+        "    (void)(len + 1);"
+    );
+    assert_eq!(
+        left("    rdi[1] = (uint64_t)&less /* 0x5328 */;\n    return /*?*/ (uint64_t)less;\n"),
+        "    (void)less;"
+    );
+    assert_eq!(
+        left("    rdi[len /* 0x18 bytes */] = 2;\n    return /*?*/ len + 1;\n"),
+        "    (void)(len + 1);"
+    );
+}
+
+/// An argument no callee takes goes into a comment, but not with the read it
+/// makes.
+#[test]
+fn an_argument_that_reads_memory_does_not_move_into_a_comment() {
+    let (body, _) = body_shown(
+        "// assumes: callees whose code resembles library code without an exact match (not \
+         named): sub_10 ~ lsx_fill (set lib, prototype: 3 parameters)\n\
+         void f(uint64_t *rcx, uint64_t r9) {\n\
+         \x20   sub_10(rcx, 0, 1, r9);\n\
+         \x20   sub_10(rcx, 0, 1, *rcx);\n\
+         \x20   sub_10(rcx, 0, 1, g_5000);\n\
+         \x20   sub_10(rcx, 0, 1, rcx[r9], r9);\n\
+         }",
+    );
+    assert_eq!(
+        body,
+        [
+            "    lsx_fill/*~*/(rcx, 0, 1 /*~ r9 */);",
+            "    lsx_fill/*~*/(rcx, 0, 1, *rcx);",
+            "    lsx_fill/*~*/(rcx, 0, 1, g_5000);",
+            "    lsx_fill/*~*/(rcx, 0, 1, rcx[r9], r9);",
+        ]
+    );
+    let (body, _) = body_shown(&format!(
+        "// assumes: microsoft_x64 at 5 calls with inferred arguments; {}: sub_10 r8 r9\n\
+         void f(uint64_t *rcx, uint64_t rdx) {{\n\
+         \x20   sub_10(rcx, 2, rdx, *rcx);\n\
+         \x20   sub_10(rcx, 2, rcx[1], rdx);\n\
+         \x20   sub_10(rcx, 2, g_5000, 4);\n\
+         \x20   sub_10(rcx, 2, &((struct S *)rcx)->field_8, &home.home_18);\n\
+         \x20   sub_10(rcx, 2, (uint64_t)&rcx[rdx].field_8, &rcx[*rcx]);\n\
+         }}",
+        super::guesses::UNREAD,
+    ));
+    assert_eq!(
+        body,
+        [
+            "    sub_10(rcx, 2, rdx, *rcx);",
+            "    sub_10(rcx, 2, rcx[1] /*~ not read by the callee: r9 rdx */);",
+            "    sub_10(rcx, 2, g_5000 /*~ not read by the callee: r9 4 */);",
+            // An address is no read; one with a read in it is.
+            "    sub_10(rcx, 2 /*~ not read by the callee: r8 &((struct S *)rcx)->field_8, r9 &home.home_18 */);",
+            "    sub_10(rcx, 2, (uint64_t)&rcx[rdx].field_8, &rcx[*rcx]);",
+        ]
+    );
+    for upper in ["*rcx", "rcx[1]", "g_5000", "(uint64_t)*(uint32_t*)rcx"] {
+        let line = format!(
+            "    sub_1000(rcx, ({upper} & 0xffffffffffffff00) | 1) /* arguments inferred */;"
+        );
+        let (body, guesses) = body_shown(&format!("void f(uint64_t *rcx) {{\n{line}\n}}"));
+        assert_eq!(body, [line]);
+        assert_eq!(guesses.count(Candidate::ByteArgument), 0);
+    }
 }
 
 #[test]

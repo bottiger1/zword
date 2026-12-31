@@ -595,6 +595,10 @@ impl<'t> Said<'t> {
             said.shape = line.to_owned();
             return said;
         }
+        // The value of a return, read in a statement before it.
+        if line.starts_with("(void)") {
+            said.keyword = "return";
+        }
         let tokens = tokens(line);
         let mut at = 0;
         while at < tokens.len() {
@@ -853,6 +857,16 @@ mod tests {
         assert_eq!(trace.fates(), [Shown; 3]);
         trace.step(&lines(less), Step::Rewrite);
         assert_eq!(trace.fates(), [Shown, Lost, Shown]);
+    }
+
+    /// What a function without a result returned, read all the same.
+    #[test]
+    fn a_returned_value_is_shown_by_the_statement_that_reads_it() {
+        let one = "f() {\n    v1 = g();\n    return /*?*/ v1[2];\n}";
+        let two = "f() {\n    v1 = g();\n    (void)v1[2];\n    return;\n}";
+        assert_eq!(fates(&[one, two], Step::Rewrite), [Shown; 4]);
+        let other = two.replace("(void)v1[2]", "(void)v1[3]");
+        assert_eq!(fates(&[one, &other], Step::Rewrite)[2], Lost);
     }
 
     #[test]
