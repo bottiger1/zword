@@ -90,6 +90,7 @@ pub mod go_recovery;
 pub mod guesses;
 #[cfg(test)]
 mod guesses_tests;
+mod handler_entries;
 pub mod hir;
 pub mod home_space;
 mod indexed_frame;

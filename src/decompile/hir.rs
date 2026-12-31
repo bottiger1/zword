@@ -584,6 +584,14 @@ pub enum IntrinsicDef {
     Value {
         op: ValueOp,
     },
+    /// What the register `var` holds at the instruction `at` of the body, where
+    /// a landing pad's routine goes on: the argument on the body's own ways
+    /// there, or what the routine left in the register
+    /// (`handler_entries`).
+    Handed {
+        at: u64,
+        var: VarId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

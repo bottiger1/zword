@@ -1983,6 +1983,25 @@ impl Printer<'_> {
         line.text.push(')');
     }
 
+    /// `__handed_rbx(0x12bf, v1)`: what a landing pad's routine that goes on
+    /// at `at` left in the register `var`, or the value the body has there.
+    fn handed_over_or(&mut self, line: &mut Line, id: ValueId, at: u64, var: VarId) {
+        let value = self.function.value(id);
+        let register = match &self.function.vars[usize::from(var)].variable {
+            Variable::Register { root } => root.as_str(),
+            _ => "register",
+        };
+        let name = format!("__handed_{register}");
+        self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push_str(&format!("(0x{at:x}, "));
+        if let Op::Intrinsic { args, .. } = &value.op
+            && let Some(&held) = args.first()
+        {
+            self.integer_operand(line, held, TERNARY + 1);
+        }
+        line.text.push(')');
+    }
+
     fn infix(
         &mut self,
         line: &mut Line,
@@ -3613,6 +3632,10 @@ impl Printer<'_> {
                     self.x86_division(line, id, signed, remainder, a, b, min);
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
+                } else if let Some(&IntrinsicDef::Handed { at, var }) =
+                    function.intrinsics.get(*name as usize)
+                {
+                    self.handed_over_or(line, id, at, var);
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {

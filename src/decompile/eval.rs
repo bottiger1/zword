@@ -4539,6 +4539,13 @@ impl HirRun<'_> {
                     }
                     V::Tuple(outputs)
                 }
+                // The body's own way.
+                Some(IntrinsicDef::Handed { .. }) => {
+                    let Some(&held) = args.first() else {
+                        return invalid(format!("value {id}: a handed register has no value"));
+                    };
+                    self.get(held)?.clone()
+                }
                 Some(IntrinsicDef::Value { op }) => {
                     let mut operands = Vec::with_capacity(args.len());
                     for &arg in args.iter() {
