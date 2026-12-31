@@ -2325,7 +2325,7 @@ impl Context<'_> {
             return Gives::Unknown;
         };
         let text = line.text.as_str();
-        let start = call_start(text);
+        let start = body_start(text) + call_start(&text[body_start(text)..]);
         let Some(end) = callee_end(text, start) else {
             return Gives::Unknown;
         };
@@ -2516,8 +2516,11 @@ impl Context<'_> {
         let mut declared = None;
         for at in 0..lines.len() {
             let text = lines[at].text.as_str();
-            let from = text.len() - text.trim_start().len();
-            let start = call_start(text);
+            // Behind the condition of `if (c) v1 = f(s);`, whose value then goes
+            // with the call into a block.
+            let from = body_start(text);
+            let guarded = !text[..from].trim_start().is_empty();
+            let start = from + call_start(&text[from..]);
             // `float v1 = ` or `v1 = `.
             let Some(given) = text[from..start].strip_suffix(" = ") else {
                 continue;
@@ -2546,7 +2549,7 @@ impl Context<'_> {
             }
             // The variable, under the name and the type the edits give it.
             let before: Vec<LineEdit> = (edits[at].iter())
-                .filter(|edit| edit.end < start)
+                .filter(|edit| from <= edit.start && edit.end < start)
                 .cloned()
                 .collect();
             let shown = edited_line(&lines[at], &before);
@@ -2561,9 +2564,10 @@ impl Context<'_> {
             } else {
                 ""
             };
-            let read = format!(" {given}{lane}{});{mark}", own::XMM0);
+            let (open, close) = if guarded { ("{ ", " }") } else { ("", "") };
+            let read = format!(" {given}{lane}{});{close}{mark}", own::XMM0);
             let end = text.len();
-            if own::replace(&mut edits[at], text, from, start, String::new(), "return") {
+            if own::replace(&mut edits[at], text, from, start, open.to_owned(), "return") {
                 own::replace(&mut edits[at], text, end, end, read, "return");
             }
         }
@@ -2892,6 +2896,17 @@ fn call_start(text: &str) -> usize {
         own::is_value(name) && !place.contains(['(', '*', '"'])
     });
     given.map_or(indent, |(place, _)| indent + place.len() + " = ".len())
+}
+
+/// Where the statement of the line `text` starts, behind the condition of
+/// `if (c) v1 = f(s);`.
+pub(crate) fn body_start(text: &str) -> usize {
+    let indent = text.len() - text.trim_start().len();
+    (text[indent..].starts_with("if ("))
+        .then(|| argument_list(text, indent + "if ".len()))
+        .flatten()
+        .filter(|(_, close)| text[close + 1..].starts_with(' '))
+        .map_or(indent, |(_, close)| close + 2)
 }
 
 /// Where the arguments open of the statement at `start` of `text` that is one

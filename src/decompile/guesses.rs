@@ -1687,14 +1687,28 @@ fn float_results(lines: &mut Vec<String>) -> usize {
 }
 
 /// Puts a call and the read of its result that the type layer wrote behind it
-/// ([`OTHER_RESULT`]) on lines of their own: a line with a read is nothing else
-/// then.
+/// ([`OTHER_RESULT`]) on lines of their own, and the braces of `if (c) { f(s);
+/// v1 = ..; }`: a line with a read is nothing else then.
 fn split_results(lines: &mut Vec<String>) {
     let mut at = 0;
     while at < lines.len() {
         let line = &lines[at];
+        let marked = line.strip_suffix(OTHER_RESULT);
+        if let Some(block) = marked.and_then(|text| text.strip_suffix(" }")) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let body = crate::types::present::calls::body_start(line);
+            if let Some(end) = block.rfind("; ").filter(|end| body + 2 <= *end) {
+                let split = [
+                    format!("{}{{", &line[..body]),
+                    format!("{indent}    {}", &block[body + 2..=end]),
+                    format!("{indent}    {}{OTHER_RESULT}", &block[end + 2..]),
+                    format!("{indent}}}"),
+                ];
+                lines.splice(at..=at, split);
+                at += 3;
+            }
         // The read has no `; ` in it, whatever strings the call has.
-        if let Some(end) = (line.strip_suffix(OTHER_RESULT)).and_then(|text| text.rfind("; ")) {
+        } else if let Some(end) = marked.and_then(|text| text.rfind("; ")) {
             let indent = &line[..line.len() - line.trim_start().len()];
             let read = format!("{indent}{}", &line[end + 2..]);
             lines[at].truncate(end + 1);

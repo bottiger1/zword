@@ -204,3 +204,26 @@ fn variables_declared_together_take_no_double_either() {
         }
     }
 }
+
+/// `y = k & 1 ? t : low(deep(..))` is an `if` of one line in the text: the call
+/// and the read both stand under its condition.
+#[test]
+fn a_half_behind_a_condition_is_read_there() {
+    for image in ["arms_c1.dll", "arms_c2.dll", "arms_g1.so", "arms_g2.so"] {
+        for (function, text) in texts(image, true, &["one_armed"]) {
+            assert_apart(&function, &text, "deep");
+            for line in text.lines().filter(|line| line.contains("deep(")) {
+                let guarded = line.trim_start().starts_with("if (");
+                assert!(
+                    !guarded || line.contains(") { deep(") && line.ends_with(" }"),
+                    "{line}\n{text}"
+                );
+            }
+            assert_eq!(
+                text.matches('{').count(),
+                text.matches('}').count(),
+                "{text}"
+            );
+        }
+    }
+}

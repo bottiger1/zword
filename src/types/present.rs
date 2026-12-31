@@ -99,7 +99,7 @@ use crate::{
 mod bases;
 mod bits;
 mod bytes;
-mod calls;
+pub(crate) mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use mirrors::READ_IN_PLACE;
 pub(crate) use own::{GIVES_NOTHING, STATED_VOID, caller_reads, float_literal};
