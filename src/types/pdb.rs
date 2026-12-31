@@ -15,9 +15,9 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     Before, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal,
-    Function, Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
-    PublicFunction, RegisterKind, RegisterLocal, RegisterRange, ShortLiteral, Signature, Ty,
-    TypeDef, Variable, Virtual, debug_name,
+    Function, Global, Location, MAX_DEFINITIONS_NAMED, MAX_MEMBER_ADDRESSES, MAX_MEMBERS,
+    MAX_TYPE_DEPTH, MAX_VIRTUALS, PublicFunction, RegisterKind, RegisterLocal, RegisterRange,
+    ShortLiteral, Signature, Ty, TypeDef, Variable, Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -1072,6 +1072,12 @@ struct Conv<'a> {
     names: FxMap<u32, (DefKind, String)>,
     /// Forward reference index -> definition index.
     fwd_def: FxMap<u32, u32>,
+    /// The size of what a forward reference may mean, where it may mean
+    /// several definitions, all of one size ([`undecided`]).
+    fwd_size: FxMap<u32, u64>,
+    /// The name such a reference has, by the name of each definition it may
+    /// mean.
+    bare: HashMap<(DefKind, String), String>,
     budget: usize,
     stack: Vec<u32>,
     names_cut: HashSet<u64>,
@@ -1093,6 +1099,36 @@ struct Conv<'a> {
 type OtherName<'a> = (&'a [u8], Option<u32>);
 
 impl<'a> Conv<'a> {
+    /// `ty` as a reference spells it that does not say which of several
+    /// definitions it means.
+    fn undecided(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Named { kind, name } => Ty::Named {
+                kind: *kind,
+                name: (self.bare.get(&(*kind, name.clone())).unwrap_or(name)).clone(),
+            },
+            Ty::Pointer {
+                to,
+                size,
+                reference,
+            } => Ty::Pointer {
+                to: Box::new(self.undecided(to)),
+                size: *size,
+                reference: *reference,
+            },
+            Ty::Qualified {
+                ty,
+                is_const,
+                is_volatile,
+            } => Ty::Qualified {
+                ty: Box::new(self.undecided(ty)),
+                is_const: *is_const,
+                is_volatile: *is_volatile,
+            },
+            _ => ty.clone(),
+        }
+    }
+
     fn rec(&self, idx: u32) -> Option<(u16, &'a [u8])> {
         self.tpi.as_ref().and_then(|t| t.get(idx))
     }
@@ -1372,7 +1408,7 @@ impl<'a> Conv<'a> {
                 }
                 let udt = parse_udt(leaf, body)?;
                 if udt.fwd() {
-                    return None;
+                    return self.fwd_size.get(&idx).copied();
                 }
                 if udt.kind == DefKind::Enum {
                     self.size_of(udt.utype, depth + 1)
@@ -2219,10 +2255,6 @@ impl Compilers {
 /// one it is. The classes it passes at an address are marked with them
 /// ([`TypeDef::passed_in_memory`]).
 fn attach_returns(ctx: &mut Ctx) {
-    for def in &mut ctx.info.types {
-        def.several_definitions =
-            matches!(def.kind, DefKind::Struct | DefKind::Union) && ctx.several.contains(&def.name);
-    }
     if !ctx.compilers.microsoft || ctx.compilers.other || ctx.info.units_failed > 0 {
         return;
     }
@@ -2808,14 +2840,19 @@ impl<'a> Ctx<'a> {
                     .iter()
                     .map(|(_, ty)| unqualified(ty))
                     .collect();
-                let records: Vec<(&Ty, Option<(bool, usize)>)> = params[named_this..]
+                // The type of a record says which of several definitions it
+                // means, the prototype's does not.
+                let meant: Vec<Ty> = (params[named_this..].iter())
+                    .map(|p| self.conv.undecided(&p.ty))
+                    .collect();
+                let records: Vec<(&Ty, Option<(bool, usize)>)> = meant
                     .iter()
                     .zip(&entries[named_this..])
-                    .map(|(p, entry)| {
+                    .map(|(meant, entry)| {
                         let slot = entry
                             .and_then(|reg| register_name(self.machine, reg))
                             .and_then(abi_slot);
-                        let ty = by_address(&p.ty, &positions).unwrap_or(&p.ty);
+                        let ty = by_address(meant, &positions).unwrap_or(meant);
                         (unqualified(ty), slot)
                     })
                     .collect();
@@ -2851,7 +2888,11 @@ impl<'a> Ctx<'a> {
                             aligned[0] = records.next();
                         }
                         for (record, at) in records.zip(at) {
-                            func.signature.params[first + at].0 = record.name.clone();
+                            let param = &mut func.signature.params[first + at];
+                            param.0 = record.name.clone();
+                            if param.1 != record.ty && param.1 == self.conv.undecided(&record.ty) {
+                                param.1 = record.ty.clone();
+                            }
                             aligned[first + at] = Some(record);
                         }
                         // One variable per position, a position no record
@@ -3657,6 +3698,8 @@ fn read_bounded(
             tpi,
             names: FxMap::default(),
             fwd_def: FxMap::default(),
+            fwd_size: FxMap::default(),
+            bare: HashMap::new(),
             budget: TYPE_BUDGET,
             stack: Vec::new(),
             names_cut: HashSet::new(),
@@ -4023,6 +4066,13 @@ fn attach_member_addresses(ctx: &mut Ctx<'_>) {
     let mut found: Vec<(usize, u64)> = Vec::new();
     for (class, low) in procs {
         let class = ctx.conv.fwd_def.get(&class).copied().unwrap_or(class);
+        // A reference that may mean several definitions says nothing of one.
+        let decided = (ctx.conv.rec(class))
+            .and_then(|(leaf, body)| parse_udt(leaf, body))
+            .is_some_and(|class| !class.fwd());
+        if !decided {
+            continue;
+        }
         if let Some((kind, name)) = ctx.conv.names.get(&class)
             && let Some(&index) = by_name.get(&(*kind, name.as_str()))
         {
@@ -4050,6 +4100,68 @@ fn has_one_table(one_base: &HashMap<String, Option<String>>, class: &str) -> boo
         }
     }
     false
+}
+
+/// The bytes of a type that is no class, enum or array.
+fn plain_size(ty: &Ty) -> Option<u64> {
+    match unqualified(ty) {
+        Ty::Base { size, .. } => Some(u64::from(*size)),
+        Ty::Pointer { size, .. } => Some(u64::from(*size)),
+        _ => None,
+    }
+}
+
+/// What a reference to one of the definitions `of`, which does not say to
+/// which, is known to mean: the members they all have in one place, and the
+/// size where it is one. Only a declaration where they have neither.
+fn undecided(kind: DefKind, name: String, names: &[String], of: &[&TypeDef]) -> TypeDef {
+    let mut out = TypeDef::new(kind, name);
+    let named = names.iter().take(MAX_DEFINITIONS_NAMED).cloned();
+    out.agreed = Some((names.len(), named.collect()));
+    // One that is not stored says nothing of what it has.
+    let whole = of.len() == names.len();
+    let Some((first, rest)) = of.split_first().filter(|_| whole) else {
+        out.declaration_only = true;
+        return out;
+    };
+    out.size = first
+        .size
+        .filter(|_| rest.iter().all(|def| def.size == first.size));
+    if rest.iter().all(|def| def.target == first.target) {
+        out.target = first.target.clone();
+    }
+    for field in &first.fields {
+        if rest.iter().all(|def| def.fields.contains(field)) {
+            out.fields.push(field.clone());
+            continue;
+        }
+        // Of one name and width in one place, but not of one type.
+        let size = plain_size(&field.ty);
+        let alike = size.is_some()
+            && field.bits.is_none()
+            && rest.iter().all(|def| {
+                def.fields.iter().any(|other| {
+                    (&other.name, other.offset, other.bits, plain_size(&other.ty))
+                        == (&field.name, field.offset, field.bits, size)
+                })
+            });
+        if alike {
+            let mut field = field.clone();
+            field.ty = Ty::Unknown {
+                reason: "definitions of one name differ in it".into(),
+                size,
+            };
+            out.fields.push(field);
+        }
+    }
+    out.enumerators = (first.enumerators.iter())
+        .filter(|constant| rest.iter().all(|def| def.enumerators.contains(constant)))
+        .cloned()
+        .collect();
+    out.declaration_only = out.size.is_none() && out.fields.is_empty();
+    out.virtual_table = of.iter().all(|def| def.virtual_table);
+    out.members_cut = of.iter().any(|def| def.members_cut);
+    out
 }
 
 fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
@@ -4161,6 +4273,66 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             examples.join(", ")
         ));
     }
+    // A key of several different definitions: a forward reference does not
+    // say which it means, and gets a name of its own, the bare one. The
+    // definitions are all numbered.
+    let mut meant: HashMap<(DefKind, Vec<u8>), Vec<u32>> = HashMap::new();
+    for &idx in &defs {
+        if let Some((leaf, body)) = ctx.conv.rec(idx)
+            && let Some(u) = parse_udt(leaf, body)
+            && !is_anonymous(u.name)
+            && let Some((_, name)) = ctx.conv.names.get(&idx)
+        {
+            let list = meant.entry((u.kind, u.key().to_vec())).or_default();
+            if !(list.iter()).any(|other| ctx.conv.names[other].1 == *name) {
+                list.push(idx);
+            }
+        }
+    }
+    meant.retain(|_, list| list.len() > 1);
+    let mut first: HashMap<(DefKind, String), String> = HashMap::new();
+    for (kind, list) in meant.iter().map(|((kind, _), list)| (*kind, list)) {
+        if let Some((leaf, body)) = ctx.conv.rec(list[0])
+            && let Some(u) = parse_udt(leaf, body)
+        {
+            let bare = name_of(u.name, &mut ctx.conv.names_cut);
+            first.insert((kind, bare.clone()), format!("{bare}#1"));
+        }
+    }
+    for (kind, name) in ctx.conv.names.values_mut() {
+        if let Some(new) = first.get(&(*kind, name.clone())) {
+            *name = new.clone();
+        }
+    }
+    for (idx, name, _) in &mut emit {
+        if let Some((_, new)) = ctx.conv.names.get(idx) {
+            *name = new.clone();
+        }
+    }
+    for ((_, name), new) in &first {
+        if mixed.contains(name) {
+            mixed.insert(new.clone());
+        }
+        if mixed_names.contains(name) {
+            mixed_names.insert(new.clone());
+        }
+        ctx.several.insert(new.clone());
+    }
+    // Also of a name no forward reference has: it is asked for as well.
+    let mut shared: BTreeMap<(DefKind, String), Vec<String>> = BTreeMap::new();
+    for ((kind, _), list) in &meant {
+        if let Some((leaf, body)) = ctx.conv.rec(list[0])
+            && let Some(u) = parse_udt(leaf, body)
+        {
+            let name = name_of(u.name, &mut ctx.conv.names_cut);
+            let exact = list.iter().map(|idx| ctx.conv.names[idx].1.clone());
+            shared.entry((*kind, name)).or_default().extend(exact);
+        }
+    }
+    for names in shared.values_mut() {
+        names.sort_by_key(|name| (name.len(), name.clone()));
+        names.dedup();
+    }
     let mut decls: Vec<(DefKind, String)> = Vec::new();
     let mut decl_seen: HashSet<(DefKind, String)> = HashSet::new();
     for &idx in &fwds {
@@ -4170,6 +4342,22 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         let Some(u) = parse_udt(leaf, body) else {
             continue;
         };
+        if let Some(list) = meant.get(&(u.kind, u.key().to_vec())) {
+            let name = name_of(u.name, &mut ctx.conv.names_cut);
+            ctx.conv.names.insert(idx, (u.kind, name.clone()));
+            ctx.conv.fwd_def.remove(&idx);
+            for idx in list {
+                let (kind, exact) = ctx.conv.names[idx].clone();
+                ctx.conv.bare.insert((kind, exact), name.clone());
+            }
+            let mut sizes = list.iter().map(|&idx| ctx.conv.size_of(idx, 0));
+            if let Some(Some(size)) = sizes.next()
+                && sizes.all(|other| other == Some(size))
+            {
+                ctx.conv.fwd_size.insert(idx, size);
+            }
+            continue;
+        }
         if let Some(&d) = def_by_key.get(&(u.kind, u.key().to_vec())) {
             if let Some(n) = ctx.conv.names.get(&d).cloned() {
                 ctx.conv.names.insert(idx, n);
@@ -4330,6 +4518,16 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             .map(|name| name_of(name, &mut ctx.conv.names_cut))
             .collect();
         ctx.info.types[at].other_names = Some(names);
+    }
+    for ((kind, name), names) in shared {
+        if !ctx.room() {
+            return;
+        }
+        let of: Vec<&TypeDef> = (ctx.info.types.iter())
+            .filter(|def| def.kind == kind && names.contains(&def.name))
+            .collect();
+        let td = undecided(kind, name, &names, &of);
+        ctx.info.types.push(td);
     }
     // Declarations with no definition anywhere.
     for (kind, name) in decls {

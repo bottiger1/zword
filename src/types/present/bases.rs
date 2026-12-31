@@ -82,7 +82,7 @@ impl Context<'_> {
             return *known;
         }
         let one = def.kind == DefKind::Struct
-            && !def.members_cut
+            && def.all_members()
             && self.members_named(def, name, &mut { MAX_CLASSES }) == Some(1);
         self.one_member.borrow_mut().insert(key, one);
         one

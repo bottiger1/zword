@@ -3101,6 +3101,12 @@ fn more_members(listed: usize, cut: bool) -> Option<String> {
     }
 }
 
+/// The comment for a name of several definitions (`TypeDef::agreed`).
+fn agreed_on(def: &TypeDef) -> Option<String> {
+    let of = super::model::definitions_named(def.agreed.as_ref()?);
+    Some(format!("/* {of}: this is what they agree on */"))
+}
+
 /// C text of a definition, with offsets as comments; bounded (members past
 /// [`MAX_RENDER_MEMBERS`] are cut with `/* ... N more */`, and a list the
 /// reader cut says so).
@@ -3118,7 +3124,8 @@ pub fn render_def(def: &TypeDef) -> String {
         }
         DefKind::Enum => {
             if def.declaration_only {
-                return format!("enum {};", def.name);
+                let agreed = agreed_on(def).map_or(String::new(), |text| format!(" {text}"));
+                return format!("enum {};{agreed}", def.name);
             }
             s.push_str("enum ");
             s.push_str(&def.name);
@@ -3133,6 +3140,9 @@ pub fn render_def(def: &TypeDef) -> String {
             if let Some(more) = more_members(def.enumerators.len(), def.members_cut) {
                 s.push_str(&more);
             }
+            if let Some(agreed) = agreed_on(def) {
+                s.push_str(&format!("    {agreed}\n"));
+            }
             s.push_str("};");
             if let Some(size) = def.size {
                 s.push_str(&format!(" // size 0x{size:x}"));
@@ -3141,7 +3151,8 @@ pub fn render_def(def: &TypeDef) -> String {
         DefKind::Struct | DefKind::Union => {
             let kw = def.kind.keyword();
             if def.declaration_only {
-                return format!("{kw} {};", def.name);
+                let agreed = agreed_on(def).map_or(String::new(), |text| format!(" {text}"));
+                return format!("{kw} {};{agreed}", def.name);
             }
             if let Some(p) = def.pack {
                 s.push_str(&format!("#pragma pack(push, {p})\n"));
@@ -3171,6 +3182,9 @@ pub fn render_def(def: &TypeDef) -> String {
             }
             if let Some(more) = more_members(def.fields.len(), def.members_cut) {
                 s.push_str(&more);
+            }
+            if let Some(agreed) = agreed_on(def) {
+                s.push_str(&format!("    {agreed}\n"));
             }
             s.push_str("};");
             match (def.size, def.align) {

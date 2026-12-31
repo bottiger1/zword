@@ -393,7 +393,8 @@ fn short_kind(kind: &str) -> &str {
 }
 
 /// The lines that keep the stored definition `name` from reading as whole:
-/// the reader cut its members, or (an enum in parts) not every part its
+/// the reader cut its members, its name has several
+/// definitions, or (an enum in parts) not every part its
 /// entry counts is there.
 fn not_whole(
     set: &annotations::AnnotationSet,
@@ -406,6 +407,7 @@ fn not_whole(
     if value["members_cut"] == true {
         lines.push(store::cut_definition(set, kind, name, &value));
     }
+    lines.extend(store::agreed_definition(kind, name, &value));
     if kind == store::ENUM
         && !value["enumerator_parts"].is_null()
         && store::joined_enum(set, name, &entry.value).is_none()
@@ -457,6 +459,9 @@ fn row(
     // The reader kept only the first members: the rest are missing.
     if value["members_cut"] == true {
         out["members_cut"] = json!(true);
+    }
+    if value["definitions"].is_object() {
+        out["definitions"] = value["definitions"].clone();
     }
     // An enum whose enumerators are split reads them through the set.
     let def = store::def_kind_of(kind).and_then(|def_kind| {

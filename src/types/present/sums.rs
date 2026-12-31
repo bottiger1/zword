@@ -564,7 +564,7 @@ impl Context<'_> {
                 kind: DefKind::Struct | DefKind::Union,
                 ..
             } => self.aggregate(&ty).is_none_or(|def| {
-                def.members_cut
+                !def.all_members()
                     || (def.fields.iter())
                         .any(|field| self.has_array(&field.ty, (stride, size), steps))
             }),

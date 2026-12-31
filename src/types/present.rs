@@ -3968,9 +3968,6 @@ impl Context<'_> {
                 if member {
                     return Ok(Some(1));
                 }
-                if self.several_definitions(&stripped) {
-                    return Err(());
-                }
                 match self.size_of(&stripped) {
                     Some(1 | 2 | 4 | 8) => match self.aggregate(&stripped) {
                         Some(def) if def.returned_in_memory => Ok(Some(0)),
@@ -11495,7 +11492,7 @@ impl Context<'_> {
                 at.is_some_and(|at| at < 0)
                     || match at.map(|at| u64::try_from(at).unwrap_or(0)) {
                         Some(at) => {
-                            let size = self.size_of(ty).filter(|size| *size > 0).unwrap_or(1);
+                            let size = self.stride(ty).unwrap_or(1);
                             self.holds(ty, Some(at % size), of, &mut 0)
                                 || at == 0 && self.holds(of, Some(0), ty, &mut 0)
                         }
@@ -11524,7 +11521,7 @@ impl Context<'_> {
         let Ok(at) = u64::try_from(*offset) else {
             return false;
         };
-        let size = self.size_of(pointee).filter(|size| *size > 0).unwrap_or(1);
+        let size = self.stride(pointee).unwrap_or(1);
         at % size != 0
             && !self.aggregate_at(pointee, at % size, &mut 0)
             && !self.characters_at(pointee, *offset)
@@ -12159,7 +12156,7 @@ impl Context<'_> {
         bit: &dyn Fn(u64) -> bool,
     ) -> Vec<Option<String>> {
         const LONGEST: u64 = 256;
-        let size = self.size_of(pointee).unwrap_or(0);
+        let size = self.stride(pointee).unwrap_or(0);
         if self.aggregate(pointee).is_none() && size != 1 {
             return Vec::new();
         }
@@ -12368,7 +12365,7 @@ impl Context<'_> {
     /// `pointee` is, and its name as `->name` would print it.
     fn member_type(&mut self, pointee: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)> {
         let offset = u64::try_from(offset).ok()?;
-        let element = self.size_of(pointee).filter(|size| *size > 0)?;
+        let element = self.stride(pointee)?;
         let (index, within) = (offset / element, offset % element);
         let whole = || (within == 0 && element == bytes).then(|| (pointee.clone(), String::new()));
         let Some(def) = self.aggregate(pointee) else {
@@ -13663,11 +13660,16 @@ impl Context<'_> {
         }
     }
 
-    /// Whether the class `ty` names has other definitions too, of any size
-    /// ([`TypeDef::several_definitions`]).
-    fn several_definitions(&self, ty: &Ty) -> bool {
-        self.aggregate(ty)
-            .is_some_and(|def| def.several_definitions)
+    /// The bytes from one object of type `pointee` to the next. A class whose
+    /// members are known and its size is not has no next one: every offset
+    /// is one in the object itself.
+    fn stride(&self, pointee: &Ty) -> Option<u64> {
+        let size = self.size_of(pointee).filter(|size| *size > 0);
+        size.or_else(|| {
+            self.aggregate(pointee)
+                .filter(|def| def.size.is_none() && !def.fields.is_empty())
+                .map(|_| u64::MAX)
+        })
     }
 
     fn size_of(&self, ty: &Ty) -> Option<u64> {
@@ -13677,7 +13679,7 @@ impl Context<'_> {
     /// `base` points to `pointee`: the member at `offset` of `size` bytes.
     fn member(&mut self, base: &str, pointee: &Ty, offset: i64, size: u64) -> Option<(String, Ty)> {
         let offset = u64::try_from(offset).ok()?;
-        let element = self.size_of(pointee).filter(|size| *size > 0)?;
+        let element = self.stride(pointee)?;
         let index = offset / element;
         let within = offset % element;
         self.note_type(pointee);
@@ -14209,9 +14211,9 @@ mod tests {
                 other_names: None,
                 pass_by_reference: None,
                 returned_in_memory: false,
-                several_definitions: false,
                 passed_in_memory: false,
                 members_cut: false,
+                agreed: None,
             };
             let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);
             set.insert_for_tests(store::def_kind_name(def.kind), name, entry(value));

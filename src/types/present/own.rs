@@ -3164,8 +3164,8 @@ impl Context<'_> {
     /// that is not 1, 2, 4 or 8 bytes the caller makes a copy and passes its
     /// address. One of those sizes is passed as its bytes, or by address where
     /// it has a copy constructor: only where the debug information says so
-    /// ([`TypeDef::passed_in_memory`]). A name of several definitions says
-    /// neither the size nor the members: its parameters stay as they are.
+    /// ([`TypeDef::passed_in_memory`]). A class that may be one of several,
+    /// of different sizes, has none here and stays as it is.
     pub(super) fn by_address(&self, mut signature: Signature) -> Signature {
         if self.abi.name != "win64" || signature.calling_convention.as_deref() == Some("vectorcall")
         {
@@ -3178,7 +3178,6 @@ impl Context<'_> {
                     if !name.starts_with("__m")
             );
             let address = class
-                && !self.several_definitions(ty)
                 && match self.size_of(ty) {
                     None | Some(0) => false,
                     Some(1 | 2 | 4 | 8) => {

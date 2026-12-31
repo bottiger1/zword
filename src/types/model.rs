@@ -341,9 +341,6 @@ pub struct TypeDef {
     /// class of 1, 2, 4 or 8 bytes, at an address the caller passes. False
     /// where the debug information does not say so.
     pub returned_in_memory: bool,
-    /// Another definition of the type's name is in the same PDB: what names
-    /// the type, a function's prototype for one, may mean either.
-    pub several_definitions: bool,
     /// Under Microsoft x64 the caller passes the address of a copy of the
     /// type, a class of 1, 2, 4 or 8 bytes, where a parameter has it by
     /// value. False where the debug information does not say so.
@@ -351,6 +348,24 @@ pub struct TypeDef {
     /// The reader kept only the first [`MAX_MEMBERS`] members or
     /// enumerators: the rest are missing, not absent.
     pub members_cut: bool,
+    /// The name has several different definitions, each stored under a name
+    /// of its own, and this is what they agree on: how many, and the names
+    /// of the first [`MAX_DEFINITIONS_NAMED`].
+    pub agreed: Option<(usize, Vec<String>)>,
+}
+
+/// The most definitions [`TypeDef::agreed`] names.
+pub const MAX_DEFINITIONS_NAMED: usize = 8;
+
+/// "2 different definitions, S#1 and S#2": what a `agreed` says.
+pub fn definitions_named((count, names): &(usize, Vec<String>)) -> String {
+    let more = count.saturating_sub(names.len());
+    let listed = match names.as_slice() {
+        [first, second] if more == 0 => format!("{first} and {second}"),
+        _ if more == 0 => names.join(", "),
+        _ => format!("{} and {more} more", names.join(", ")),
+    };
+    format!("{count} different definitions, {listed}")
 }
 
 /// A virtual function a type declares.
@@ -373,6 +388,11 @@ pub const MAX_VIRTUALS: usize = 4096;
 pub const MAX_MEMBER_ADDRESSES: usize = 64;
 
 impl TypeDef {
+    /// Whether `fields` or `enumerators` lists every member.
+    pub fn all_members(&self) -> bool {
+        !self.members_cut && self.agreed.is_none()
+    }
+
     pub fn new(kind: DefKind, name: impl Into<String>) -> Self {
         TypeDef {
             kind,
@@ -393,9 +413,9 @@ impl TypeDef {
             virtual_table: false,
             pass_by_reference: None,
             returned_in_memory: false,
-            several_definitions: false,
             passed_in_memory: false,
             members_cut: false,
+            agreed: None,
         }
     }
 }

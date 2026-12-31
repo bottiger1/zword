@@ -344,6 +344,25 @@ pub fn cut_definition(set: &AnnotationSet, kind: &str, name: &str, value: &Value
     )
 }
 
+/// What an entry says of the several definitions of its name
+/// (`TypeDef::agreed`).
+fn agreed(value: &Value) -> Option<(usize, Vec<String>)> {
+    let count = usize::try_from(value["definitions"]["count"].as_u64()?).ok()?;
+    let names = value["definitions"]["names"].as_array()?;
+    let names = names.iter().filter_map(Value::as_str).map(str::to_owned);
+    Some((count, names.collect()))
+}
+
+/// For a listed name of several different definitions: which they are, and
+/// that the entry has what they agree on.
+pub fn agreed_definition(kind: &str, name: &str, value: &Value) -> Option<String> {
+    let of = super::model::definitions_named(&agreed(value)?);
+    Some(format!(
+        "{} {name}: the debug file has {of}; this is what they agree on.",
+        kind.strip_prefix("type.").unwrap_or(kind)
+    ))
+}
+
 /// Whether `value` names, by its 16-digit reference, a debug file the set
 /// records (keyed by the file's whole SHA-256).
 fn records_debug_file(set: &AnnotationSet, value: &Value) -> bool {
@@ -785,9 +804,6 @@ pub fn def_to_json(
     if def.returned_in_memory {
         value.insert("returned_in_memory".into(), json!(true));
     }
-    if def.several_definitions {
-        value.insert("several_definitions".into(), json!(true));
-    }
     if def.passed_in_memory {
         value.insert("passed_in_memory".into(), json!(true));
     }
@@ -804,6 +820,12 @@ pub fn def_to_json(
     }
     if def.members_cut {
         value.insert("members_cut".into(), json!(true));
+    }
+    if let Some((count, names)) = &def.agreed {
+        value.insert(
+            "definitions".into(),
+            json!({ "count": count, "names": names }),
+        );
     }
     match def.kind {
         DefKind::Struct | DefKind::Union => {
@@ -1002,9 +1024,9 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.member_addresses = member_addresses(value);
     def.pass_by_reference = value["pass_by_reference"].as_bool();
     def.returned_in_memory = value["returned_in_memory"] == true;
-    def.several_definitions = value["several_definitions"] == true;
     def.passed_in_memory = value["passed_in_memory"] == true;
     def.members_cut = value["members_cut"] == true;
+    def.agreed = agreed(value);
     // A record written before these were kept says neither: whether the
     // type declares member functions is then not known, which counts as
     // declaring some (a C++ class result then names no parameter).

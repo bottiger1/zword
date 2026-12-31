@@ -210,7 +210,8 @@ fn cut_name(name: &str) -> Option<String> {
 /// comment mark or operator outside a template list, except the operator
 /// (and the spaces) of an operator function's name, which C++ reads as
 /// that one name, and what stands between the quotes of a scope the
-/// compiler named.
+/// compiler named. A `#` prints only before the number at the end of the
+/// name.
 pub fn display(name: &str) -> Cow<'_, str> {
     if is_plain(name) || is_decorated(name) || is_operator(name) {
         return Cow::Borrowed(name);
@@ -220,6 +221,15 @@ pub fn display(name: &str) -> Cow<'_, str> {
     }
     if let Some(shown) = cut_name(name) {
         return Cow::Owned(shown);
+    }
+    // `S#2`: the number the debug-file readers give one of several
+    // definitions of a name.
+    if let Some((of, number)) = name.rsplit_once('#')
+        && !of.is_empty()
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Cow::Owned(format!("{}#{number}", display(of)));
     }
     let mut out = String::with_capacity(name.len() + 8);
     for (at, c) in name.chars().enumerate() {
