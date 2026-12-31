@@ -1778,13 +1778,14 @@ fn a_prototype_declares_what_the_text_names() {
     };
     // The element read is the one the code reads.
     for (name, element) in [
-        ("wordat", "uint32_t *rdx"),
-        ("halfat", "uint16_t *rdx"),
-        ("byteat", "uint8_t *rdx"),
+        ("wordat", "->y = a->u.w["),
+        ("halfat", "->y = a->u.h["),
+        ("byteat", "->y = a->u.b["),
     ] {
+        // `Arg`, by value and of more than 8 bytes, is at the address in RDX.
         let shown = text(&ids[0], name);
+        assert!(shown.contains("struct Arg *a, "), "{shown}");
         assert!(shown.contains(element), "{shown}");
-        assert!(shown.contains("->y = rdx["), "{shown}");
     }
     // A pointer the stored header declares otherwise has its own type.
     let kept = text(&ids[1], "kept");
@@ -2108,8 +2109,8 @@ fn both_images_as(scratch: &Path, name: &str, readable: bool) -> [TextOf; 2] {
 /// `typed_consts`: `int put(Cell *cell, int amount, float weight);` and then
 /// `int put(Cell *const cell, const int amount, const float weight) {` are one
 /// function, whose parameters have their names and types. A class with a copy
-/// constructor of its own arrives by address, whatever its size: the register
-/// is not shown as the class.
+/// constructor of its own arrives by address, whatever its size: the parameter
+/// is a pointer to it where its record says so, and no class elsewhere.
 #[test]
 fn a_parameter_const_in_one_place_only_is_named_and_typed() {
     let scratch = fixtures::Scratch::new("types-consts");
@@ -2120,15 +2121,8 @@ fn a_parameter_const_in_one_place_only_is_named_and_typed() {
         let store = scratch.0.join(name);
         let files = [dll.to_str().unwrap(), pdb.to_str().unwrap()];
         let loaded = run(&store, &["types-load", files[0], files[1]]);
-        // At `/Od` the records of parameters do not say that they are some.
         let problems = loaded["debug_file"]["problems"].as_array().unwrap();
-        let unpaired: Vec<&str> = (problems.iter())
-            .filter_map(|problem| problem.as_str()?.split(": ").next())
-            .collect();
-        match name {
-            "consts" => assert_eq!(unpaired, ["index_of"], "{loaded}"),
-            _ => assert!(unpaired.is_empty(), "{loaded}"),
-        }
+        assert!(problems.is_empty(), "{loaded}");
         let id = loaded["binary_id"].as_str().unwrap();
         for (function, parameters, body) in [
             (
@@ -2165,7 +2159,14 @@ fn a_parameter_const_in_one_place_only_is_named_and_typed() {
         let shown = run(&store, &["decompile", id, "index_of", "--readable"]);
         let text = shown["pseudocode"].as_str().unwrap_or_default();
         assert!(text.contains("index_of("), "{name}: {text}");
-        assert!(!text.contains("Handle"), "{name}: {text}");
+        // At `/Od` the records of parameters do not say that they are some.
+        if name == "consts" {
+            let header = "index_of(struct Handle *handle, int step) {";
+            assert!(text.contains(header), "{text}");
+            assert!(text.contains("handle->index"), "{text}");
+        } else {
+            assert!(!text.contains("Handle"), "{text}");
+        }
     }
 }
 
