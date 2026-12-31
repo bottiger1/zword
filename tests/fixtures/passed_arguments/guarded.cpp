@@ -20,6 +20,11 @@ struct Entry { int id; Three run; };
 DATA Entry entries[4] = {};
 DATA Two pairs[4] = {};
 DATA void *unknown = 0;
+// Offsets from the start of the image, or from a function, and half an address.
+extern "C" char __ImageBase;
+DATA int offset = 0;
+DATA int offsets[4] = {};
+DATA unsigned low = 0;
 
 // What the C runtime has: the two pointers the loader writes, and the load
 // configuration that says where they are (at 112 and 120).
@@ -46,6 +51,11 @@ NOINLINE int past_untyped(int a, int b) { if (a) tell(); return ((Two)unknown)(b
 NOINLINE int past_chain(int a, int b) { if (b < 0) tell(); return past_element(a, b) + 15; }
 NOINLINE int past_format(int a, int b) { if (a) tell(); return say(L"%d %d", b) + 17; }
 NOINLINE int past_wide(int a, int b) { if (b < 0) tell(); return past_format(a, b) + 19; }
+NOINLINE int past_based(int a, int b) { if (a) tell(); return ((Two)(&__ImageBase + offset))(b, a) + 27; }
+NOINLINE int past_offsets(int a, int b) { if (a) tell(); return ((Two)(&__ImageBase + offsets[b & 3]))(b, a); }
+NOINLINE int two(int a, int b) { return hook(a, b, 1, 2) + 29; }
+NOINLINE int past_beside(int a, int b) { if (a) tell(); return ((Two)((char *)two + offset))(b, a) + 31; }
+NOINLINE int past_low(int a, int b) { if (a) tell(); return ((Two)(size_t)low)(b, a) + 33; }
 // These take two: the pointer is to a function of two, and the format asks for
 // one value.
 NOINLINE int past_pair(int a, int b) { if (a) tell(); return pairs[1](b, a) + 21; }
@@ -66,6 +76,10 @@ GIVES(kept)
 GIVES(untyped)
 GIVES(chain)
 GIVES(wide)
+GIVES(based)
+GIVES(offsets)
+GIVES(beside)
+GIVES(low)
 // `more` is in R8 by chance.
 #define LEAVES(name) \
     EXPORT int leaves_##name(int a, int b, int c) { \

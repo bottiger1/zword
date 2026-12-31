@@ -4066,11 +4066,7 @@ fn analyze_within(
         reads.passed_on.dispatched = (reads.forwarded.iter())
             .filter(|(to, _)| guard(Destination::Function(*to)) == Some(Guard::Dispatch))
             .fold(0, |all, (_, bits)| all | bits);
-        // What is counted from the start of the image is no function yet.
-        (reads.passed_on.to).retain(|(to, ..)| match to {
-            Destination::Function(at) => image.is_executable_address(*at),
-            _ => true,
-        });
+        (reads.passed_on).set_computed_apart(|at| image.is_executable_address(at));
     }
     if abi.is_some()
         && let Some(late) = super::register_flow::late_reads(&ir, convention)
@@ -6026,7 +6022,11 @@ pub(crate) fn takes_past(
             || variadic != 0 && slots != 0
             // Further on, a jump through such a pointer is what a call is.
             || at == entry
-                && (reads.handed_unknown | reads.passed_on.dispatched) & registers != 0
+                && (reads.handed_unknown
+                    | reads.passed_on.dispatched
+                    | reads.passed_on.computed)
+                    & registers
+                    != 0
             || reads.stack_handed.iter().any(|&(_, bit, _)| bit & registers != 0)
             // The destination may load a stack argument, where the function
             // has some of its own.
@@ -6123,8 +6123,8 @@ pub(crate) fn takes_past(
 pub(crate) fn text_conversions(bytes: &[u8]) -> Option<usize> {
     let end = bytes.iter().position(|&byte| byte == 0)?;
     // Two bytes that are zero end a wide text; one of one byte ends before.
-    let units: Vec<u16> = (bytes.chunks_exact(2))
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    let units: Vec<u16> = (bytes.as_chunks().0.iter())
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     let wide = String::from_utf16_lossy(&units[..units.iter().position(|&unit| unit == 0)?]);
     let narrow = std::str::from_utf8(&bytes[..end]).ok()?;

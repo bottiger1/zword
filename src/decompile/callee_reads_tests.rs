@@ -2190,6 +2190,44 @@ fn a_format_says_what_a_variadic_function_takes_of_a_callee() {
     assert!(second([text(0), None, None, None], 0));
 }
 
+/// `lea r9, [image]; add r9, rax; call r9` goes to code nobody knows: it may
+/// take a register the called function itself hands on so, and is a call
+/// through any pointer in a function further on.
+#[test]
+fn a_call_counted_from_the_image_counts_in_the_function_itself() {
+    let mut hands = PassedOn {
+        to: vec![
+            (Destination::Function(0x1000), 4, 4),
+            (Destination::Function(0x3000), 8, 8),
+        ],
+        ..PassedOn::default()
+    };
+    hands.set_computed_apart(|at| at >= 0x2000);
+    assert_eq!(hands.to, [(Destination::Function(0x3000), 8, 8)]);
+    assert_eq!(hands.computed, 4);
+    hands.to.clear();
+    let takes = |entry: u64, first: usize| {
+        takes_past(
+            entry,
+            first,
+            |at| {
+                Some(BodyReads {
+                    forwarded: Vec::from_iter((at == 0x4000).then_some((0x5000, 12))),
+                    passed_on: match at {
+                        0x5000 => hands.clone(),
+                        _ => PassedOn::default(),
+                    },
+                    ..BodyReads::default()
+                })
+            },
+            |_| None,
+            &|_| None,
+            |_| None,
+        )
+    };
+    assert!(takes(0x5000, 2) && !takes(0x5000, 3) && !takes(0x4000, 2));
+}
+
 /// A format of characters of two bytes asks for what it says, not for what its
 /// first byte does.
 #[test]
@@ -2213,6 +2251,7 @@ fn a_wide_format_is_read_as_one() {
 /// The places a pointer that is called may come from.
 #[test]
 fn a_pointer_loaded_first_is_known_by_its_place() {
+    let computed = std::cell::Cell::new(0);
     let through = |blocks: &[(u64, &[&str], &[u64])]| {
         let mut ir = program(vec![ret()]);
         let model = ir.blocks.remove(0);
@@ -2239,6 +2278,7 @@ fn a_pointer_loaded_first_is_known_by_its_place() {
             _ => None,
         });
         assert!(!found.open);
+        computed.set(found.computed);
         (found.to.iter())
             .filter(|(_, from, _)| *from == 4)
             .map(|(to, _, _)| *to)
@@ -2267,6 +2307,20 @@ fn a_pointer_loaded_first_is_known_by_its_place() {
     // lea rax, [rip + 0x100]; call rax: the function itself.
     let itself = through(&[(0x1000, &["488d0500010000", "ffe0"], &[])]);
     assert!(itself.contains(&Destination::Function(0x1107)));
+    // The same, and add rax, rcx before the jump: another function.
+    let counted = |code: &[&str]| {
+        through(&[(0x1000, code, &[])]);
+        computed.get()
+    };
+    assert_eq!(counted(&["488d0500010000", "ffe0"]), 0);
+    let every = 15 | 15 << FLOAT_READS_SHIFT;
+    assert_eq!(counted(&["488d0500010000", "4801c8", "ffe0"]), every);
+    // Copied after that: mov r10, rax; jmp r10. Loaded after it: mov rax, [rcx].
+    let copied = ["488d0500010000", "4801c8", "4989c2", "41ffe2"];
+    assert_eq!(counted(&copied), every);
+    assert_eq!(counted(&["488d0500010000", "4801c8", "488b01", "ffe0"]), 0);
+    // mov eax, [rip + 0x100]; add rax, rcx: half an address, or an offset.
+    assert_eq!(counted(&["8b0500010000", "4801c8", "ffe0"]), every);
     // mov rax, [rip + 0x100]; jmp [0x8000], the dispatch slot of Control Flow
     // Guard: the jump is one through RAX, and none to what the slot holds.
     let guarded = through(&[(0x1000, &["488b0500010000", "ff25f36f0000"], &[])]);

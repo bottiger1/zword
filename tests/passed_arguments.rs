@@ -1041,7 +1041,8 @@ fn a_guarded_call_and_a_wide_format_take_what_they_are_given() {
                 (given.remove(0).len(), text)
             };
             for name in [
-                "loaded", "tail", "element", "entry", "kept", "untyped", "chain", "wide",
+                "loaded", "tail", "element", "entry", "kept", "untyped", "chain", "wide", "based",
+                "offsets", "beside", "low",
             ] {
                 let (count, text) = given(format!("gives_{name}"), format!("past_{name}"));
                 let told = !flags.is_empty()

@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 
 use super::callee_reads::{Destination, FLOAT_READS_SHIFT};
@@ -1215,6 +1215,25 @@ pub struct PassedOn {
     /// Registers that every way hands to Control Flow Guard's dispatch routine
     /// by a jump to its address.
     pub dispatched: u32,
+    /// Registers that arrive as they came at a call or jump to an address
+    /// computed from another, of the image, of data or of a function, or from
+    /// four bytes at a known place.
+    pub computed: u32,
+}
+
+impl PassedOn {
+    /// Takes the destinations out that `code` says are none, for
+    /// [`Self::computed`].
+    pub fn set_computed_apart(&mut self, code: impl Fn(u64) -> bool) {
+        let computed = &mut self.computed;
+        self.to.retain(|&(to, from, _)| match to {
+            Destination::Function(at) if !code(at) => {
+                *computed |= from;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 /// A routine of Control Flow Guard, for [`passed_on`].
@@ -1247,6 +1266,9 @@ struct Pointers {
 struct Sources {
     addresses: [u128; 16],
     loaded: [u128; 16],
+    /// The registers that may hold what is computed from one of `addresses`, or
+    /// from four bytes at a known place.
+    computed: u16,
 }
 
 impl Sources {
@@ -1256,6 +1278,7 @@ impl Sources {
         for (into, from) in all.zip(other.addresses.iter().chain(&other.loaded)) {
             *into |= from;
         }
+        self.computed |= other.computed;
     }
 }
 
@@ -1374,10 +1397,38 @@ impl Pointers {
                 addresses |= self.bit(instruction.immediate(1));
             }
         }
+        let of = |register: Register| {
+            general_number(register).is_some_and(|at| held.computed & (1 << at) != 0)
+        };
+        let chosen = instruction.condition_code() != ConditionCode::None;
+        // Half an address, or an offset, may be read from a known place.
+        let half = memory
+            && instruction.mnemonic() != Mnemonic::Lea
+            && instruction.memory_size().size() == 4
+            && self.operand(instruction, held) != 0;
+        let from = (0..16)
+            .filter(|at| step.reads & (1 << at) != 0)
+            .any(|at| held.computed & (1 << at) != 0);
+        let computed = half
+            || (addresses != 0 || from)
+                && match instruction.mnemonic() {
+                    Mnemonic::Lea => !instruction.is_ip_rel_memory_operand(),
+                    mnemonic if chosen || mnemonic == Mnemonic::Mov => {
+                        chosen && of(instruction.op0_register())
+                            || !memory && of(instruction.op1_register())
+                    }
+                    _ => true,
+                };
         for register in 0..16 {
             let mask = 1 << register;
             if writes & mask == 0 {
                 continue;
+            }
+            if step.maybe & mask == 0 {
+                held.computed &= !(mask as u16);
+            }
+            if computed {
+                held.computed |= mask as u16;
             }
             if step.maybe & mask != 0 {
                 held.addresses[register] |= addresses;
@@ -1480,21 +1531,26 @@ pub fn passed_on(
                 // The call is one through RAX.
                 Some(Guard::Dispatch) => {
                     out = Some(Destination::Unknown);
-                    Some((sources.loaded[0], sources.addresses[0]))
+                    Some((sources.loaded[0], Some(0)))
                 }
                 _ if out == Some(Destination::Unknown) => {
                     let register = (step.decoded.op0_kind() == OpKind::Register)
                         .then(|| general_number(step.decoded.op0_register()))
                         .flatten();
                     let from = pointers.through(&step.decoded, &sources);
-                    Some((from, register.map_or(0, |at| sources.addresses[at])))
+                    Some((from, register))
                 }
                 _ => None,
             };
             let mut goes = Vec::from_iter(out);
-            if let Some((from, itself)) = through {
+            if let Some((from, register)) = through {
                 goes.extend(pointers.listed(from).map(Destination::Slot));
+                let itself = register.map_or(0, |at| sources.addresses[at]);
                 goes.extend(pointers.listed(itself).map(Destination::Function));
+                if register.is_some_and(|at| sources.computed & (1 << at) != 0) {
+                    let arrived = arguments.iter().map(|&(register, _)| held[register]);
+                    found.computed |= arrived.fold(0, |all, one| all | one);
+                }
             }
             for callee in goes {
                 to.extend(
