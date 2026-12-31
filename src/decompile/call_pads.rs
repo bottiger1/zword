@@ -45,8 +45,8 @@ const MARK: &str = "_apart";
 /// Calls that are spelled without a list of arguments.
 const WORDS: [&str; 3] = ["delete", "new", "throw"];
 /// What stands before a `(` and is no callee.
-const KEYWORDS: [&str; 9] = [
-    "if", "while", "for", "switch", "return", "sizeof", "do", "else", "case",
+const KEYWORDS: [&str; 10] = [
+    "if", "while", "for", "switch", "return", "sizeof", "typeid", "do", "else", "case",
 ];
 /// How a callee that is no name is called here.
 const COMPUTED: &str = "*";
@@ -386,6 +386,7 @@ fn callees(line: &str) -> Vec<(String, Option<usize>)> {
             start = start.or(Some(at));
         } else if let Some(from) = start.take()
             && WORDS.contains(&&line[from..at])
+            && !line[..from].ends_with("operator ")
         {
             found.push((line[from..at].to_owned(), None));
         }
@@ -411,34 +412,49 @@ fn spelled<'a>(mut before: &'a str, group: Option<&str>) -> Option<&'a str> {
     while let Some(text) = before.strip_suffix("*/") {
         before = &text[..text.rfind("/*")?];
     }
-    let whole = before;
+    // `a.operator==(b)`, `ns::handle<T>::operator T *(p)`, `operator delete[](p)`.
+    if let Some(at) = before.rfind("operator")
+        && !before[..at].bytes().next_back().is_some_and(ident_byte)
+        && operator_name(&before[at + "operator".len()..])
+    {
+        return Some(&before[scope(&before[..at]).unwrap_or(at)..]);
+    }
     if before.ends_with(')') {
         return (!group.is_some_and(is_cast)).then_some(COMPUTED);
     }
     if before.ends_with(']') {
         return Some(COMPUTED);
     }
+    let Some(from) = scope(before) else {
+        return Some(COMPUTED);
+    };
+    let name = &before[from..];
+    (!name.is_empty() && !KEYWORDS.contains(&name)).then_some(name)
+}
+
+/// Where the name that ends `text` begins, with its scopes and template
+/// arguments; none where the brackets of these do not close.
+fn scope(text: &str) -> Option<usize> {
     let mut depth = 0;
-    for (at, byte) in before.bytes().enumerate().rev() {
+    for (at, byte) in text.bytes().enumerate().rev() {
         match byte {
-            b'>' if at == 0 || before.as_bytes()[at - 1] != b'-' => depth += 1,
+            b'>' if at == 0 || text.as_bytes()[at - 1] != b'-' => depth += 1,
             b'<' if depth > 0 => depth -= 1,
             _ if depth > 0 || byte == b':' || ident_byte(byte) => {}
-            _ => {
-                before = &before[at + 1..];
-                break;
-            }
+            _ => return Some(at + 1),
         }
     }
-    if depth > 0 {
-        return Some(COMPUTED);
+    (depth == 0).then_some(0)
+}
+
+/// Whether `text` behind the word `operator` ends its name: a symbol, a
+/// type, `new` or `delete`.
+fn operator_name(text: &str) -> bool {
+    let symbols = |text: &str| text.bytes().all(|byte| b"+-*/%^&|~!=<>[],".contains(&byte));
+    match text.strip_prefix(' ') {
+        Some(kind) => is_cast(kind.trim_end_matches("[]")),
+        None => !text.is_empty() && symbols(text),
     }
-    if before.is_empty() {
-        // `a.operator==(b)`, and else a bracket of its own.
-        let symbol = |c: char| c.is_ascii_punctuation() && c != '_';
-        return (whole.trim_end_matches(symbol).ends_with("operator")).then_some(COMPUTED);
-    }
-    (!KEYWORDS.contains(&before)).then_some(before)
 }
 
 /// Whether `(group)` in front of a `(` converts what follows: a type, as

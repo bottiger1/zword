@@ -26,7 +26,15 @@ fn callees_are_what_a_line_calls() {
     assert_eq!(names("    this->vftable[3](a);"), [COMPUTED]);
     assert_eq!(names("    ns::make<int, b *>(a);"), ["ns::make<int, b *>"]);
     assert_eq!(names("    Dog::slot_1/*~*/(a) + (b);"), ["Dog::slot_1"]);
-    assert_eq!(names("    v1.operator==(b);"), [COMPUTED]);
+    // Operators and conversions have one of several words.
+    assert_eq!(names("    v1.operator==(b);"), ["operator=="]);
+    assert_eq!(
+        names("    v1 = ns::handle<T>::operator T *(p + 8);"),
+        ["ns::handle<T>::operator T *"]
+    );
+    assert_eq!(names("    operator delete[](p);"), ["operator delete[]"]);
+    assert_eq!(names("    v1 = operator new(0x28);"), ["operator new"]);
+    assert_eq!(names("    my_operator(p) + typeid(a);"), ["my_operator"]);
     // A conversion and a bracket call nothing.
     assert!(names("    v1 = (uint32_t)(v2 + 5) * (v3 + 1);").is_empty());
     assert!(names("    v1 = (struct node<int> *)(v2 + 5);").is_empty());
