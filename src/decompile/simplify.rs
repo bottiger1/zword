@@ -241,6 +241,8 @@ pub struct Cx<'a> {
     /// What atomic instructions compute from memory and store there
     /// (`x86_atomic::updates`): no rule takes the operation apart.
     updates: HashSet<ValueId>,
+    /// Ways an exception takes that `dom_enter` and `dom_leave` do not know.
+    ways: Vec<super::handler_entries::Way>,
     records: &'a mut Records,
     stats: &'a mut Stats,
 }
@@ -358,10 +360,12 @@ impl<'a> Cx<'a> {
             });
         }
         let updates = super::x86_atomic::updates(function);
+        let ways = super::handler_entries::ways(function, &block_of);
         Ok(Self {
             function,
             budget,
             updates,
+            ways,
             limit: None,
             forward: (0..count as ValueId).collect(),
             ring: (0..count as ValueId).collect(),
@@ -788,6 +792,42 @@ impl<'a> Cx<'a> {
         self.spend(position);
     }
 
+    /// Whether a landing pad's routine that goes on in the function leads from
+    /// a call that runs before `candidate`, of the block `from`, to the block
+    /// `to` without computing it.
+    fn bypassed(&mut self, candidate: ValueId, from: u32, to: u32) -> bool {
+        let mut seen = vec![false; self.ways.len()];
+        let mut pending = vec![to];
+        while let Some(block) = pending.pop() {
+            for (index, way) in self.ways.iter().enumerate() {
+                if seen[index]
+                    || !way.reaches[block as usize]
+                    || way.block == from
+                    || !self.dominates(from, way.block)
+                {
+                    continue;
+                }
+                seen[index] = true;
+                let Some(calls) = &way.calls else {
+                    return true;
+                };
+                for &call in calls {
+                    let at = self.block_of[call as usize];
+                    if at == from {
+                        if self.label[call as usize] <= self.label[candidate as usize] {
+                            return true;
+                        }
+                    } else if self.dominates(from, at) {
+                        pending.push(at);
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn dominates(&self, a: u32, b: u32) -> bool {
         self.dom_enter[a as usize] != NONE
             && self.dom_enter[b as usize] != NONE
@@ -818,6 +858,7 @@ impl<'a> Cx<'a> {
             self.label[candidate as usize] < self.label[at as usize]
         } else {
             self.dominates(from, to)
+                && !(!self.ways.is_empty() && self.bypassed(candidate, from, to))
         }
     }
 

@@ -1267,6 +1267,11 @@ pub struct Function {
     /// (`GraphSideInfo::assumed_noreturn`). Not stored.
     #[serde(skip)]
     pub assumed_noreturn: Vec<u64>,
+    /// Where landing pads' routines go on in this function
+    /// (`super::handler_entries`): `Block::idom` knows nothing of these ways.
+    /// Not stored.
+    #[serde(skip)]
+    pub handler_entries: Vec<super::handler_entries::HandlerEntry>,
     /// System V AMD64: every return observes XMM0, and one shows what XMM0
     /// holds wherever it may be a floating-point result (`emit::returned_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

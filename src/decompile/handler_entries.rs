@@ -28,6 +28,7 @@ use crate::analysis::FunctionGraph;
 use crate::ir::{ControlTarget, Effect, InstructionIr, lift_function_for_schema};
 
 use super::calls::CalleeSource;
+use super::hir::{Function, Op, ValueId};
 use super::pe_catch::{self, BODY_EXIT_NAME};
 
 /// The registers a System V AMD64 call may leave a result in.
@@ -175,4 +176,77 @@ pub(crate) fn of(
         });
     }
     entries
+}
+
+/// A [`HandlerEntry`] among the blocks and values of a function.
+#[derive(Debug)]
+pub(crate) struct Way {
+    /// The block that begins there.
+    pub block: u32,
+    /// The calls whose exceptions lead there; `None` where one is not known.
+    pub calls: Option<Vec<ValueId>>,
+    /// The blocks control may come to from there.
+    pub reaches: Vec<bool>,
+}
+
+/// The entries of `function` that its blocks have. `block_of` is the block of
+/// each value.
+pub(crate) fn ways(function: &Function, block_of: &[u32]) -> Vec<Way> {
+    if function.handler_entries.is_empty() {
+        return Vec::new();
+    }
+    let mut calls: BTreeMap<u64, ValueId> = BTreeMap::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if matches!(value.op, Op::Call(_))
+            && (block_of[id] as usize) < function.blocks.len()
+            && let [insn] = function.origins.members(value.origin)
+            && let Some(insn) = function.insns.get(*insn as usize)
+        {
+            calls.insert(insn.address, id as ValueId);
+        }
+    }
+    let known: BTreeSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
+    let mut ways: Vec<Way> = Vec::new();
+    for entry in &function.handler_entries {
+        let block = (function.blocks.iter()).position(|block| block.start == entry.address);
+        let Some(block) = block else {
+            continue;
+        };
+        // (A call the function does not have throws nothing.)
+        let calls = entry.calls.as_ref().and_then(|sites| {
+            sites
+                .iter()
+                .filter(|site| known.contains(site))
+                .map(|site| calls.get(site).copied())
+                .collect()
+        });
+        ways.push(Way {
+            block: block as u32,
+            calls,
+            reaches: Vec::new(),
+        });
+    }
+    let reaches: Vec<Vec<bool>> = (ways.iter())
+        .map(|way| {
+            let mut reached = vec![false; function.blocks.len()];
+            let mut pending = vec![way.block];
+            while let Some(block) = pending.pop() {
+                if std::mem::replace(&mut reached[block as usize], true) {
+                    continue;
+                }
+                pending.extend(&function.blocks[block as usize].succs);
+                pending.extend(ways.iter().filter_map(|next| {
+                    let thrown = next.calls.as_ref().is_none_or(|calls| {
+                        (calls.iter()).any(|&call| block_of[call as usize] == block)
+                    });
+                    thrown.then_some(next.block)
+                }));
+            }
+            reached
+        })
+        .collect();
+    for (way, reaches) in ways.iter_mut().zip(reaches) {
+        way.reaches = reaches;
+    }
+    ways
 }

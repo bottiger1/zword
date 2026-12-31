@@ -4157,6 +4157,7 @@ impl<'a> Builder<'a> {
                 routine_exits: Vec::new(),
                 source_gap: None,
                 assumed_noreturn: Vec::new(),
+                handler_entries: options.handler_entries.clone(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 rax_result: None,
