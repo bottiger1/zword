@@ -2,7 +2,8 @@
 
 `halves.cpp` built by `build.sh`: `halves.dll` with `halves.pdb` by MSVC 14.50 (cl.exe, x64, `/O2`)
 under Wine with msvc-wine, without the C runtime, and `halves.so` by g++ 13 (`-O2`, DWARF).
-`order.cpp` the same at `/O1`, `/O2` (`order_c1`, `order_c2`), `-O1` and `-O2` (`order_g1`, `order_g2`).
+`order.cpp` the same at `/O1`, `/O2` (`order_c1`, `order_c2`), `-O1` and `-O2` (`order_g1`, `order_g2`),
+`pairs.cpp` too (`pairs_c1`, `pairs_c2`, `pairs_g1`, `pairs_g2`).
 Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
@@ -16,8 +17,15 @@ Synthetic names only; neither is ever run. SHA-256:
 | `order_c2.pdb` | `76be00441f343cc99c6befdb326819e2ad85408a9fd45a0492777769e6c2abae` |
 | `order_g1.so` | `e4261e3f5ff69c057310f06fbbfde14b1704303c1b844d74e9eace2428a074c5` |
 | `order_g2.so` | `efeb06a351987a726d3fb05b009302f4404919b19f5c68499073299157deae2e` |
+| `pairs_c1.dll` | `15192c1e5c4b4464b1d411652e27fae97e701bec28c378024979a3d31807e5c8` |
+| `pairs_c1.pdb` | `9cf08c6b89b080df356184a93fe7e5ce99a52ad36c1ca7133f0bed657f62bb7d` |
+| `pairs_c2.dll` | `5fcb73d244b2e2ebdb37593b59062e61170e41332a2f704ef0c8c6149d5bc893` |
+| `pairs_c2.pdb` | `ff0430857502dc9360f4e5d132e4c310d7827f4b7804b52ca61974f28f15968b` |
+| `pairs_g1.so` | `452fd5c17dbbce40434e6d38e855e6b2efc9ed22e4caac75f7a340b8edb05bed` |
+| `pairs_g2.so` | `4f3d360631c77ccf78dd76f82dda0ef06f939eeec101e03a8669d2f9eb262109` |
 
 Callers that keep the low 4 bytes of a `double` result, callers that keep a whole result, of the
 fixture's own functions and of C library functions without types (`runtime.cpp`). In
-`order.cpp` another call stands before such a call, or the variable takes a half again in a loop. Read by
+`order.cpp` another call stands before such a call, or the variable takes a half again in a loop; in `pairs.cpp` the
+text declares the variables together. Read by
 `tests/typed_call_halves.rs`.

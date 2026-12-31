@@ -2513,22 +2513,35 @@ impl Context<'_> {
         edits: &mut [Vec<LineEdit>],
         readable: bool,
     ) {
+        let mut declared = None;
         for at in 0..lines.len() {
             let text = lines[at].text.as_str();
-            let Some((from, size)) = number_given(&lines[..=at]) else {
+            let from = text.len() - text.trim_start().len();
+            let start = call_start(text);
+            // `float v1 = ` or `v1 = `.
+            let Some(given) = text[from..start].strip_suffix(" = ") else {
                 continue;
             };
-            let start = call_start(text);
             let Some(open) = callee_end(text, start) else {
                 continue;
             };
             let after = argument_list(text, open).map(|(_, close)| close + 1);
+            let name = given.rsplit(' ').next().unwrap_or(given);
             // The one call is the whole value.
             let whole = after.is_some_and(|after| {
                 let rest = text[after..].trim();
                 rest == ";" || rest.starts_with("/*") && rest.ends_with("*/;")
             });
-            if !whole || self.call_gives(&lines[..=at], size, &edits[at]) != Gives::Other {
+            if !whole {
+                continue;
+            }
+            let (declared, first) = declared.get_or_insert_with(|| {
+                (Declared::of(self.function), first_of(lines, self.function))
+            });
+            let Some(size) = declared.number(name, first.map(|first| first + at)) else {
+                continue;
+            };
+            if self.call_gives(&lines[..=at], size, &edits[at]) != Gives::Other {
                 continue;
             }
             // The variable, under the name and the type the edits give it.
@@ -2939,33 +2952,40 @@ fn unnamed(callee: &str) -> bool {
     })
 }
 
-/// Where the statement of the last of `lines` starts, and the bytes of the
-/// number, where it gives a `float` or a `double` variable a value: `float v2 =
-/// ..;`, or `v2 = ..;` of a variable declared above.
-fn number_given(lines: &[SourceLine]) -> Option<(usize, u64)> {
-    let (line, above) = lines.split_last()?;
-    let text = line.text.as_str();
-    let from = text.len() - text.trim_start().len();
-    let (place, _) = text[from..].split_once(" = ")?;
-    let sizes = [("float ", 4), ("double ", 8)];
-    let declared = |text: &str| {
-        sizes
-            .iter()
-            .find_map(|&(ty, size)| Some((text.strip_prefix(ty)?.to_owned(), size)))
-    };
-    if let Some((name, size)) = declared(place) {
-        return own::is_value(&name).then_some((from, size));
+/// The line of `function` that the first of `lines`, a page of it, is.
+fn first_of(lines: &[SourceLine], function: &[SourceLine]) -> Option<usize> {
+    let same = |(one, other): (&SourceLine, &SourceLine)| one.text == other.text;
+    (function.windows(lines.len().max(1))).position(|page| page.iter().zip(lines).all(same))
+}
+
+/// Every declaration of the text of a function
+/// ([`declarations`](crate::decompile::declared_types::declarations)), by name:
+/// the lines and the types, in their order.
+struct Declared(HashMap<String, Vec<(usize, Option<String>)>>);
+
+impl Declared {
+    fn of(function: &[SourceLine]) -> Self {
+        let texts: Vec<String> = function.iter().map(|line| line.text.clone()).collect();
+        let mut out: HashMap<String, Vec<(usize, Option<String>)>> = HashMap::new();
+        for (at, name, ty) in crate::decompile::declared_types::declarations(&texts) {
+            out.entry(name).or_default().push((at, ty));
+        }
+        Self(out)
     }
-    if !own::is_value(place) {
-        return None;
+
+    /// The bytes of the `float` or `double` the variable `name` is on line `at`:
+    /// by the last declaration up to there, or by any where the line is not
+    /// known.
+    fn number(&self, name: &str, at: Option<usize>) -> Option<u64> {
+        let (_, ty) =
+            (self.0.get(name)?.iter().rev()).find(|(line, _)| at.is_none_or(|at| *line <= at))?;
+        let ty = ty.as_deref()?;
+        match ty.strip_prefix("const ").unwrap_or(ty) {
+            "float" => Some(4),
+            "double" => Some(8),
+            _ => None,
+        }
     }
-    // Alone, or with the first value.
-    above.iter().find_map(|line| {
-        let (rest, size) = declared(line.text.trim())?;
-        let name = &rest[..rest.find(|c| !is_word(c))?];
-        let after = &rest[name.len()..];
-        (name == place && (after == ";" || after.starts_with(" = "))).then_some((from, size))
-    })
 }
 
 /// `float v2` and 4 of `float v2 = _mm_cvtss_f32((__m128)__result_xmm0());`,

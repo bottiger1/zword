@@ -1,5 +1,6 @@
 #!/bin/sh
 # order_c1, order_c2, order_g1, order_g2: order.cpp at /O1, /O2, -O1 and -O2.
+# pairs_*: pairs.cpp the same.
 # halves.dll, halves.pdb: halves.cpp built by MSVC 14.50 (cl.exe, x64) under
 # Wine with msvc-wine, with runtime.cpp in place of the C runtime; halves.so:
 # by g++ 13 with its DWARF. MSVC needs its bin/x64 on PATH and WINEPREFIX set.
@@ -16,12 +17,14 @@ cl /nologo /c /O2 /GS- /GR- /Z7 /Brepro /TP halves.cpp
 cl /nologo /c /O2 /GS- /Brepro /TP runtime.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO \
     /OPT:NOICF /OPT:NOREF /Brepro /PDB:halves.pdb /PDBALTPATH:halves.pdb /OUT:halves.dll halves.obj runtime.obj
+for name in order pairs; do
 for level in 1 2; do
-    rm -f order_c$level.pdb
-    g++-13 -O$level -fPIC -fvisibility=hidden -fno-exceptions -g -shared -nostdlib -o order_g$level.so order.cpp
-    cl /nologo /c /O$level /GS- /GR- /Z7 /Brepro /TP order.cpp
+    rm -f ${name}_c$level.pdb
+    g++-13 -O$level -fPIC -fvisibility=hidden -fno-exceptions -g -shared -nostdlib -o ${name}_g$level.so $name.cpp
+    cl /nologo /c /O$level /GS- /GR- /Z7 /Brepro /TP $name.cpp
     link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO \
-        /OPT:NOICF /OPT:NOREF /Brepro /PDB:order_c$level.pdb /PDBALTPATH:order_c$level.pdb \
-        /OUT:order_c$level.dll order.obj runtime.obj
+        /OPT:NOICF /OPT:NOREF /Brepro /PDB:${name}_c$level.pdb /PDBALTPATH:${name}_c$level.pdb \
+        /OUT:${name}_c$level.dll $name.obj runtime.obj
+done
 done
 rm -f *.obj *.o *.lib *.exp

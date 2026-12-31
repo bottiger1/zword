@@ -6,7 +6,24 @@ use std::collections::HashMap;
 /// name they declare: the type as [`plain`] spells it. None where two say
 /// different things, and for an array or what else is no type and a name.
 pub(crate) fn declared_types(lines: &[String]) -> HashMap<String, Option<String>> {
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, Option<String>> = HashMap::new();
+    for (_, name, ty) in declarations(lines) {
+        out.entry(name)
+            .and_modify(|known| {
+                if *known != ty {
+                    *known = None;
+                }
+            })
+            .or_insert(ty);
+    }
+    out
+}
+
+/// Each name the declaration of a function and its body in `lines` declare, in
+/// their order, with the line and the type as [`plain`] spells it: None for an
+/// array.
+pub(crate) fn declarations(lines: &[String]) -> Vec<(usize, String, Option<String>)> {
+    let mut out = Vec::new();
     let Some(header) = super::guesses::declaration(lines) else {
         return out;
     };
@@ -17,9 +34,9 @@ pub(crate) fn declared_types(lines: &[String]) -> HashMap<String, Option<String>
         &super::stack_objects::without_comments(parameters.unwrap_or("")),
         b',',
     ) {
-        declare(parameter, &mut out);
+        declare(parameter, header, &mut out);
     }
-    for line in &lines[header + 1..] {
+    for (at, line) in lines.iter().enumerate().skip(header + 1) {
         if line.trim_start().starts_with("//") {
             continue;
         }
@@ -31,7 +48,7 @@ pub(crate) fn declared_types(lines: &[String]) -> HashMap<String, Option<String>
             .map_or(code, |(_, statements)| statements);
         for statement in parts(code, b';') {
             // `if (x) uint64_t v1` is none, `{ uint64_t v1 = 2` is one.
-            declare(statement.trim_start_matches(['{', ' ', '}']), &mut out);
+            declare(statement.trim_start_matches(['{', ' ', '}']), at, &mut out);
         }
     }
     out
@@ -98,14 +115,20 @@ pub(super) fn is_converted_whole(value: &str) -> bool {
     !operand.is_empty()
 }
 
-/// Records what the statement or parameter `code` declares, if it does.
-fn declare(code: &str, out: &mut HashMap<String, Option<String>>) {
-    let code = code.trim();
-    let code = code.strip_prefix("extern ").unwrap_or(code);
-    let left = code.split(" = ").next().unwrap_or(code);
+/// Records what the statement or parameter `code` of line `at` declares, if it
+/// does.
+fn declare(code: &str, at: usize, out: &mut Vec<(usize, String, Option<String>)>) {
+    let mut code = code.trim();
+    while let Some(rest) = ["extern ", "static "]
+        .iter()
+        .find_map(|word| code.strip_prefix(word))
+    {
+        code = rest;
+    }
     let mut base: Option<&str> = None;
-    for declarator in parts(left, b',') {
-        let declarator = declarator.trim();
+    for declarator in parts(code, b',') {
+        // `v1 = f(a, b), v2`
+        let declarator = declarator.split(" = ").next().unwrap_or("").trim();
         let array = declarator.ends_with(']');
         let named = declarator.split('[').next().unwrap_or("");
         let from =
@@ -123,17 +146,11 @@ fn declare(code: &str, out: &mut HashMap<String, Option<String>>) {
                 base = Some(ty);
                 before.to_owned()
             }
-            Some(_) if before.contains(|c| c != '*' && c != ' ') => return,
+            Some(_) if (before.replace("const", "")).contains(|c| c != '*' && c != ' ') => return,
             Some(base) => format!("{base} {before}"),
         };
         let ty = (!array).then(|| plain(&spelled));
-        out.entry(name.to_owned())
-            .and_modify(|known| {
-                if *known != ty {
-                    *known = None;
-                }
-            })
-            .or_insert(ty);
+        out.push((at, name.to_owned(), ty));
     }
 }
 
@@ -226,6 +243,8 @@ mod tests {
             \x20       v1 = i < 3 ? v1 : n;\n\
             \x20       if (n > 2) return v5;\n\
             \x20   }\n\
+            \x20   float v7 = g(d, n), *v8, v10[2], v11 = 2.0f, *const v12 = 0;\n\
+            \x20   static const float v13 = 1.0f;\n\
             \x20   uint64_t v6 = 1;\n\
             \x20   struct Tag *v6 = 0;\n\
             }";
@@ -243,6 +262,12 @@ mod tests {
             ("bytes", None),
             ("v4", Some("struct Two*")),
             ("i", Some("int64_t")),
+            ("v7", Some("float")),
+            ("v8", Some("float*")),
+            ("v10", None),
+            ("v11", Some("float")),
+            ("v12", Some("float*")),
+            ("v13", Some("const float")),
             // Declared as two things.
             ("v6", None),
         ] {

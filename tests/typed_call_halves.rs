@@ -181,3 +181,26 @@ fn each_half_belongs_to_the_call_it_follows() {
         }
     }
 }
+
+/// The same where the text declares the variables together (`float v1, v2;`):
+/// the `float` function is still read whole, no `double` one is.
+#[test]
+fn variables_declared_together_take_no_double_either() {
+    for image in ["pairs_c1.dll", "pairs_c2.dll", "pairs_g1.so", "pairs_g2.so"] {
+        let mut together = false;
+        for (function, text) in texts(image, true, &["in_cases", "in_sum"]) {
+            let what = format!("{image} {function}: {text}");
+            together |= text.contains("float v1, v2");
+            for wide in ["wide_one(", "wide_two("] {
+                assert!(!text.contains(&format!(" = {wide}")), "{what}");
+            }
+            if function == "in_sum" {
+                assert!(text.matches(" = slim_two(").count() >= 2, "{what}");
+            }
+        }
+        // What the two images are here for.
+        if ["pairs_c2.dll", "pairs_g2.so"].contains(&image) {
+            assert!(together, "{image}");
+        }
+    }
+}
