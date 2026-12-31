@@ -619,7 +619,7 @@ fn phi_trivial(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 fn folds_address(cx: &mut Cx<'_>, op: BinaryOp, a: ValueId, b: ValueId) -> Option<u8> {
     let bits = cx.bits(a);
     let (a, b) = (lanes_of(cx, a)?, lanes_of(cx, b)?);
-    cx.foldable(address_constants::combined(op, a, b, bits))
+    address_constants::folds_binary(cx.address_model(), op, a, b, bits)
 }
 
 fn lanes_of(cx: &mut Cx<'_>, id: ValueId) -> Option<Lanes> {
@@ -1005,24 +1005,28 @@ fn fold_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Insert { lo, into, v: field } = cx.op(v) else {
         return None;
     };
-    let (base, value) = (cx.known(into)?, cx.known(field)?);
+    let (under, value) = (lanes_of(cx, into)?, cx.known(field)?);
     let (bits, field_bits) = (cx.bits(v), cx.bits(field));
     if bits > 128 || u16::from(lo) + field_bits > bits {
         return None;
     }
-    let address = address_constants::inserted(
-        cx.address_lanes(into),
+    let address = address_constants::folds_insert(
+        cx.address_model(),
+        under,
         lo,
         cx.address_lanes(field),
         field_bits,
         bits,
-    );
-    let address = cx.foldable(address)?;
+    )?;
     cx.consume(into);
     cx.consume(field);
     cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_insert(
-        base, lo, value, field_bits, bits,
+        under.constant,
+        lo,
+        value,
+        field_bits,
+        bits,
     ))))
 }
 

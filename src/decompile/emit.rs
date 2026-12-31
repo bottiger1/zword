@@ -2741,9 +2741,13 @@ pub fn float_returned_lane(
 }
 
 fn is_trivial(function: &Function, id: ValueId) -> bool {
-    let leaf = |id: ValueId| matches!(function.value(id).op, Op::Const(_) | Op::LiveIn(_));
+    let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
+    let leaf = |id: ValueId| constant(id) || matches!(function.value(id).op, Op::LiveIn(_));
     match &function.value(id).op {
         Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => leaf(*a) && leaf(*b),
+        // What an address of the image becomes with a part written
+        // (`address_constants::folds_insert`) is as constant as it is.
+        Op::Insert { into, v, .. } => constant(*into) && constant(*v),
         _ => false,
     }
 }

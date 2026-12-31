@@ -109,23 +109,52 @@ pub(super) fn truth(text: &str) -> bool {
     found && depth == 0
 }
 
-/// Leaves out what stands above the low byte of the value at `at..semi` of
-/// `text`, `(v1 & 0xffffffffffffff00) | ` of `(v1 & 0xffffffffffffff00) | v2`;
-/// its length.
-pub(super) fn above_low_byte(
-    text: &str,
-    (at, semi): (usize, usize),
-    edits: &mut Vec<LineEdit>,
-) -> usize {
-    let from = calls::low_byte(&text[at..semi]).from;
-    if from > 0 && own::replace(edits, text, at, at + from, String::new(), "return") {
-        from
-    } else {
-        0
-    }
-}
-
 impl Context<'_> {
+    /// Leaves out what stands above the low byte of the value at `at..semi` of
+    /// `text`, `(v1 & 0xffffffffffffff00) | ` of `(v1 & 0xffffffffffffff00) | v2`;
+    /// its length.
+    pub(super) fn above_low_byte(
+        &self,
+        text: &str,
+        (at, semi): (usize, usize),
+        edits: &mut Vec<LineEdit>,
+    ) -> usize {
+        let from = self.low_byte(&text[at..semi]).from;
+        if from > 0 && own::replace(edits, text, at, at + from, String::new(), "return") {
+            from
+        } else {
+            0
+        }
+    }
+
+    /// `return ((uint64_t)&table & 0xffffffffffffff00) | 0x41;` in a function
+    /// that returns one byte is `return 0x41;`: `return` converts to the
+    /// type of the function. The same with a word in one that returns two.
+    /// What is left out has no load: the code reads there, and the source may
+    /// (`(void)*status;`).
+    pub(super) fn narrow_return(&self, text: &str, edits: &mut Vec<LineEdit>) {
+        let Some(size @ (1 | 2)) = self.integer_result else {
+            return;
+        };
+        let Some(mut at) = super::returned(text) else {
+            return;
+        };
+        if text[at..].starts_with("/*?*/ ") {
+            at += "/*?*/ ".len();
+        }
+        let Some(semi) = text.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        if semi <= at {
+            return;
+        }
+        if size == 1 {
+            self.above_low_byte(text, (at, semi), edits);
+        } else if let Some(low) = self.low_word(&text[at..semi]) {
+            own::replace(edits, text, at, semi - low.len(), String::new(), "return");
+        }
+    }
+
     /// Whether `value` is one byte by what the text says: a comparison, or a
     /// variable it declares `bool` or `uint8_t`.
     pub(super) fn is_byte(&self, value: &str) -> bool {

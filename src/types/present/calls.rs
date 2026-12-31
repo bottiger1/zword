@@ -56,29 +56,6 @@ pub(super) struct LowByte {
     literal: Option<u64>,
 }
 
-/// The part of `argument` that gives its low byte: past `/*low 8*/ `, and
-/// `low` of `(upper & 0xffffffffffffff00) | low` where `low` is one byte.
-pub(super) fn low_byte(argument: &str) -> LowByte {
-    let mut from = 0;
-    if let Some(rest) = argument.strip_prefix("/*low 8*/ ") {
-        from = argument.len() - rest.len();
-    }
-    let value = &argument[from..];
-    if let Some((upper, low)) = guesses::byte_merge(value)
-        && pure_argument(upper)
-        && (low.starts_with("(uint8_t)") && whole_cast(low)
-            || is_identifier(low)
-            || super::bytes::truth(low)
-            || literal_value(low).is_some_and(|value| value <= 0xff))
-    {
-        from = argument.len() - low.len();
-    }
-    LowByte {
-        from,
-        literal: literal_value(&argument[from..]).map(|value| value & 0xff),
-    }
-}
-
 /// Whether the cast `text` starts with converts all of it: `(uint8_t)x`,
 /// `(uint8_t)(a + b)`, not `(uint8_t)a + b`.
 fn whole_cast(text: &str) -> bool {
@@ -701,6 +678,43 @@ impl Context<'_> {
         }
     }
 
+    /// The part of `argument` that gives its low byte: past `/*low 8*/ `, and
+    /// `low` of `(upper & 0xffffffffffffff00) | low` where `low` is one byte.
+    pub(super) fn low_byte(&self, argument: &str) -> LowByte {
+        let mut from = 0;
+        if let Some(rest) = argument.strip_prefix("/*low 8*/ ") {
+            from = argument.len() - rest.len();
+        }
+        let value = &argument[from..];
+        if let Some((upper, low)) = guesses::byte_merge(value)
+            && self.left_out(upper)
+            && (low.starts_with("(uint8_t)") && whole_cast(low)
+                || is_identifier(low)
+                || super::bytes::truth(low)
+                || literal_value(low).is_some_and(|value| value <= 0xff))
+        {
+            from = argument.len() - low.len();
+        }
+        LowByte {
+            from,
+            literal: literal_value(&argument[from..]).map(|value| value & 0xff),
+        }
+    }
+
+    /// Whether leaving out `upper`, what is left in a register above a part
+    /// written, leaves out no load and no call. The address of a global is none.
+    fn left_out(&self, upper: &str) -> bool {
+        self.reads_nothing(&upper.replace("(uint64_t)&g_", "(uint64_t)&"))
+    }
+
+    /// The same of a word: `low` of `(upper & 0xffffffffffff0000) | low`.
+    pub(super) fn low_word<'t>(&self, value: &'t str) -> Option<&'t str> {
+        let (upper, low) = guesses::low_merge(value, " & 0xffffffffffff0000")?;
+        let one = low.starts_with("(uint16_t)") && whole_cast(low)
+            || literal_value(low).is_some_and(|value| value <= 0xffff);
+        (one && self.left_out(upper)).then_some(low)
+    }
+
     /// The edits that show the argument at `from..to` of `text` for a `bool`
     /// parameter as the byte the callee reads: `true` for `1`, what is
     /// written of the byte alone (`(v4 & ~0xff) | 1`), a value of one byte as
@@ -717,7 +731,7 @@ impl Context<'_> {
         cut: &mut Vec<LineEdit>,
     ) {
         let argument = &text[from..to];
-        let low = low_byte(argument);
+        let low = self.low_byte(argument);
         let edit = |start: usize, end: usize, new: &str| LineEdit {
             start,
             end,
@@ -1031,7 +1045,7 @@ impl Context<'_> {
                 }
                 let within = |edit: &LineEdit| start <= edit.start && edit.end <= end;
                 let part = |edit: &LineEdit| !within(edit) && edit.start < end && start < edit.end;
-                if debug_info && pure_argument(argument) && !edits.iter().any(part) {
+                if debug_info && self.reads_nothing(argument) && !edits.iter().any(part) {
                     // An insertion at either end is of this argument too.
                     edits.retain(|edit| !within(edit));
                     own::replace(
@@ -1331,7 +1345,7 @@ impl Context<'_> {
                     .and_then(|inner| inner.strip_suffix(')'))
                     .unwrap_or(inner)
             });
-        let Some(byte @ (0 | 1)) = low_byte(value).literal else {
+        let Some(byte @ (0 | 1)) = self.low_byte(value).literal else {
             return false;
         };
         let new = if byte == 1 { "true" } else { "false" };

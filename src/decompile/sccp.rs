@@ -92,12 +92,12 @@ impl Solver<'_> {
         let model = self.function.address_model;
         // The constant with the lanes that are addresses, where there is one
         // wherever the image is loaded.
-        let folded = |constant: Option<u128>, lanes: Option<u8>| match (
-            constant,
-            address_constants::foldable(model, lanes),
-        ) {
+        let known = |constant: Option<u128>, lanes: Option<u8>| match (constant, lanes) {
             (Some(constant), Some(lanes)) => Lattice::Constant(constant, lanes),
             _ => Lattice::Varies,
+        };
+        let folded = |constant: Option<u128>, lanes: Option<u8>| {
+            known(constant, address_constants::foldable(model, lanes))
         };
         let both = |a: Lattice, b: Lattice, fold: &dyn Fn(Lanes, Lanes) -> Lattice| match (a, b) {
             (Lattice::Varies, _) | (_, Lattice::Varies) => Lattice::Varies,
@@ -137,9 +137,9 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*a), self.of(*b), &|a, b| {
-                    folded(
+                    known(
                         rules::const_binary(*op, a.constant, b.constant, bits),
-                        address_constants::combined(*op, a, b, bits),
+                        address_constants::folds_binary(model, *op, a, b, bits),
                     )
                 })
             }
@@ -196,7 +196,7 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*into), self.of(*v), &|into, v| {
-                    folded(
+                    known(
                         Some(rules::const_insert(
                             into.constant,
                             *lo,
@@ -204,7 +204,7 @@ impl Solver<'_> {
                             field,
                             bits,
                         )),
-                        address_constants::inserted(into.address, *lo, v.address, field, bits),
+                        address_constants::folds_insert(model, into, *lo, v.address, field, bits),
                     )
                 })
             }

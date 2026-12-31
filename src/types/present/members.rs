@@ -1996,7 +1996,7 @@ impl Context<'_> {
         if register != format!("xmm{index}")
             || !literal && !self.holds_number(shown, size)
             || value == named && !self.declares(register)
-            || !super::pure_argument(&text[start..note])
+            || !self.reads_nothing(&text[start..note])
             || !self.whole(at, value, edits)
             || !self.whole(close, end, edits)
         {
@@ -2063,7 +2063,7 @@ impl Context<'_> {
         (spans[..count].iter().all(listed)
             && extra
                 .clone()
-                .all(|&(from, to)| super::pure_argument(&text[from..to])))
+                .all(|&(from, to)| self.reads_nothing(&text[from..to])))
         .then_some((end, close, note))
     }
 }

@@ -503,6 +503,8 @@ struct Context<'a> {
     named_widths: HashMap<String, (u64, Read)>,
     /// The globals the page names by a symbol, and where each is.
     global_names: HashMap<String, u64>,
+    /// The globals of the text by the name it gives them, also a name of two.
+    globals_shown: HashSet<String>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
     /// The variables that get what is kept in the frame
@@ -1741,6 +1743,7 @@ fn apply_under(
             pointer_size,
         ),
         global_names: HashMap::new(),
+        globals_shown: HashSet::new(),
         decls: HashMap::new(),
         kept: BTreeSet::new(),
         replaced: BTreeMap::new(),
@@ -1895,7 +1898,12 @@ fn apply_under(
     // same values ([`flow`]).
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
-    context.global_names = global_names(function.iter().chain(lines));
+    let globals_shown = global_names(function.iter().chain(lines));
+    context.globals_shown = globals_shown.keys().cloned().collect();
+    context.global_names = globals_shown
+        .into_iter()
+        .filter_map(|(name, address)| Some((name, address?)))
+        .collect();
     context.header_params = body.params.clone();
     context.plan_global_names(if function.is_empty() { lines } else { function }, naming);
     context.structs = body.structs.clone();
@@ -5277,7 +5285,9 @@ fn member_address(argument: &str) -> bool {
 
 /// Whether an argument's text computes its value without a load, a call
 /// or an assignment: variables, literals, casts and operators only (no
-/// dereference, member, index, call, global, increment or `=`).
+/// dereference, member, index, call, global, increment or `=`). A global by
+/// the name of its symbol looks like a variable here:
+/// [`Context::reads_nothing`].
 fn pure_argument(argument: &str) -> bool {
     // Notes on the argument (`/*?*/ `, `/*r9*/ `) say nothing it does.
     let mut text = String::new();
@@ -5330,8 +5340,13 @@ fn pure_argument(argument: &str) -> bool {
                     return false;
                 }
             }
-            // A `*` after an operand multiplies; anywhere else it loads.
-            b'*' if !matches!(previous, Some(b'a' | b')')) => return false,
+            // `v1 * 3` multiplies and `(uint32_t*)v1` converts; anywhere
+            // else a `*` loads, also after a conversion: `(uint32_t)*v1`.
+            b'*' if !matches!(previous, Some(b'a' | b')'))
+                || !matches!(bytes.get(at + 1), Some(b' ' | b')')) =>
+            {
+                return false;
+            }
             _ => {}
         }
         if byte != b' ' {
@@ -5340,6 +5355,26 @@ fn pure_argument(argument: &str) -> bool {
         at += 1;
     }
     true
+}
+
+impl Context<'_> {
+    /// Whether `value`, a part of the stored text, is computed without a load,
+    /// a call or an assignment: [`pure_argument`], and it reads no global by
+    /// the name of a symbol. The address of one (`&table`) is no load.
+    fn reads_nothing(&self, value: &str) -> bool {
+        pure_argument(value) && !names_read(value, |name| self.globals_shown.contains(name))
+    }
+}
+
+/// Whether `value` names one of `globals` other than for its address.
+fn names_read(value: &str, globals: impl Fn(&str) -> bool) -> bool {
+    let word = |b: char| b.is_ascii_alphanumeric() || b == '_';
+    let mut at = 0;
+    value.split(|b| !word(b)).any(|name| {
+        let before = &value[..at];
+        at += name.len() + 1;
+        globals(name) && (!before.ends_with('&') || before.ends_with("&&"))
+    })
 }
 
 /// The integer literals `code` returns as the whole value: `return 3;`,
@@ -6741,7 +6776,7 @@ impl Context<'_> {
                 let argument = plain.strip_prefix("/*?*/ ").unwrap_or(plain);
                 // `? /* xmm2=v1? */`: the note names more of what may pass.
                 let listed = argument.split("/*").next().unwrap_or_default();
-                pure_argument(argument)
+                self.reads_nothing(argument)
                     || readable && (more(listed) || member_address(argument))
                     // The bits above those written, which the prototype has
                     // no use for.
@@ -7238,8 +7273,10 @@ impl Context<'_> {
     /// a `bool` return the byte the code leaves in AL, where the stored
     /// text returns all of RAX: `return (uint8_t)(v1 & ~0xff | v2);`, not
     /// the whole value converted to `bool` (nonzero wherever any byte is).
+    /// Of another result narrower than the register, `narrow_return`.
     fn bool_return(&self, text: &str, edits: &mut Vec<LineEdit>) {
         if !self.bool_result {
+            self.narrow_return(text, edits);
             return;
         }
         let Some(mut at) = returned(text) else {
@@ -7257,7 +7294,7 @@ impl Context<'_> {
         if self.bool_byte(text, (at, semi), edits) {
             return;
         }
-        let at = at + bytes::above_low_byte(text, (at, semi), edits);
+        let at = at + self.above_low_byte(text, (at, semi), edits);
         let expression = &text[at..semi];
         if self.is_byte(expression) {
             return;
@@ -13529,9 +13566,9 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
     safe
 }
 
-/// The globals `lines` name, and where each is; none that two addresses go
-/// by.
-fn global_names<'l>(lines: impl Iterator<Item = &'l SourceLine>) -> HashMap<String, u64> {
+/// The globals `lines` name, and where each is; `None` for a name that two
+/// addresses go by.
+fn global_names<'l>(lines: impl Iterator<Item = &'l SourceLine>) -> HashMap<String, Option<u64>> {
     let mut names: HashMap<String, Option<u64>> = HashMap::new();
     for line in lines {
         for token in &line.tokens {
@@ -13561,9 +13598,6 @@ fn global_names<'l>(lines: impl Iterator<Item = &'l SourceLine>) -> HashMap<Stri
         }
     }
     names
-        .into_iter()
-        .filter_map(|(name, address)| Some((name, address?)))
-        .collect()
 }
 
 fn path_text(base: &str, path: &[PathStep], arrow: bool) -> String {
@@ -14008,6 +14042,43 @@ mod tests {
             time_ms: 0,
             revision: 1,
         }
+    }
+
+    /// A load in every spelling the text has for one, against products and
+    /// conversions.
+    #[test]
+    fn a_load_after_a_conversion_is_no_product() {
+        for load in [
+            "*r",
+            "(uint32_t)*r",
+            "(uint64_t)*(uint32_t*)(v1 + 4)",
+            "(uint64_t)*(*r)",
+            "(uint64_t)**r",
+            "v1 + (uint32_t)*r",
+            "r->state",
+            "r[2]",
+            "(uint32_t)r[v1]",
+            "(uint32_t)g_5000",
+            "f(v1)",
+        ] {
+            assert!(!pure_argument(load), "{load}");
+        }
+        for value in [
+            "v1",
+            "v1 * 3",
+            "(v1 + 2) * 3",
+            "(uint64_t)(uint32_t)v1 * v2",
+            "(uint32_t *)v1",
+            "(uint32_t*)v1",
+            "rax",
+        ] {
+            assert!(pure_argument(value), "{value}");
+        }
+        let global = |name: &str| name == "armed";
+        assert!(names_read("(uint32_t)armed", global));
+        assert!(names_read("v1 & armed", global));
+        assert!(!names_read("(uint64_t)&armed", global));
+        assert!(!names_read("(uint32_t)disarmed + 1", global));
     }
 
     /// Tokens as the native pipeline gives them for a simple line.

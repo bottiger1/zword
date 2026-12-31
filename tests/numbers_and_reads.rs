@@ -223,7 +223,9 @@ fn a_read_the_code_uses_gets_no_statement() {
 
 /// Where the loader moves the image, a number made from an address of it is
 /// known only if it is the address and a distance, a place in a page or the
-/// distance of two of them. Every other computation stays one on the symbol.
+/// distance of two of them. Every other computation stays one on the symbol,
+/// also one that keeps the distance from it (`(u64)bytes | 1`): the object
+/// that lies there is not what the source computes.
 #[test]
 fn a_computation_on_a_moved_address_is_no_number() {
     let store = fixtures::Scratch::new("moved_addresses");
@@ -266,14 +268,32 @@ fn a_computation_on_a_moved_address_is_no_number() {
             let text = show("header");
             assert!(text.contains("return (uint64_t)&"), "{text}");
         }
-        // A constant distance from the symbol, which its page keeps.
-        for (function, elf, pe) in [
-            ("aligned_in_page", "&bytes + 0x30)", "&g_180003040;"),
-            ("tagged_low", "&bytes + 0x1)", "&g_180003011;"),
+        // The number of the source is still there, on the address it adds to.
+        let elf = image == "moved.so";
+        for (function, shown) in [
+            (
+                "aligned_in_page",
+                if elf {
+                    "((uint64_t)&bytes + 0x3f) & 0xffffffffffffffc0;"
+                } else {
+                    "(uint64_t)&g_18000304f & 0xffffffffffffffc0;"
+                },
+            ),
+            (
+                "tagged_low",
+                if elf {
+                    "(uint64_t)&bytes | 1;"
+                } else {
+                    "(uint64_t)&g_180003010 | 1;"
+                },
+            ),
         ] {
             let text = show(function);
-            let shown = if image == "moved.so" { elf } else { pe };
-            assert!(text.contains(shown), "{image} {function}:\n{text}");
+            // Without the address the note beside a symbol gives.
+            let plain = text
+                .replace(" /* 0x484f */", "")
+                .replace(" /* 0x4810 */", "");
+            assert!(plain.contains(shown), "{image} {function}:\n{text}");
         }
     }
 }

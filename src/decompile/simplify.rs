@@ -549,6 +549,10 @@ impl<'a> Cx<'a> {
         super::address_constants::foldable(self.function.address_model, lanes)
     }
 
+    pub fn address_model(&self) -> super::address_constants::AddressModel {
+        self.function.address_model
+    }
+
     /// The lanes of a constant proven to be addresses (`Value::address`).
     pub fn address_lanes(&mut self, id: ValueId) -> u8 {
         let id = self.find(id);

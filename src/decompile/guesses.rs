@@ -2794,11 +2794,17 @@ fn likely_void(lines: &mut Vec<String>) -> usize {
 /// `expression` as RAX with only its low byte written,
 /// `(upper & 0xffffffffffffff00) | low`: (upper, low).
 pub(crate) fn byte_merge(expression: &str) -> Option<(&str, &str)> {
+    low_merge(expression, " & 0xffffffffffffff00")
+}
+
+/// `expression` as a register with only the low part written that the mask
+/// in `kept` leaves out, `(upper & mask) | low`: (upper, low).
+pub(crate) fn low_merge<'a>(expression: &'a str, kept: &str) -> Option<(&'a str, &'a str)> {
     if !expression.starts_with('(') {
         return None;
     }
     let close = closing(expression, 0, &code_ranges(expression))?;
-    let upper = expression[1..close].strip_suffix(" & 0xffffffffffffff00")?;
+    let upper = expression[1..close].strip_suffix(kept)?;
     let low = expression[close + 1..].strip_prefix(" | ")?;
     (!upper.is_empty() && !low.is_empty()).then_some((upper, low))
 }

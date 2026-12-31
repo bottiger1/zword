@@ -3063,7 +3063,7 @@ impl Context<'_> {
         } else {
             plain
         };
-        if !value.contains('?') && pure_argument(&plain) {
+        if !value.contains('?') && self.reads_nothing(&plain) {
             replace(edits, text, from, semi, String::new(), "return");
             return;
         }

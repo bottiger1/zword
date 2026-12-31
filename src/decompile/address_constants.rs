@@ -79,9 +79,10 @@ const PAGE_OFFSET: u64 = 0xfff;
 ///
 /// `None` where the result has no such form: `address * 3`, `address >> 4`
 /// and `address & 0xffff` are other numbers in an image loaded elsewhere.
-/// Aligning an address (`& ~0x3f`) and tagging it (`| 1`) are the same step
-/// from the symbol wherever a page starts, and the offset in its page is a
-/// number.
+/// The offset of an address in its page is a number. An address aligned
+/// (`& ~0x3f`) or tagged (`| 1`) lies the same step from the symbol wherever
+/// a page starts, but another object may lie there, whose name the constant
+/// would print with (`folds_binary`).
 pub(crate) fn combined(op: BinaryOp, a: Lanes, b: Lanes, bits: u16) -> Option<u8> {
     if a.address | b.address == 0 {
         return Some(0);
@@ -102,10 +103,10 @@ pub(crate) fn combined(op: BinaryOp, a: Lanes, b: Lanes, bits: u16) -> Option<u8
     match op {
         BinaryOp::Add if bits <= 64 && a.address & b.address == 0 => Some(1),
         BinaryOp::Subtract if bits <= 64 && a.address == 1 => Some(1 - b.address),
-        BinaryOp::Or | BinaryOp::Xor => each(&|number| (number <= PAGE_OFFSET).then_some(1)),
-        BinaryOp::And => each(&|number| match number & !PAGE_OFFSET & all {
-            0 => Some(0),
-            upper if upper == !PAGE_OFFSET & all => Some(1),
+        BinaryOp::Or | BinaryOp::Xor => each(&|number| (number == 0).then_some(1)),
+        BinaryOp::And => each(&|number| match number & all {
+            0..=PAGE_OFFSET => Some(0),
+            whole if whole == all => Some(1),
             _ => None,
         }),
         BinaryOp::ShiftLeft if bits == 128 && b.constant == 64 => Some(a.address << 1 & 2),
@@ -156,7 +157,8 @@ pub(crate) fn extracted(lo: u8, address: u8, bits: u16) -> Option<u8> {
 
 /// The lanes of a constant of `bits` that are addresses after `field_bits`
 /// at bit `lo` were replaced by a field with the lanes `field`, `None` where
-/// a lane is then part address, part something else.
+/// a lane is then part address, part something else: `mov al, 0x41` on an
+/// address leaves neither that address nor another one.
 pub(crate) fn inserted(into: u8, lo: u8, field: u8, field_bits: u16, bits: u16) -> Option<u8> {
     let (lo, end) = (u16::from(lo), u16::from(lo) + field_bits);
     let mut lanes = 0;
@@ -172,7 +174,7 @@ pub(crate) fn inserted(into: u8, lo: u8, field: u8, field_bits: u16, bits: u16) 
                 (field, 0) => field >> ((start - lo) / 64) & 1,
                 _ => return None,
             }
-        } else if field != 0 || kept == 1 && end > start + PAGE_OFFSET.count_ones() as u16 {
+        } else if field != 0 || kept == 1 {
             return None;
         } else {
             kept
@@ -189,6 +191,50 @@ pub(crate) fn foldable(model: AddressModel, lanes: Option<u8>) -> Option<u8> {
         AddressModel::Relocated { .. } => lanes,
         AddressModel::Unexamined | AddressModel::Fixed { .. } => Some(lanes.unwrap_or(0)),
     }
+}
+
+/// The lanes of the constant that `a op b` folds to, `None` where the
+/// operation stays. It does wherever it makes a number of bits of an address
+/// and bits of another, also in an image loaded at a fixed address: the
+/// number would print as whatever object lies there.
+pub(crate) fn folds_binary(
+    model: AddressModel,
+    op: BinaryOp,
+    a: Lanes,
+    b: Lanes,
+    bits: u16,
+) -> Option<u8> {
+    let lanes = combined(op, a, b, bits);
+    let mixes = a.address | b.address != 0
+        && matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Xor)
+        && lanes.is_none();
+    if mixes { None } else { foldable(model, lanes) }
+}
+
+/// The lanes of the constant that `field`, `field_bits` wide, written at bit
+/// `lo` of `into` folds to, `None` where the write stays. It does where it
+/// leaves a part of an address. At a fixed address that is also a byte or a
+/// word written into a number of more than 16 bits: compilers write parts of
+/// a register over what is left in it, and of the numbers left there nothing
+/// tells which is an address.
+pub(crate) fn folds_insert(
+    model: AddressModel,
+    into: Lanes,
+    lo: u8,
+    field: u8,
+    field_bits: u16,
+    bits: u16,
+) -> Option<u8> {
+    let unknown = matches!(model, AddressModel::Fixed { .. })
+        && bits <= 64
+        && field_bits <= 16
+        && into.address == 0
+        && into.constant > 0xffff;
+    let lanes = inserted(into.address, lo, field, field_bits, bits);
+    if unknown || into.address != 0 && lanes.is_none() {
+        return None;
+    }
+    foldable(model, lanes)
 }
 
 /// Whether a constant may print as the address it equals: always where the

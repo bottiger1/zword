@@ -1,5 +1,6 @@
 use super::address_constants::{
-    AddressModel, Lanes, combined, comparable, extended, extracted, foldable, inserted,
+    AddressModel, Lanes, combined, comparable, extended, extracted, foldable, folds_binary,
+    folds_insert, inserted,
 };
 use super::hir::Pred;
 use crate::ir::BinaryOp;
@@ -36,36 +37,75 @@ fn an_address_moved_by_a_number_is_an_address() {
     }
 }
 
-/// An image moves by whole pages of at least 4 KiB: what changes only the
-/// offset in the page gives the same step from the symbol wherever the image
-/// is, and the offset itself is a number. Whatever reaches past it depends on
-/// the page.
+/// The offset of an address in its page is a number. An address aligned or
+/// tagged is none that a name may stand for: the object that lies there now
+/// is another one.
 #[test]
-fn an_aligned_or_tagged_address_is_one_and_its_page_offset_a_number() {
+fn an_aligned_or_tagged_address_stays_an_operation_and_its_page_offset_is_a_number() {
     let address = lanes(0x40_1238, 1);
     let of = |op, mask: u64| combined(op, address, lanes(u128::from(mask), 0), 64);
-    for mask in [!0x3f, !0xf, !0xfff, u64::MAX, !0x800] {
-        assert_eq!(of(BinaryOp::And, mask), Some(1), "{mask:#x}");
-    }
     for mask in [0xfff, 7, 0] {
         assert_eq!(of(BinaryOp::And, mask), Some(0), "{mask:#x}");
     }
-    for mask in [!0x1fff, 0xffff, 0x1000, 0xffff_ffff, u64::MAX >> 1] {
+    for mask in [
+        !0x3f,
+        !0xf,
+        !0xfff,
+        !0x800,
+        !0x1fff,
+        0xffff,
+        0x1000,
+        0xffff_ffff,
+    ] {
         assert_eq!(of(BinaryOp::And, mask), None, "{mask:#x}");
     }
+    assert_eq!(of(BinaryOp::And, u64::MAX), Some(1));
     for op in [BinaryOp::Or, BinaryOp::Xor] {
-        for tag in [0, 1, 7, 0xfff] {
-            assert_eq!(of(op, tag), Some(1), "{tag:#x}");
-        }
-        for tag in [0x1000, 1 << 63, u64::MAX] {
+        assert_eq!(of(op, 0), Some(1));
+        for tag in [1, 7, 0xfff, 0x1000, 1 << 63, u64::MAX] {
             assert_eq!(of(op, tag), None, "{tag:#x}");
         }
     }
     // The low half of an address, moved modulo 2^32.
     let half = |op, mask| combined(op, address, lanes(mask, 0), 32);
-    assert_eq!(half(BinaryOp::And, 0xffff_ffc0), Some(1));
+    assert_eq!(half(BinaryOp::And, 0xffff_ffff), Some(1));
+    assert_eq!(half(BinaryOp::And, 0xffff_ffc0), None);
     assert_eq!(half(BinaryOp::And, 0x3f), Some(0));
     assert_eq!(half(BinaryOp::And, 0xffff_0000), None);
+}
+
+/// A constant is not made of bits of an address and bits of another number,
+/// also not where the image is loaded at the address it is linked at. An
+/// address plus a number is one: a step inside the object.
+#[test]
+fn a_write_into_an_address_stays_a_write() {
+    let (address, number) = (lanes(0x40_1238, 1), lanes(0x40_1238, 0));
+    let fixed = AddressModel::Fixed { elf: true };
+    for model in [MOVED, fixed] {
+        for (lo, width) in [(0, 8), (8, 8), (0, 16), (0, 32)] {
+            assert_eq!(folds_insert(model, address, lo, 0, width, 64), None);
+        }
+        assert_eq!(folds_insert(model, address, 0, 0, 64, 64), Some(0));
+        for (op, by) in [
+            (BinaryOp::Or, 1),
+            (BinaryOp::Xor, 1),
+            (BinaryOp::And, !15 & u128::from(u64::MAX)),
+        ] {
+            assert_eq!(folds_binary(model, op, address, lanes(by, 0), 64), None);
+        }
+        assert_eq!(
+            folds_binary(model, BinaryOp::Add, address, lanes(1, 0), 64),
+            Some(1)
+        );
+        // The other lane of a vector.
+        let upper = lanes(0x40_1238 << 64, 2);
+        assert_eq!(folds_insert(model, upper, 0, 0, 8, 128), Some(2));
+    }
+    // A number moves nowhere; at a fixed address it may be an address.
+    assert_eq!(folds_insert(MOVED, number, 0, 0, 8, 64), Some(0));
+    assert_eq!(folds_insert(fixed, number, 0, 0, 8, 64), None);
+    assert_eq!(folds_insert(fixed, lanes(0x1200, 0), 0, 0, 8, 64), Some(0));
+    assert_eq!(folds_insert(fixed, number, 0, 0, 32, 64), Some(0));
 }
 
 /// Two addresses are in the same order wherever the image is, an address is
@@ -104,8 +144,8 @@ fn the_lanes_of_a_vector_are_addresses_each_for_itself() {
     assert_eq!(inserted(2, 0, 3, 128, 128), Some(3));
 }
 
-/// Parts of an address: the byte that no loader changes is a number, and
-/// writing it leaves an address; any other part depends on where the image is.
+/// Parts of an address: the byte that no loader changes is a number, any
+/// other part depends on where the image is, and writing one leaves none.
 #[test]
 fn a_part_of_an_address_is_a_number_only_inside_its_page() {
     assert_eq!(extracted(0, 1, 8), Some(0));
@@ -114,7 +154,7 @@ fn a_part_of_an_address_is_a_number_only_inside_its_page() {
     for (lo, bits) in [(8, 8), (0, 16), (0, 32), (32, 32), (4, 60)] {
         assert_eq!(extracted(lo, 1, bits), None, "{lo} {bits}");
     }
-    assert_eq!(inserted(1, 0, 0, 8, 64), Some(1));
+    assert_eq!(inserted(1, 0, 0, 8, 64), None);
     assert_eq!(inserted(1, 8, 0, 8, 64), None);
     assert_eq!(inserted(1, 0, 0, 16, 64), None);
     assert_eq!(inserted(0, 0, 1, 32, 64), None);
