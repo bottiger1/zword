@@ -1440,8 +1440,9 @@ fn sites(count: usize, register: &str) -> String {
 /// do not settle (`float_results`): the evidence says so for a
 /// number of either width, and the text may show a `float`. `None` where the
 /// numbers the returns show are of two widths or the callers read another
-/// one (`callers`), and where the returns show none and the callers read
-/// 32 bits, which may be half of a `double`, or copy the register.
+/// one (`callers`), and where the text shows none (`shows_float`) and the
+/// callers read 32 bits, which may be half of a `double`, or copy the
+/// register.
 fn number_type(
     function: &Function,
     callers: Option<u16>,
@@ -1476,8 +1477,7 @@ fn number_type(
     let known = match (shown, callers) {
         (Some(shown), Some(callers)) => shown == callers,
         (Some(_), None) | (None, Some(64)) => true,
-        (None, None) => shows_float,
-        (None, Some(_)) => false,
+        (None, _) => shows_float,
     };
     known.then_some("double")
 }

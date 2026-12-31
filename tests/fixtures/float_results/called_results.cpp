@@ -49,11 +49,13 @@ N double weight(Ent *e) { return e->weight; }
 N double chosen(Ent *e, int i) { if (i > 3) return e->weight; return source(2.0); }
 N double noted(double a) { double r = source(a); kept = r; return r; }
 N float scale(Ent *e) { float r = fsource(e->scale); kept_f = r; return r; }
+N float picked(Ent *e, int i) { if (i > 3) return e->scale; return fsource(2.0f); }
 E void take_one(Ent *e, float *o, double *d, int i) {
     d[0] = weight(e);
     d[1] = chosen(e, i);
     d[2] = noted(d[1]);
     o[0] = scale(e);
+    o[1] = picked(e, i);
 }
 // One number no caller stores: each hands it to the next call.
 N void put(Ent *e, float a) { e->scale = a * 2; touch(e); }

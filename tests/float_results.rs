@@ -1239,7 +1239,14 @@ fn a_number_the_callers_read_stays_one() {
                 assert!(!header.starts_with("void "), "{image} {header}");
             }
         }
-        for function in ["scale", "part"] {
+        // One return loads the `float`, the other hands on a call's: at -O2 the
+        // text shows both.
+        if image.ends_with("o2.so") {
+            for header in declared(&store.0, image, "picked") {
+                assert!(header.starts_with("float "), "{image} {header}");
+            }
+        }
+        for function in ["scale", "part", "picked"] {
             for header in declared(&store.0, image, function) {
                 assert!(!header.starts_with("double "), "{image} {header}");
                 assert!(!header.starts_with("void "), "{image} {header}");
