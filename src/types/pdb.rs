@@ -1872,6 +1872,25 @@ fn float_type(ty: &Ty) -> bool {
     )
 }
 
+/// The class a parameter record has as a pointer though the prototype, whose
+/// parameters are `positions`, has it by value and no such pointer: Microsoft's
+/// compiler has a class with a copy constructor passed as the address of a copy
+/// and writes the parameter's type so.
+fn by_address<'t>(record: &'t Ty, positions: &[&Ty]) -> Option<&'t Ty> {
+    let Ty::Pointer { to, .. } = unqualified(record) else {
+        return None;
+    };
+    let class = matches!(
+        unqualified(to),
+        Ty::Named {
+            kind: DefKind::Struct | DefKind::Union,
+            ..
+        }
+    );
+    (class && positions.contains(&unqualified(to)) && !positions.contains(&unqualified(record)))
+        .then_some(to)
+}
+
 /// The position (in `positions`) of each parameter record, where it is
 /// proven: by the register a record arrives in, which is its position's
 /// (positions count from `registers`, None where registers prove nothing),
@@ -2153,6 +2172,9 @@ struct Ctx<'a> {
     /// The module at hand is one an assembler made.
     assembly: bool,
     ltcg: bool,
+    /// The classes a function defined here takes by value at an address
+    /// ([`by_address`]).
+    passed: HashSet<(DefKind, String)>,
     /// The type names with more than one definition, numbered or not.
     several: HashSet<String>,
     /// The producers of the modules read ([`Compilers`]).
@@ -2194,8 +2216,13 @@ impl Compilers {
 /// was not complete yet, `struct S; typedef S (*F)(int);`, and a function
 /// defined later can have that same record. Other compilers set the bit by
 /// rules of their own, and a name of several definitions does not say which
-/// one it is.
+/// one it is. The classes it passes at an address are marked with them
+/// ([`TypeDef::passed_in_memory`]).
 fn attach_returns(ctx: &mut Ctx) {
+    for def in &mut ctx.info.types {
+        def.several_definitions =
+            matches!(def.kind, DefKind::Struct | DefKind::Union) && ctx.several.contains(&def.name);
+    }
     if !ctx.compilers.microsoft || ctx.compilers.other || ctx.info.units_failed > 0 {
         return;
     }
@@ -2241,6 +2268,9 @@ fn attach_returns(ctx: &mut Ctx) {
             && matches!(def.size, Some(1 | 2 | 4 | 8))
             && !ctx.several.contains(&def.name)
             && in_memory.contains(&(def.kind, def.name.clone()));
+        def.passed_in_memory = matches!(def.size, Some(1 | 2 | 4 | 8))
+            && !ctx.several.contains(&def.name)
+            && ctx.passed.contains(&(def.kind, def.name.clone()));
     }
 }
 
@@ -2785,7 +2815,8 @@ impl<'a> Ctx<'a> {
                         let slot = entry
                             .and_then(|reg| register_name(self.machine, reg))
                             .and_then(abi_slot);
-                        (unqualified(&p.ty), slot)
+                        let ty = by_address(&p.ty, &positions).unwrap_or(&p.ty);
+                        (unqualified(ty), slot)
                     })
                     .collect();
                 // Registers count from the first parameter where the return
@@ -2800,6 +2831,15 @@ impl<'a> Ctx<'a> {
                 } else {
                     pair_params(&positions, &records, registers, self.ltcg)
                 };
+                if paired.is_some() {
+                    for record in &params[named_this..] {
+                        if let Some(Ty::Named { kind, name }) =
+                            by_address(&record.ty, &positions).map(unqualified)
+                        {
+                            self.passed.insert((*kind, name.clone()));
+                        }
+                    }
+                }
                 if params.len() + skip != n {
                     func.param_records = Some(params.len());
                 }
@@ -3641,6 +3681,7 @@ fn read_bounded(
         one_base: HashMap::new(),
         ltcg: false,
         assembly: false,
+        passed: HashSet::new(),
         several: HashSet::new(),
         compilers: Compilers::default(),
         blocks: HashMap::new(),

@@ -240,7 +240,7 @@ impl Context<'_> {
         let Ty::Function(signature) = self.strip(&to) else {
             return None;
         };
-        (!(name.ends_with(']') && signature.params.is_empty())).then_some(*signature)
+        (!(name.ends_with(']') && signature.params.is_empty())).then(|| self.by_address(*signature))
     }
 
     /// The members loaded through `name` at `offsets`, each a pointer in what

@@ -1234,7 +1234,9 @@ impl Context<'_> {
             .get(store::PUBLIC, &annotations::address_key(callee))
             .filter(|_| self.abi.name == "win64")?;
         let value = store::unpack(&entry.value);
-        store::in_text::signature_from_json(self.set, value.get("signature")?).ok()
+        let signature =
+            store::in_text::signature_from_json(self.set, value.get("signature")?).ok()?;
+        Some(self.by_address(signature))
     }
 
     /// Names the constants a call of the constructor `callee` passes for
