@@ -11,20 +11,26 @@
 //! Printed as `if (a == 0 || b != 7) may(b);` the text would not say any more
 //! which cleanup runs.
 //!
+//! Nor is one name one function: `may(int)` and `may(unsigned)` both print as
+//! `may(rsi)`.
+//!
 //! [`Rows::of`] reads from the function's graph where the exceptions of each
 //! call go. [`calls`] finds which lines print the calls, by the instructions
-//! their tokens cite, and gives what each callee is called there. A callee all
-//! of whose calls go one way may be joined; [`Calls::mark`] makes every other
+//! their tokens cite, and gives what each callee is called there. A name all of
+//! whose calls call one function and go one way may be joined; [`Calls::mark`] makes every other
 //! call a line of its own kind while the rules run.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::FunctionGraph;
 
 use super::SourceLine;
+use super::calls::CalleeKind;
 use super::guesses::{code_ranges, ident_byte, in_code};
 use super::provenance::Provenance;
-use super::tokens::TokenKind;
+use super::stack_floor::GraphFacts;
+use super::tokens::{Token, TokenKind};
 
 /// The way of a call that no row covers.
 const UNCOVERED: usize = 0;
@@ -49,12 +55,29 @@ const COMPUTED: &str = "*";
 /// of all calls of that name go the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum Calls {
-    /// Not known.
-    #[default]
+    /// Not known: any two may differ. (Tests of the view's rules write texts
+    /// without code behind them.)
+    #[cfg_attr(not(test), default)]
     Unread,
-    /// No two calls of one function go different ways.
+    /// All of them are.
+    #[cfg_attr(test, default)]
     Alike,
     Named(BTreeMap<String, bool>),
+    /// As [`Self::Named`], or for none [`Self::Alike`], by what is called
+    /// alone. Where the exceptions go is not known.
+    ByTarget(Option<BTreeMap<String, bool>>),
+}
+
+/// What a call calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    At(u64),
+    /// What the import slot at this address holds.
+    Slot(u64),
+    /// What the text computes: two that print alike call one function.
+    Computed,
+    /// Not known for the call at this address.
+    Unknown(u64),
 }
 
 /// Where the exceptions of a function's calls go.
@@ -125,6 +148,10 @@ impl Rows {
 
     /// The rows that cover the call at `address`.
     fn way(&self, address: u64, tail: bool) -> Way {
+        if self.ranges.is_empty() {
+            // No tables: every exception goes on to the caller.
+            return Way::from([PASSED_ON]);
+        }
         if tail {
             return Way::from([PASSED_ON]);
         }
@@ -156,22 +183,43 @@ fn near_target(address: u64, bytes: &str) -> Option<u64> {
     Some(end.wrapping_add_signed(step))
 }
 
-/// [`calls`] of the stored text `artifact` of the function at `entry`, which
-/// is read for its provenance only where two calls differ.
+/// The target of a call or jump through a slot at an address of its own
+/// (`call [rip+0x2000]`), else [`near_target`].
+fn stated_target(address: u64, bytes: &str) -> Option<Target> {
+    if let Some(target) = near_target(address, bytes) {
+        return Some(Target::At(target));
+    }
+    let bytes = crate::ir::decode_hex(bytes)?;
+    let at = (bytes.iter()).position(|byte| !matches!(byte, 0xf2 | 0x3e | 0x48))?;
+    let [0xff, 0x15 | 0x25, a, b, c, d] = bytes[at..] else {
+        return None;
+    };
+    let step = i64::from(i32::from_le_bytes([a, b, c, d]));
+    let end = address + bytes.len() as u64;
+    Some(Target::Slot(end.wrapping_add_signed(step)))
+}
+
+/// Which of the calls of the stored text `artifact` of the function at `entry`
+/// are alike, by what they call and by the rows of `facts`. `shown` gives the
+/// lines as the view prints them. Two functions may
+/// print one name: `may(int)` and `may(unsigned)`. The provenance of the text
+/// is read only where the lines alone do not say that all is alike.
 pub(crate) fn stored_calls(
     root: &std::path::Path,
     binary_id: &str,
     entry: u64,
     artifact: &str,
-    rows: Option<&Rows>,
+    facts: &GraphFacts,
     stored: &[SourceLine],
     shown: &dyn Fn(usize) -> Option<String>,
 ) -> Calls {
-    let Some(rows) = rows else {
-        return Calls::Unread;
-    };
-    if !rows.apart {
-        return Calls::Alike;
+    let rows = facts.rows.as_ref();
+    if !rows.is_some_and(|rows| rows.apart) && facts.x86_64 && one_target_each(stored, shown) {
+        return if rows.is_some() {
+            Calls::Alike
+        } else {
+            Calls::ByTarget(None)
+        };
     }
     let provenance = crate::decomp_store::read_provenance_for_evidence(
         root,
@@ -180,60 +228,129 @@ pub(crate) fn stored_calls(
         artifact,
         MAX_PROVENANCE_BYTES,
     );
-    let calls = match provenance {
+    match provenance {
         Ok(Some(provenance)) => calls(rows, stored, shown, &provenance),
         _ => Calls::Unread,
-    };
-    // Some differ, and which do is not known: any may.
-    if calls == Calls::Unread {
-        return Calls::Named(BTreeMap::new());
     }
-    calls
+}
+
+/// Whether the call instructions that the lines of the function in `stored`
+/// cite show that each name `shown` prints for two calls or more is one
+/// function.
+fn one_target_each(stored: &[SourceLine], shown: &dyn Fn(usize) -> Option<String>) -> bool {
+    let mut targets: BTreeMap<String, Option<Target>> = BTreeMap::new();
+    for (at, line) in stored.iter().enumerate() {
+        if line.text == "}" {
+            break;
+        }
+        let Some(text) = shown(at) else {
+            continue;
+        };
+        let names = callees(&text);
+        if names.is_empty() && !line.call_sites.is_empty() {
+            return false;
+        }
+        let target = match (&names[..], &line.call_sites[..]) {
+            ([(name, _)], [site]) => stated_target(site.source.address, &site.source.bytes)
+                .or_else(|| (site.indirect && name == COMPUTED).then_some(Target::Computed)),
+            _ => None,
+        };
+        for (name, _) in names {
+            match targets.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(target);
+                }
+                Entry::Occupied(known) => {
+                    if target.is_none() || *known.get() != target {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// What the calls of a function are called in `shown`, line for line the text
-/// of the `stored` lines, and which of those names stand for calls whose
-/// exceptions go different ways by `rows`. The text of the function ends at
-/// its brace; what follows is that of its landing pads.
-pub(crate) fn calls(
-    rows: &Rows,
+/// of the `stored` lines, and which of those names stand for calls of
+/// different functions, or whose exceptions go different ways by `rows`. The
+/// text of the function ends at its brace; what follows is that of its landing
+/// pads.
+fn calls(
+    rows: Option<&Rows>,
     stored: &[SourceLine],
     shown: &dyn Fn(usize) -> Option<String>,
     provenance: &Provenance,
 ) -> Calls {
-    let ways: BTreeMap<u64, Way> = (provenance.calls.iter())
-        .map(|call| (call.address, rows.way(call.address, call.tail)))
+    let kinds: BTreeMap<u64, (Way, Target)> = (provenance.calls.iter())
+        .map(|call| {
+            let way = rows.map_or_else(Way::new, |rows| rows.way(call.address, call.tail));
+            let target = match (call.target, call.import_slot) {
+                (Some(target), _) => Target::At(target),
+                (None, Some(slot)) => Target::Slot(slot),
+                (None, None) if call.kind == CalleeKind::Indirect => Target::Computed,
+                (None, None) => Target::Unknown(call.address),
+            };
+            (call.address, (way, target))
+        })
         .collect();
-    let mut names: BTreeMap<String, BTreeSet<&Way>> = BTreeMap::new();
+    let mut names: BTreeMap<String, BTreeSet<&(Way, Target)>> = BTreeMap::new();
     let mut printed = BTreeSet::new();
     for (at, line) in stored.iter().enumerate() {
         if line.text == "}" {
             break;
         }
-        let mut here = BTreeSet::new();
-        for token in &line.tokens {
-            let text = (line.text.as_bytes()).get(token.start as usize);
-            let callee = matches!(token.kind, TokenKind::Function | TokenKind::Import);
-            if callee || token.kind == TokenKind::Punct && text == Some(&b'(') {
-                here.extend(
-                    (provenance.members(token.origin).iter())
-                        .filter_map(|&insn| Some(provenance.instructions.get(insn as usize)?.0))
-                        .filter(|address| ways.contains_key(address)),
-                );
-            }
-        }
+        let cited = |token: &Token| -> BTreeSet<u64> {
+            (provenance.members(token.origin).iter())
+                .filter_map(|&insn| Some(provenance.instructions.get(insn as usize)?.0))
+                .filter(|address| kinds.contains_key(address))
+                .collect()
+        };
+        let opens = |token: &Token| {
+            token.kind == TokenKind::Punct
+                && line.text.as_bytes().get(token.start as usize) == Some(&b'(')
+        };
+        let mut here: BTreeSet<u64> = (line.tokens.iter())
+            .filter(|token| {
+                matches!(token.kind, TokenKind::Function | TokenKind::Import) || opens(token)
+            })
+            .flat_map(cited)
+            .collect();
+        printed.extend(here.iter().copied());
         let Some(text) = shown(at) else {
-            printed.extend(here);
             continue;
         };
         let callees = callees(&text);
         if callees.is_empty() && !here.is_empty() {
             return Calls::Unread;
         }
-        for (name, _) in callees {
-            (names.entry(name).or_default()).extend(here.iter().map(|address| &ways[address]));
+        // The call behind each name, where its bracket cites one.
+        let places = self::callees(&line.text);
+        let mut own: Vec<Option<u64>> = vec![None; callees.len()];
+        if places.len() == callees.len() {
+            for (own, (_, place)) in own.iter_mut().zip(places) {
+                let bracket = place.and_then(|place| {
+                    (line.tokens.iter())
+                        .find(|token| opens(token) && token.start as usize + 1 == place)
+                });
+                let mut one = bracket.map(cited).unwrap_or_default();
+                if one.len() == 1 {
+                    *own = one.pop_first();
+                }
+            }
         }
-        printed.extend(here);
+        for address in own.iter().flatten() {
+            here.remove(address);
+        }
+        // What is left could be any of the names without one, or not be read
+        // as a call at all.
+        let unread = own.iter().all(Option::is_some);
+        for ((name, _), own) in callees.into_iter().zip(own) {
+            let cited = own
+                .iter()
+                .chain(here.iter().filter(|_| unread || own.is_none()));
+            (names.entry(name).or_default()).extend(cited.map(|address| &kinds[address]));
+        }
     }
     // One the lines do not cite could be any of them.
     let missing = (provenance.calls.iter())
@@ -241,11 +358,14 @@ pub(crate) fn calls(
     if missing {
         return Calls::Unread;
     }
-    Calls::Named(
-        (names.into_iter())
-            .map(|(name, ways)| (name, ways.len() < 2))
-            .collect(),
-    )
+    let names = (names.into_iter())
+        .map(|(name, kinds)| (name, kinds.len() < 2))
+        .collect();
+    if rows.is_some() {
+        Calls::Named(names)
+    } else {
+        Calls::ByTarget(Some(names))
+    }
 }
 
 /// The callees of the calls in the code of `line`, each with the place behind
@@ -272,18 +392,7 @@ fn callees(line: &str) -> Vec<(String, Option<usize>)> {
         match byte {
             b')' => group = open.pop().map(|from: usize| &line[from + 1..at]),
             b'(' => {
-                let before = line[..at].bytes().next_back().unwrap_or(b' ');
-                let name = &line[..at];
-                let name = &name[name
-                    .rfind(|c: char| !(c == '_' || c.is_ascii_alphanumeric()))
-                    .map_or(0, |at| at + 1)..];
-                let callee = match before {
-                    b')' if group.is_some_and(is_cast) => None,
-                    b')' | b']' | b'>' => Some(COMPUTED),
-                    _ if name.is_empty() || KEYWORDS.contains(&name) => None,
-                    _ => Some(name),
-                };
-                if let Some(callee) = callee {
+                if let Some(callee) = spelled(&line[..at], group) {
                     found.push((callee.to_owned(), Some(at + 1)));
                 }
                 open.push(at);
@@ -292,6 +401,44 @@ fn callees(line: &str) -> Vec<(String, Option<usize>)> {
         }
     }
     found
+}
+
+/// The callee whose `(` stands behind `before`, with its scopes and template
+/// arguments; `group` is the last closed bracket. None where the `(` begins
+/// no arguments.
+fn spelled<'a>(mut before: &'a str, group: Option<&str>) -> Option<&'a str> {
+    // A guessed name: `slot_1/*~*/(`.
+    while let Some(text) = before.strip_suffix("*/") {
+        before = &text[..text.rfind("/*")?];
+    }
+    let whole = before;
+    if before.ends_with(')') {
+        return (!group.is_some_and(is_cast)).then_some(COMPUTED);
+    }
+    if before.ends_with(']') {
+        return Some(COMPUTED);
+    }
+    let mut depth = 0;
+    for (at, byte) in before.bytes().enumerate().rev() {
+        match byte {
+            b'>' if at == 0 || before.as_bytes()[at - 1] != b'-' => depth += 1,
+            b'<' if depth > 0 => depth -= 1,
+            _ if depth > 0 || byte == b':' || ident_byte(byte) => {}
+            _ => {
+                before = &before[at + 1..];
+                break;
+            }
+        }
+    }
+    if depth > 0 {
+        return Some(COMPUTED);
+    }
+    if before.is_empty() {
+        // `a.operator==(b)`, and else a bracket of its own.
+        let symbol = |c: char| c.is_ascii_punctuation() && c != '_';
+        return (whole.trim_end_matches(symbol).ends_with("operator")).then_some(COMPUTED);
+    }
+    (!KEYWORDS.contains(&before)).then_some(before)
 }
 
 /// Whether `(group)` in front of a `(` converts what follows: a type, as
@@ -310,9 +457,10 @@ impl Calls {
     pub fn mark(&self, lines: &mut [String], pads: bool) -> bool {
         let alike = match self {
             Self::Alike => return true,
-            Self::Unread if !pads => return true,
-            Self::Unread => None,
-            Self::Named(names) => Some(names),
+            Self::ByTarget(None) if !pads => return true,
+            Self::ByTarget(_) if pads => None,
+            Self::Unread | Self::ByTarget(None) => None,
+            Self::Named(names) | Self::ByTarget(Some(names)) => Some(names),
         };
         let mut count = 0;
         for line in lines {

@@ -753,6 +753,7 @@ pub(crate) struct GraphFacts {
     pub stack: Option<StackFacts>,
     /// Where the exceptions of its calls go.
     pub rows: Option<super::call_pads::Rows>,
+    pub x86_64: bool,
 }
 
 /// [`GraphFacts`] of the stored graph `artifact_id` of the function at
@@ -775,6 +776,7 @@ pub(crate) fn stored_facts(
     Some(GraphFacts {
         stack: stack_facts(&graph),
         rows: super::call_pads::Rows::of(&graph),
+        x86_64: graph.architecture == "x86_64",
     })
 }
 

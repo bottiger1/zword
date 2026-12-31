@@ -60,3 +60,33 @@ extern "C" __attribute__((optimize("no-crossjumping"))) int same_cleanup(int a, 
     guard.done();
     return total;
 }
+
+// Two functions of one name: `overloads(0, 5)` and `overloads(1, 5)` differ.
+int twice(int value);
+int twice(unsigned value);
+
+extern "C" int overloads(int a, int b) {
+    int result = 0;
+    if (a == 0)
+        result = twice(b);
+    else if (b != 7)
+        result = twice(unsigned(b));
+    else
+        total += 5;
+    drop(4);
+    return result + total;
+}
+
+// The same in front of the one cleanup of both calls.
+extern "C" int overloads_in_guard(int a, int b) {
+    Guard guard(3);
+    int result = 0;
+    if (a == 0)
+        result = twice(b);
+    else if (b != 7)
+        result = twice(unsigned(b));
+    else
+        total += 5;
+    drop(4);
+    return result + total;
+}

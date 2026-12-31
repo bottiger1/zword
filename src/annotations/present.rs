@@ -368,8 +368,7 @@ pub fn finish_view(
     }
     if let Some(page) = page {
         if view.quiet {
-            let rows = facts.rows.as_ref().filter(|_| view.readable);
-            (private_slots, calls) = page.apply(session, &mut shaped, view.readable, rows);
+            (private_slots, calls) = page.apply(session, &mut shaped, view.readable, &facts);
         } else if view.partial_line {
             page.head(session, &mut shaped);
         }
@@ -748,13 +747,13 @@ impl QuietPage {
     /// A text that does not line up with the stored page is left as it is.
     /// The `readable` view of a whole text leaves private stores out too
     /// (`crate::decompile::private_stores`); returns their slots, and which
-    /// calls are alike by the function's exception tables, `rows`.
+    /// calls are alike by the function's graph, `facts`.
     fn apply(
         self,
         session: &Session<'_>,
         shaped: &mut Value,
         readable: bool,
-        rows: Option<&crate::decompile::call_pads::Rows>,
+        facts: &crate::decompile::stack_floor::GraphFacts,
     ) -> (Vec<i64>, crate::decompile::call_pads::Calls) {
         let mut calls = Default::default();
         let whole = crate::decompile::guesses::is_whole(shaped);
@@ -786,7 +785,7 @@ impl QuietPage {
                 session.binary_id,
                 self.entry,
                 &self.artifact,
-                rows,
+                facts,
                 &lines,
                 &|at| shown.get(at).map(|&line| line.to_owned()),
             );

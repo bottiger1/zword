@@ -24,7 +24,9 @@ fn callees_are_what_a_line_calls() {
         COMPUTED
     );
     assert_eq!(names("    this->vftable[3](a);"), [COMPUTED]);
-    assert_eq!(names("    make<int>(a);"), [COMPUTED]);
+    assert_eq!(names("    ns::make<int, b *>(a);"), ["ns::make<int, b *>"]);
+    assert_eq!(names("    Dog::slot_1/*~*/(a) + (b);"), ["Dog::slot_1"]);
+    assert_eq!(names("    v1.operator==(b);"), [COMPUTED]);
     // A conversion and a bracket call nothing.
     assert!(names("    v1 = (uint32_t)(v2 + 5) * (v3 + 1);").is_empty());
     assert!(names("    v1 = (struct node<int> *)(v2 + 5);").is_empty());
@@ -64,7 +66,9 @@ fn without_the_tables_no_calls_in_front_of_landing_pads_are_alike() {
         super::marked(&lines[0])
     };
     assert!(marked(Calls::Unread, true));
-    assert!(!marked(Calls::Unread, false));
+    assert!(marked(Calls::Unread, false));
+    assert!(marked(Calls::ByTarget(None), true));
+    assert!(!marked(Calls::ByTarget(None), false));
     assert!(!marked(Calls::Alike, true));
 }
 
@@ -75,4 +79,13 @@ fn near_calls_and_jumps_have_a_target() {
     assert_eq!(near_target(0x1000, "eb0e"), Some(0x1010));
     assert_eq!(near_target(0x1000, "ff1500000000"), None);
     assert_eq!(near_target(0x1000, "ffd0"), None);
+    assert_eq!(
+        stated_target(0x1000, "ff1500100000"),
+        Some(Target::Slot(0x2006))
+    );
+    assert_eq!(
+        stated_target(0x1000, "e8fb0f0000"),
+        Some(Target::At(0x2000))
+    );
+    assert_eq!(stated_target(0x1000, "ff5008"), None);
 }

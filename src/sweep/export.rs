@@ -1525,7 +1525,7 @@ fn read_row_text<'a>(
             binary_id,
             result.address,
             pin,
-            facts.rows.as_ref(),
+            &facts,
             &lines.lines,
             &|at| {
                 let stored = || lines.lines.get(at).map(|line| line.text.clone());
