@@ -3522,6 +3522,11 @@ impl Context<'_> {
             Some(lowered) if !folded => lowered,
             _ => signature,
         };
+        let signature = if folded {
+            signature
+        } else {
+            self.by_address(signature)
+        };
         for (register, index) in self.parameter_registers(&signature) {
             let (param, ty) = &signature.params[index];
             self.vars.insert(
@@ -12505,7 +12510,8 @@ impl flow::Stated for Context<'_> {
         if callee && (value["clone"] == true || value["folded_params_differ"] == true) {
             return None;
         }
-        store::in_text::signature_from_json(self.set, &value).ok()
+        let signature = store::in_text::signature_from_json(self.set, &value).ok()?;
+        Some(self.by_address(signature))
     }
 
     fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
@@ -12605,7 +12611,7 @@ impl flow::Stated for Context<'_> {
 
     fn virtual_function(&self, pointer: &Ty, offset: i64) -> Option<Signature> {
         self.virtual_at(pointer, offset)
-            .map(|function| function.signature)
+            .map(|function| self.by_address(function.signature))
     }
 
     fn several(&self, pointer: &Ty, offset: i64) -> bool {
@@ -14115,6 +14121,7 @@ mod tests {
                 other_names: None,
                 pass_by_reference: None,
                 returned_in_memory: false,
+                passed_in_memory: false,
                 members_cut: false,
             };
             let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);
