@@ -7,7 +7,8 @@
 # held_results.cpp, one_call.dll from one_call.cpp, copied_callee.so from
 # copied_callee.cpp with GCC, running_results.dll and running_results.so from
 # running_results.cpp, stray_numbers.so from stray_numbers.cpp,
-# second_results_o1.so to _o3.so from second_results.cpp, stated_results.dll
+# second_results_o1.so to _o3.so from second_results.cpp,
+# called_results_o0.so to _o2.so from called_results.cpp, stated_results.dll
 # with its PDB and stated_results.so from stated_results.cpp, void_callees.dll
 # and void_callees_od.dll with their PDBs from void_callees.cpp, cloned_results.so from
 # cloned_results.cpp, with a stripped copy: MSVC cl.exe (x64, under Wine with msvc-wine, no other PDB),
@@ -42,6 +43,9 @@ g++-13 -O2 -fPIC -shared -s -o running_results.so running_results.cpp -lm
 g++-13 -O2 -fPIC -shared -s -o stray_numbers.so stray_numbers.cpp
 for o in 1 2 3; do
     g++-13 -O$o -fPIC -shared -s -o second_results_o$o.so second_results.cpp
+done
+for o in 0 1 2; do
+    g++-13 -O$o -fPIC -shared -o called_results_o$o.so called_results.cpp
 done
 cl /nologo /O2 /Zi /LD /GS- /GR- /Brepro stated_results.cpp /Fe:stated_results.dll \
     /Fd:compiler.pdb /link /Brepro /NOENTRY /NODEFAULTLIB /OPT:REF \

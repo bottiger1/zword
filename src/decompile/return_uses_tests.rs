@@ -705,6 +705,8 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
+        float_passed: Vec::new(),
+        float_width: Width::default(),
         lifecycle: Vec::new(),
         via: Vec::new(),
         reads: None,
@@ -1181,4 +1183,99 @@ fn a_direct_call_that_reads_the_result_is_found_beside_other_ways_in() {
     ] {
         assert_eq!(reads(zero, extra, CALLEE), DirectReads::Read);
     }
+}
+
+/// Instructions that name a result register and take nothing from it, each
+/// beside one that reads it.
+#[test]
+fn a_register_filled_whatever_it_held_is_no_read() {
+    let ends = |start: &[u8]| answer(&[start, &[0x31, 0xc0, 0xc3]].concat(), &[]).is_some();
+    // pcmpeqd xmm0, xmm0 (all ones); movups [rbx], xmm0.
+    assert!(ends(&[0x66, 0x0f, 0x76, 0xc0, 0x0f, 0x11, 0x03]));
+    // pcmpeqd xmm0, xmm1.
+    assert!(!ends(&[0x66, 0x0f, 0x76, 0xc1]));
+    // or eax, -1; or eax, 1; and eax, 0.
+    assert!(ends(&[0x83, 0xc8, 0xff]));
+    assert!(!ends(&[0x83, 0xc8, 0x01]));
+    assert!(ends(&[0x83, 0xe0, 0x00]));
+    // vzeroupper.
+    assert!(ends(&[0xc5, 0xf8, 0x77]));
+    // mov al, 1; mov [rbx], al, and mov [rbx], eax: the upper bits.
+    assert!(ends(&[0xb0, 0x01, 0x88, 0x03]));
+    assert!(!ends(&[0xb0, 0x01, 0x89, 0x03]));
+    // int 0x29 ends the process; int 0x2e is a system call.
+    assert!(answer(&[0xcd, 0x29], &[]).is_some());
+    assert_eq!(answer(&[0xcd, 0x2e, 0x31, 0xc0, 0xc3], &[]), None);
+}
+
+/// `fprem` divides ST0 by ST1: both the caller's own after two `fld1`, the
+/// second one the function's after one.
+#[test]
+fn values_pushed_after_the_call_lie_above_the_result() {
+    let fprem = [0xd9, 0xf8, 0x31, 0xc0, 0xc3];
+    let own = [&[0xd9, 0xe8, 0xd9, 0xe8][..], &fprem].concat();
+    assert!(answer(&own, &[]).is_some());
+    let mixed = [&[0xd9, 0xe8][..], &fprem].concat();
+    assert_eq!(answer(&mixed, &[]), None);
+    // fld1; fstp [rbx]; fstp [rbx]: the second stores the function's.
+    let popped = [0xd9, 0xe8, 0xdd, 0x1b, 0xdd, 0x1b, 0x31, 0xc0, 0xc3];
+    assert_eq!(answer(&popped, &[]), None);
+}
+
+/// `g(f(x))`: XMM0 stays as `f` left it and `g` reads it.
+#[test]
+fn a_number_the_next_callee_reads_is_passed_on() {
+    let passed = |set: &[u8], callee: &[u8]| {
+        let next = 0x1005 + set.len() as u64;
+        let after = [set, &call(next, 0x1180), &[0x31, 0xc0, 0xc3]].concat();
+        let answer = answer(&after, &[(0x180, callee)]).expect("an answer");
+        (answer.float_passed, answer.float_width.bits())
+    };
+    // movss/movsd [rcx], xmm0; xor eax, eax; ret.
+    let float = [0xf3, 0x0f, 0x11, 0x01, 0x31, 0xc0, 0xc3];
+    let double = [0xf2, 0x0f, 0x11, 0x01, 0x31, 0xc0, 0xc3];
+    assert_eq!(passed(&[], &float), (vec![0x1000], Some(32)));
+    assert_eq!(passed(&[], &double), (vec![0x1000], Some(64)));
+    // xorps xmm0, xmm0 in the caller, and in the callee.
+    assert_eq!(passed(&[0x0f, 0x57, 0xc0], &float), (Vec::new(), None));
+    let cleared = [&[0x0f, 0x57, 0xc0][..], &float].concat();
+    assert_eq!(passed(&[], &cleared), (Vec::new(), None));
+    // A function that takes `...`: test al, al; je +5; movaps [rsp-24], xmm0;
+    // xor eax, eax; ret. With AL = 0 it reads no number.
+    let variadic = [
+        0x84, 0xc0, 0x74, 0x05, 0x0f, 0x29, 0x44, 0x24, 0xe8, 0x31, 0xc0, 0xc3,
+    ];
+    assert_eq!(passed(&[0x31, 0xc0], &variadic), (Vec::new(), None));
+    assert_eq!(passed(&[0xb8, 1, 0, 0, 0], &variadic), (vec![0x1000], None));
+}
+
+/// Which register is read, and how wide.
+#[test]
+fn the_reads_of_a_number_tell_its_width() {
+    let reads = |after: &[u8]| {
+        let after = [after, &[0x31, 0xc0, 0xc3]].concat();
+        let index = CallerIndex::scan(code(0x1000, &after, &[]), &[], None, 0);
+        let answer = index.result_use(0x1000 + CALLEE).expect("an answer");
+        let width = answer.float_width.bits();
+        (answer.reads.expect("the reads"), width)
+    };
+    // movss [rbx], xmm0; movsd [rbx], xmm0; movq [rbx], xmm0, which may be
+    // two floats; movaps xmm2, xmm0; movsd [rbx], xmm2.
+    for (after, width) in [
+        (&[0xf3, 0x0f, 0x11, 0x03][..], Some(32)),
+        (&[0xf2, 0x0f, 0x11, 0x03], Some(64)),
+        (&[0x66, 0x0f, 0xd6, 0x03], None),
+        (&[0x0f, 0x28, 0xd0, 0xf2, 0x0f, 0x11, 0x13], Some(64)),
+    ] {
+        let (reads, found) = reads(after);
+        assert_eq!((&reads.float[..], found), (&[0x1000][..], width));
+        assert!(reads.beside.is_empty() && reads.integer.is_empty());
+    }
+    // movss [rbx], xmm1: a second register alone.
+    let (second, width) = reads(&[0xf3, 0x0f, 0x11, 0x0b]);
+    assert_eq!((&second.beside[..], width), (&[0x1000][..], None));
+    assert!(second.float.is_empty());
+    // push rdx; push rax.
+    assert!(reads(&[0x52]).0.rdx_alone());
+    assert!(!reads(&[0x50]).0.rdx_alone());
 }

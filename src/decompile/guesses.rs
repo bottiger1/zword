@@ -2559,19 +2559,34 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     if rest.starts_with("/*xmm0*/ ") {
         return 0;
     }
+    // They give two registers: the callers took one.
+    if rest.starts_with("zw_") {
+        return 0;
+    }
     let Some(ty) = return_type_line(&lines[..at])
         .and_then(|line| line.strip_prefix("inferred "))
         .and_then(|inferred| inferred.split(' ').next())
     else {
         return 0;
     };
+    // The returns show RAX: under a number they stay marked.
+    let integer = ["uint64_t ", "int64_t ", "uint32_t ", "int32_t "]
+        .iter()
+        .any(|shown| rest.starts_with(shown));
     let ty = match ty {
         "void" => "void",
         "integer" => "uint64_t",
-        // The callers' read says XMM0; the text may show a `float` there.
+        // `double` stands for a number of unknown width.
         "double" if rest.starts_with("float ") => "float",
-        "double" => "double",
-        "float" => "float",
+        "float" if integer || rest.starts_with("float ") || rest.starts_with("auto ") => "float",
+        "double"
+            if integer
+                || ["double ", "auto ", "/*double*/ "]
+                    .iter()
+                    .any(|shown| rest.starts_with(shown)) =>
+        {
+            "double"
+        }
         _ => return 0,
     };
     let Some(name) = declared_name(&rest) else {
@@ -2591,7 +2606,7 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     }
     let mut body = lines[at + 1..at + 1 + end].to_vec();
     for line in &mut body {
-        if !line.contains(UNCLAIMED) {
+        if integer && ty != "uint64_t" || !line.contains(UNCLAIMED) {
             continue;
         }
         let found = returns(line);

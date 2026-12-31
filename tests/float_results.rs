@@ -858,6 +858,10 @@ fn the_second_part_of_a_structure_is_not_passed_over() {
                 continue;
             }
             let text = show(function);
+            // Both numbers, stored side by side for the return.
+            if function == "halved" && text.contains("\nzw_xmm0_xmm1 halved(") {
+                continue;
+            }
             let header = format!("\n/*?*/ double {function}(");
             assert!(text.contains(&header), "-O{level} {text}");
             assert!(!text.contains("// partial"), "-O{level} {text}");
@@ -1128,5 +1132,145 @@ fn a_sweep_follows_a_changed_result() {
         assert_ne!(Some(&rows), earlier.last(), "step {index}");
         earlier.push(rows);
         before = step;
+    }
+}
+
+/// Functions whose callers take one number out of a result in two registers,
+/// or read no result at all, at -O0, -O1 and -O2 (`called_results.cpp`).
+const CALLED: [&str; 3] = [
+    "float_results/called_results_o0.so",
+    "float_results/called_results_o1.so",
+    "float_results/called_results_o2.so",
+];
+
+/// The declaration line of `function` in both views.
+fn declared(store: &std::path::Path, image: &str, function: &str) -> [String; 2] {
+    [&[][..], &["--readable"]].map(|flags| {
+        let text = exports::body(&exports::decompile(store, image, function, flags));
+        (text.lines())
+            .find(|line| line.contains('(') && line.ends_with('{') && !line.starts_with("//"))
+            .unwrap_or_else(|| panic!("{image} {function}\n{text}"))
+            .to_owned()
+    })
+}
+
+fn one_number(header: &str) -> bool {
+    header.starts_with("double ") || header.starts_with("float ")
+}
+
+/// Three floats, two doubles, a float beside a double and a complex number
+/// come back in XMM0 and XMM1, though each caller reads XMM0 alone.
+#[test]
+fn a_result_in_two_registers_is_no_number() {
+    let store = fixtures::Scratch::new("float_results_called_two");
+    for image in CALLED {
+        for function in ["corner", "turned", "moved", "both", "mixed", "product"] {
+            for header in declared(&store.0, image, function) {
+                assert!(!one_number(&header), "{image} {header}");
+            }
+        }
+        for function in ["corner", "both", "mixed", "product"] {
+            for header in declared(&store.0, image, function) {
+                assert!(header.starts_with("zw_xmm0_xmm1 "), "{image} {header}");
+            }
+        }
+    }
+}
+
+/// `struct { float x, y; }` fills the low half of XMM0.
+#[test]
+fn two_floats_in_one_register_are_no_double() {
+    let store = fixtures::Scratch::new("float_results_called_flat");
+    for image in CALLED {
+        for header in declared(&store.0, image, "flat") {
+            assert!(header.starts_with("/*?*/ "), "{image} {header}");
+        }
+        // Loaded whole: at -O0 by way of RAX, like a `double`.
+        if !image.ends_with("o0.so") {
+            for header in declared(&store.0, image, "held") {
+                assert!(header.starts_with("/*?*/ "), "{image} {header}");
+            }
+        }
+    }
+}
+
+/// Callers that read 4 bytes of a result first, and all 8 after, make no
+/// `float` of a `double`, in the evidence or in a header.
+#[test]
+fn a_double_the_callers_halve_is_no_float() {
+    let store = fixtures::Scratch::new("float_results_called_low");
+    for image in CALLED {
+        for function in ["stored", "tailed", "pointed"] {
+            for flags in [&[][..], &["--readable"]] {
+                let text = exports::body(&exports::decompile(&store.0, image, function, flags));
+                assert!(!text.contains("inferred float"), "{image} {text}");
+            }
+            for header in declared(&store.0, image, function) {
+                assert!(!header.starts_with("float "), "{image} {header}");
+                assert!(!header.starts_with("/*?*/ float "), "{image} {header}");
+            }
+        }
+        for header in declared(&store.0, image, "stored") {
+            assert!(header.starts_with("double "), "{image} {header}");
+        }
+    }
+}
+
+/// What returns a `double` is declared so without a mark; a function that
+/// stores the number as well is not `void`, and a `float` is no `double`.
+#[test]
+fn a_number_the_callers_read_stays_one() {
+    let store = fixtures::Scratch::new("float_results_called_one");
+    for image in CALLED {
+        for header in declared(&store.0, image, "weight") {
+            assert!(header.starts_with("double "), "{image} {header}");
+            assert!(!header.contains("/*~*/"), "{image} {header}");
+        }
+        for function in ["chosen", "noted"] {
+            let [_, readable] = declared(&store.0, image, function);
+            // At -O1 `chosen` returns a number the text does not show.
+            let open = function == "chosen" && readable.starts_with("/*?*/ ");
+            assert!(
+                open || readable.starts_with("double "),
+                "{image} {readable}"
+            );
+            for header in declared(&store.0, image, function) {
+                assert!(!header.starts_with("float "), "{image} {header}");
+                assert!(!header.starts_with("void "), "{image} {header}");
+            }
+        }
+        for function in ["scale", "part"] {
+            for header in declared(&store.0, image, function) {
+                assert!(!header.starts_with("double "), "{image} {header}");
+                assert!(!header.starts_with("void "), "{image} {header}");
+            }
+            // Another function's call left the number: that the callers read
+            // 4 bytes of it is no proof.
+            let [_, readable] = declared(&store.0, image, function);
+            let marked = readable.starts_with("/*?*/ ");
+            assert!(
+                marked || readable.starts_with("float "),
+                "{image} {readable}"
+            );
+        }
+    }
+}
+
+/// XMM0 holds what the last call left. The callers fill it with ones, call a
+/// function that takes `...` with AL = 0, divide on the x87 stack, or keep a
+/// number of their own there: none reads a result.
+#[test]
+fn a_number_left_by_a_call_no_caller_reads_is_no_result() {
+    let store = fixtures::Scratch::new("float_results_called_none");
+    for image in CALLED {
+        for function in ["fill", "fill_ones", "fill_said", "fill_long", "mark"] {
+            for header in declared(&store.0, image, function) {
+                assert!(!one_number(&header), "{image} {header}");
+            }
+        }
+        for function in ["fill", "fill_ones", "fill_said"] {
+            let [_, readable] = declared(&store.0, image, function);
+            assert!(readable.starts_with("void "), "{image} {readable}");
+        }
     }
 }

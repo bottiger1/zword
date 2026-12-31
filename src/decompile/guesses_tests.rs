@@ -418,7 +418,7 @@ fn an_inferred_return_type_keeps_the_whole_name() {
 #[test]
 fn an_inferred_result_in_xmm0_keeps_the_float_the_text_shows() {
     let (shown, guesses) = readable(
-        "// return type: inferred double (XMM0 may hold a double result; 2 call sites read XMM0)\n\
+        "// return type: inferred float (XMM0 may hold a double result; 2 call sites read XMM0)\n\
          /*?*/ float f(float *rdi) {\n\
          \x20   return /*?*/ rdi[1];\n\
          }",
@@ -1318,4 +1318,25 @@ fn a_catch_block_has_no_parameters_and_no_type() {
             "/*?*/ uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
         ]
     );
+}
+
+/// The callers read a number, and the returns show a pointer in RAX: the
+/// value stays marked.
+#[test]
+fn a_number_whose_returns_show_rax_keeps_their_marks() {
+    for ty in ["float", "double"] {
+        let (shown, guesses) = readable(&format!(
+            "// return type: inferred {ty} (RAX set by this function, or XMM0 from g(); 1 call site reads XMM0)\n\
+             /*?*/ uint64_t f(uint64_t rdi) {{\n\
+             \x20   uint64_t v2 = g_1;\n\
+             \x20   return /*?*/ v2;\n\
+             }}"
+        ));
+        assert!(
+            shown.contains(&format!("\n{ty} /*~*/ f(uint64_t rdi) {{\n")),
+            "{shown}"
+        );
+        assert!(shown.contains("return /*?*/ v2;"), "{shown}");
+        assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+    }
 }

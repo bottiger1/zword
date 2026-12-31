@@ -3192,22 +3192,14 @@ fn return_types_the_code_leaves_open_are_not_proven() {
         (
             "pair3_O0_gcc.so",
             &[
-                ("r_il", "unknown", "RAX:RDX may hold a two-register result"),
-                (
-                    "r_fff",
-                    "unknown",
-                    "XMM0:XMM1 may hold a two-register result",
-                ),
+                ("r_il", "proven", "RAX:RDX written for every return"),
+                ("r_fff", "proven", "XMM0:XMM1 written for every return"),
                 (
                     "pr_mulhi",
                     "unknown",
                     "RAX:RDX may hold a two-register result",
                 ),
-                (
-                    "x_ffl",
-                    "unknown",
-                    "RAX and XMM0 may hold a two-register result",
-                ),
+                ("x_ffl", "proven", "RAX and XMM0 written for every return"),
             ],
         ),
         (

@@ -336,10 +336,6 @@ limit fltpos.c windows O2 n_ptr32 compile_error
 limit fltpos.c windows O2 n_ptrf compile_error
 limit fltret.c windows O1 fr_clamp compile_error
 limit fltret.c windows O2 fr_clamp compile_error
-limit pairs.c linux O0 r_fff untranslatable
-limit pairs.c linux O0 r_il untranslatable
-limit pairs.c linux O0 v_add untranslatable
-limit pairs.c linux O0 v_scale untranslatable
 limit pairs.c linux O1 r_cond untranslatable
 limit pairs.c linux O1 r_tail untranslatable
 limit pairs.c linux O2 r_cond untranslatable
@@ -370,6 +366,12 @@ limit repro.c windows O2 rp_cmpistri stop_every_input
 limit repro.c windows O2 rp_lddqu compile_error
 limit repro.c windows O2 rp_maskmov stop_every_input
 limit repro.c windows O2 rp_stream_load compile_error
+limit widepairs.c linux O1 w_corner untranslatable
+limit widepairs.c linux O1 w_early untranslatable
+limit widepairs.c linux O1 w_hand untranslatable
+limit widepairs.c linux O2 w_corner untranslatable
+limit widepairs.c linux O2 w_early untranslatable
+limit widepairs.c linux O2 w_hand untranslatable
 outcome argalias.c linux O0 kk8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome argalias.c linux O0 sj_alias partial/partial inputs=42 stop=42 95e3cd508f16
 outcome argalias.c linux O0 sj_push_alias partial/partial inputs=42 stop=42 95e3cd508f16
@@ -3071,16 +3073,16 @@ outcome pairs.c linux O0 l_pair complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_cond complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_dd complete inputs=28 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_dl complete inputs=42 all-ok ce8f896109c4
-outcome pairs.c linux O0 r_fff complete/not-run inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_fff complete inputs=28 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_i128 complete inputs=42 all-ok ce8f896109c4
-outcome pairs.c linux O0 r_il complete/not-run inputs=42 all-ok ce8f896109c4
+outcome pairs.c linux O0 r_il complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_ld complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_ll complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_tail complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 r_u128 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O0 use_pair complete inputs=42 all-ok ce8f896109c4
-outcome pairs.c linux O0 v_add complete/not-run inputs=28 all-ok ce8f896109c4
-outcome pairs.c linux O0 v_scale complete/not-run inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 v_add complete inputs=28 all-ok ce8f896109c4
+outcome pairs.c linux O0 v_scale complete inputs=28 all-ok ce8f896109c4
 outcome pairs.c linux O1 l_pair complete inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O1 r_cond complete/not-run inputs=42 all-ok ce8f896109c4
 outcome pairs.c linux O1 r_dd complete inputs=28 all-ok ce8f896109c4
@@ -4426,3 +4428,75 @@ outcome wide.c windows O2 wd_sf complete inputs=42 emulator_stopped=2 62a869268e
 outcome wide.c windows O2 wd_swap8 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome wide.c windows O2 wd_zero2 complete inputs=42 all-ok ce8f896109c4
 outcome wide.c windows O2 wd_zeros complete inputs=42 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_corner complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_early complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_hand complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O0 w_two complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_corner partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_early complete/not-run inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_hand complete/not-run inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O1 w_two complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_corner partial/partial/not-run inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_early complete/not-run inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_hand complete/not-run inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux O2 w_two complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_corner complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_early complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_hand complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO0 w_two complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_corner complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_early complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_hand complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO1 w_two complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_corner complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_early complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_first complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_four complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_hand complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_keep complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_loaded complete inputs=38 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_mixed complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_number complete inputs=28 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_sum complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_turn complete inputs=16 all-ok ce8f896109c4
+outcome widepairs.c linux gO2 w_two complete inputs=38 all-ok ce8f896109c4
