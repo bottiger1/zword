@@ -401,7 +401,7 @@ fn what_the_ends_make_longer_stays() {
     if ((v2 & 1) != 0) sub_2000(v1);";
     let old = lines(body);
     let mut new = old.clone();
-    crate::decompile::equal_ends::apply(&mut new, &Bools::default());
+    crate::decompile::equal_ends::apply_alike(&mut new, &Bools::default());
     let level = |line: &String| line.len() - line.trim_start().len();
     assert!(new.len() <= old.len(), "{}", new.join("\n"));
     assert!(new.iter().map(level).max() <= old.iter().map(level).max());

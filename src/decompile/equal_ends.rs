@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::register_locals::all_writes;
 
+use super::call_pads::{self, Calls};
 use super::guesses::{code_ranges, declaration, identifier_places};
 use super::jump_tests::{
     COMPARES, Given, Join, assigned, beside, both, compared, condition, converted, find_ifs,
@@ -61,13 +62,24 @@ const MOST_VALUES: usize = 4;
 /// tree.
 const HELD: &str = " /*\u{1}";
 
+/// [`apply`] of a text whose calls are all alike for an exception.
+#[cfg(test)]
+pub(super) fn apply_alike(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, usize> {
+    apply(lines, bools, &Calls::Alike)
+}
+
 /// Print equal arms and ends of the function `lines` once. How often each
 /// variable was given a value in the copies that went.
-pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, usize> {
+/// `calls` says which calls of the text are alike for an exception.
+pub(super) fn apply(
+    lines: &mut Vec<String>,
+    bools: &Bools,
+    calls: &Calls,
+) -> BTreeMap<String, usize> {
     let none = BTreeMap::new();
     if lines.len() > MAX_LINES
         || !lines.iter().any(|line| line.contains("if ("))
-        || lines.iter().any(|line| line.contains('\u{1}'))
+        || (lines.iter()).any(|line| line.contains('\u{1}') || call_pads::marked(line))
     {
         return none;
     }
@@ -78,7 +90,7 @@ pub(super) fn apply(lines: &mut Vec<String>, bools: &Bools) -> BTreeMap<String, 
         return none;
     };
     let behind = lines.split_off(at + end + 1);
-    let writes = body(lines, at, &behind, bools);
+    let writes = body(lines, at, &behind, bools, calls);
     lines.extend(behind);
     writes
 }
@@ -90,11 +102,15 @@ fn body(
     at: usize,
     behind: &[String],
     bools: &Bools,
+    calls: &Calls,
 ) -> BTreeMap<String, usize> {
     let none = BTreeMap::new();
     let mut held: Vec<String> = lines[at..].to_vec();
     for line in &mut held[1..] {
         hold(line);
+    }
+    if !calls.mark(&mut held[1..], !behind.is_empty()) {
+        return none;
     }
     let Some(mut tree) = tree_of(&held[0], &held[1..]) else {
         return none;
@@ -130,6 +146,7 @@ fn body(
     body.push("}".to_owned());
     for line in &mut body {
         release(line);
+        call_pads::unmark(line);
     }
     let mut writes = all_writes(&lines[at..]);
     lines.truncate(at + 1);
@@ -180,6 +197,10 @@ fn named_behind(tree: &[Item], own: &[String], behind: &[String]) -> bool {
     let mut names = BTreeSet::new();
     let mut labels = Vec::new();
     super::tail_copies::names(tree, &mut labels);
+    // (`__continue_in_body(0x1240);` goes to `L_1240:`.)
+    names.extend(
+        (labels.iter()).filter_map(|label| Some(format!("0x{}", label.strip_prefix("L_")?))),
+    );
     names.extend(labels);
     for line in printed(tree) {
         names.extend(

@@ -1,7 +1,7 @@
 //! Expected texts are written by hand from what C runs: `b` where it ran,
 //! then `T` where the old text came to its label, else `W`.
 
-use super::super::equal_ends::apply;
+use super::super::equal_ends::apply_alike as apply;
 use super::super::truth::Bools;
 
 const HEAD: &str = "uint32_t f(uint32_t a, uint32_t b, struct s *p) {";

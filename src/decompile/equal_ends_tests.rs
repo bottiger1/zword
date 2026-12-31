@@ -3,7 +3,7 @@
 
 use super::super::guesses;
 use super::super::truth::Bools;
-use super::apply;
+use super::apply_alike as apply;
 
 fn function(header: &str, body: &str) -> Vec<String> {
     let mut lines = vec![header.to_owned()];
@@ -1690,4 +1690,43 @@ fn a_landing_pad_that_names_something_of_the_function_keeps_the_text() {
     with_pads(&["    drop(b);"], false);
     // A jump back into the function.
     with_pads(&["    goto L_30;"], false);
+}
+
+/// Two calls whose exceptions run different cleanups stay two calls, the
+/// tests that lead to them too.
+#[test]
+fn calls_with_different_landing_pads_are_not_joined() {
+    use super::super::call_pads::Calls;
+    let text = |body: &str| {
+        // A label stands one level out.
+        let body = body.replace("    L_30:", "L_30:");
+        let mut lines = function("uint32_t f(uint32_t a, uint32_t b) {", &body);
+        lines.extend(pad("    drop(rbx);"));
+        lines
+    };
+    let calls = |alike: bool| {
+        Calls::Named(
+            [
+                ("g".to_owned(), true),
+                ("h".to_owned(), alike),
+                ("k".to_owned(), true),
+            ]
+            .into(),
+        )
+    };
+    let mut lines = text(WITH_PAD[0]);
+    super::apply(&mut lines, &Bools::default(), &calls(false));
+    assert_eq!(lines, text(WITH_PAD[0]));
+    super::apply(&mut lines, &Bools::default(), &Calls::Unread);
+    assert_eq!(lines, text(WITH_PAD[0]));
+    super::apply(&mut lines, &Bools::default(), &calls(true));
+    assert_eq!(lines, text(WITH_PAD[1]));
+}
+
+/// A routine that goes back to an address of the body needs the label that
+/// stands there.
+#[test]
+fn a_landing_pad_that_goes_on_at_a_label_keeps_the_text() {
+    with_pads(&["    __continue_in_body(0x30);"], false);
+    with_pads(&["    __continue_in_body(0x34);"], true);
 }

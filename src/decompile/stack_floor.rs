@@ -747,14 +747,22 @@ fn probed_size(before: &[Instruction], probes: &BTreeSet<u64>) -> Option<i64> {
     }
 }
 
-/// [`stack_facts`] of the stored graph `artifact_id` of the
-/// function at `entry`: the graph its stored text was decompiled from.
-pub(crate) fn stored_stack_facts(
+/// What the stored graph of a function tells the readable view.
+#[derive(Default)]
+pub(crate) struct GraphFacts {
+    pub stack: Option<StackFacts>,
+    /// Where the exceptions of its calls go.
+    pub rows: Option<super::call_pads::Rows>,
+}
+
+/// [`GraphFacts`] of the stored graph `artifact_id` of the function at
+/// `entry`: the graph its stored text was decompiled from.
+pub(crate) fn stored_facts(
     root: &std::path::Path,
     binary_id: &str,
     entry: u64,
     artifact_id: &str,
-) -> Option<StackFacts> {
+) -> Option<GraphFacts> {
     let (graph, _) = crate::store::load_function_graph(
         root,
         binary_id,
@@ -764,20 +772,23 @@ pub(crate) fn stored_stack_facts(
         10_000,
     )
     .ok()?;
-    stack_facts(&graph)
+    Some(GraphFacts {
+        stack: stack_facts(&graph),
+        rows: super::call_pads::Rows::of(&graph),
+    })
 }
 
-/// [`stored_stack_facts`] of the function a decompile answer
+/// [`stored_facts`] of the function a decompile answer
 /// shows (its `address` and `graph.artifact_id`).
-pub(crate) fn answer_stack_facts(
+pub(crate) fn answer_facts(
     root: &std::path::Path,
     binary_id: &str,
     answer: &serde_json::Value,
-) -> Option<StackFacts> {
+) -> Option<GraphFacts> {
     let address = answer["address"].as_str()?.strip_prefix("0x")?;
     let entry = u64::from_str_radix(address, 16).ok()?;
     let artifact = answer["graph"]["artifact_id"]
         .as_str()
         .or_else(|| answer["decompilation"]["graph_artifact_id"].as_str())?;
-    stored_stack_facts(root, binary_id, entry, artifact)
+    stored_facts(root, binary_id, entry, artifact)
 }

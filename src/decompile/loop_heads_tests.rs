@@ -1,4 +1,4 @@
-use super::super::equal_ends::apply;
+use super::super::equal_ends::apply_alike as apply;
 use super::super::truth::Bools;
 
 fn text(body: &str) -> Vec<String> {

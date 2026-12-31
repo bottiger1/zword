@@ -352,6 +352,8 @@ pub struct Guesses {
     shared: HashMap<String, String>,
     /// The loaded types the text shows ([`Self::with_references`]).
     used_types: Vec<String>,
+    /// Which calls are alike for an exception ([`Self::with_calls`]).
+    calls: super::call_pads::Calls,
 }
 
 impl Guesses {
@@ -400,6 +402,13 @@ impl Guesses {
             }
         }
         guesses
+    }
+
+    /// With what the function's exception tables say of the calls in the
+    /// text ([`super::call_pads::calls`]).
+    pub(crate) fn with_calls(mut self, calls: super::call_pads::Calls) -> Self {
+        self.calls = calls;
+        self
     }
 
     /// These with what the loaded types say of the text, in a decompile
@@ -632,7 +641,7 @@ fn rewrite(
         super::loop_blocks::apply(lines);
         super::comment_only::apply(lines);
         let before = marks(lines);
-        guesses.joined_writes = super::equal_ends::apply(lines, &prior.bools);
+        guesses.joined_writes = super::equal_ends::apply(lines, &prior.bools, &prior.calls);
         guesses.joined = before.saturating_sub(marks(lines));
         super::switch_text::bare_selectors(lines);
         if !prior.signed {
@@ -838,7 +847,14 @@ pub(super) fn say(lines: &mut Vec<String>, clause: &str) {
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
-    apply_answer_framed(answer, None, None, &[], &Names::default());
+    apply_answer_framed(
+        answer,
+        None,
+        None,
+        &[],
+        &Names::default(),
+        Default::default(),
+    );
 }
 
 /// Whether a decompile answer holds the whole text of its function.
@@ -849,13 +865,15 @@ pub fn is_whole(answer: &Value) -> bool {
 }
 
 /// [`apply_answer`] given what the graph says about the stack and what else
-/// [`apply_framed_with`] takes, and the names of its variables. Gives [`Guesses::joined_writes`].
+/// [`apply_framed_with`] takes, the names of its variables, and which of its
+/// calls are alike for an exception. Gives [`Guesses::joined_writes`].
 pub(crate) fn apply_answer_framed(
     answer: &mut Value,
     stack: Option<&super::stack_floor::StackFacts>,
     convention: Option<crate::ir::CallConvention>,
     private_slots: &[i64],
     names: &Names,
+    calls: super::call_pads::Calls,
 ) -> BTreeMap<String, usize> {
     let Some(text) = answer["pseudocode"].as_str() else {
         return BTreeMap::new();
@@ -863,7 +881,8 @@ pub(crate) fn apply_answer_framed(
     let whole = is_whole(answer);
     let prior = Guesses::from_json(&answer["classes"]["readable"])
         .with_references(&answer["types"])
-        .with_locals(names);
+        .with_locals(names)
+        .with_calls(calls);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
     let guesses = apply_framed_with(&mut lines, whole, &prior, stack, convention, private_slots);
     if !lines

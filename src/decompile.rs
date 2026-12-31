@@ -30,6 +30,7 @@ mod bit_count_text_tests;
 mod block_order;
 pub(crate) mod call_agreement;
 pub(crate) mod call_leftovers;
+pub(crate) mod call_pads;
 pub mod call_results;
 mod called_parameters;
 pub mod callee_reads;

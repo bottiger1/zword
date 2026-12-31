@@ -2424,6 +2424,37 @@ fn landing_pads_show_the_values_of_their_function() {
     );
 }
 
+/// `tests/fixtures/pad_calls` (see its README): two arms make the same call.
+/// Where different cleanups run when it throws, the readable view keeps both
+/// calls under their own tests; the call-site table and the text would
+/// otherwise not say which cleanup is whose. One cleanup for both lets one
+/// condition lead to one call.
+#[test]
+fn equal_calls_with_different_landing_pads_stay_apart() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_calls/calls.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-pad-calls", &bytes);
+    let rows = sweep_export_with(&cold, "store", "rows.tsv", &["--readable"]);
+    let calls = |address: &str| {
+        let answer = cold.cold("decompile", &[address, "--readable"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let row = row_text(&rows, "calls.so", address);
+        let count = |text: &str| {
+            let text = &text[text.find("(uint32_t rdi, uint32_t rsi) {").unwrap()..];
+            let body = text.split_once("\n}\n").unwrap().0;
+            (body.matches("may(rsi)").count(), body.contains("||"))
+        };
+        // The export prints the same.
+        assert_eq!(count(&row), count(&text));
+        count(&text)
+    };
+    assert_eq!(calls("0x400"), (2, false));
+    assert_eq!(calls("0x460"), (2, false));
+    assert_eq!(calls("0x4b0"), (1, true));
+}
+
 /// `tests/fixtures/pushed_args` (see its README): the unwinder pops the
 /// stack arguments a call pushed before it enters the call's landing pad,
 /// so a pad addresses the frame objects of its function from the stack

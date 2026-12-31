@@ -1516,15 +1516,27 @@ fn read_row_text<'a>(
             (texts, Vec::new())
         };
         crate::annotations::present::declare_in(&mut texts, &variables);
-        let stack = result.graph_artifact_id.as_deref().and_then(|graph| {
-            crate::decompile::stack_floor::stored_stack_facts(
-                root,
-                binary_id,
-                result.address,
-                graph,
-            )
+        let facts = result.graph_artifact_id.as_deref().and_then(|graph| {
+            crate::decompile::stack_floor::stored_facts(root, binary_id, result.address, graph)
         });
-        let stack = presenter.session.with_entry_shown(stack, texts.iter());
+        let facts = facts.unwrap_or_default();
+        let calls = crate::decompile::call_pads::stored_calls(
+            root,
+            binary_id,
+            result.address,
+            pin,
+            facts.rows.as_ref(),
+            &lines.lines,
+            &|at| {
+                let stored = || lines.lines.get(at).map(|line| line.text.clone());
+                shown
+                    .as_ref()
+                    .map_or_else(stored, |shown| shown.get(at).cloned())
+            },
+        );
+        let stack = presenter
+            .session
+            .with_entry_shown(facts.stack, texts.iter());
         // The quiet rows' `// assumes:` line may no longer name the
         // convention of the calls with inferred arguments.
         let convention = lines
@@ -1532,7 +1544,7 @@ fn read_row_text<'a>(
             .iter()
             .find(|line| line.text.starts_with("// assumes: "))
             .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
-        let prior = prior.with_locals(&presenter.session.local_names.borrow());
+        let prior = (prior.with_locals(&presenter.session.local_names.borrow())).with_calls(calls);
         let guesses = crate::decompile::guesses::apply_framed_with(
             &mut texts,
             true,
