@@ -59,8 +59,8 @@ pub struct Claim {
     /// shows what the registers hold and claims no type.
     pub mark: bool,
     /// A float header and its returns are marked too: the type is unknown,
-    /// or the result may span two registers (RAX:RDX, XMM0:XMM1) of which
-    /// the text shows one.
+    /// the callers say `void`, or the result may span two registers (RAX:RDX,
+    /// XMM0:XMM1) of which the text shows one.
     pub floats: bool,
 }
 
@@ -1344,7 +1344,10 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
-        floats: pair.is_some() || contended_float || unsure,
+        floats: pair.is_some()
+            || contended_float
+            || unsure
+            || (status == ReturnTypeStatus::Inferred && ty == Some("void")),
     })
 }
 
