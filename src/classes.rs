@@ -267,6 +267,9 @@ pub struct ClassModel {
     pub symbol_vtables: BTreeSet<u64>,
     /// The deleting destructors in slots, by their code ([`folding`]).
     pub deleting: BTreeSet<u64>,
+    /// The routines of the runtime that stand in the slots of pure virtual
+    /// functions of several classes: of no class.
+    pub pure: BTreeSet<u64>,
 }
 
 /// What a function vtables hold is named after ([`ClassModel::naming`]).
@@ -303,6 +306,7 @@ impl ClassModel {
             extent_unknown: BTreeMap::new(),
             symbol_vtables: BTreeSet::new(),
             deleting: BTreeSet::new(),
+            pure: BTreeSet::new(),
         }
     }
 
@@ -430,8 +434,12 @@ impl ClassModel {
 
     /// What names `function`: of the classes whose tables hold it the one all
     /// others derive from, which they have it from; else the nearest base of
-    /// all of them, where that has no table.
+    /// all of them, where that has no table. Nothing where it is the runtime's
+    /// routine for pure virtual functions.
     pub(crate) fn naming(&self, function: u64) -> Option<Naming> {
+        if self.pure.contains(&function) {
+            return None;
+        }
         let held = self.holders(function);
         let &(table, slot) = held.first()?;
         let Some(classes) = self.holding_classes(function) else {
@@ -504,6 +512,7 @@ impl ClassModel {
                         .filter(|&(_, slot)| match table.slots.get(slot) {
                             None => true,
                             Some(SlotTarget::Import(name)) => name.contains("pure_virtual"),
+                            Some(SlotTarget::Code(function)) => self.pure.contains(function),
                             Some(_) => false,
                         })
                         .collect();
@@ -1339,6 +1348,7 @@ pub fn build(
     }
     model.symbol_vtables = symbol_vtables(&groups, &model);
     model.deleting = folding::deleting_destructors(image, &data, &model);
+    model.pure = folding::pure_routines(image, index, &model);
     model
 }
 

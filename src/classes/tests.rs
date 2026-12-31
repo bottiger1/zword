@@ -74,6 +74,7 @@ fn model() -> ClassModel {
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
         deleting: Default::default(),
+        pure: Default::default(),
     };
     model.finish();
     model
@@ -205,6 +206,11 @@ fn a_function_is_named_after_a_base_without_a_table() {
     }
     pair.finish();
     assert_eq!(first(&pair, 0x1200), "One::slot_1");
+    // The routine for pure virtual functions is of no class.
+    let mut pure = model.clone();
+    pure.pure.insert(0x1200);
+    pure.finish();
+    assert_eq!(pure.function_name(0x1200), None);
     // The same with Microsoft's ABI: no evidence of folding is asked for.
     let mut linked = model.clone();
     linked.abi = Abi::Msvc;
@@ -331,6 +337,7 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
         extent_unknown: Default::default(),
         symbol_vtables: Default::default(),
         deleting: Default::default(),
+        pure: Default::default(),
     };
     SCAN_WORK.with(|work| work.set(0));
     model.finish();

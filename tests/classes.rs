@@ -2033,3 +2033,22 @@ fn a_call_of_a_folded_override_marks_the_name_of_the_base() {
         }
     }
 }
+
+/// `tests/fixtures/base_names/pure.cpp`: the slot of `Shape::area` in the
+/// tables of `Flat` and `Solid` holds the runtime's `_purecall`, which is a
+/// function of no class. `Shape::sides` is still named after `Shape`.
+#[test]
+fn the_routine_of_pure_functions_is_named_after_no_class() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base_names/pure.dll");
+    let scratch = fixtures::Scratch::new("classes-base-pure");
+    let root = scratch.0.join("store");
+    let text = |address: &str| {
+        let answer = zword(&root, &["decompile", path.to_str().unwrap(), address]);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let routine = text("0x180001e70");
+    assert!(!routine.contains("::slot_"), "{routine}");
+    assert!(!routine.contains("// class:"), "{routine}");
+    let sides = text("0x1800010c0");
+    assert!(sides.contains(" Shape::slot_1("), "{sides}");
+}

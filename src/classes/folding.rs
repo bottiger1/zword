@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
+use super::present::{endless, runtime_stub};
 use super::{Abi, ClassModel, Data, SlotTarget};
+use crate::function_index::FunctionIndex;
 use crate::image::Image;
 
 /// Bytes of a function read.
@@ -26,6 +28,34 @@ pub(super) fn deleting_destructors(
                 .is_ok_and(|bytes| match model.abi {
                     Abi::Msvc => msvc_deleting(&bytes, function),
                     _ => itanium_deleting(image, data, &bytes, function),
+                })
+        })
+        .collect()
+}
+
+/// The routines in slots of several classes that stand for pure virtual
+/// functions, by their name or their code. A function of one class is left
+/// to it.
+pub(super) fn pure_routines(
+    image: &Image,
+    index: &FunctionIndex,
+    model: &ClassModel,
+) -> BTreeSet<u64> {
+    let named = |function: u64| {
+        let function = index.at_entry(function)?;
+        let name = index.function_name(&function)?;
+        name.inferred_from
+            .is_none()
+            .then(|| super::itanium::pure_routine(name.name))
+    };
+    (model.slot_functions.keys().copied())
+        .filter(|&function| {
+            model
+                .holding_classes(function)
+                .is_none_or(|classes| classes.len() > 1)
+                && named(function).unwrap_or_else(|| {
+                    endless(image, function)
+                        .is_some_and(|code| runtime_stub(image, function, &code))
                 })
         })
         .collect()

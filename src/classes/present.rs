@@ -323,7 +323,7 @@ fn call_name(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> (
 /// The code of the x86-64 function at `entry`, where a row of the unwind
 /// tables covers all of it and it has no way back to its caller: neither a
 /// return nor a jump that leaves it.
-fn endless(image: &crate::image::Image, entry: u64) -> Option<Vec<u8>> {
+pub(super) fn endless(image: &crate::image::Image, entry: u64) -> Option<Vec<u8>> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
     const MAX_BYTES: u64 = 4096;
     if image.info.architecture != "x86_64" {
@@ -353,7 +353,7 @@ fn endless(image: &crate::image::Image, entry: u64) -> Option<Vec<u8>> {
 /// Whether `code`, which does not return, is the `_purecall` of Microsoft's
 /// runtime (it calls the handler set for it, if any, and ends the process)
 /// or one of the routines of libstdc++, by the message they write.
-fn runtime_stub(image: &crate::image::Image, entry: u64, code: &[u8]) -> bool {
+pub(super) fn runtime_stub(image: &crate::image::Image, entry: u64, code: &[u8]) -> bool {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic};
     const MESSAGES: [&[u8]; 2] = [
         b"pure virtual method called\n",

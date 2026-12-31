@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 7;
+pub const MODEL_VERSION: u32 = 8;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 8;
@@ -365,6 +365,7 @@ struct StoredModel {
     extent_unknown: Vec<(u64, Vec<(u64, u64)>)>,
     symbol_vtables: Vec<u64>,
     deleting: Vec<u64>,
+    pure: Vec<u64>,
 }
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -475,6 +476,7 @@ fn to_stored(binary_id: &str, index_id: &str, with_refs: bool, model: &ClassMode
             .collect(),
         symbol_vtables: model.symbol_vtables.iter().copied().collect(),
         deleting: model.deleting.iter().copied().collect(),
+        pure: model.pure.iter().copied().collect(),
     }
 }
 
@@ -610,8 +612,8 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         "too many tables inside vtable symbols"
     );
     ensure!(
-        stored.deleting.len() <= MAX_LIST,
-        "too many deleting destructors"
+        stored.deleting.len() <= MAX_LIST && stored.pure.len() <= MAX_LIST,
+        "too many destructors or pure routines"
     );
     let mut model = ClassModel {
         format: stored.image_format,
@@ -639,6 +641,7 @@ fn from_stored(stored: StoredModel) -> Result<ClassModel> {
         extent_unknown: stored.extent_unknown.into_iter().collect(),
         symbol_vtables: stored.symbol_vtables.into_iter().collect(),
         deleting: stored.deleting.into_iter().collect(),
+        pure: stored.pure.into_iter().collect(),
     };
     // The lookups are functions of the classes and tables (the last step
     // of building, which leaves a built model as it is).
@@ -951,6 +954,7 @@ mod tests {
             extent_unknown: Default::default(),
             symbol_vtables: Default::default(),
             deleting: Default::default(),
+            pure: Default::default(),
         };
         model.finish();
         model
