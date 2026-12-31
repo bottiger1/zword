@@ -1272,6 +1272,10 @@ pub struct Function {
     /// Not stored.
     #[serde(skip)]
     pub handler_entries: Vec<super::handler_entries::HandlerEntry>,
+    /// What the body of a landing pad routine's function reads of what its
+    /// routines leave (`super::handler_entries::reads`). Not stored.
+    #[serde(skip)]
+    pub(crate) handed_reads: super::handler_entries::Reads,
     /// System V AMD64: every return observes XMM0, and one shows what XMM0
     /// holds wherever it may be a floating-point result (`emit::returned_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -32,7 +32,7 @@ use crate::ssa::Variable;
 use super::calls::ObjcArcRegister;
 use super::dom::{self, DomTree};
 use super::eval::{mask, right_is_count, root_bits};
-use super::handler_entries::HandlerEntry;
+use super::handler_entries::{self, HandlerEntry};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, Block, BlockId, BlockKind, CallSite, Class, CondCode,
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
@@ -78,6 +78,9 @@ pub struct BuildOptions {
     pub observe_preserved: Vec<u64>,
     /// Where landing pads' routines go on in this body, ascending.
     pub handler_entries: Vec<HandlerEntry>,
+    /// What the body reads of what this routine leaves, by the address of the
+    /// body (`handler_entries::reads`).
+    pub handed_reads: handler_entries::Reads,
 }
 
 /// The registers a call records in `CallSite::preserved`.
@@ -94,6 +97,7 @@ impl Default for BuildOptions {
             aarch64_ccmp_flags: false,
             observe_preserved: Vec::new(),
             handler_entries: Vec::new(),
+            handed_reads: BTreeMap::new(),
         }
     }
 }
@@ -2956,6 +2960,14 @@ pub(crate) fn x86_float_valid(
     widths && integer && register && !op.is_x87() && op != crate::ir::X86FloatOp::PackedBlend
 }
 
+/// Whether `instruction` jumps somewhere it does not name.
+pub(crate) fn jumps_indirectly(instruction: &InstructionIr) -> bool {
+    matches!(
+        control_of(instruction),
+        Control::Indirect | Control::Multiple
+    )
+}
+
 /// The registers `instruction` writes, one that is no call; `None` when that
 /// is not known.
 pub(crate) fn written_registers(instruction: &InstructionIr) -> Option<Vec<String>> {
@@ -4158,6 +4170,7 @@ impl<'a> Builder<'a> {
                 source_gap: None,
                 assumed_noreturn: Vec::new(),
                 handler_entries: options.handler_entries.clone(),
+                handed_reads: options.handed_reads.clone(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 rax_result: None,
@@ -5112,6 +5125,11 @@ impl<'a> Builder<'a> {
             && (OBSERVED_PRESERVED.contains(&root.as_str()) || entry.writes(root))
     }
 
+    fn may_be_result(&self, var: usize) -> bool {
+        matches!(&self.vars.list[var].variable, Variable::Register { root }
+            if handler_entries::RESULTS.contains(&root.as_str()))
+    }
+
     /// Each register read behind a place where a landing pad's routine goes on
     /// is written there, for the phis of its values.
     fn enter_handlers(&mut self) {
@@ -5129,8 +5147,9 @@ impl<'a> Builder<'a> {
     }
 
     /// At the start of `block`, a new value for each register a routine that
-    /// goes on there may leave in it. A register that holds what a call left
-    /// has no value the text could give the body's own way.
+    /// goes on there may leave in it. Where the body has there what a call
+    /// left, only one that may be the call's result gets it: any other prints
+    /// as unknown wherever it is read.
     fn hand_over(&mut self, block: usize) -> Result<(), Stop> {
         let Some(entry) = self.handler_entry(block) else {
             return Ok(());
@@ -5141,10 +5160,11 @@ impl<'a> Builder<'a> {
             let live = self.live.as_ref().expect("liveness is solved first");
             if !live.live_in.get(block, var)
                 || !self.may_be_handed(entry, var)
-                || matches!(
-                    self.stacks[var].last(),
-                    Some(Reach::Lazy { .. } | Reach::Dropped(_))
-                )
+                || match self.stacks[var].last() {
+                    Some(&Reach::Lazy { var: left, .. }) => !self.may_be_result(left.into()),
+                    Some(Reach::Dropped(_)) => true,
+                    Some(Reach::Value(_)) | None => false,
+                }
             {
                 continue;
             }
@@ -5401,10 +5421,23 @@ impl<'a> Builder<'a> {
                             .unwrap_or(0);
                         self.moved_result(var) || sysv && self.handed_below(index, spare)
                     }));
+            // Where a landing pad's routine goes on, what a call left in a
+            // register the body reads there is what the call returned.
+            let read = match self.cfg.nodes[block].exit {
+                NodeExit::Leave { address }
+                | NodeExit::Jump {
+                    node: None,
+                    address,
+                } => matches!(&self.vars.list[usize::from(var)].variable,
+                    Variable::Register { root }
+                        if handler_entries::is_read(&self.options.handed_reads, address, root)),
+                _ => false,
+            };
             if lazy
                 && matches!(loc, RetLoc::Live(_))
                 && !paired
                 && !moved
+                && !read
                 && !self.options.observe_all_exits
                 && !self.options.list_unknown_arguments
             {
@@ -6124,8 +6157,20 @@ impl<'a> Builder<'a> {
                 && matches!(&vars.list[usize::from(var)].variable,
                     Variable::Register { root } if MICROSOFT_X64_FLOAT_ARGUMENTS.contains(&root.as_str()))
         };
+        let handed_reads = &self.options.handed_reads;
         for block in &mut self.function.blocks {
             let ret = matches!(block.term, Terminator::Return { .. });
+            let leaves = match block.term {
+                Terminator::Unrecovered { target, .. } => target,
+                _ => None,
+            };
+            // What the body reads where this routine goes on (`observed`).
+            let read = |var: VarId| {
+                leaves.is_some_and(|target| {
+                    matches!(&vars.list[usize::from(var)].variable, Variable::Register { root }
+                        if handler_entries::is_read(handed_reads, target, root))
+                })
+            };
             if let Terminator::Return { values, .. }
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
@@ -6135,7 +6180,7 @@ impl<'a> Builder<'a> {
                         || !unknown[*value as usize]
                         || match loc {
                             RetLoc::Live(var) => {
-                                (ret && paired(*var)) || (!ret && moved(*var, *value))
+                                (ret && paired(*var)) || (!ret && moved(*var, *value)) || read(*var)
                             }
                             _ => true,
                         }

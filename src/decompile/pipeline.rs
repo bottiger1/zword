@@ -135,6 +135,10 @@ pub struct GraphSideInfo {
     /// (`handler_entries`). Not stored.
     #[serde(skip)]
     pub(crate) handler_entries: Vec<super::handler_entries::HandlerEntry>,
+    /// What the body of a landing pad routine's function reads of what its
+    /// routines leave (`handler_entries::reads`). Not stored.
+    #[serde(skip)]
+    pub(crate) handed_reads: super::handler_entries::Reads,
     /// The routine is an x86-64 ELF landing pad's, or code only such pads
     /// reach: it lists no register parameters (`pad_entry`). Not stored.
     #[serde(skip)]
@@ -508,6 +512,7 @@ impl GraphSideInfo {
             float_sites: Default::default(),
             protected_calls: Vec::new(),
             handler_entries: Vec::new(),
+            handed_reads: BTreeMap::new(),
             landing_pad: false,
             continuation: false,
             pad_entry: None,
@@ -1200,6 +1205,15 @@ fn with_exception_continuations(
         }
         _ => Default::default(),
     };
+    let routines: Vec<_> = (sections.iter())
+        .map(|section| (section.address, section.graph.as_ref().ok()))
+        .collect();
+    let handed_reads = super::handler_entries::reads(
+        (output.decompilation.lines.iter()).map(|line| line.text.as_str()),
+        &routines,
+        profile.ir_schema,
+        callees,
+    );
     // The unwinder enters a pad with the stack pointer a call leaves plus
     // the stack-argument bytes the call's unwind row states.
     let stack_arguments: BTreeMap<u64, Option<u64>> = sections
@@ -1328,6 +1342,7 @@ fn with_exception_continuations(
             });
         if let Some(side) = side.as_mut() {
             side.landing_pad = landing_pad;
+            side.handed_reads = handed_reads.clone();
             side.continuation = true;
             side.pad_entry = entry.clone();
         }
@@ -1691,6 +1706,10 @@ fn run_lifted(
         handler_entries: side
             .as_ref()
             .map(|side| side.handler_entries.clone())
+            .unwrap_or_default(),
+        handed_reads: side
+            .as_ref()
+            .map(|side| side.handed_reads.clone())
             .unwrap_or_default(),
         ..BuildOptions::default()
     };

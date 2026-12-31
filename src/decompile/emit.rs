@@ -639,7 +639,7 @@ pub fn terminator_operands(
             targets,
             values,
         } if targets.is_empty() && routine_exit(function, *target) => {
-            out.extend(handed_over(function, values).map(|(_, value)| value));
+            out.extend(handed_over(function, *target, values).map(|(_, value)| value));
         }
         Terminator::Jump(_) | Terminator::Unrecovered { .. } | Terminator::NoReturn => {}
         Terminator::Branch { cond, then_, else_ } => {
@@ -862,13 +862,15 @@ pub fn routine_exit(function: &Function, target: u64) -> bool {
 /// or in another routine, with their values: each register the routine
 /// changed (its value is not the one it was entered with, nor what a
 /// landing pad's routine started with there in its function's terms,
-/// `pad_entry::keeps_entry`, nor only what calls left in it), apart from
-/// the stack pointer. The code there may read any of them; a register a
-/// routine does not list keeps the value it was entered with (what the
-/// routine before it handed over, or what it held at the throw), or holds
-/// what a call of the routine left in it.
+/// `pad_entry::keeps_entry`), apart from the stack pointer. The code there
+/// may read any of them. One that holds only what calls left in it is listed
+/// where the body reads it behind `target` (`handler_entries::is_read`); a
+/// register a routine does not list is otherwise not read there, or keeps the
+/// value it was entered with (what the routine before it handed over, or what
+/// it held at the throw).
 pub fn handed_over<'a>(
     function: &'a Function,
+    target: u64,
     values: &'a [(RetLoc, ValueId)],
 ) -> impl Iterator<Item = (&'a str, ValueId)> + 'a {
     values.iter().filter_map(move |&(loc, value)| {
@@ -884,7 +886,8 @@ pub fn handed_over<'a>(
         };
         (!matches!(root.as_str(), "rsp" | "esp" | "sp")
             && function.value(value).op != Op::LiveIn(var)
-            && !left_by_calls(function, var, value)
+            && (!left_by_calls(function, var, value)
+                || super::handler_entries::is_read(&function.handed_reads, target, root))
             && !super::pad_entry::keeps_entry(function, root, value))
         .then_some((root.as_str(), value))
     })

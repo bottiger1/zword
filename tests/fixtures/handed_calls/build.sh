@@ -1,0 +1,9 @@
+#!/bin/sh
+# Compile calls.cpp into calls.so: an x86-64 ELF shared object with
+# functions whose catch handlers end in calls. Needs g++
+# (checked with 13.3.0).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here}
+g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none \
+    -Wl,--build-id=none -Wl,-z,noseparate-code -s -o "$out/calls.so" "$here/calls.cpp"

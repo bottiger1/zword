@@ -1569,9 +1569,9 @@ impl Printer<'_> {
     /// it held at the exit. Entries that read each other's registers in a
     /// cycle have no such order and count with those the text cannot
     /// express.
-    fn handed_over(&mut self, line: &mut Line, values: &[(RetLoc, ValueId)]) {
+    fn handed_over(&mut self, line: &mut Line, target: u64, values: &[(RetLoc, ValueId)]) {
         let registers: Vec<(&str, ValueId)> =
-            super::emit::handed_over(self.function, values).collect();
+            super::emit::handed_over(self.function, target, values).collect();
         let unnamed = self.register_list(line, &registers);
         // Registers left out of the text count as unexpressed as well.
         self.stats.unexpressed_handovers += unnamed;
@@ -7405,7 +7405,7 @@ impl Printer<'_> {
                 };
                 self.token(line, &text, TokenKind::Keyword, origin, Basis::Derived);
                 line.text.push(';');
-                self.handed_over(line, values);
+                self.handed_over(line, *target, values);
                 self.notes(line, condense::NoteHost::Exit(block));
             }
             Terminator::Unrecovered {

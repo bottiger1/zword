@@ -2576,6 +2576,132 @@ fn a_register_a_catch_handler_hands_back_has_a_name_of_its_own() {
     assert!(same.contains("__continue_in_body(0x"), "{same}");
 }
 
+/// `tests/fixtures/handed_results` (see its README): where a handler goes back
+/// to the body, a register holds what a call left there, on the body's way or
+/// on the handler's.
+#[test]
+fn a_call_result_a_handler_hands_back_has_a_name_of_its_own() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handed_results/results.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-handed-results", &bytes);
+    // The body and the routines of the function, and the address of the body
+    // its handler goes on at.
+    let parts = |address: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let (body, pads) = text.split_once("\n}\n").unwrap();
+        let (_, rest) = pads.split_once("__continue_in_body(0x").unwrap();
+        let (target, _) = rest.split_once(')').unwrap();
+        (body.to_owned(), pads.to_owned(), target.to_owned())
+    };
+    // `return r + 1` reads `load(a + 7)` or the handler's `load(b)`, which
+    // reaches the body through one branch and through three.
+    for address in ["0x990", "0xa00"] {
+        let (body, pads, target) = parts(address);
+        assert!(body.contains("v1 = load(rdi + 7);"), "{body}");
+        let read = format!("return __handed_rax(0x{target}, v1) + 1;");
+        assert!(body.contains(&read), "{body}");
+        assert!(pads.contains("v1 = load("), "{pads}");
+        assert!(pads.contains("rax = v1"), "{pads}");
+    }
+    // Both halves of the result: the first in the register it was moved to,
+    // the second where the call left it.
+    for (address, second, operator) in [("0xab0", 5, "^"), ("0xad0", 0, "+")] {
+        let (body, pads, target) = parts(address);
+        assert!(body.contains("v2 = __result_rdx();"), "{body}");
+        let read =
+            format!("return __handed_rbx(0x{target}, v1) {operator} __handed_rdx(0x{target}, v2);");
+        assert!(body.contains(&read), "{body}");
+        assert!(pads.contains(&format!("rdx = {second}")), "{pads}");
+    }
+    let (body, _, target) = parts("0xaf0");
+    assert!(body.contains("load_real(rdi);"), "{body}");
+    assert!(
+        body.contains(&format!("__handed_xmm0(0x{target}, ")),
+        "{body}"
+    );
+    // Case 0 leaves 1 in the register of `v`, but the text does not show the
+    // cases: `table[1] = v` and the return may read what one left.
+    let (body, pads, target) = parts("0xb30");
+    assert!(pads.contains("__jump_indirect("), "{pads}");
+    let read = format!("v2 = __handed_rbx(0x{target}, v1);");
+    assert!(body.contains(&read), "{body}");
+    assert!(
+        body.contains(" + 4) = v2;") && body.contains("return v2;"),
+        "{body}"
+    );
+}
+
+/// `tests/fixtures/handed_calls` (see its README): a call of a function of
+/// the image itself need not end what the handler has in `rcx`, and the
+/// handler's list names the second result of its own call where the body
+/// reads it.
+#[test]
+fn what_a_handler_has_over_and_from_its_calls_is_handed_back() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handed_calls/calls.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-handed-calls", &bytes);
+    let parts = |address: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let (body, pads) = text.split_once("\n}\n").unwrap();
+        let (_, rest) = pads.split_once("__continue_in_body(0x").unwrap();
+        let (target, rest) = rest.split_once(");").unwrap();
+        let list = rest.lines().next().unwrap().to_owned();
+        (
+            body.to_owned(),
+            pads.to_owned(),
+            target.to_owned(),
+            list + ",",
+        )
+    };
+    // `first * 5 + second`: both may be the handler's, `counter * b` and
+    // `counter - 3`.
+    let (body, pads, target, list) = parts("0x8d0");
+    let read = format!(
+        "return __handed_rbx(0x{target}, rdi + v1) * 5 + __handed_rcx(0x{target}, v1 ^ rsi);"
+    );
+    assert!(body.contains(&read), "{body}");
+    assert!(list.contains("rcx = v1 - 3,"), "{pads}");
+    assert!(list.contains("rbx = v1 * rsi,"), "{pads}");
+    // The handler's own `pair_of(b)`: its second half is in the list, in
+    // `rdx` or where the handler moved it.
+    for (address, reads, listed) in [
+        (
+            "0x920",
+            &["rax", "rdx"][..],
+            &["rax = v1,", "rdx = v2,"][..],
+        ),
+        ("0x960", &["rbx"], &["rbx = v1,"]),
+    ] {
+        let (body, pads, target, list) = parts(address);
+        for read in reads {
+            let read = format!("__handed_{read}(0x{target}, ");
+            assert!(body.contains(&read), "{body}");
+        }
+        let second = listed.last().unwrap().split_once(" = ").unwrap().1;
+        let result = format!("{} = __result_rdx();", second.trim_end_matches(','));
+        assert!(pads.contains(&result), "{pads}");
+        for entry in listed {
+            assert!(list.contains(entry), "{pads}");
+        }
+    }
+    let (body, pads, target, list) = parts("0x990");
+    for (register, value) in [("xmm0", "v2"), ("xmm1", "v3")] {
+        let read = format!("__handed_{register}(0x{target}, ");
+        assert!(body.contains(&read), "{body}");
+        let result = format!("{value} = __result_{register}();");
+        assert!(pads.contains(&result), "{pads}");
+        assert!(list.contains(&format!("{register} = {value},")), "{pads}");
+    }
+}
+
 /// `tests/fixtures/pushed_args` (see its README): the unwinder pops the
 /// stack arguments a call pushed before it enters the call's landing pad,
 /// so a pad addresses the frame objects of its function from the stack
