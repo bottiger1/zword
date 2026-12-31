@@ -782,6 +782,9 @@ pub fn def_to_json(
     if let Some(by_reference) = def.pass_by_reference {
         value.insert("pass_by_reference".into(), json!(by_reference));
     }
+    if def.returned_in_memory {
+        value.insert("returned_in_memory".into(), json!(true));
+    }
     if !def.member_addresses.is_empty() {
         let addresses: Vec<String> = def
             .member_addresses
@@ -992,6 +995,7 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
     def.member_linkage = value["member_linkage"].as_str().map(str::to_owned);
     def.member_addresses = member_addresses(value);
     def.pass_by_reference = value["pass_by_reference"].as_bool();
+    def.returned_in_memory = value["returned_in_memory"] == true;
     def.members_cut = value["members_cut"] == true;
     // A record written before these were kept says neither: whether the
     // type declares member functions is then not known, which counts as

@@ -3137,8 +3137,18 @@ impl Context<'_> {
             .ok()
             .flatten()
             .filter(|at| *at <= signature.params.len())?;
+        // The function writes the result, `const` or not.
+        let mut to = signature.ret.clone()?;
+        while let Ty::Qualified {
+            ty,
+            is_volatile: false,
+            ..
+        } = to
+        {
+            to = *ty;
+        }
         let pointer = Ty::Pointer {
-            to: Box::new(signature.ret.clone()?),
+            to: Box::new(to),
             size: self.abi.pointer_size,
             reference: false,
         };

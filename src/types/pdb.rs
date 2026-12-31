@@ -171,6 +171,9 @@ const LF_NESTTYPEEX: u16 = 0x1512;
 const LF_MEMBERMODIFY: u16 = 0x1513;
 const LF_INTERFACE: u16 = 0x1519;
 const LF_BINTERFACE: u16 = 0x151a;
+/// The bit of a function type's attributes that says its class result goes to
+/// an address the caller passes (`cxxreturnudt`).
+const CXX_RETURN_UDT: u8 = 1;
 const LF_FUNC_ID: u16 = 0x1601;
 const LF_MFUNC_ID: u16 = 0x1602;
 const LF_CLASS2: u16 = 0x1608;
@@ -2150,8 +2153,95 @@ struct Ctx<'a> {
     /// The module at hand is one an assembler made.
     assembly: bool,
     ltcg: bool,
+    /// The type names with more than one definition, numbered or not.
+    several: HashSet<String>,
+    /// The producers of the modules read ([`Compilers`]).
+    compilers: Compilers,
     /// The code of the blocks of the module being read, by scope.
     blocks: HashMap<u32, (u64, u64)>,
+}
+
+/// The C and C++ compilers the modules of a PDB name.
+#[derive(Default)]
+struct Compilers {
+    microsoft: bool,
+    other: bool,
+}
+
+impl Compilers {
+    /// Reads an S_COMPILE2 or S_COMPILE3 record.
+    fn note(&mut self, kind: u16, body: &[u8]) {
+        // CV_CFL_C and CV_CFL_CXX. The linker, the assembler and other
+        // languages have records too.
+        if !matches!(body.first(), Some(0 | 1)) {
+            return;
+        }
+        // After the flags, the machine and two versions, of three or four
+        // numbers each.
+        let version = if kind == S_COMPILE3 { 22 } else { 18 };
+        if (body.get(version..)).is_some_and(|version| version.starts_with(b"Microsoft (R)")) {
+            self.microsoft = true;
+        } else {
+            self.other = true;
+        }
+    }
+}
+
+/// Marks the classes of 1, 2, 4 and 8 bytes that a function without a `this`
+/// returns at an address the caller passes ([`TypeDef::returned_in_memory`]):
+/// Microsoft's compiler sets a bit in the function's type record
+/// (`cxxreturnudt`). A clear bit says nothing: it is clear too where the class
+/// was not complete yet, `struct S; typedef S (*F)(int);`, and a function
+/// defined later can have that same record. Other compilers set the bit by
+/// rules of their own, and a name of several definitions does not say which
+/// one it is.
+fn attach_returns(ctx: &mut Ctx) {
+    if !ctx.compilers.microsoft || ctx.compilers.other || ctx.info.units_failed > 0 {
+        return;
+    }
+    let Some(indices) = ctx.conv.tpi.as_ref().map(TypeTable::indices) else {
+        return;
+    };
+    let mut in_memory: HashSet<(DefKind, String)> = HashSet::new();
+    for index in indices {
+        if !ctx.ticker.tick() {
+            return;
+        }
+        let (result, convention, attributes) = match ctx.conv.rec(index) {
+            Some((LF_PROCEDURE, body)) => (u32_at(body, 0), body.get(4), body.get(5)),
+            // The bit is set in every member function that has a `this`.
+            Some((LF_MFUNCTION, body)) if u32_at(body, 8) == Some(0) => {
+                (u32_at(body, 0), body.get(12), body.get(13))
+            }
+            _ => continue,
+        };
+        let (Some(mut result), Some(&convention), Some(&attributes)) =
+            (result, convention, attributes)
+        else {
+            continue;
+        };
+        if attributes & CXX_RETURN_UDT == 0
+            || calling_convention(convention).as_deref() == Some("vectorcall")
+        {
+            continue;
+        }
+        while let Some((LF_MODIFIER, body)) = ctx.conv.rec(result) {
+            match u32_at(body, 0) {
+                // A record names only those before it.
+                Some(of) if of < result => result = of,
+                _ => break,
+            }
+        }
+        if let Some(class) = ctx.conv.names.get(&result) {
+            in_memory.insert(class.clone());
+        }
+    }
+    for def in &mut ctx.info.types {
+        def.returned_in_memory = matches!(def.kind, DefKind::Struct | DefKind::Union)
+            && matches!(def.size, Some(1 | 2 | 4 | 8))
+            && !ctx.several.contains(&def.name)
+            && in_memory.contains(&(def.kind, def.name.clone()));
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -3042,6 +3132,7 @@ impl<'a> Ctx<'a> {
                 }
                 S_COMPILE2 | S_COMPILE3 => {
                     self.assembly |= body.first() == Some(&LANGUAGE_MASM);
+                    self.compilers.note(kind, body);
                     self.ltcg |= u32_at(body, 0).is_some_and(|flags| flags & COMPILE_LTCG != 0);
                 }
                 S_LOCAL if cur.is_some() => {
@@ -3550,6 +3641,8 @@ fn read_bounded(
         one_base: HashMap::new(),
         ltcg: false,
         assembly: false,
+        several: HashSet::new(),
+        compilers: Compilers::default(),
         blocks: HashMap::new(),
     };
 
@@ -3663,6 +3756,7 @@ fn read_bounded(
     }
 
     attach_member_addresses(&mut ctx);
+    attach_returns(&mut ctx);
 
     // Globals from the symbol record stream.
     for (raw, t, off, seg) in data_syms {
@@ -3937,8 +4031,6 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     let mut virtuals: HashMap<String, (u64, u64)> = HashMap::new();
     let mut mixed: HashSet<String> = HashSet::new();
     let mut mixed_names: HashSet<String> = HashSet::new();
-    // The names with more than one definition.
-    let mut several: HashSet<String> = HashSet::new();
     let mut emit: Vec<(u32, String, bool)> = Vec::new();
     let mut renamed = 0usize;
     let mut examples: Vec<String> = Vec::new();
@@ -3984,7 +4076,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             let mut b = base_name.clone();
             b.push_str(&suffix);
             renamed += 1;
-            several.insert(base_name.clone());
+            ctx.several.extend([base_name.clone(), b.clone()]);
             if examples.len() < 8 {
                 examples.push(format!("{} {b}", u.kind.keyword()));
             }
@@ -4140,7 +4232,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
                 && others.is_some()
                 && !virtual_base
                 && !mixed.contains(&name)
-                && !several.contains(&name)
+                && !ctx.several.contains(&name)
             {
                 let mut bases = td.fields.iter().filter(|field| {
                     (field.name.strip_prefix("__base_")).is_some_and(|n| n.parse::<u32>().is_ok())
