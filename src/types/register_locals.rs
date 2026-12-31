@@ -2750,7 +2750,8 @@ fn member(before: &str) -> bool {
     before.ends_with('.') || before.ends_with("->")
 }
 
-/// Whether what stands before a name is a type alone: `    struct T *`.
+/// Whether what stands before a name is a type alone: `    struct T *`, or
+/// `    struct Map<int,bool (__cdecl*)(int)> *`.
 fn declares(before: &str) -> bool {
     let before = before.trim_start();
     let before = before.strip_prefix("for (").unwrap_or(before);
@@ -2760,7 +2761,25 @@ fn declares(before: &str) -> bool {
             .bytes()
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        && !before.contains(['(', ')', '=', '[', ';', '"'])
+        && outside_arguments(before)
+            .is_some_and(|mut outside| !outside.any(|byte| b"()=[;\"".contains(&byte)))
+}
+
+/// What of `text` is in no arguments of a template: a `<` right behind a name
+/// starts them, where an operator has a space before it. None where they do
+/// not end.
+fn outside_arguments(text: &str) -> Option<impl Iterator<Item = u8>> {
+    let (mut depth, mut out, mut last) = (0usize, Vec::new(), b' ');
+    for byte in text.bytes() {
+        match byte {
+            b'<' if depth > 0 || last.is_ascii_alphanumeric() || last == b'_' => depth += 1,
+            b'>' if depth > 0 && last != b'-' => depth -= 1,
+            _ if depth == 0 => out.push(byte),
+            _ => {}
+        }
+        last = byte;
+    }
+    (depth == 0).then(|| out.into_iter())
 }
 
 /// Whether the variable `local` is of is written in `lines` as often as its
@@ -3427,6 +3446,32 @@ mod tests {
         let rows = rename(&mut lines, &names, &BTreeMap::new());
         assert_eq!(rows.is_empty(), lines.join("\n") == text);
         lines.join("\n")
+    }
+
+    /// The parentheses of a function's type in the arguments of a template.
+    #[test]
+    fn a_template_of_a_function_type_declares_too() {
+        for ty in [
+            "struct Map<int,bool (__cdecl*)(int const &),Pool<int> > *",
+            "struct Box<bool (*)(int)>::Node *",
+        ] {
+            assert_eq!(
+                shown(
+                    &format!("    {ty}v1 = f(a);\n    g(v1);"),
+                    &[("v1", "map", 1)],
+                    &["map"]
+                ),
+                format!("    {ty}map = f(a);\n    g(map);")
+            );
+        }
+        // Stores through the variable, which is given a value once.
+        for store in [
+            "if (a<b(c)> *v1 = 0",
+            "h(a < b, *v1 = 0);",
+            "a < (*v1 = 0);",
+        ] {
+            assert!(!declares(&store[..store.find("v1").unwrap()]), "{store}");
+        }
     }
 
     #[test]

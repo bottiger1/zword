@@ -1079,6 +1079,17 @@ fn convert_entries(
         if frames
             && functions == 1
             && let Some(Some(held)) = info.register_locals.get(&function.low)
+            && held.iter().any(super::model::RegisterLocal::unread)
+        {
+            // Without `code_bytes` nothing is said of what the other values
+            // are. The names of its own locals hold all the same.
+            let own: Vec<_> = held.iter().filter(|one| !one.inlined).cloned().collect();
+            if own.iter().any(|local| !local.parameter) {
+                value["registers"] = super::register_locals::to_json(function.low, &own);
+            }
+        } else if frames
+            && functions == 1
+            && let Some(Some(held)) = info.register_locals.get(&function.low)
             && let Some(bytes) = function
                 .high
                 .and_then(|high| high.checked_sub(function.low))
@@ -2685,6 +2696,76 @@ mod fold_tests {
                 (0x40, "alone", 0, true),
             ]
         );
+    }
+
+    /// A local of an inlined function at a place that is not known may be in
+    /// any value. It takes no name from the function's own locals.
+    #[test]
+    fn an_unknown_place_of_an_inlined_local_leaves_the_others() {
+        use crate::types::model::{RegisterKind, RegisterLocal, RegisterRange};
+        let local = |name: &str, inlined, memory| RegisterLocal {
+            name: name.into(),
+            parameter: false,
+            inlined,
+            memory,
+            kind: RegisterKind::Integer,
+            size: 8,
+            signed: true,
+            to: 0,
+            ty: None,
+            block: None,
+            ranges: (!memory)
+                .then(|| RegisterRange {
+                    register: "rbx",
+                    doubtful: false,
+                    live: vec![(0x1004, 0x1008)],
+                })
+                .into_iter()
+                .collect(),
+        };
+        let stored = |inlined: RegisterLocal| {
+            let info = DebugInfo {
+                format: "pdb",
+                functions: vec![Function {
+                    name: "f".into(),
+                    linkage_name: None,
+                    low: 0x1000,
+                    high: Some(0x1010),
+                    signature: Signature {
+                        ret: Some(Ty::Void),
+                        ..Default::default()
+                    },
+                    params: Vec::new(),
+                    locals: Vec::new(),
+                    external: true,
+                    clone: false,
+                    untyped: false,
+                    params_unpaired: false,
+                    param_records: None,
+                    publics: Some(0),
+                    assembly: false,
+                    held: Default::default(),
+                }],
+                register_locals: [(0x1000, Some(vec![local("own", false, false), inlined]))].into(),
+                ..Default::default()
+            };
+            let set = annotations::AnnotationSet::default();
+            let of = "c".repeat(16);
+            let import = convert(&info, &Abi::WIN64, &of, &set, false, false, false);
+            let value = import.edits.iter().find_map(|edit| match edit {
+                Edit::Set { kind, value, .. } if kind == store::SIGNATURE => Some(value),
+                _ => None,
+            });
+            store::unpack(value.unwrap()).into_owned()
+        };
+        let known = stored(local("other", true, false));
+        assert_eq!(known["code_bytes"], 0x10);
+        assert_eq!(known["registers"].as_array().unwrap().len(), 2);
+        let unknown = stored(local("other", true, true));
+        assert!(unknown["code_bytes"].is_null(), "{unknown}");
+        let rows = unknown["registers"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "own");
     }
 
     /// The only prototype at an address is known where a PDB has a type

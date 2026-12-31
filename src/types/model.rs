@@ -619,7 +619,8 @@ pub struct RegisterLocal {
     /// It is one of a function inlined there: only what it holds counts.
     pub inlined: bool,
     /// It has a place in memory too, or its address is taken: a register
-    /// then only holds what it was at one time.
+    /// then only holds what it was at one time. Of an inlined one: where it
+    /// is could not be read ([`Self::unread`]).
     pub memory: bool,
     pub kind: RegisterKind,
     /// The bytes of its type, and whether that is a signed integer.
@@ -632,6 +633,14 @@ pub struct RegisterLocal {
     /// The code of the block it is declared in; `None` for the function.
     pub block: Option<(u64, u64)>,
     pub ranges: Vec<RegisterRange>,
+}
+
+impl RegisterLocal {
+    /// Whether it is one of an inlined function at places that are not known:
+    /// any value of the function may be it.
+    pub fn unread(&self) -> bool {
+        self.inlined && self.memory
+    }
 }
 
 /// What a type says of a register that holds a value of it.

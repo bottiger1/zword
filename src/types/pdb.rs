@@ -2501,25 +2501,23 @@ impl<'a> Ctx<'a> {
                     register_kind(&ty)
                 && self.conv.size_of(p.ty, 0) == Some(8)
             {
-                match self.register_ranges(&p) {
-                    Some(ranges) => pb.registers.push((
-                        p.scope,
-                        RegisterLocal {
-                            name: p.name.clone(),
-                            parameter: false,
-                            inlined: true,
-                            memory: false,
-                            kind,
-                            size: 8,
-                            signed,
-                            to: 0,
-                            ty: names_type(&ty).then(|| ty.clone()),
-                            block: None,
-                            ranges,
-                        },
-                    )),
-                    None => pb.unread = true,
-                }
+                let ranges = self.register_ranges(&p);
+                pb.registers.push((
+                    p.scope,
+                    RegisterLocal {
+                        name: p.name.clone(),
+                        parameter: false,
+                        inlined: true,
+                        memory: ranges.is_none(),
+                        kind,
+                        size: 8,
+                        signed,
+                        to: 0,
+                        ty: names_type(&ty).then(|| ty.clone()),
+                        block: None,
+                        ranges: ranges.unwrap_or_default(),
+                    },
+                ));
             }
             let (name, scope) = (p.name, p.scope);
             let var = InlinedVar {
@@ -2824,7 +2822,7 @@ impl<'a> Ctx<'a> {
                     None => held.push((scope, local)),
                 }
             }
-            held.retain(|(_, local)| !local.ranges.is_empty());
+            held.retain(|(_, local)| !local.ranges.is_empty() || local.unread());
             let held =
                 (!unread && !cut).then(|| held.into_iter().map(|(_, local)| local).collect());
             self.info
