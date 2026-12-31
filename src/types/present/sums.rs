@@ -210,10 +210,11 @@ fn never_given(codes: &[String], name: &str) -> bool {
 }
 
 /// Whether every value `term` is computed from is the same at `line`, where
-/// `held` is declared with it, and at each use of `held`, also in a loop.
-/// Every way from there to a use stays in the block `held` is declared in,
-/// as long as nothing jumps into it, and passes only the lines up to the
-/// last use, or to the end of a block opened before it. What is computed
+/// `held` is given it, and at each use of `held`, also in a loop. That line
+/// does nothing else, under no condition, and all uses come after it in its
+/// block, wherever `held` is declared. With no label before the last use,
+/// every way to a use comes from there and passes only the lines up to that
+/// use, or to the end of a block opened before it. What is computed
 /// from `held` may be used later: that variable is asked for `term` too.
 fn stands_to_the_last_use(
     codes: &[String],
@@ -221,7 +222,12 @@ fn stands_to_the_last_use(
     (line, held): (usize, &own::Uses),
     term: &str,
 ) -> bool {
-    if !matches!(held.moves.as_slice(), [(_, step)] if step.declares) {
+    // Not `if (n != 0) v2 = v1 * 40;`: the value may be from another round.
+    let alone = |step: &Move| codes[line][..step.place.0].trim().is_empty();
+    if held.declared != 1
+        || !matches!(held.moves.as_slice(), [(_, step)] if step.declares || alone(step))
+        || held.others.iter().any(|&(at, ..)| at <= line)
+    {
         return false;
     }
     let Some(last) = held.others.iter().map(|(line, ..)| *line).max() else {
@@ -1078,21 +1084,23 @@ impl Context<'_> {
     /// What the loads and stores through the variable `name` read and write,
     /// and whether the text does nothing else with it but hand it on.
     fn touched_through(&self, name: &str, codes: &[String]) -> (Vec<Touched>, bool) {
-        let (out, uses, known) = self.uses_through(name, codes);
-        // One of the uses is the declaration.
+        // A declaration without a value is no use.
+        let used = |code: &&String| code.contains(name) && !own::declares(code, name);
+        let (out, uses, known) = self.uses_through(name, codes.iter().filter(used));
+        // One of the uses is the line that gives it its value.
         (out, uses > 1 && uses == known + 1)
     }
 
     /// What is read and written through the variable `name`, how often the
     /// text has it, and how many of these are such accesses or hand it on.
-    pub(super) fn uses_through(
+    pub(super) fn uses_through<'t>(
         &self,
         name: &str,
-        codes: &[String],
+        codes: impl Iterator<Item = &'t String>,
     ) -> (Vec<Touched>, usize, usize) {
         let mut out: Vec<Touched> = Vec::new();
         let (mut uses, mut known) = (0, 0);
-        for code in codes.iter().filter(|code| code.contains(name)) {
+        for code in codes.filter(|code| code.contains(name)) {
             for (start, _) in code.match_indices(name) {
                 let end = start + name.len();
                 let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -1481,6 +1489,54 @@ mod tests {
                     "{shown:#?}"
                 ),
             }
+        }
+    }
+
+    /// The same where the variable is declared at the top, as the printer does
+    /// when a jump comes past its value: the line that gives it one says what
+    /// it holds, unless the line may not run or a use comes before it.
+    #[test]
+    fn an_element_is_named_wherever_the_scaled_counter_is_declared() {
+        let store = "        *(uint32_t*)(rdi + v2 + 4) = 0;";
+        let held = "        v2 = (uint64_t)v1 * 0x28;";
+        let next = "        v1 = v1 + 1;";
+        for (body, named) in [
+            (&[held, store, next][..], true),
+            (&[held, next, store], false),
+            (&[store, held, next], false),
+            (&[held, "    L_2010:", store, next], false),
+            (
+                &[
+                    "        if (rsi > v1) v2 = (uint64_t)v1 * 0x28;",
+                    store,
+                    next,
+                ],
+                false,
+            ),
+            (
+                &["        if (rsi > v1) {", held, "        }", store, next],
+                false,
+            ),
+        ] {
+            let mut texts = vec![
+                "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
+                "    uint64_t v2;",
+                "    uint32_t v1 = 0;",
+                "    do {",
+            ];
+            texts.extend(body);
+            texts.extend(["    } while (v1 < 8);", "    return 0;", "}"]);
+            let shown = flagged_texts(
+                Abi::SYSV_X86_64,
+                &[("0x2000", "long run(struct conn *c, unsigned long k)")],
+                &[],
+                0x2000,
+                &[],
+                &texts,
+                None,
+            );
+            let member = shown.iter().any(|line| line.trim() == "c[v1].state = 0;");
+            assert_eq!(member, named, "{shown:#?}");
         }
     }
 

@@ -1223,7 +1223,7 @@ impl Context<'_> {
         if self.stepped.contains(name) {
             return None;
         }
-        let (touched, uses, known) = self.uses_through(name, &self.codes);
+        let (touched, uses, known) = self.uses_through(name, self.codes.iter());
         let given: usize = (self.codes.iter())
             .map(|code| (code.match_indices(name)).filter(|(at, _)| given(code, *at, name.len())))
             .map(Iterator::count)
