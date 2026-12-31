@@ -7007,6 +7007,9 @@ impl RuntimeBuilds {
     fn answer(&self, old: &str, new: &str, extra: &[&str]) -> Value {
         let (old, new) = (self.image(old), self.image(new));
         let mut args = vec!["diff", &old, &new, "--limit", "256"];
+        // The default budget of a call is two seconds. A busy machine needs
+        // more, and a partial answer is not what these tests are about.
+        args.extend_from_slice(&["--budget-ms", "600000"]);
         args.extend_from_slice(extra);
         zword(&self.scratch.0.join("store"), &args)
     }

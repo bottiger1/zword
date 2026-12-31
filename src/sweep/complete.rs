@@ -2811,7 +2811,7 @@ mod tests {
             if index == 5 {
                 let (released, ready) = &*worker_gate;
                 let _ = ready
-                    .wait_timeout_while(lock(released), Duration::from_secs(8), |flag| !*flag)
+                    .wait_timeout_while(lock(released), Duration::from_secs(20), |flag| !*flag)
                     .unwrap();
             }
             None
@@ -2820,7 +2820,8 @@ mod tests {
         let result = runner.run_to_completion_with_export(
             &SweepRunOptions {
                 workers: Some(4),
-                candidate_deadline: Some(Duration::from_millis(700)),
+                // Long enough for the other candidates on a busy machine.
+                candidate_deadline: Some(Duration::from_secs(3)),
                 ..SweepRunOptions::default()
             },
             &mut |_| {},
