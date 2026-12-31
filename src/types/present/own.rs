@@ -3159,6 +3159,43 @@ impl Context<'_> {
             .insert(at, ("__return_storage_ptr".to_owned(), pointer));
         Some(lowered)
     }
+
+    /// The function `signature` as Microsoft x64 has it called: of a class
+    /// that is not 1, 2, 4 or 8 bytes the caller makes a copy and passes its
+    /// address. One of those sizes is passed as its bytes, or by address where
+    /// it has a copy constructor: only where the debug information says so
+    /// ([`TypeDef::passed_in_memory`]). A name of several definitions says
+    /// neither the size nor the members: its parameters stay as they are.
+    pub(super) fn by_address(&self, mut signature: Signature) -> Signature {
+        if self.abi.name != "win64" || signature.calling_convention.as_deref() == Some("vectorcall")
+        {
+            return signature;
+        }
+        for (_, ty) in &mut signature.params {
+            let class = matches!(
+                self.strip(ty),
+                Ty::Named { kind: DefKind::Struct | DefKind::Union, name }
+                    if !name.starts_with("__m")
+            );
+            let address = class
+                && !self.several_definitions(ty)
+                && match self.size_of(ty) {
+                    None | Some(0) => false,
+                    Some(1 | 2 | 4 | 8) => {
+                        (self.aggregate(ty)).is_some_and(|def| def.passed_in_memory)
+                    }
+                    Some(_) => true,
+                };
+            if address {
+                *ty = Ty::Pointer {
+                    to: Box::new(ty.clone()),
+                    size: self.abi.pointer_size,
+                    reference: false,
+                };
+            }
+        }
+        signature
+    }
 }
 
 /// The line above the header that says what the code shows of the return

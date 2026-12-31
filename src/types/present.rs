@@ -3522,6 +3522,11 @@ impl Context<'_> {
             Some(lowered) if !folded => lowered,
             _ => signature,
         };
+        let signature = if folded {
+            signature
+        } else {
+            self.by_address(signature)
+        };
         for (register, index) in self.parameter_registers(&signature) {
             let (param, ty) = &signature.params[index];
             self.vars.insert(
@@ -3947,6 +3952,9 @@ impl Context<'_> {
                 }
                 if member {
                     return Ok(Some(1));
+                }
+                if self.several_definitions(&stripped) {
+                    return Err(());
                 }
                 match self.size_of(&stripped) {
                     Some(1 | 2 | 4 | 8) => match self.aggregate(&stripped) {
@@ -12505,7 +12513,8 @@ impl flow::Stated for Context<'_> {
         if callee && (value["clone"] == true || value["folded_params_differ"] == true) {
             return None;
         }
-        store::in_text::signature_from_json(self.set, &value).ok()
+        let signature = store::in_text::signature_from_json(self.set, &value).ok()?;
+        Some(self.by_address(signature))
     }
 
     fn param(&self, signature: &Signature, index: usize, count: usize) -> Option<Ty> {
@@ -12605,7 +12614,7 @@ impl flow::Stated for Context<'_> {
 
     fn virtual_function(&self, pointer: &Ty, offset: i64) -> Option<Signature> {
         self.virtual_at(pointer, offset)
-            .map(|function| function.signature)
+            .map(|function| self.by_address(function.signature))
     }
 
     fn several(&self, pointer: &Ty, offset: i64) -> bool {
@@ -13613,6 +13622,13 @@ impl Context<'_> {
         }
     }
 
+    /// Whether the class `ty` names has other definitions too, of any size
+    /// ([`TypeDef::several_definitions`]).
+    fn several_definitions(&self, ty: &Ty) -> bool {
+        self.aggregate(ty)
+            .is_some_and(|def| def.several_definitions)
+    }
+
     fn size_of(&self, ty: &Ty) -> Option<u64> {
         layout::size_align(ty, &self.abi, &self.resolvers).map(|(size, _)| size)
     }
@@ -14115,6 +14131,8 @@ mod tests {
                 other_names: None,
                 pass_by_reference: None,
                 returned_in_memory: false,
+                several_definitions: false,
+                passed_in_memory: false,
                 members_cut: false,
             };
             let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);
