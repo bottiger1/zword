@@ -60,14 +60,14 @@
 //! be read as one variable: the pipeline renders such a routine again
 //! without that name (`clashes`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::BinaryOp;
 use crate::ssa::Variable;
 
 use super::SourceLine;
 use super::dom::Ancestry;
-use super::emit::Tree;
+use super::emit::{Node, Stmt, Tree, VarIx};
 use super::hir::{
     ArgLoc, BlockId, Class, Const128, Function, Op, RetLoc, Terminator, Value, ValueId, VarId,
 };
@@ -150,6 +150,60 @@ pub(crate) struct Text<'a> {
     pub params_shown: &'a [(VarId, String, String)],
     places: Vec<Option<(BlockId, usize)>>,
     dominators: Ancestry,
+    order: Order,
+}
+
+/// Where the statements stand, counted in the order of the text.
+#[derive(Default)]
+struct Order {
+    count: usize,
+    /// Of each variable, what writes it.
+    writes: HashMap<VarIx, Vec<usize>>,
+    /// Of each value that is a statement of its own, the statement.
+    runs: HashMap<ValueId, Vec<usize>>,
+}
+
+impl Order {
+    fn read(&mut self, tree: &Tree, nodes: &[Node]) {
+        for node in nodes {
+            self.count += 1;
+            if let Node::Stmt(statement) = node {
+                let written = match statement {
+                    Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => vec![*var],
+                    Stmt::Move { dst, .. } => vec![*dst],
+                    Stmt::Effect { binds, .. } => {
+                        binds.iter().filter_map(|&bind| tree.var(bind)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for var in written {
+                    self.writes.entry(var).or_default().push(self.count);
+                }
+                if let Stmt::Assign { value, .. } | Stmt::Effect { value, .. } = statement {
+                    self.runs.entry(*value).or_default().push(self.count);
+                }
+            }
+            for list in super::block_order::lists(node) {
+                self.read(tree, list);
+            }
+        }
+    }
+
+    /// Whether each copy of `call` in the text stands behind a write of
+    /// `var`, with no other copy of the call in between when `near`.
+    fn written_before(&self, var: VarIx, call: ValueId, near: bool) -> bool {
+        let (Some(writes), Some(calls)) = (self.writes.get(&var), self.runs.get(&call)) else {
+            return false;
+        };
+        let mut from = 0;
+        calls.iter().all(|&call| {
+            let set = writes.iter().any(|&at| from < at && at < call);
+            if near {
+                from = call;
+            }
+            set
+        })
+    }
 }
 
 /// Where `function` computes each value: its block, and the position there.
@@ -194,6 +248,8 @@ fn pointee(ty: &str) -> Option<u16> {
 
 impl<'a> Text<'a> {
     pub fn new(function: &'a Function, emitted: &'a Emitted) -> Self {
+        let mut order = Order::default();
+        order.read(&emitted.tree, &emitted.tree.nodes);
         Self {
             function,
             tree: &emitted.tree,
@@ -202,6 +258,7 @@ impl<'a> Text<'a> {
             params_shown: &emitted.params_shown,
             places: places(function),
             dominators: Ancestry::new(function.blocks.iter().map(|block| block.idom).collect()),
+            order,
         }
     }
 
@@ -284,7 +341,7 @@ impl<'a> Text<'a> {
         let info = self.tree.vars.get(var as usize)?;
         let number = *self.var_numbers.get(var as usize)?;
         let declared = self.var_types.get(var as usize)?.as_deref()?;
-        if info.web || number == 0 || !self.set_before(id, call) {
+        if info.web || number == 0 || !self.set_before(id, var, call) {
             return None;
         }
         whole(declared).map(|converted| Held::Named {
@@ -297,18 +354,20 @@ impl<'a> Text<'a> {
 
     /// Whether the text computes `id` on every way to `call`, before it. A
     /// recorded value is no operand of the call, so a pass that computes a
-    /// value closer to its readers (`loop_steps`) does not count the call as
+    /// value closer to its readers (`loop_steps`), or writes it to `var` only
+    /// when what it is made from is overwritten, does not count the call as
     /// one of them.
-    fn set_before(&self, id: ValueId, call: ValueId) -> bool {
+    fn set_before(&self, id: ValueId, var: VarIx, call: ValueId) -> bool {
         let place = |id: ValueId| self.places.get(id as usize).copied().flatten();
         let (Some(set), Some(at)) = (place(id), place(call)) else {
             return false;
         };
         if set.0 == at.0 {
-            set.1 < at.1
-        } else {
-            self.dominators.is_ancestor(set.0, at.0)
+            return set.1 < at.1 && self.order.written_before(var, call, true);
         }
+        // A call that is part of a later statement has no place of its own.
+        self.dominators.is_ancestor(set.0, at.0)
+            && (!self.order.runs.contains_key(&call) || self.order.written_before(var, call, false))
     }
 
     /// What each protected call recorded, described: by call instruction
