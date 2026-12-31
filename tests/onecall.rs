@@ -2496,6 +2496,81 @@ fn a_landing_pad_names_no_variable_that_a_call_to_it_finds_unset() {
     assert!(pad.contains("drop_pair(2, (uint32_t)rbp)"), "{kept}");
 }
 
+/// `tests/fixtures/handed_values` (see its README): where a catch handler
+/// goes back into the body, a register the handler wrote, or that the body
+/// changed between the calls that throw, has a name of its own from there
+/// on. The body's lines, the pads and the handlers behind read that name.
+#[test]
+fn a_register_a_catch_handler_hands_back_has_a_name_of_its_own() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handed_values/handed.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-handed-values", &bytes);
+    // The body up to the place a handler goes on at, the name there, the
+    // body behind, and the routines.
+    let parts = |address: &str, before: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let (body, pads) = text.split_once("\n}\n").unwrap();
+        let (front, rest) = body.split_once(" = __handed_rbx(0x").unwrap();
+        let (target, rest) = rest.split_once(", ").unwrap();
+        let (value, behind) = rest.split_once(");").unwrap();
+        assert_eq!(value, before, "{text}");
+        let name = front.rsplit(' ').next().unwrap().to_owned();
+        assert!(
+            !behind.contains(&format!("({before})")) && !behind.contains(&format!(" {before};")),
+            "{text}"
+        );
+        let end = format!("__continue_in_body(0x{target});");
+        assert!(pads.contains(&end), "{text}");
+        (name, behind.to_owned(), pads.to_owned())
+    };
+    // `drop` and the return read what `load(b)` gave when `may(1)` threw,
+    // and so does the cleanup of `may(2)`.
+    for (address, before) in [("0x6a0", "v1"), ("0x740", "rdi")] {
+        let (name, behind, pads) = parts(address, before);
+        assert!(behind.contains(&format!("drop({name});")), "{behind}");
+        assert!(behind.contains(&format!("return {name};")), "{behind}");
+        assert!(pads.contains(&format!("drop({name})")), "{pads}");
+        assert!(!pads.contains(&format!("drop({before})")), "{pads}");
+        assert!(pads.contains("); // rbx = v"), "{pads}");
+    }
+    let (name, behind, pads) = parts("0x6f0", "v1");
+    assert!(behind.contains(&format!("return {name};")), "{behind}");
+    assert!(pads.contains(&format!("drop({name})")), "{pads}");
+    // The handler of `between` writes no register, so it lists none.
+    let (name, behind, pads) = parts("0x7d0", "v1");
+    assert!(behind.contains(&format!("drop({name});")), "{behind}");
+    assert!(behind.contains(&format!("return {name};")), "{behind}");
+    assert!(!pads.contains("// rbx"), "{pads}");
+
+    let text = |address: &str| {
+        let answer = cold.cold("decompile", &[address, "--quiet"]);
+        settled(&answer);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    // The way back to the top of the loop: the first call of the loop finds
+    // `load(a)` or what the handler loaded.
+    let again = text("0x790");
+    let (body, pads) = again.split_once("\n}\n").unwrap();
+    assert!(body.contains("return __handed_rbx(0x"), "{again}");
+    assert!(!pads.contains("drop(v1)"), "{again}");
+    // The throw of `may(2)` goes on at the last call without the sum the
+    // text names behind `may(2)`.
+    let bypassed = text("0x820");
+    let (body, _) = bypassed.split_once("\n}\n").unwrap();
+    let (tried, behind) = body.split_once("} catch (").unwrap();
+    let (front, _) = tried.split_once(" = (uint32_t)(v1 + 1);\n").unwrap();
+    assert!(front.contains("may(2);"), "{bypassed}");
+    assert!(behind.contains("may((uint32_t)(v1 + 1));"), "{bypassed}");
+    // Nothing the body reads differs.
+    let same = text("0x870");
+    assert!(!same.contains("__handed_"), "{same}");
+    assert!(same.contains("__continue_in_body(0x"), "{same}");
+}
+
 /// `tests/fixtures/pushed_args` (see its README): the unwinder pops the
 /// stack arguments a call pushed before it enters the call's landing pad,
 /// so a pad addresses the frame objects of its function from the stack
