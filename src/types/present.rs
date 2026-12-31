@@ -3892,9 +3892,9 @@ impl Context<'_> {
     /// x64 returns a class from a member function (one whose first
     /// parameter is `this`) always in memory, its pointer after `this`; a
     /// free function's one of other than 1, 2, 4 or 8 bytes, its pointer
-    /// first, while one of those sizes is returned in RAX or not by rules
-    /// (user-declared constructors, private members, bases) a signature
-    /// does not state; under __vectorcall a homogeneous float or vector
+    /// first, and so one of those sizes where the debug information says
+    /// so of the class ([`TypeDef::returned_in_memory`]); elsewhere the rules
+    /// (user-declared constructors, private members, bases) are not stated; under __vectorcall a homogeneous float or vector
     /// aggregate of up to four elements is returned in XMM0 to XMM3, and
     /// which other classes are is not decided. System V returns one of
     /// more than 16 bytes in memory, its pointer first (before `this`),
@@ -3949,7 +3949,11 @@ impl Context<'_> {
                     return Ok(Some(1));
                 }
                 match self.size_of(&stripped) {
-                    Some(1 | 2 | 4 | 8) | None => Err(()),
+                    Some(1 | 2 | 4 | 8) => match self.aggregate(&stripped) {
+                        Some(def) if def.returned_in_memory => Ok(Some(0)),
+                        _ => Err(()),
+                    },
+                    None => Err(()),
                     Some(_) => Ok(Some(0)),
                 }
             }
@@ -14110,6 +14114,7 @@ mod tests {
                 virtual_table: false,
                 other_names: None,
                 pass_by_reference: None,
+                returned_in_memory: false,
                 members_cut: false,
             };
             let value = store::def_to_json(&def, store::DECLARED, &abi, &c::NoTypes, None);

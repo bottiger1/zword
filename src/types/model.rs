@@ -337,6 +337,10 @@ pub struct TypeDef {
     /// `DW_AT_calling_convention` on the type): `Some(true)` by reference
     /// (not trivial for the purpose of calls), `Some(false)` by value.
     pub pass_by_reference: Option<bool>,
+    /// Under Microsoft x64 a function that has no `this` returns the type, a
+    /// class of 1, 2, 4 or 8 bytes, at an address the caller passes. False
+    /// where the debug information does not say so.
+    pub returned_in_memory: bool,
     /// The reader kept only the first [`MAX_MEMBERS`] members or
     /// enumerators: the rest are missing, not absent.
     pub members_cut: bool,
@@ -381,6 +385,7 @@ impl TypeDef {
             virtuals: Vec::new(),
             virtual_table: false,
             pass_by_reference: None,
+            returned_in_memory: false,
             members_cut: false,
         }
     }
