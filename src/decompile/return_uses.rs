@@ -3408,9 +3408,9 @@ pub(crate) fn hardened_second_register(ir: &FunctionIr) -> Option<&'static str> 
 /// and the check writes no result.
 pub(crate) fn second_result_register(ir: &FunctionIr) -> Option<&'static str> {
     let checks = stack_checks(ir);
-    if dedicated_write_with(ir, Register::RDX, true, true, &checks) {
+    if dedicated_write_with(ir, Register::RDX, true, true, &checks, &HashSet::new()) {
         Some("RAX:RDX")
-    } else if dedicated_write_with(ir, Register::ZMM1, true, true, &checks) {
+    } else if dedicated_write_with(ir, Register::ZMM1, true, true, &checks, &HashSet::new()) {
         Some("XMM0:XMM1")
     } else {
         None
@@ -3820,6 +3820,58 @@ fn stack_checks(ir: &FunctionIr) -> HashSet<u64> {
     checks
 }
 
+/// The calls that check the stack cookie before a return (`/GS`): the first
+/// argument is a value loaded in the same block, combined by `xor` with RSP
+/// or RBP. The checking routine leaves RAX as it was
+/// (`calls::keep_checked_results`).
+fn cookie_checks(ir: &FunctionIr) -> HashSet<u64> {
+    let mut found = HashSet::new();
+    for block in &ir.blocks {
+        // How far RCX is on the way: 1 loaded, 2 combined.
+        let mut state = 0;
+        for instruction in block.instructions.iter().filter_map(decoded) {
+            let rcx = instruction.op_count() > 0
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().full_register() == Register::RCX;
+            state = match instruction.mnemonic() {
+                Mnemonic::Mov if rcx && instruction.op1_kind() == OpKind::Memory => 1,
+                Mnemonic::Xor
+                    if rcx
+                        && state == 1
+                        && matches!(instruction.op1_register(), Register::RSP | Register::RBP) =>
+                {
+                    2
+                }
+                Mnemonic::Call => {
+                    if state == 2 && instruction.is_call_near() {
+                        found.insert(instruction.ip());
+                    }
+                    0
+                }
+                _ if rcx => 0,
+                _ => state,
+            };
+        }
+    }
+    found
+}
+
+/// Whether some return hands back a value an instruction wrote to RAX for
+/// that return alone ([`writes_dedicated_result`]) as it stands behind the
+/// check of the stack cookie, which that analysis takes for a call like any
+/// other. A register cleared in one block and returned in another counts.
+pub(crate) fn writes_result_before_the_check(graph: &crate::analysis::FunctionGraph) -> bool {
+    // `xor rcx, rsp` or `xor rcx, rbp`, as MSVC encodes them.
+    if !(graph.blocks.iter().flat_map(|block| &block.instructions))
+        .any(|record| matches!(record.bytes.as_str(), "4833cc" | "4833cd"))
+    {
+        return false;
+    }
+    let ir = &crate::ir::lift_function(graph);
+    let kept = cookie_checks(ir);
+    !kept.is_empty() && dedicated_write_with(ir, Register::RAX, false, true, &HashSet::new(), &kept)
+}
+
 /// Whether some return hands back a value an instruction wrote to RAX or
 /// XMM0 for that return alone, loads included: code compiled from a
 /// function with a result. A function registered with the C runtime as
@@ -3835,24 +3887,26 @@ pub(crate) fn writes_result_for_return(ir: &FunctionIr) -> bool {
 /// register as its destination is a candidate, not only the register
 /// operations listed there.
 fn dedicated_write(ir: &FunctionIr, target: Register, any: bool) -> bool {
-    dedicated_write_with(ir, target, any, true, &HashSet::new())
+    dedicated_write_with(ir, target, any, true, &HashSet::new(), &HashSet::new())
 }
 
 /// [`dedicated_write`] counting any explicit write but a register pop: a
 /// compiler pops into a scratch register to free a stack slot, which
 /// says nothing of a result.
 fn pair_write(ir: &FunctionIr, target: Register) -> bool {
-    dedicated_write_with(ir, target, true, false, &HashSet::new())
+    dedicated_write_with(ir, target, true, false, &HashSet::new(), &HashSet::new())
 }
 
 /// [`dedicated_write`]; `pops`: a register pop is a candidate where any
-/// write is; `checks`: [`stack_checks`].
+/// write is; `checks`: [`stack_checks`]; `kept`: calls that leave
+/// `target` as it was ([`cookie_checks`]).
 fn dedicated_write_with(
     ir: &FunctionIr,
     target: Register,
     any: bool,
     pops: bool,
     checks: &HashSet<u64>,
+    kept: &HashSet<u64>,
 ) -> bool {
     let vector = target.is_zmm();
     let hardening = hardening_zeroes(ir);
@@ -3865,6 +3919,7 @@ fn dedicated_write_with(
         candidate: bool,
         writes_flags: bool,
         reads_flags: bool,
+        zeroes: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum End {
@@ -3916,6 +3971,10 @@ fn dedicated_write_with(
             }
             step.writes_flags = instruction.rflags_modified() != 0;
             step.reads_flags = instruction.rflags_read() != 0;
+            step.zeroes = instruction.mnemonic() == Mnemonic::Xor
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register() == instruction.op1_register();
             match instruction.flow_control() {
                 FlowControl::Next => {}
                 FlowControl::Return => end = End::Return,
@@ -3928,6 +3987,7 @@ fn dedicated_write_with(
                 }
                 // A call may read AL (a variadic callee) and leaves RAX
                 // what the callee returns.
+                FlowControl::Call if kept.contains(&insn.address) => step = Step::default(),
                 FlowControl::Call | FlowControl::IndirectCall => {
                     step.reads = !checks.contains(&insn.address);
                     step.writes = true;
@@ -4106,9 +4166,9 @@ fn dedicated_write_with(
             if through(after, live_out(index, &live_in)) {
                 continue;
             }
-            if step.writes_flags
-                && (ends[index] != End::Return || after.iter().any(|step| step.reads_flags))
-            {
+            // Nothing tests the flags of a cleared register behind its block.
+            let falls = ends[index] != End::Return && !(step.zeroes && !kept.is_empty());
+            if step.writes_flags && (falls || after.iter().any(|step| step.reads_flags)) {
                 continue;
             }
             let reached = !after.iter().any(|step| step.writes)

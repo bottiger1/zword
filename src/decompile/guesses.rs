@@ -19,7 +19,11 @@
 //!   `uint64_t` or `double`); its returns drop the `/*?*/`, and under
 //!   `void` give nothing (`unread_text::drop_results`: a call stays as a
 //!   statement, another value as a comment, `return /*~ v1 */;`). Such a type rests on the callers alone: it is no signature to
-//!   hook or detour the function with.
+//!   hook or detour the function with. A value set for the return ahead of
+//!   the check of the stack cookie (`mov eax, 1; ..; call
+//!   __security_check_cookie`) is no leftover: such a function is declared
+//!   `uint64_t /*~*/` where the callers' answer or a likely void would give
+//!   `void`.
 //! - likely void: a function declared `uint64_t` that returns on some path
 //!   with no value (`return;`: the return register holds its entry value
 //!   or an unknown one there) and returns no constant on any other is
@@ -579,12 +583,18 @@ fn rewrite(
         seen(lines, Step::Rewrite);
         super::low_lane::numbers(lines);
         seen(lines, Step::Rewrite);
+        let sets_result = stack.is_some_and(|stack| stack.sets_result);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
         seen(lines, Step::Rewrite);
-        guesses.add(Candidate::InferredReturn, inferred_return(lines));
+        guesses.add(
+            Candidate::InferredReturn,
+            inferred_return(lines, sets_result),
+        );
         seen(lines, Step::Rewrite);
-        guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        if !sets_result {
+            guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        }
         seen(lines, Step::Rewrite);
         guesses.add(Candidate::ByteResult, byte_result(lines));
         seen(lines, Step::Rewrite);
@@ -2546,9 +2556,16 @@ pub(super) fn commentable(expression: &str) -> bool {
         })
 }
 
+/// Starts the line that says what a return type rests on.
+const RETURN_TYPE: &str = "// return type: ";
+
+/// What that line says of a value the default view takes for a possible
+/// leftover, as the check of the stack cookie stands before the return.
+const SET_FOR_RETURN: &str = "unknown (RAX set for the return, before the stack-cookie check";
+
 /// The inferred-return-type guess on the whole function `lines`: 1 when
-/// made.
-fn inferred_return(lines: &mut Vec<String>) -> usize {
+/// made. `sets_result`: [`super::stack_floor::StackFacts::sets_result`].
+fn inferred_return(lines: &mut Vec<String>, sets_result: bool) -> usize {
     let Some(at) = declaration(lines) else {
         return 0;
     };
@@ -2563,16 +2580,27 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     if rest.starts_with("zw_") {
         return 0;
     }
-    let Some(ty) = return_type_line(&lines[..at])
-        .and_then(|line| line.strip_prefix("inferred "))
-        .and_then(|inferred| inferred.split(' ').next())
-    else {
-        return 0;
-    };
     // The returns show RAX: under a number they stay marked.
     let integer = ["uint64_t ", "int64_t ", "uint32_t ", "int32_t "]
         .iter()
         .any(|shown| rest.starts_with(shown));
+    let Some(line) = return_type_line(&lines[..at]) else {
+        return 0;
+    };
+    // What the code set for the return alone is no leftover, whether or not a
+    // caller in the image reads it.
+    let left_over = format!("; {}", super::left_over::EVIDENCE);
+    let set = (line.strip_prefix("inferred void ("))
+        .or(line
+            .strip_prefix("unknown (")
+            .filter(|why| why.contains(&left_over)))
+        .filter(|_| sets_result && integer)
+        .map(|why| format!("{SET_FOR_RETURN}; {}", why.replacen(&left_over, "", 1)));
+    let Some(ty) = (set.as_ref().map(|_| "integer"))
+        .or_else(|| line.strip_prefix("inferred ")?.split(' ').next())
+    else {
+        return 0;
+    };
     let ty = match ty {
         "void" => "void",
         "integer" => "uint64_t",
@@ -2612,8 +2640,10 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
         let found = returns(line);
         let mut text = line.clone();
         for (returned, range) in found.into_iter().rev() {
-            let Returned::Value(expression) = returned else {
-                continue;
+            let expression = match returned {
+                Returned::Value(expression) => expression,
+                Returned::Constant if set.is_some() => line[range.clone()].trim(),
+                _ => continue,
             };
             let Some(value) = expression.strip_prefix(UNCLAIMED) else {
                 continue;
@@ -2634,6 +2664,11 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     }
     lines[at] = format!("{ty} {MARKER} {}", &rest[name..]);
     lines[at + 1..at + 1 + end].clone_from_slice(&body);
+    if let Some(why) = set
+        && let Some(line) = (lines[..at].iter_mut()).find(|line| line.starts_with(RETURN_TYPE))
+    {
+        *line = format!("{RETURN_TYPE}{why}");
+    }
     1
 }
 
@@ -2738,9 +2773,7 @@ pub(super) fn without_notes(expression: &str) -> String {
 /// What the header `lines` before a declaration say of the return type.
 /// The structs the text defines may stand between.
 fn return_type_line(lines: &[String]) -> Option<&str> {
-    lines
-        .iter()
-        .find_map(|line| line.strip_prefix("// return type: "))
+    lines.iter().find_map(|line| line.strip_prefix(RETURN_TYPE))
 }
 
 /// The likely-void guess on the whole function `lines`: 1 when made.

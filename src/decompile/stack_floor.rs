@@ -120,6 +120,10 @@ pub struct StackFacts {
     /// anything of one: that code reads the frame as it is when a load
     /// faults or a call throws.
     pub guarded: bool,
+    /// Whether some return hands back a value the code set for it alone,
+    /// seen past the check of the stack cookie
+    /// ([`super::return_uses::writes_result_before_the_check`]).
+    pub sets_result: bool,
 }
 
 impl StackFacts {
@@ -252,6 +256,8 @@ pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
         ..StackFacts::default()
     };
     facts.lowest = walk(graph, Some(&mut facts))?;
+    facts.sets_result =
+        facts.microsoft && super::return_uses::writes_result_before_the_check(graph);
     Some(facts)
 }
 
