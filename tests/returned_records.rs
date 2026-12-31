@@ -88,6 +88,57 @@ fn what_is_no_integer_is_not_converted() {
     }
 }
 
+/// A union, and a class with an empty base, of nothing but `float`s and
+/// `double`s comes back in XMM0, and a number is the bits of the structure
+/// only as it is: `(uint32_t)(a * 5.0f)` converts it.
+#[test]
+fn a_number_is_not_converted_on_its_way_into_a_structure() {
+    for image in [
+        "returned_records/lanes_o1.so",
+        "returned_records/lanes_o2.so",
+    ] {
+        for (function, record, number) in [
+            ("q1", "struct Dist", "a * 5.0f"),
+            ("q2", "union Num", "(double)a"),
+            ("q3", "union Lanes", "a + a"),
+        ] {
+            let text = &typed(image, &[function])[0];
+            assert!(
+                text.contains(&format!("return __builtin_bit_cast({record}, {number});")),
+                "{image}\n{text}"
+            );
+        }
+        for function in ["q4", "q6", "q7", "q8", "q9", "q10", "q12"] {
+            let text = &typed(image, &[function])[0];
+            for member in ["->v", "->d", "->f", "->a", "->m", "->u.f", "[0]"] {
+                for cast in ["(uint32_t)", "(uint64_t)"] {
+                    assert!(
+                        !text.contains(&format!("{cast}(a{member}"))
+                            && !text.contains(&format!("{cast}a{member}")),
+                        "{image}\n{text}"
+                    );
+                }
+            }
+        }
+        // `__m64`, and `int[2]`, which the types do not tell from one.
+        for function in ["q8", "q9", "q11"] {
+            let text = &typed(image, &[function])[0];
+            assert!(!text.contains("__builtin_bit_cast"), "{image}\n{text}");
+        }
+        for (function, record) in [
+            ("q5", "union Word"),
+            ("q12", "struct Deep"),
+            ("p2", "struct P2"),
+        ] {
+            let text = &typed(image, &[function])[0].replace("/*?*/ ", "");
+            assert!(
+                text.contains(&format!("return __builtin_bit_cast({record}, ")),
+                "{image}\n{text}"
+            );
+        }
+    }
+}
+
 /// `raised(halved(number, count), 1)`: the result of the inner call is the
 /// `float` the outer one takes, whatever variable holds it.
 #[test]

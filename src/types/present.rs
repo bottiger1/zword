@@ -549,9 +549,9 @@ struct Context<'a> {
     /// RAX under an x86-64 convention, once the header shows it: a
     /// `return` converts its value to that width.
     integer_result: Option<u64>,
-    /// The structure the shown header returns in RAX, and its bytes
+    /// The structure the shown header returns in one register
     /// ([`Self::struct_result`]).
-    struct_result: Option<(String, u64)>,
+    struct_result: Option<bytes::StructResult>,
     /// The same of a pointer too.
     register_result: Option<u64>,
     /// Every line of the function, as stored, or those of the page.
@@ -2261,7 +2261,6 @@ fn apply_under(
                 &mut line_edits,
             );
             context.bool_return(&line.text, &mut line_edits);
-            context.struct_return(line, &mut line_edits);
             if !(context.void_calls.is_empty() && context.float_calls.is_empty())
                 && !context.byte_returned(&line.text, &line_edits)
             {
@@ -2287,6 +2286,7 @@ fn apply_under(
             }
             context.returned_members(&line.text, &members, &mut line_edits);
             context.system_v_arguments(&line.text, &members, &mut line_edits);
+            context.struct_return(line, &mut line_edits);
         }
         context.apart(&line.text, &mut line_edits);
         places.push(context.places.take());
