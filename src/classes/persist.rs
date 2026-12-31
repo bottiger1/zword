@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 7;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 7;
+pub const CALLS_VERSION: u32 = 8;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -732,7 +732,8 @@ pub struct CallsRecord {
     pub unresolved: Vec<(u64, usize)>,
     pub truncated: bool,
     /// `Class::slot_N` names of the slot functions the tables do not name
-    /// that the function's pseudocode calls, by address.
+    /// that the function's pseudocode calls, by address, as the text shows
+    /// them (`present::called_name`).
     pub slot_names: Vec<(u64, String)>,
     /// Parameters a virtual call's object is, whose class every caller
     /// gives (`virtual_calls::Basis::Callers`), by parameter.

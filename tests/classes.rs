@@ -1980,3 +1980,56 @@ fn a_function_inherited_from_a_base_without_a_vtable_is_named_after_it() {
         );
     }
 }
+
+/// `tests/fixtures/base_names/calls.cpp`: `count` calls `Shape::sides`, whose
+/// class has no vtable in the image, and `Pet::legs`, whose class has one that
+/// holds it. The first name is a guess and marked so in both views; the text of
+/// `Shape::sides` itself has the line that says why.
+#[test]
+fn a_call_marks_the_name_after_an_inferred_base() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base_names/calls.so");
+    let path = path.to_str().unwrap();
+    let scratch = fixtures::Scratch::new("classes-base-calls");
+    let root = scratch.0.join("store");
+    for view in [&[][..], &["--readable"]] {
+        let mut arguments = vec!["decompile", path, "0x10a0"];
+        arguments.extend(view);
+        let answer = zword(&root, &arguments);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains("Shape::slot_1/*~*/("), "{text}");
+        assert!(text.contains("Pet::slot_1("), "{text}");
+        assert_eq!(answer["classes"]["inherited_names"], 1, "{answer}");
+        assert_eq!(
+            text.contains("name after an inferred base 1"),
+            !view.is_empty(),
+            "{text}"
+        );
+        let mut arguments = vec!["decompile", path, "0x10d0"];
+        arguments.extend(view);
+        let answer = zword(&root, &arguments);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains(" Shape::slot_1("), "{text}");
+        assert!(text.contains("or the same code of Square, Round"), "{text}");
+    }
+}
+
+/// `tests/fixtures/base_names/folded.cpp`, linked by MSVC and by gold: `area`
+/// of `Square` and of `Round` is one function, and pure in `Shape`. `measure`
+/// calls it by that function's name, which must not state `Shape` as a fact.
+#[test]
+fn a_call_of_a_folded_override_marks_the_name_of_the_base() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base_names");
+    let scratch = fixtures::Scratch::new("classes-base-folded");
+    let root = scratch.0.join("store");
+    for (file, measure) in [("folded.dll", "0x180001080"), ("folded.so", "0x530")] {
+        let path = directory.join(file);
+        for view in [&[][..], &["--readable"]] {
+            let mut arguments = vec!["decompile", path.to_str().unwrap(), measure];
+            arguments.extend(view);
+            let answer = zword(&root, &arguments);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(!text.contains("Shape::slot_0("), "{text}");
+            assert!(text.contains("Shape::slot_0/*~*/("), "{text}");
+        }
+    }
+}

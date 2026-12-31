@@ -185,6 +185,10 @@ pub enum Candidate {
     /// A virtual call named by the slot function of its object's static
     /// type (no class known exactly).
     VirtualTarget,
+    /// A callee named after a base that classes may have it from, or whose
+    /// overrides may only have the same code (`classes::Naming::Base`). The
+    /// default text has this mark too.
+    InheritedName,
     /// The function's frame as one structure local, its objects members
     /// (`stack_objects`).
     StackFrame,
@@ -221,7 +225,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -233,6 +237,7 @@ impl Candidate {
         Self::CountedLoop,
         Self::IntArgument,
         Self::VirtualTarget,
+        Self::InheritedName,
         Self::StackFrame,
         Self::LibraryName,
         Self::LeftoverArgument,
@@ -260,6 +265,7 @@ impl Candidate {
             Self::CountedLoop => "counted_loop",
             Self::IntArgument => "int_argument",
             Self::VirtualTarget => "virtual_target",
+            Self::InheritedName => "inherited_name",
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
             Self::LeftoverArgument => "leftover_argument",
@@ -288,6 +294,7 @@ impl Candidate {
             Self::CountedLoop => "counted loop",
             Self::IntArgument => "int argument",
             Self::VirtualTarget => "virtual call target",
+            Self::InheritedName => "name after an inferred base",
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
             Self::LeftoverArgument => "left over argument",

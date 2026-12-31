@@ -79,6 +79,10 @@ const NOTE: &str = "Virtual calls resolved from the class model (RTTI, vtables) 
     constructor called on it); otherwise it is a static type and an override in a derived \
     class may run instead (listed as overriders). Pass classes false for the answer without them.";
 
+const INHERITED_NOTE: &str = "Class::slot_N/*~*/ names a function after a base class that several \
+    classes may have it from; it may also be functions of those classes with the same code. \
+    Decompile the function for the classes.";
+
 /// Add class facts to a one-call answer. `shape` turns the full answer
 /// into the requested detail.
 /// With `readable` (the `--readable` view), the class layer also types
@@ -285,6 +289,19 @@ fn short_name(index: &FunctionIndex, address: u64, macho: bool) -> Option<String
         return None;
     }
     Some(name.name.to_owned())
+}
+
+/// The name the text of the function at `entry` gives the slot function at
+/// `address`, which has none of its own. A name after an inferred base has the
+/// mark of a guess, `Shape::slot_1/*~*/`, in every view: the line that says
+/// what it rests on is only before the function itself, whose own name in its
+/// text needs no mark.
+fn called_name(model: &ClassModel, entry: u64, address: u64) -> Option<String> {
+    let mut name = model.function_name(address)?;
+    if address != entry && matches!(model.naming(address)?, super::Naming::Base(..)) {
+        name.push_str(crate::decompile::guesses::MARKER);
+    }
+    Some(name)
 }
 
 /// The name a resolved call shows, and whether the slot is pure.
@@ -2294,7 +2311,7 @@ fn compute_record(
                     continue;
                 }
                 if !slot_names.contains_key(&address)
-                    && let Some(name) = model.function_name(address)
+                    && let Some(name) = called_name(&model, entry, address)
                 {
                     slot_names.insert(address, name);
                 }
@@ -2398,7 +2415,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
     // What the other layers show, before this one changes it.
     let before = texts.clone();
     let mut changed = BTreeSet::new();
-    let mut virtual_guesses = 0usize;
+    let mut name_guesses = [0usize; 2];
     let mut value = virtual_layer(
         session,
         answer,
@@ -2407,7 +2424,7 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         &lines,
         &mut texts,
         &mut changed,
-        readable.then_some(&mut virtual_guesses),
+        readable.then_some(&mut name_guesses),
     );
     // The declaration, typed from the function's own mangled symbol.
     let rewritten = changed.len();
@@ -2516,13 +2533,18 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         }
         assumed = found.assumed;
     }
-    if virtual_guesses > 0
+    if name_guesses != [0, 0]
         && let Some(value) = value.as_mut()
     {
         let mut guesses = crate::decompile::guesses::Guesses::from_json(&value["readable"]);
+        let [virtual_calls, inherited] = name_guesses;
         guesses.add(
             crate::decompile::guesses::Candidate::VirtualTarget,
-            virtual_guesses,
+            virtual_calls,
+        );
+        guesses.add(
+            crate::decompile::guesses::Candidate::InheritedName,
+            inherited,
         );
         value["readable"] = guesses.candidates_json();
     }
@@ -2979,7 +3001,8 @@ pub(super) fn own_slot_call(
 
 /// The virtual calls and slot-function names of the returned lines, written
 /// into `texts`; `None` when the class model adds nothing to this page.
-/// `readable` counts the `--readable` guesses made, in that view.
+/// `readable` counts the `--readable` guesses made, in that view: virtual
+/// calls, and names after an inferred base.
 #[allow(clippy::too_many_arguments)]
 fn virtual_layer(
     session: &Session<'_>,
@@ -2989,7 +3012,7 @@ fn virtual_layer(
     lines: &[crate::decompile::SourceLine],
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
-    mut readable: Option<&mut usize>,
+    mut readable: Option<&mut [usize; 2]>,
 ) -> Option<Value> {
     // Cheap exit: no indirect call and no unnamed call on the page. Lines
     // without call-site evidence (a sweep's decompilation) are searched
@@ -3038,7 +3061,7 @@ fn virtual_layer(
         }
         record = Arc::new(CallsRecord::default());
         let model = &model;
-        Box::new(move |address| model.function_name(address))
+        Box::new(move |address| called_name(model, entry, address))
     };
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();
@@ -3054,6 +3077,7 @@ fn virtual_layer(
     let mut rows = Vec::new();
     let mut shown = BTreeSet::new();
     let mut substitutions = 0usize;
+    let mut inherited = 0usize;
     for (position, line) in lines.iter().enumerate() {
         let sites = line
             .call_sites
@@ -3107,7 +3131,7 @@ fn virtual_layer(
                 Some(replaced) => {
                     *text = replaced;
                     if !exact && let Some(guessed) = readable.as_deref_mut() {
-                        *guessed += 1;
+                        guessed[0] += 1;
                     }
                     // The name is the static type's slot function: say so
                     // when a derived class overrides it, so the line does
@@ -3169,6 +3193,9 @@ fn virtual_layer(
                 };
                 out.replace_range(start..end, &name);
                 substitutions += 1;
+                if name.ends_with(crate::decompile::guesses::MARKER) {
+                    inherited += 1;
+                }
             }
             if out != line.text {
                 *text = out;
@@ -3185,6 +3212,13 @@ fn virtual_layer(
         "substitutions": substitutions,
         "note": NOTE,
     });
+    if inherited > 0 {
+        value["inherited_names"] = json!(inherited);
+        value["inherited_names_note"] = json!(INHERITED_NOTE);
+        if let Some(guessed) = readable {
+            guessed[1] += inherited;
+        }
+    }
     let unresolved: Vec<Value> = record
         .unresolved
         .iter()

@@ -3,9 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
-};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
 use super::{Abi, ClassModel, Data, SlotTarget};
 use crate::image::Image;
