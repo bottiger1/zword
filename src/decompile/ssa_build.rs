@@ -4101,8 +4101,6 @@ struct Builder<'a> {
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
-    /// The values at each of `BuildOptions::handler_entries`, by its index.
-    handed: Vec<(usize, ValueId)>,
     /// The call value the current instruction emitted.
     last_call: Option<ValueId>,
 }
@@ -4214,7 +4212,6 @@ impl<'a> Builder<'a> {
             unknown_values: HashMap::new(),
             deferred: Vec::new(),
             pushed: Vec::new(),
-            handed: Vec::new(),
             last_call: None,
             cfg,
         }
@@ -5167,7 +5164,6 @@ impl<'a> Builder<'a> {
                 held.class,
                 Basis::Derived,
             )?;
-            self.handed.push((entry, handed.id));
             self.push_definition(var, Reach::Value(handed.id));
         }
         Ok(())
@@ -5177,7 +5173,7 @@ impl<'a> Builder<'a> {
     /// every way: no routine that goes on there writes the register, and it
     /// holds the same at each call whose exception leads there.
     fn drop_kept_registers(&mut self) -> Result<(), LimitHit> {
-        if self.handed.is_empty() {
+        if self.options.handler_entries.is_empty() {
             return Ok(());
         }
         let argument = |function: &Function, id: ValueId| match &function.values[id as usize].op {
@@ -5200,25 +5196,27 @@ impl<'a> Builder<'a> {
                 recorded.insert(insn.address, held.collect());
             }
         }
-        let register = |function: &Function, id: ValueId| match &function.values[id as usize].op {
+        let handed = |function: &Function, id: ValueId| match &function.values[id as usize].op {
             Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
-                Some(IntrinsicDef::Handed { var, .. }) => Some(*var),
+                Some(&IntrinsicDef::Handed { at, var }) => Some((at, var)),
                 _ => None,
             },
             _ => None,
         };
         let reached: HashSet<u64> = (self.function.insns.iter().map(|insn| insn.address)).collect();
         let mut kept: Vec<(usize, ValueId)> = Vec::new();
-        for &(entry, id) in &self.handed {
-            let Some(var) = register(&self.function, id) else {
+        for id in 0..self.function.values.len() as ValueId {
+            let Some((at, var)) = handed(&self.function, id) else {
                 continue;
             };
-            let entry_of = &self.options.handler_entries[entry];
-            let root = match &self.function.vars[usize::from(var)].variable {
-                Variable::Register { root } => root,
-                _ => continue,
+            let entries = &self.options.handler_entries;
+            let Some(entry) = entries.iter().position(|entry| entry.address == at) else {
+                continue;
             };
-            if entry_of.calls.is_some() && !entry_of.writes(root) {
+            let Variable::Register { root } = &self.function.vars[usize::from(var)].variable else {
+                continue;
+            };
+            if entries[entry].calls.is_some() && !entries[entry].writes(root) {
                 kept.push((entry, id));
             }
         }
@@ -5277,7 +5275,7 @@ impl<'a> Builder<'a> {
             let before = kept.len();
             let mut work = 0u64;
             kept.retain(|&(entry, id)| {
-                let var = register(&self.function, id);
+                let var = handed(&self.function, id).map(|(_, var)| var);
                 let own = find(&same, id);
                 let calls = self.options.handler_entries[entry].calls.as_deref();
                 calls.unwrap_or_default().iter().all(|call| {
