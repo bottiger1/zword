@@ -933,8 +933,11 @@ impl Body {
             let start = end - name.len();
             let before = &text[..start];
             let from = before.rfind(['(', ',']).map_or(0, |at| at + 1);
+            let spelling = before[from..].trim_start();
+            // One its symbol leaves no place for is marked.
+            let spelling = spelling.strip_prefix("/*?*/ ").unwrap_or(spelling);
             self.decls
-                .insert(name.to_owned(), decl_of(&before[from..], pointer_bytes));
+                .insert(name.to_owned(), decl_of(spelling, pointer_bytes));
             self.params.push(name.to_owned());
             let var = self.var(name);
             var.param = Some(position);

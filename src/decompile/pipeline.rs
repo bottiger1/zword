@@ -5789,6 +5789,12 @@ fn native_keeping(
                     summary.returns = summary::Returns::Nothing;
                 }
                 if profile.has_explicit_call_arguments()
+                    && let Some(own) = convention
+                        .and_then(|own| super::calls::own_arguments(&function, own, callees))
+                {
+                    summary::doubt_parameters(&mut summary, own);
+                }
+                if profile.has_explicit_call_arguments()
                     && let Some(own) =
                         convention.and_then(|own| callees.declared_arguments(function.entry, own))
                 {

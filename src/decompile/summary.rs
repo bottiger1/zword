@@ -43,6 +43,10 @@ pub struct Param {
     /// `Medium` for a location the body uses; `Low` for one listed only
     /// because a later location is used.
     pub confidence: Confidence,
+    /// The function's own symbols allow no parameter here: the header marks it
+    /// `/*?*/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub doubtful: bool,
 }
 
 /// Whether returns leave a value of the function's own making in the
@@ -342,6 +346,7 @@ pub fn summarize(
                     place: ParamPlace::Register(var),
                     name: function.var_name(var),
                     confidence: Confidence::Medium,
+                    doubtful: false,
                 });
                 continue;
             }
@@ -362,6 +367,7 @@ pub fn summarize(
                     place: ParamPlace::Register(var),
                     name: function.var_name(var),
                     confidence: Confidence::Low,
+                    doubtful: false,
                 });
                 continue;
             }
@@ -376,6 +382,7 @@ pub fn summarize(
                 place: ParamPlace::Register(var.unwrap_or(VarId::MAX)),
                 name: (*root).to_owned(),
                 confidence,
+                doubtful: false,
             });
         }
         // Stack parameters: slots above the incoming base that the body
@@ -419,6 +426,7 @@ pub fn summarize(
                         place: ParamPlace::Register(read[index].map_or(VarId::MAX, |(var, _)| var)),
                         name: (*root).to_owned(),
                         confidence: Confidence::Low,
+                        doubtful: false,
                     });
                 }
                 for index in 0..stack {
@@ -427,6 +435,7 @@ pub fn summarize(
                         place: ParamPlace::Stack { offset },
                         name: format!("stack_{offset:x}"),
                         confidence: Confidence::Low,
+                        doubtful: false,
                     });
                 }
             }
@@ -462,6 +471,7 @@ pub fn summarize(
                     place: ParamPlace::Register(var),
                     name: (*root).to_owned(),
                     confidence,
+                    doubtful: false,
                 });
             }
         }
@@ -559,6 +569,33 @@ pub fn summarize(
     }
 }
 
+/// Mark the parameters of a System V x86-64 function in registers past the
+/// most its own symbols allow (`CalleeSource::declared_arguments`; none where
+/// its code reads such a register: `calls::own_arguments`). Such a register
+/// is listed because it holds, on some path, what the caller left where a
+/// later call may take an argument, and the text may name it. A function with
+/// stack parameters keeps its list as it is.
+pub(super) fn doubt_parameters(
+    summary: &mut FunctionSummary,
+    own: super::calls::DeclaredArguments,
+) {
+    if summary.convention != Some(CallConvention::SysvAmd64)
+        || (summary.params.iter()).any(|param| matches!(param.place, ParamPlace::Stack { .. }))
+    {
+        return;
+    }
+    let integers = argument_registers(CallConvention::SysvAmd64);
+    let numbers = &super::ssa_build::SYSV_FLOAT_ARGUMENTS;
+    for param in &mut summary.params {
+        let past = |registers: &[&str], most: Option<u8>| {
+            (registers.iter().position(|root| *root == param.name))
+                .zip(most)
+                .is_some_and(|(at, most)| at >= most.into())
+        };
+        param.doubtful = past(integers, own.most) || past(numbers, own.floats_most);
+    }
+}
+
 /// List the integer parameters a System V x86-64 function's own symbols
 /// say it takes (`CalleeSource::declared_arguments`) where its body uses
 /// fewer: a caller passes them all the same.
@@ -588,12 +625,14 @@ pub fn declare_parameters(summary: &mut FunctionSummary, function: &Function, le
                 place: ParamPlace::Stack { offset },
                 name: format!("stack_{offset:x}"),
                 confidence: Confidence::Low,
+                doubtful: false,
             };
         };
         Param {
             place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
             name: (*root).to_owned(),
             confidence: Confidence::Low,
+            doubtful: false,
         }
     });
     let missing: Vec<Param> = missing.collect();

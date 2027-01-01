@@ -1115,6 +1115,9 @@ mod signature {
         stored: Vec<Stored>,
         /// The type of each location as it is printed.
         spelled: Vec<&'a str>,
+        /// The registers after them that the decompiler marks as doubtful
+        /// parameters, as they are printed (`, /*?*/ uint64_t rcx`).
+        doubtful: &'a str,
     }
 
     /// A parameter type the decompiler prints from the code alone, which
@@ -1174,6 +1177,7 @@ mod signature {
             return None;
         }
         let mut at = open;
+        let mut settled = None;
         for (index, token) in params.iter().enumerate() {
             if token.kind != TokenKind::Param {
                 return None;
@@ -1182,6 +1186,14 @@ mod signature {
             let mut before = line.text.get(at..start)?;
             if index > 0 {
                 before = before.strip_prefix(", ")?;
+            }
+            if before.starts_with(super::DOUBTFUL) {
+                settled.get_or_insert(at);
+                at = start.checked_add(token_text(line, token)?.len())?;
+                continue;
+            }
+            if settled.is_some() {
+                return None;
             }
             // `uint64_t a` and `uint32_t *a`.
             let spelled = match before.strip_suffix(' ') {
@@ -1203,6 +1215,9 @@ mod signature {
             names,
             stored,
             spelled: types,
+            doubtful: settled
+                .and_then(|from| line.text.get(from..at))
+                .unwrap_or(""),
         })
     }
 
@@ -1775,6 +1790,7 @@ mod signature {
                     text.push_str(&format!(" /* {} */", parameter.spelled));
                 }
             }
+            text.push_str(header.doubtful);
             text.push_str(") {");
             if text.len() > MAX_HEADER_BYTES {
                 return None;
@@ -1882,6 +1898,13 @@ mod signature {
         header: &Header<'_>,
     ) -> Result<(Vec<Typed>, bool), &'static str> {
         let shown = header.names.len();
+        // The registers the symbol allows end before a doubtful one, however
+        // many of them the function takes: their number does not tell a
+        // static member from one with an object. Where the symbol does
+        // (`const`, a constructor), the object is the class layer's.
+        if !header.doubtful.is_empty() && symbol.scope.is_some() {
+            return Err("object_parameter_unknown");
+        }
         let ambiguous = symbol.scope.is_some()
             && !symbol.is_const
             && symbol.structor.is_none()
@@ -2640,6 +2663,9 @@ fn listed_classes(model: &ClassModel, classes: &[usize]) -> String {
 
 /// Candidate classes a comment names before `and N more`.
 const MAX_NOTED_CANDIDATES: usize = 3;
+
+/// Printed before a parameter the code does not settle.
+const DOUBTFUL: &str = "/*?*/ ";
 
 /// The comment the declaration shows after each parameter whose class is
 /// known, written into `texts`, and the rows of `classes.parameters`:

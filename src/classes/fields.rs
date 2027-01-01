@@ -868,6 +868,13 @@ pub(crate) fn only_comments(mut text: &str) -> bool {
     }
 }
 
+/// The type of a header parameter without the mark of a doubtful one: a
+/// parameter this layer knows an object in is one.
+fn settled(declared: &str) -> &str {
+    let declared = declared.trim_start();
+    declared.strip_prefix("/*?*/ ").unwrap_or(declared)
+}
+
 /// The declaration of the function at `entry` whose first parameter is
 /// `register`, and the type it declares it with.
 fn header(lines: &[SourceLine], entry: u64, register: &str) -> Option<Header> {
@@ -883,7 +890,7 @@ fn header(lines: &[SourceLine], entry: u64, register: &str) -> Option<Header> {
             })?;
     let text = &lines[line].text;
     let open = text[..start].rfind('(')?;
-    let declared = Declared::parse(&text[open + 1..start])?;
+    let declared = Declared::parse(settled(&text[open + 1..start]))?;
     let end = line + 1 + lines[line + 1..].iter().position(|line| line.text == "}")? + 1;
     Some(Header {
         line,
@@ -4206,7 +4213,7 @@ fn parameter_header(lines: &[SourceLine], entry: u64, register: &str) -> Option<
             })?;
     let text = &lines[line].text;
     let open = text[..start].rfind(['(', ','])?;
-    let declared = Declared::parse(&text[open + 1..start])?;
+    let declared = Declared::parse(settled(&text[open + 1..start]))?;
     let end = line + 1 + lines[line + 1..].iter().position(|line| line.text == "}")? + 1;
     Some(Header {
         line,
@@ -4234,7 +4241,7 @@ fn rewrite(
     let declaration = &texts[header.line];
     let place = *identifier_places(declaration, register).first()?;
     let open = declaration[..place].rfind(['(', ',']).map(|at| at + 1)?;
-    if Declared::parse(&declaration[open..place]).as_ref() != Some(&header.declared) {
+    if Declared::parse(settled(&declaration[open..place])).as_ref() != Some(&header.declared) {
         return None;
     }
     let lead = if declaration[open..].starts_with(' ') {

@@ -9515,6 +9515,9 @@ impl Printer<'_> {
             } else {
                 typed.or(inferred.as_deref()).unwrap_or(scalar_type)
             };
+            if param.doubtful {
+                line.text.push_str("/*?*/ ");
+            }
             line.text.push_str(ty);
             if !line.text.ends_with('*') {
                 line.text.push(' ');

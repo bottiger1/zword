@@ -6330,7 +6330,7 @@ fn handed_on_to_variadic(
 /// What the symbols of `function` itself say of its parameters
 /// (`CalleeSource::declared_arguments`), where its own code does not read
 /// an argument register past them.
-fn own_arguments(
+pub(super) fn own_arguments(
     function: &Function,
     convention: CallConvention,
     callees: &dyn CalleeSource,
