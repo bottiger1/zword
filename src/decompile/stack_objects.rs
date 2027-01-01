@@ -110,7 +110,7 @@ fn ident_byte(byte: u8) -> bool {
 }
 
 /// The number at the start of `text` (`0x1c` or `8`) and its length.
-fn number(text: &str) -> Option<(i64, usize)> {
+pub(super) fn number(text: &str) -> Option<(i64, usize)> {
     let (digits, radix, skip) = match text.strip_prefix("0x") {
         Some(rest) => (rest, 16, 2),
         None => (text, 10, 0),
@@ -432,7 +432,7 @@ fn constants_added(rest: &str) -> i64 {
 /// Where the constants `+ N` and `- N` are that are whole terms of the sum
 /// `rest` continues, with their sum: none where something in it binds other
 /// than a sum does.
-fn constant_terms(rest: &str) -> Vec<(std::ops::Range<usize>, i64)> {
+pub(super) fn constant_terms(rest: &str) -> Vec<(std::ops::Range<usize>, i64)> {
     let bytes = rest.as_bytes();
     let mut depth = 0usize;
     let mut found = Vec::new();
@@ -475,7 +475,7 @@ fn constant_terms(rest: &str) -> Vec<(std::ops::Range<usize>, i64)> {
 
 /// Whether the operand at `start..end` is a whole argument with conversions
 /// to pointers before it: `(struct Tag *)(rsp - 0x18)`.
-fn converted_argument(line: &str, start: usize, end: usize) -> bool {
+pub(super) fn converted_argument(line: &str, start: usize, end: usize) -> bool {
     let Some(before) = (line[end..].starts_with(')'))
         .then(|| line[..start].strip_suffix('('))
         .flatten()
@@ -734,7 +734,7 @@ pub(super) fn function_name(line: &str) -> String {
 }
 
 /// Whether some use of the bare register writes it, or takes its address.
-fn register_written(lines: &[String], registers: &[&Occurrence]) -> bool {
+pub(super) fn register_written(lines: &[String], registers: &[&Occurrence]) -> bool {
     registers.iter().any(|occurrence| {
         let after = lines[occurrence.line][occurrence.span.end..].trim_start();
         let before = lines[occurrence.line][..occurrence.span.start].trim_end();

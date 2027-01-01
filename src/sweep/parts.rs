@@ -11,7 +11,9 @@
 //! the view leaves out counts by the record of the rule that does so
 //! (`decompile::private_stores`). Where that is not shown, for whatever
 //! reason, the part keeps its text, as it does when code outside its owner
-//! enters it, or when its text is complete and the owner's is partial. The
+//! enters it, or when its text is complete and the owner's is partial. Such a
+//! text names the bytes of the owner's frame as the owner's text does, where
+//! that declares the frame as a structure (`decompile::owner_frame`). The
 //! store holds both texts whole.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,8 +24,10 @@ use serde_json::{Value, json};
 use super::export::{RowSource, read_row_text};
 use super::view::{Presenter, ReadLayers};
 use crate::decompile::line_trace::Fate;
+use crate::decompile::owner_frame::OwnerFrame;
 use crate::decompile::private_stores::FrameStore;
 use crate::decompile::return_uses::CallerIndex;
+use crate::decompile::stack_floor::StackFacts;
 use crate::decompile::{DecompilationStatus, SourceLine};
 use crate::image::Image;
 use crate::onecall::Session;
@@ -41,6 +45,9 @@ pub(super) struct ShownCode {
     /// A line whose instructions are not all known: an origin cut to its
     /// size bound, or a call that names none.
     unknown: bool,
+    /// The stack of the function, and the frame structure its text has.
+    pub(super) stack: Option<StackFacts>,
+    pub(super) frame: Option<OwnerFrame>,
 }
 
 impl ShownCode {
@@ -169,9 +176,23 @@ impl Parts {
         &self,
         image: &Image,
         address: u64,
-        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+        callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
     ) -> bool {
-        self.shown.contains_key(&address) || self.own_row(image, address, callers).is_some()
+        self.shown.contains_key(&address) || self.frame_row(image, address, callers).is_some()
+    }
+
+    /// The unwind row of the part at `address` with its owner, where no call
+    /// or jump from outside the owner enters it: it runs in the owner's frame
+    /// then, as the row says.
+    fn frame_row(
+        &self,
+        image: &Image,
+        address: u64,
+        callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
+    ) -> Option<(u64, (u64, u64))> {
+        let owner = *self.owners.get(&address)?;
+        let row = (image.unwind_row_range(address)).filter(|row| row.0 == address)?;
+        (callers()?.entered_only_by(owner, row)).then_some((owner, row))
     }
 
     /// The unwind row of the part at `address` with its owner, where nothing
@@ -180,11 +201,12 @@ impl Parts {
         &self,
         image: &Image,
         address: u64,
-        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+        callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
     ) -> Option<(u64, (u64, u64))> {
-        let owner = *self.owners.get(&address)?;
-        let row = (image.unwind_row_range(address)).filter(|row| row.0 == address)?;
-        (callers()?.only_its_own(owner, row)).then_some((owner, row))
+        self.frame_row(image, address, callers.clone())
+            .filter(|&(owner, row)| {
+                callers().is_some_and(|callers| callers.only_its_own(owner, row))
+            })
     }
 
     /// Note what the text of `owner` shows; nothing for another function.
@@ -205,7 +227,7 @@ impl Parts {
         address: u64,
         code: &ShownCode,
         read: impl FnOnce(u64) -> Option<Arc<ShownCode>>,
-        callers: impl FnOnce() -> Option<Arc<CallerIndex>>,
+        callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
     ) -> Option<Place> {
         let (owner, row) = self.own_row(image, address, callers)?;
         let shown = self
@@ -218,6 +240,37 @@ impl Parts {
             status: shown.status.unwrap_or(DecompilationStatus::Partial),
         })
     }
+
+    /// Names the bytes of its owner's frame in the text `lines` of the part at
+    /// `address`, whose own text shows `code`, as the owner's text does
+    /// (`decompile::owner_frame`), for a part that keeps its text. `read` and
+    /// `callers` as for [`Self::printed_in`]. The place of the line this puts
+    /// in.
+    pub(super) fn name_frame(
+        &self,
+        image: &Image,
+        address: u64,
+        code: &ShownCode,
+        lines: &mut Vec<String>,
+        read: impl FnOnce(u64) -> Option<Arc<ShownCode>>,
+        callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
+    ) -> Option<usize> {
+        let (owner, _) = self.frame_row(image, address, callers)?;
+        let depth = image.part_depth(address)?;
+        let shown = (self.shown.get(&owner)?)
+            .get_or_init(|| read(owner))
+            .as_ref()?;
+        let name = owner_name(lines).unwrap_or_else(|| format!("sub_{owner:x}"));
+        (shown.frame.as_ref()?).name_in(lines, depth, code.stack.as_ref()?, &name)
+    }
+}
+
+/// The name of its owner in the text of a part.
+fn owner_name(texts: &[String]) -> Option<String> {
+    texts.iter().find_map(|line| {
+        let (name, _) = line.strip_prefix("// part of ")?.split_once(": ")?;
+        Some(name.to_owned())
+    })
 }
 
 /// Where the code of a part is printed.
@@ -231,12 +284,8 @@ impl Place {
     /// text, which name the owner as the store does. The `// partial:` line of
     /// a partial text stays above it.
     pub(super) fn line(&self, texts: &[String], presenter: &Presenter<'_>) -> String {
-        let named = texts.iter().find_map(|line| {
-            let (name, _) = line.strip_prefix("// part of ")?.split_once(": ")?;
-            Some(name.to_owned())
-        });
         let name = (presenter.annotated_name(self.owner))
-            .or(named)
+            .or_else(|| owner_name(texts))
             .unwrap_or_else(|| format!("sub_{:x}", self.owner));
         let partial = if self.status == DecompilationStatus::Complete {
             ""
@@ -261,22 +310,40 @@ impl Place {
 /// in the view `layers` give, prints the part's code: what the row of an
 /// export has. A second line says how to get the part's own text. `false`
 /// where the answer keeps its text. For an answer `finish_view` made that is
-/// not cut to its page yet.
+/// not cut to its page yet. A part that keeps its text names the bytes of its
+/// owner's frame as the owner's text does ([`Parts::name_frame`]).
 pub fn stand_in(session: &Session<'_>, layers: ReadLayers, answer: &mut Value) -> bool {
-    found_in(session, layers, answer).is_some_and(|(place, line)| {
-        answer["pseudocode"] = json!(format!("{line}\n{OWN_TEXT}\n"));
-        answer["status"] = json!("part");
-        answer["part_of"] = place.json();
-        session.asked_page.replace(None);
-        session.shown_lines.replace(None);
-        true
-    })
+    match found_in(session, layers, answer) {
+        Some(Instead::Line(place, line)) => {
+            answer["pseudocode"] = json!(format!("{line}\n{OWN_TEXT}\n"));
+            answer["status"] = json!("part");
+            answer["part_of"] = place.json();
+            session.asked_page.replace(None);
+            session.shown_lines.replace(None);
+            true
+        }
+        Some(Instead::Text(lines, at)) => {
+            answer["pseudocode"] = json!(lines.join("\n") + "\n");
+            if let Some(shown) = session.shown_lines.borrow_mut().as_mut() {
+                shown.insert(at, 1);
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+/// What stands for the text of a part.
+enum Instead {
+    Line(Place, String),
+    /// The text with the names of the owner's frame, and the line put in.
+    Text(Vec<String>, usize),
 }
 
 /// How the part's own text is asked for.
 const OWN_TEXT: &str = "// the part's own text: --assume-entry (assume_entry: true over MCP)";
 
-fn found_in(session: &Session<'_>, layers: ReadLayers, answer: &Value) -> Option<(Place, String)> {
+fn found_in(session: &Session<'_>, layers: ReadLayers, answer: &Value) -> Option<Instead> {
     if !layers.readable
         || !answer["pseudocode"].is_string()
         || !crate::decompile::guesses::is_whole(answer)
@@ -319,15 +386,17 @@ fn found_in(session: &Session<'_>, layers: ReadLayers, answer: &Value) -> Option
     };
     let (texts, code) = read(address, &own)?;
     let parts = Parts::from(BTreeMap::from([(address, owner)]));
-    let place = parts.printed_in(
-        image,
-        address,
-        &code,
-        |owner| Some(read(owner, &theirs)?.1),
-        || crate::classes::propagate::caller_index(session),
-    )?;
-    let line = place.line(&texts, &presenter);
-    Some((place, line))
+    let callers = || crate::classes::propagate::caller_index(session);
+    let of_owner = |owner| Some(read(owner, &theirs)?.1);
+    let place = parts.printed_in(image, address, &code, of_owner, callers);
+    if let Some(place) = place {
+        let line = place.line(&texts, &presenter);
+        return Some(Instead::Line(place, line));
+    }
+    let text = answer["pseudocode"].as_str()?;
+    let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
+    let at = parts.name_frame(image, address, &code, &mut lines, of_owner, callers)?;
+    Some(Instead::Text(lines, at))
 }
 
 #[cfg(test)]
@@ -339,7 +408,7 @@ mod tests {
             status: Some(status),
             printed: printed.iter().copied().collect(),
             cited: cited.iter().copied().collect(),
-            unknown: false,
+            ..ShownCode::default()
         }
     }
 

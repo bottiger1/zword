@@ -132,6 +132,9 @@ mod once_blocks;
 mod or_chains;
 pub mod origin;
 mod outcomes;
+pub(crate) mod owner_frame;
+#[cfg(test)]
+mod owner_frame_tests;
 pub mod pac;
 mod packed_shifts;
 pub(crate) mod pad_entry;

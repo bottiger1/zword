@@ -1818,16 +1818,17 @@ impl CallerIndex {
             return false;
         };
         rows.iter()
-            .all(|&row| self.entered_from(entry, row, |target| target == entry))
+            .all(|&row| self.entered_from(entry, row, |target, _| target == entry))
     }
 
     /// Whether every direct call and jump to an address from `start` to `end`
-    /// that `open` does not take is in the rows of the function at `entry`.
+    /// is in the rows of the function at `entry`, but for those `open` takes,
+    /// by the address they go to and their own.
     fn entered_from(
         &self,
         entry: u64,
         (start, end): (u64, u64),
-        open: impl Fn(u64) -> bool,
+        open: impl Fn(u64, u64) -> bool,
     ) -> bool {
         // A call is listed by its return address, five bytes past it.
         [(&self.calls, 5), (&self.jumps, 0)]
@@ -1836,7 +1837,8 @@ impl CallerIndex {
                 let from = list.partition_point(|&(target, _)| target < start);
                 let to = list.partition_point(|&(target, _)| target < end);
                 list[from..to].iter().all(|&(target, site)| {
-                    open(target) || self.owner(site.wrapping_sub(back)) == Some(entry)
+                    let site = site.wrapping_sub(back);
+                    open(target, site) || self.owner(site) == Some(entry)
                 })
             })
     }
@@ -1850,7 +1852,36 @@ impl CallerIndex {
             .get(&entry)
             .is_some_and(|rows| rows.contains(&(start, end)))
             && self.taken.get(taken).is_none_or(|&address| address >= end)
-            && self.entered_from(entry, (start, end), |_| false)
+            && self.entered_from(entry, (start, end), |_, _| false)
+    }
+
+    /// Whether no direct call or jump from outside the function at `entry`
+    /// lands in its row from `start` to `end`. Bytes in the middle of an
+    /// instruction of another row are none.
+    pub fn entered_only_by(&self, entry: u64, (start, end): (u64, u64)) -> bool {
+        self.rows_of
+            .get(&entry)
+            .is_some_and(|rows| rows.contains(&(start, end)))
+            && self.entered_from(entry, (start, end), |_, site| self.inside_another(site))
+    }
+
+    /// Whether `address` lies in the middle of an instruction of its unwind
+    /// row, read from the start of that on.
+    fn inside_another(&self, address: u64) -> bool {
+        let at = self.rows.partition_point(|&(start, _, _)| start <= address);
+        let Some(&(start, end, _)) = at.checked_sub(1).and_then(|at| self.rows.get(at)) else {
+            return false;
+        };
+        let Some(bytes) = self.code_at(start).filter(|_| address < end) else {
+            return false;
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+        while decoder.can_decode() && decoder.ip() < address {
+            if decoder.decode().is_invalid() {
+                return false;
+            }
+        }
+        decoder.ip() > address
     }
 
     /// The entry's [`Local`], computed once.

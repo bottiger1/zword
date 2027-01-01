@@ -2,7 +2,8 @@
 //!
 //! `tests/fixtures/part_rows` (see its README): `walk` prints its parts in
 //! `parts.dll`, `start` leaves out what its test decides, and
-//! `reserve` jumps to a cold part in `parts.so`.
+//! `reserve` jumps to a cold part in `parts.so`. `tests/fixtures/owner_frame`
+//! has parts that use the frame of their function.
 
 use std::{
     collections::BTreeMap,
@@ -21,6 +22,7 @@ mod named_exports;
 
 const DLL: &str = "part_rows/parts.dll";
 const ELF: &str = "part_rows/parts.so";
+const FRAMES: &str = "owner_frame/frames.dll";
 
 /// Status, text and details of a row by its address.
 type Rows = BTreeMap<String, (String, String, Value)>;
@@ -209,4 +211,64 @@ fn decompile_names_the_owner_and_how_to_get_the_part_s_text() {
     let text = answer["pseudocode"].as_str().unwrap();
     assert!(text.contains("the queue is misplaced"), "{text}");
     assert_eq!(answer["status"], "complete");
+}
+
+/// The loops of `loop` and `indexed` are parts that keep their text. `p` and
+/// `q` of the source are 0x20 and 0x30 above the stack pointer `loop` and its
+/// part run with.
+#[test]
+fn a_part_names_the_frame_as_the_text_of_its_function_does() {
+    let scratch = fixtures::Scratch::new("part-frame");
+    let (rows, _) = export(&scratch.0, "s", FRAMES, "r.tsv", &["--readable"]);
+    let (owner, part) = (&rows["0x180001150"].1, &rows["0x1800011ed"].1);
+    assert!(
+        part.starts_with("// part of loop: chained unwind record"),
+        "{part}"
+    );
+    let frame = "    struct frame_loop &frame = *(struct frame_loop *)rsp; /*~ the frame of loop, whose text has the structure */";
+    assert_eq!(part.matches(frame).count(), 1, "{part}");
+    assert!(!part.contains("struct frame_loop {"), "{part}");
+    // `take(&q, &p)`, `q.p.y += p.x`, `q.c[2] = i` and `q.a ^= ..`.
+    for (line, offset) in [
+        ("(&frame.obj_48, &frame.obj_58);", 0x30),
+        (" += frame.obj_58.f_0;", 0x20),
+        ("frame.obj_48.f_e = i;", 0x3e),
+        ("frame.obj_48.f_0 = ", 0x30),
+    ] {
+        for text in [owner, part] {
+            assert!(text.contains(line), "{line} ({offset:#x}): {text}");
+        }
+    }
+    let size = "struct frame_loop frame __attribute__((aligned(16))) /*~*/; /*~ 0x78 bytes from rsp - 0x78 */";
+    assert!(owner.contains(size), "{owner}");
+    let code = |text: &str| {
+        let lines = text.lines().filter(|line| !line.starts_with("//"));
+        let code: Vec<&str> = lines.map(|line| line.split("/*").next().unwrap()).collect();
+        code.join("\n")
+    };
+    assert!(!code(part).replace(" *)rsp;", "").contains("rsp"), "{part}");
+
+    // The array `v`, by an index too.
+    let part = &rows["0x180001079"].1;
+    for line in [
+        "(uint64_t)&frame.arr_38 + ",
+        "frame.arr_38[0] = ",
+        "(frame.arr_38, 0x10",
+    ] {
+        assert!(part.contains(line), "{line}: {part}");
+    }
+    assert!(!code(part).replace(" *)rsp;", "").contains("rsp"), "{part}");
+
+    // One text is the row's; the part's own has its addresses, as the
+    // default view does.
+    let ask = |more: &[&str]| named_exports::decompile(&scratch.0, FRAMES, "0x1800011ed", more);
+    let text = |answer: Value| answer["pseudocode"].as_str().unwrap().trim_end().to_owned();
+    assert_eq!(text(ask(&["--readable"])), rows["0x1800011ed"].1.trim_end());
+    for more in [&["--readable", "--assume-entry"][..], &[]] {
+        let own = text(ask(more));
+        assert!(!own.contains("frame."), "{more:?}: {own}");
+        for address in ["(rsp + 0x30, rsp + 0x20", "(rsp + 0x3e) = "] {
+            assert!(own.contains(address), "{more:?}: {own}");
+        }
+    }
 }

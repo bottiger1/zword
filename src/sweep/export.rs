@@ -1478,11 +1478,10 @@ fn write_read_row(
                 .and_then(|opened| opened.as_ref().ok())
                 .is_some_and(|(_, image)| parts.concerns(image, result.address, callers))
         });
-        let (details, texts, code) = read_row_text(&row, presenter, quiet, parts.is_some())?;
+        let (details, mut texts, code) = read_row_text(&row, presenter, quiet, parts.is_some())?;
         if let Some((parts, code)) = parts.zip(code) {
             parts.note(result.address, &code);
-            let opened = presenter.session.kept_image()?;
-            place = opened.as_ref().ok().and_then(|(_, image)| {
+            if let Ok((_, image)) = presenter.session.kept_image()? {
                 let read = |owner| {
                     let pins = crate::classes::fields::sweep_texts(&presenter.session)?;
                     let (pin, graph) = pins.pin(owner)?;
@@ -1494,8 +1493,11 @@ fn write_read_row(
                     };
                     read_row_text(&row, presenter, quiet, true).ok()?.2
                 };
-                parts.printed_in(image, result.address, &code, read, callers)
-            });
+                place = parts.printed_in(image, result.address, &code, read, callers);
+                if place.is_none() {
+                    parts.name_frame(image, result.address, &code, &mut texts, read, callers);
+                }
+            }
         }
         let mut encoded = EncoderWriter::new(&mut body, &STANDARD);
         match &place {
@@ -1677,14 +1679,16 @@ pub(super) fn read_row_text<'a>(
         );
         code = before.zip(trace).and_then(|(before, mut trace)| {
             trace.step(&texts, Step::Rewrite);
-            ShownCode::of(
+            let mut code = ShownCode::of(
                 row,
                 &lines.lines,
                 &before,
                 &trace.fates(),
                 &places,
                 &left_out,
-            )
+            )?;
+            code.stack = stack;
+            Some(code)
         });
         readable = Some(serde_json::json!({
             "guesses": guesses.total(),
@@ -1717,6 +1721,8 @@ pub(super) fn read_row_text<'a>(
     };
     let code = code.map(|mut code| {
         code.status = Some(status);
+        code.frame = (code.stack.as_ref())
+            .and_then(|stack| crate::decompile::owner_frame::OwnerFrame::read(&texts, stack));
         std::sync::Arc::new(code)
     });
     Ok((details, texts, code))

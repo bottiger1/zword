@@ -197,14 +197,14 @@ pub(crate) fn pe_entered_by_call(
     })
 }
 
-/// The saves the code of a `.pdata` row makes, from the unwind record of
-/// the row and those it continues, whose code ran before. All addresses are
-/// RVAs. `None` for records that are damaged or say something not read here.
-pub(crate) fn pe_saves(
+/// The unwind record of a `.pdata` row and those it continues, each with the
+/// begin of its row. `None` for records that are damaged or say something not
+/// read here.
+fn pe_records(
     begin: u64,
     unwind: u64,
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
-) -> Option<Vec<RegisterSave>> {
+) -> Option<Vec<(u64, Record)>> {
     const MAX_CHAIN: usize = 32;
     let mut records = Vec::new();
     let mut next = Some((begin, unwind));
@@ -234,6 +234,46 @@ pub(crate) fn pe_saves(
         next = record.parent;
         records.push((begin, record));
     }
+    Some(records)
+}
+
+/// How far below the entry stack pointer of its function the code of a
+/// `.pdata` row is entered that continues another row: what the rows it
+/// continues allocate and push. `None` where the row continues none, where it
+/// pushes or allocates itself, where the stack pointer is counted from a
+/// frame register, and for records [`pe_saves`] does not read.
+pub(crate) fn pe_part_depth(
+    begin: u64,
+    unwind: u64,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<i64> {
+    let records = pe_records(begin, unwind, read)?;
+    let (own, before) = records.split_first()?;
+    let moves = |(_, operation): &(u64, Operation)| !matches!(operation, Operation::Save(..));
+    if before.is_empty() || own.1.operations.iter().any(moves) {
+        return None;
+    }
+    let mut depth = 0_i64;
+    for (_, operation) in before.iter().flat_map(|(_, record)| &record.operations) {
+        depth = depth.checked_add(match operation {
+            Operation::Push(_) => 8,
+            Operation::Allocate(bytes) => *bytes,
+            Operation::SetFrame => return None,
+            Operation::Save(..) => 0,
+        })?;
+    }
+    Some(depth)
+}
+
+/// The saves the code of a `.pdata` row makes, from the unwind record of
+/// the row and those it continues, whose code ran before. All addresses are
+/// RVAs. `None` for records that are damaged or say something not read here.
+pub(crate) fn pe_saves(
+    begin: u64,
+    unwind: u64,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<RegisterSave>> {
+    let records = pe_records(begin, unwind, read)?;
     let mut saves = Vec::new();
     // Bytes below the entry stack pointer, and where the frame register was
     // set, which the saves are counted from when there is one.
@@ -325,6 +365,33 @@ mod tests {
             pe_saves(0x1040, 0x5100, &read),
             Some(vec![save("rsi", 0, 0x1045)])
         );
+    }
+
+    /// `push rdi; sub rsp,20h`, continued by a row that saves `rsi` in a
+    /// slot, which one without codes continues.
+    #[test]
+    fn a_part_is_entered_below_what_the_rows_before_it_allocate() {
+        let first = vec![1, 6, 2, 0, 6, 0x32, 2, 0x70];
+        let chained = |codes: &[u8], parent: [u32; 3]| {
+            let mut record = vec![0x21, 5, codes.len() as u8 / 2, 0];
+            record.extend(codes);
+            record.extend(parent.iter().flat_map(|word| word.to_le_bytes()));
+            record
+        };
+        let depth = |record: Vec<u8>, first: &[u8]| {
+            let second = chained(&[5, 0x64, 11, 0], [0x1000, 0x1040, 0x5000]);
+            let read = reader([(0x5000, first.to_vec()), (0x5100, second), (0x5200, record)]);
+            pe_part_depth(0x1080, 0x5200, read)
+        };
+        let whole = [0x1000, 0x1040, 0x5000];
+        assert_eq!(depth(chained(&[5, 0x64, 11, 0], whole), &first), Some(0x28));
+        let second = [0x1040, 0x1080, 0x5100];
+        assert_eq!(depth(chained(&[], second), &first), Some(0x28));
+        // No part; one that pushes itself; a frame register.
+        assert_eq!(depth(first.clone(), &first), None);
+        assert_eq!(depth(chained(&[1, 0x60], whole), &first), None);
+        let framed = [1, 8, 4, 0, 8, 0x03, 6, 0x32, 2, 0x70, 0, 0];
+        assert_eq!(depth(chained(&[], whole), &framed), None);
     }
 
     #[test]

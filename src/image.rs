@@ -6575,6 +6575,25 @@ impl Image {
         Some(saves)
     }
 
+    /// How far below the stack pointer its function is entered with the part
+    /// of a function that starts at `address` is entered, in an AMD64 PE image
+    /// ([`crate::register_saves::pe_part_depth`]).
+    pub(crate) fn part_depth(&self, address: u64) -> Option<i64> {
+        if self.info.architecture != "x86_64" || self.info.format != "pe" {
+            return None;
+        }
+        let (base, begin, _, unwind) = self.pe_x64_row(address)?;
+        let read = |rva: u64, length: usize| {
+            let bytes = self
+                .read_mapped_prefix(base.checked_add(rva)?, length)
+                .ok()?
+                .bytes;
+            Some(bytes).filter(|bytes| bytes.len() == length)
+        };
+        (base.checked_add(begin)? == address)
+            .then(|| crate::register_saves::pe_part_depth(begin, unwind, read))?
+    }
+
     /// The exception-directory row of an AMD64 PE image that covers
     /// `address`: the image base, and the RVAs of its begin, its end and its
     /// unwind record.

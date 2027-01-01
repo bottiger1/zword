@@ -420,6 +420,33 @@ fn functions(pieces: &[(u64, Vec<u8>)], rows: &[(u64, u64)]) -> CallerIndex {
     index
 }
 
+/// The function at 0x1000 has a second row at 0x1040, which it jumps to; the
+/// one at 0x1100 is another.
+#[test]
+fn a_row_is_entered_by_others_only_where_an_instruction_goes_there() {
+    let entered = |other: Vec<u8>| {
+        let pieces = [(0, jmp(0x1000, 0x1040).to_vec()), (0x100, other)];
+        let mut index = functions(&pieces, &[]);
+        let rows = [(0x1000, 0x1040), (0x1040, 0x1080), (0x1100, 0x1140)];
+        let row = |(start, end)| {
+            (
+                start,
+                end,
+                Some(if end == 0x1140 { 0x1100 } else { 0x1000 }),
+            )
+        };
+        index.set_rows(rows.map(row).to_vec());
+        assert!(!index.entered_only_by(0x1000, (0x1040, 0x1100)), "no row");
+        !index.entered_only_by(0x1000, (0x1040, 0x1080))
+    };
+    assert!(!entered(vec![0xc3]));
+    assert!(entered(then(&[0x90], &jmp(0x1101, 0x1050))));
+    assert!(entered(then(&[0x90], &call(0x1101, 0x1040))));
+    // The same bytes as the number of `mov rax, imm64`.
+    let number = then(&[0x48, 0xb8], &jmp(0x1102, 0x1050));
+    assert!(!entered(then(&number, &[0, 0, 0, 0xc3])));
+}
+
 /// `bytes` followed by `tail`.
 fn then(bytes: &[u8], tail: &[u8]) -> Vec<u8> {
     [bytes, tail].concat()
