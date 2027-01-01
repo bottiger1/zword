@@ -31,6 +31,10 @@ struct Library {
 
 /// The library, and a store that has its PDB.
 fn library(test: &str) -> Library {
+    library_of(test, "registers")
+}
+
+fn library_of(test: &str, name: &str) -> Library {
     let scratch = fixtures::Scratch::new(&format!("typed-registers-{test}"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_registers");
     let place = |name: &str| {
@@ -39,8 +43,11 @@ fn library(test: &str) -> Library {
         target.to_str().unwrap().to_owned()
     };
     let store = scratch.0.join("store");
-    let dll = place("registers.dll");
-    zword(&store, &["types-load", &dll, &place("registers.pdb")]);
+    let dll = place(&format!("{name}.dll"));
+    zword(
+        &store,
+        &["types-load", &dll, &place(&format!("{name}.pdb"))],
+    );
     Library {
         _scratch: scratch,
         dll,
@@ -169,6 +176,25 @@ fn an_argument_does_not_have_the_name_of_the_next_local() {
 }
 
 /// Each name says what it is and what it stands for in the stored text.
+/// The one local has its name, the other steps twice and has none: what is
+/// known of the one does not rest on the other.
+#[test]
+fn a_register_two_variables_have_in_turn_names_the_proven_one() {
+    let library = library_of("turns", "turns");
+    let text = library.text("ahead");
+    has(
+        &text,
+        &["uint64_t total = (uint32_t)count(5);", "show(total);"],
+    );
+    lacks(&text, &["size"]);
+    let text = library.text("either");
+    has(
+        &text,
+        &["uint64_t right = (uint32_t)count(9);", "return right;"],
+    );
+    lacks(&text, &["left", "last"]);
+}
+
 #[test]
 fn the_answer_lists_the_names() {
     let library = library("listed");

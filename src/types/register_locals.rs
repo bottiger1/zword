@@ -12,6 +12,8 @@
 //! the function without the three. The names are then those from before the
 //! exchange. The same goes for `old = n; n = x;` where `old` stays in the
 //! register of `n` and has no record.
+//! A step without an instruction is not seen either: of `n = -n; k = n + 1;`
+//! the text may say `k = 1 - n`, with the `n` from before the step.
 //! Two locals with one value, as after `k = n;`, may have either name.
 //!
 //! A record can also be wrong: for `room = cap - used; if (room < 0) room = 0;`
@@ -838,6 +840,42 @@ impl Flow {
         (0..self.code.len())
             .filter(|at| on_stack(at) && !self.saves(*at))
             .any(|at| place(at).is_some_and(|place| put.contains(&place)))
+    }
+
+    /// Whether a register goes from one of two locals to the other at a place
+    /// the code does not say too. A record that changes the name where the
+    /// register changes its value has no value in two names.
+    fn unclear(&self, one: &Local, two: &Local) -> bool {
+        let live = |local: &Local| -> Vec<(usize, u64, u64)> {
+            (local.ranges.iter())
+                .flat_map(|range| {
+                    (range.live.iter()).map(|(start, end)| (range.register, *start, *end))
+                })
+                .collect()
+        };
+        let two = live(two);
+        live(one).into_iter().any(|(register, start, end)| {
+            (two.iter().filter(|(of, ..)| *of == register)).any(|(_, first, last)| {
+                *first == end && !self.turns(register, end)
+                    || *last == start && !self.turns(register, start)
+            })
+        })
+    }
+
+    /// Whether the value of `register` from the address `place` on is another
+    /// one than that before the instruction in front of it. One that this
+    /// instruction computes from the old one in the same register does not
+    /// count: the compiler may say one step of an expression of the next or of
+    /// the last variable.
+    fn turns(&self, register: usize, place: u64) -> bool {
+        let front = (self.code.iter()).position(|instruction| instruction.next_ip() == place);
+        let Some((front, here)) = front.zip(self.at.get(&place).copied()) else {
+            return false;
+        };
+        let step = (self.reads[front] & self.writes[front]) >> register & 1 != 0;
+        !step
+            && (self.before[front].zip(self.before[here]))
+                .is_some_and(|(old, new)| old[register] != new[register])
     }
 
     /// Whether one of `values` is compared with another value and the greater
@@ -2013,6 +2051,7 @@ pub(crate) fn plan(
     let mut sizes: BTreeMap<String, Option<u32>> = BTreeMap::new();
     // Where a range of a register ends another one's may start.
     let mut proven: BTreeSet<usize> = BTreeSet::new();
+    let mut unclear: BTreeSet<(usize, usize)> = BTreeSet::new();
     for wide in [false, true] {
         let ours = |local: &Local| {
             !local.parameter
@@ -2039,6 +2078,13 @@ pub(crate) fn plan(
                 continue;
             }
             proven.insert(local);
+            unclear.extend(
+                (locals.iter().enumerate())
+                    .filter(|(other, next)| {
+                        *other != local && !next.parameter && flow.unclear(&locals[local], next)
+                    })
+                    .map(|(other, _)| (local, other)),
+            );
             found.extend(of().map(|found| {
                 let variable = &variables[found.was];
                 let size = variable.ty.as_ref().and_then(Type::size);
@@ -2047,18 +2093,12 @@ pub(crate) fn plan(
             }));
         }
     }
-    // A register that goes from one local to the next at one place: where it
-    // does may be said wrongly, unless both are proven.
+    // Where a register goes from one local to the next, and the code does not
+    // say where too, the place may be wrong unless both are proven.
     loop {
-        let doubtful: Vec<usize> = (proven.iter().copied())
-            .filter(|&local| {
-                locals.iter().enumerate().any(|(other, next)| {
-                    other != local
-                        && !next.parameter
-                        && !proven.contains(&other)
-                        && touches(&locals[local], next)
-                })
-            })
+        let doubtful: Vec<usize> = (unclear.iter())
+            .filter(|(local, other)| proven.contains(local) && !proven.contains(other))
+            .map(|(local, _)| *local)
             .collect();
         if doubtful.is_empty() {
             break;
@@ -2156,22 +2196,6 @@ pub(crate) fn held(
     }
     out.retain(|line, _| !unknown.contains(line));
     Some(out)
-}
-
-/// Whether a range of one local starts where one of the other's ends, in the
-/// same register.
-fn touches(one: &Local, two: &Local) -> bool {
-    let live = |local: &Local| -> Vec<(usize, u64, u64)> {
-        (local.ranges.iter())
-            .flat_map(|range| {
-                (range.live.iter()).map(|(start, end)| (range.register, *start, *end))
-            })
-            .collect()
-    };
-    let two = live(two);
-    live(one).iter().any(|(register, start, end)| {
-        (two.iter()).any(|(of, first, last)| of == register && (first == end || last == start))
-    })
 }
 
 fn read<'t>(
@@ -3103,6 +3127,33 @@ mod tests {
         assert_eq!(with(json!([n.clone()])), one("v1", "n"));
         // `int n = first; if (c != 5) n = f(); g(n);`
         assert_eq!(with(json!([n, int("first", &[("ebx", 7, 5)])])), []);
+    }
+
+    /// The one local has a name whether or not the other is proven, where the
+    /// record goes from one to the other as the register does.
+    #[test]
+    fn a_register_set_anew_goes_to_the_next_variable() {
+        // call f; mov ebx,eax; mov ecx,ebx; call f; X; mov ecx,ebx; call f; ret
+        let with = |x: [u8; 2], first: (i64, u64), second: (i64, u64)| {
+            let mut code = b"\xe8\xfb\xff\xff\xff\x89\xc3\x89\xd9\xe8\xf2\xff\xff\xff".to_vec();
+            code.extend(x);
+            code.extend(b"\x89\xd9\xe8\xe9\xff\xff\xff\xc3");
+            let rows = json!([
+                int("first", &[("ebx", first.0, first.1)]),
+                int("second", &[("ebx", second.0, second.1)]),
+            ]);
+            given(&code, rows, &[("uint32_t v1 = sub_1000(rcx);", &[0])])
+        };
+        // X: mov ebx,edi
+        let set = [0x89, 0xfb];
+        assert_eq!(with(set, (7, 9), (16, 7)), one("v1", "first"));
+        // The record is an instruction early or late.
+        assert_eq!(with(set, (7, 7), (14, 9)), []);
+        assert_eq!(with(set, (7, 11), (18, 5)), []);
+        // X: add ebx,edi, which may be a part of what either is set to.
+        assert_eq!(with([0x01, 0xfb], (7, 9), (16, 7)), []);
+        // X: two instructions of one byte that leave the register alone.
+        assert_eq!(with([0x90, 0x90], (7, 9), (16, 7)), []);
     }
 
     /// With one local in the record, what has no value at all is no other's.
