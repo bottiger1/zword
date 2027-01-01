@@ -365,6 +365,11 @@ pub struct FloatResults {
     /// XMM0 at every return ([`super::xmm_results::ResultPaths::lane`]);
     /// None where that is not known.
     pub lane: Option<u16>,
+    /// As `lane`, where nothing is known of other returns: the bits of the
+    /// scalar that some return of the function leaves, or some return of a
+    /// function whose result it hands on, and no return found leaves one of
+    /// the other width. A sign of the type and no proof.
+    pub some_lane: Option<u16>,
 }
 
 /// System V and Microsoft x64: the bit of [`BodyReads::direct`] for XMM0.
@@ -5654,6 +5659,10 @@ pub fn is_stack_probe(name: &str) -> bool {
     )
 }
 
+/// Functions [`FloatResults::some_lane`] looks at: the one asked about and
+/// those whose results it hands on.
+const MAX_HANDED_ON: usize = 8;
+
 /// What the function at `entry` leaves in XMM0 and XMM1 where it returns,
 /// from [`BodyReads::results`], as a compiler that sees its code reckons
 /// it. A compiler keeps its own value in a call-clobbered register across
@@ -5779,6 +5788,20 @@ pub fn resolve_float_results(
         results.lane = (limited(entry))
             .and_then(|body| body.results)
             .and_then(|[xmm0, _]| xmm0.lane);
+        let (mut seen, mut next) = (Vec::new(), vec![entry]);
+        let mut found = Vec::new();
+        while let Some(address) = next.pop().filter(|_| seen.len() < MAX_HANDED_ON) {
+            if seen.contains(&address) {
+                continue;
+            }
+            seen.push(address);
+            if let Some([xmm0, _]) = limited(address).and_then(|body| body.results) {
+                found.extend(xmm0.some_lane);
+                next.extend(xmm0.via);
+            }
+        }
+        results.some_lane =
+            (found.first().copied()).filter(|first| found.iter().all(|lane| lane == first));
     }
     answered.then_some(results)
 }

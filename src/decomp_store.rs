@@ -3518,7 +3518,8 @@ mod callee_log {
         /// is one.
         import_no_results: BTreeSet<String>,
         /// `CalleeSource::float_results` answers, by callee entry: the
-        /// written mask, and the kept mask shifted left by 2. Encoded after
+        /// written mask, and the kept mask shifted left by 2, `lane` by 4 and
+        /// `some_lane` by 6 (0 none, 1 for 32 bits, 2 for 64). Encoded after
         /// the import answers, which are then written even when empty.
         float_results: BTreeMap<u64, u8>,
         /// The functions and import slots `CalleeSource::returns_void`
@@ -4022,7 +4023,7 @@ mod callee_log {
                 let answers = read_keyed(input, entry, |input| {
                     let answer = input.byte()?;
                     ensure!(
-                        answer < 48 && answer & (answer >> 2) & 3 == 0,
+                        answer >> 4 & 3 != 3 && answer >> 6 != 3 && answer & (answer >> 2) & 3 == 0,
                         "callee answer has an invalid float result"
                     );
                     Ok(answer)
@@ -4814,14 +4815,16 @@ mod callee_log {
 
         fn float_results(&self, address: u64, _convention: CallConvention) -> Option<FloatResults> {
             let answer = *self.extension.float_results.get(&address)?;
+            let bits = |lane: u8| match lane & 3 {
+                1 => Some(32),
+                2 => Some(64),
+                _ => None,
+            };
             Some(FloatResults {
                 written: answer & 3,
                 kept: answer >> 2 & 3,
-                lane: match answer >> 4 {
-                    1 => Some(32),
-                    2 => Some(64),
-                    _ => None,
-                },
+                lane: bits(answer >> 4),
+                some_lane: bits(answer >> 6),
             })
         }
 
@@ -5378,14 +5381,15 @@ mod callee_log {
         fn float_results(&self, address: u64, convention: CallConvention) -> Option<FloatResults> {
             let answer = self.inner.float_results(address, convention);
             if let Some(results) = answer {
-                let lane = match results.lane {
-                    Some(32) => 1 << 4,
-                    Some(64) => 2 << 4,
+                let bits = |lane: Option<u16>| match lane {
+                    Some(32) => 1_u8,
+                    Some(64) => 2,
                     _ => 0,
                 };
+                let lanes = bits(results.lane) << 4 | bits(results.some_lane) << 6;
                 self.log.borrow_mut().extension.float_results.insert(
                     address,
-                    (results.written & 3) | (results.kept & 3) << 2 | lane,
+                    (results.written & 3) | (results.kept & 3) << 2 | lanes,
                 );
             }
             answer
@@ -5800,8 +5804,12 @@ mod callee_log_tests {
                         written: 0b01,
                         kept: 0b10,
                         lane: Some(64),
+                        some_lane: Some(64),
                     }),
-                    0x0800 => Some(FloatResults::default()),
+                    0x0800 => Some(FloatResults {
+                        some_lane: Some(32),
+                        ..FloatResults::default()
+                    }),
                     _ => None,
                 }
             }

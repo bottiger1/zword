@@ -1281,3 +1281,30 @@ fn a_number_left_by_a_call_no_caller_reads_is_no_result() {
         }
     }
 }
+
+/// The low four bytes of a `double` are stored, on the cl /O1 and /O2 builds
+/// of `tests/fixtures/low_half`. The callee, which returns on one path what
+/// another function left, is no function that returns a `float`: `float v =
+/// f(x)` would round. Callees of the same shape are read as what they return.
+#[test]
+fn the_low_half_of_a_double_is_not_its_value() {
+    let store = fixtures::Scratch::new("float_results_low_half");
+    for level in ["o1", "o2"] {
+        let image = format!("low_half/low_half_{level}.dll");
+        let text = |function: &str| {
+            exports::body(&exports::decompile(
+                &store.0,
+                &image,
+                function,
+                &["--readable"],
+            ))
+        };
+        let low = text("low_of_double");
+        assert!(!low.contains("= sub_"), "{low}");
+        assert!(low.contains("__result_xmm0()"), "{low}");
+        let float = text("whole_float");
+        assert!(float.contains("float v1 = sub_"), "{float}");
+        let double = text("whole_double");
+        assert!(double.contains("double v1 = sub_"), "{double}");
+    }
+}

@@ -201,7 +201,8 @@ pub(super) fn name_extra_results_with_objc_arc(
                     scalars.insert(address);
                     // A caller may take the low half of a `double`: that is
                     // not the callee's value.
-                    if results.lane.is_none_or(|lane| lane == bits) {
+                    let lane = results.lane.or(results.some_lane);
+                    if lane.is_none_or(|lane| lane == bits) {
                         function.scalar_results.push((address, bits));
                     }
                 }

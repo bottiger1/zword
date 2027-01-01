@@ -1898,6 +1898,9 @@ pub struct ResultPaths {
     /// Of XMM0 and the whole function: the bits of the scalar every return
     /// leaves there ([`returned_lanes`]).
     pub lane: Option<u16>,
+    /// As `lane`, where nothing is known of other returns: the bits of the
+    /// scalar some return leaves and none leaves one of the other width.
+    pub some_lane: Option<u16>,
 }
 
 /// Distinct functions one [`ResultPaths`] names in `via` at most.
@@ -1915,6 +1918,7 @@ impl ResultPaths {
         callees: Vec::new(),
         slots: Vec::new(),
         lane: None,
+        some_lane: None,
     };
     const ENTRY: Self = Self {
         written: false,
@@ -1925,6 +1929,7 @@ impl ResultPaths {
         callees: Vec::new(),
         slots: Vec::new(),
         lane: None,
+        some_lane: None,
     };
     const UNKNOWN: Self = Self {
         written: false,
@@ -1935,6 +1940,7 @@ impl ResultPaths {
         callees: Vec::new(),
         slots: Vec::new(),
         lane: None,
+        some_lane: None,
     };
 
     fn via(address: u64) -> Self {
@@ -2276,11 +2282,13 @@ pub(crate) fn result_paths(
         return with_writes(unknown);
     }
     let mut paths = with_writes(out);
-    paths[0].lane = match returned_lanes(ir, abi, &index, moved) {
+    let lanes = returned_lanes(ir, abi, &index, moved);
+    paths[0].some_lane = match lanes & (FLOAT_LANE | DOUBLE_LANE) {
         FLOAT_LANE => Some(32),
         DOUBLE_LANE => Some(64),
         _ => None,
     };
+    paths[0].lane = (paths[0].some_lane).filter(|_| lanes & NO_LANE == 0);
     paths
 }
 
