@@ -1432,7 +1432,18 @@ pub struct Function {
     /// pointer is placed in that frame: a register it leaves holding the
     /// same is not handed over. Not stored.
     #[serde(skip)]
-    pub(crate) entry_held: Option<(bool, Vec<(String, super::pad_entry::Held)>)>,
+    pub(crate) entry_held: Option<super::pad_entry::Started>,
+    /// The bytes of the frame, by their offsets from the entry stack pointer,
+    /// that carry a value between this code and other code of its function
+    /// printed on its own (`pad_slots`): no `local_<offset>` or
+    /// `buf_<offset>` of this text stands for them. Not stored.
+    #[serde(skip)]
+    pub(crate) shared_slots: Vec<super::pad_slots::Bytes>,
+    /// This is the routine of an x86-64 ELF landing pad, entered in its
+    /// function's frame: that function saved the preserved registers before,
+    /// so a store of one here is no save. Not stored.
+    #[serde(skip)]
+    pub(crate) landing_pad: bool,
     /// The width of the integer result when it is narrower than the return
     /// register: every return shows a `setcc` byte written over the x87
     /// status word FNSTSW AX left there (`x87_results::narrow_status_returns`),

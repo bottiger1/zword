@@ -3405,6 +3405,11 @@ fn hide_saves(
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };
+            // A landing pad saves nothing: what it stores is for its
+            // function, or for a callee that has the slot's address.
+            if function.landing_pad {
+                continue;
+            }
             // An exchange with a slot is no save, whatever it stores.
             if super::x86_atomic::made(function, id) {
                 continue;

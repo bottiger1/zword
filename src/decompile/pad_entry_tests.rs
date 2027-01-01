@@ -104,3 +104,63 @@ fn a_pad_entered_past_pushed_arguments_has_them_popped() {
     at_pad(&mut unknown, None);
     assert_eq!(unknown, vec![("rbx".to_owned(), Held::Frame(-0x10))]);
 }
+
+/// A pad that calls nothing and reaches the frame through `rbp`
+/// (`mov rax, [rbp - 0x10]; jmp ..`) does not name the stack pointer. It is
+/// given one all the same, which its frame accesses count from, and leaves it
+/// and `rbp` as it was given them to the routine it goes on in.
+#[test]
+fn a_pad_that_does_not_name_the_stack_pointer_has_its_place_in_the_frame() {
+    use crate::decompile::rules::tests::Sketch;
+    let mut sketch = Sketch::new();
+    let rbp = sketch.int(64);
+    let Op::LiveIn(var) = sketch.function.values[rbp as usize].op else {
+        unreachable!("an entry value");
+    };
+    sketch.function.vars[usize::from(var)].variable = Variable::Register {
+        root: "rbp".to_owned(),
+    };
+    let mem = sketch.memory();
+    let below = sketch.k((-0x10_i64) as u128, 64);
+    let addr = sketch.bin(BinaryOp::Add, rbp, below, 64);
+    let read = sketch.op(Op::Load { mem, addr }, 64);
+    sketch.terminate(
+        0,
+        Terminator::Unrecovered {
+            target: Some(0x6000),
+            targets: Vec::new(),
+            values: vec![(RetLoc::Preserved(var), rbp), (RetLoc::Live(var), read)],
+        },
+    );
+    sketch
+        .function
+        .routine_exits
+        .push((0x6000, "landing_pad_6000".to_owned()));
+    let mut function = sketch.finish();
+    let entry = |registers: Vec<(String, Held)>| Entry {
+        registers,
+        var_number_base: 0,
+    };
+    // Nothing it names is described: it stays as it was.
+    let vars = function.vars.len();
+    let stack = ("rsp".to_owned(), Held::Frame(-0x118));
+    assert!(!apply(&mut function, &entry(vec![stack.clone()])));
+    assert_eq!(function.vars.len(), vars);
+
+    let entry = entry(vec![stack.clone(), ("rbp".to_owned(), Held::Frame(-8))]);
+    assert!(apply(&mut function, &entry));
+    let sp = register(&function, "rsp").unwrap();
+    let Op::Load { addr, .. } = function.values[read as usize].op else {
+        unreachable!("the load");
+    };
+    assert_eq!(
+        super::super::calls::entry_stack_offset_through(&function, addr, sp),
+        Some(-0x18)
+    );
+    let left = &exits(&function, Some(&entry))[&0x6000];
+    assert!(left.contains(&stack), "{left:?}");
+    assert!(
+        left.contains(&("rbp".to_owned(), Held::Frame(-8))),
+        "{left:?}"
+    );
+}

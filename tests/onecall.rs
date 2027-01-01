@@ -2501,6 +2501,139 @@ fn a_landing_pad_names_no_variable_that_a_call_to_it_finds_unset() {
     assert!(pad.contains("drop_pair(2, (uint32_t)rbp)"), "{kept}");
 }
 
+/// `tests/fixtures/pad_slots` (see its README): a variable in the frame that
+/// carries a value between the body and a catch handler, or between two
+/// handlers, has one name in both texts. One that only the handler uses, or
+/// that the body sets again before it reads it, is a variable of each text.
+#[test]
+fn a_frame_slot_a_body_and_its_handler_share_has_one_name() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_slots/slots.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-pad-slots", &bytes);
+    // The body and the routines, without the comment lines.
+    let parts = |address: &str, view: &[&str]| {
+        let answer = cold.cold("decompile", &[&[address, "--quiet"], view].concat());
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let (body, pads) = text.split_once("\n}\n").unwrap();
+        (body.to_owned(), pads.to_owned())
+    };
+    // `kept = (u64)v + 5;` in the handler, `return kept * 2 + 1;` behind it.
+    let (body, pads) = parts("0x4c0", &[]);
+    assert!(
+        body.contains("\n    *(uint64_t*)(rsp - 0x10) = 1;\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("return *(uint64_t*)(rsp - 0x10) * 2 + 1;"),
+        "{body}"
+    );
+    assert!(
+        pads.contains("    *(uint64_t*)(rsp - 0x10) = (uint64_t)(int32_t)"),
+        "{pads}"
+    );
+    assert!(!(body + &pads).contains("local_"), "{pads}");
+    let (body, pads) = parts("0x4c0", &["--readable"]);
+    let (front, _) = pads.split_once(" + 5;").unwrap();
+    let (front, _) = front.rsplit_once(" = ").unwrap();
+    let name = front.rsplit(' ').next().unwrap();
+    assert!(name.starts_with("frame."), "{pads}");
+    assert!(body.contains(&format!("\n    {name} = 1;\n")), "{body}");
+    assert!(body.contains(&format!("return {name} * 2 + 1;")), "{body}");
+    // `kept = a * 3;` is read by the handler alone.
+    let (body, pads) = parts("0x5be", &[]);
+    assert!(
+        body.contains("\n    *(uint64_t*)(rsp - 0x10) = rdi * 3;\n"),
+        "{body}"
+    );
+    assert!(pads.contains(" + *(uint64_t*)(rsp - 0x10);"), "{pads}");
+    // `kept = (u64)v + 20;` is read by the other handler, and the 1 the body
+    // sets by the same one.
+    let (body, pads) = parts("0x605", &[]);
+    assert!(
+        body.contains("\n    *(uint64_t*)(rsp - 0x20) = 1;\n"),
+        "{body}"
+    );
+    assert!(
+        pads.contains("    *(uint64_t*)(rsp - 0x20) = (uint64_t)(int32_t)"),
+        "{pads}"
+    );
+    assert!(pads.contains(" + *(uint64_t*)(rsp - 0x20);"), "{pads}");
+    assert!(!(body + &pads).contains("local_"), "{pads}");
+    // Nothing crosses: each text has its variables.
+    let (body, pads) = parts("0x507", &[]);
+    assert!(pads.contains("\n    uint64_t local_10;\n"), "{pads}");
+    assert!(!(body + &pads).contains("rsp - "), "{pads}");
+    let (body, pads) = parts("0x566", &[]);
+    assert!(body.contains("\n    local_10 = rdi + 9;\n"), "{body}");
+    assert!(pads.contains("\n    uint64_t local_10;\n"), "{pads}");
+    assert!(!(body + &pads).contains("rsp - "), "{pads}");
+}
+
+/// `logs` of `tests/fixtures/pad_slots` calls `alloca`, so the depth of its
+/// stack at a call is not known. Its handler's two `push`es of arguments are
+/// below everything the function has in its frame: they are variables of the
+/// handler, and nothing at an offset from the function's `rsp`, where
+/// `rsp - 8` and `rsp - 0x10` are the saved `rbp` and `rbx`.
+#[test]
+fn what_a_handler_pushes_at_an_unknown_depth_is_no_slot_of_the_function() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_slots/alloca.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-pad-alloca", &bytes);
+    for view in [
+        &["0x470", "--quiet"][..],
+        &["0x470", "--quiet", "--readable"],
+    ] {
+        let answer = cold.cold("decompile", view);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        let (body, pads) = text.split_once("\n}\n").unwrap();
+        assert!(body.contains("*(uint64_t*)(rsp - 0x10) = rbx;"), "{body}");
+        assert!(pads.contains("trace("), "{pads}");
+        assert!(!pads.contains("rsp - "), "{pads}");
+    }
+}
+
+/// `named.so` is `slots.so` with debug information: the variable in the frame
+/// has its name of the source in the body and in the handler.
+#[test]
+fn a_frame_slot_the_debug_information_names_has_that_name_in_the_handler() {
+    let bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pad_slots/named.so"))
+            .unwrap();
+    let cold = Cold::new("onecall-pad-named", &bytes);
+    let store = cold.store("store");
+    ok(&store, &["types-load", &cold.path, &cold.path]);
+    for view in [&[][..], &["--readable"]] {
+        let parts = |address: &str| {
+            let call = [&["decompile", &cold.path, address, "--quiet"][..], view].concat();
+            let answer = ok(&store, &call);
+            settled(&answer);
+            let text = answer["pseudocode"].as_str().unwrap().to_owned();
+            let (body, pads) = text.split_once("\n}\n").unwrap();
+            assert!(!text.contains("rsp - "), "{text}");
+            (body.to_owned(), pads.to_owned())
+        };
+        // `kept = (u64)v + 5;`, `return kept * 2 + 1;`
+        let (body, pads) = parts("0x520");
+        assert!(body.contains("\n    kept = 1;\n"), "{body}");
+        assert!(body.contains("return kept * 2 + 1;"), "{body}");
+        assert!(pads.contains("\n    kept = (uint64_t)"), "{pads}");
+        // `a = kept + (u64)v;`
+        let (body, pads) = parts("0x61e");
+        assert!(body.contains("\n    kept = a * 3;\n"), "{body}");
+        assert!(pads.contains(" + kept;"), "{pads}");
+        // `kept = (u64)v + 20;` in one handler, `return kept + (u64)v * 100;`
+        // in the other one.
+        let (body, pads) = parts("0x665");
+        assert!(body.contains("\n    kept = 1;\n"), "{body}");
+        assert!(pads.contains("\n    kept = (uint64_t)"), "{pads}");
+        assert!(pads.contains(" * 0x64 + kept;"), "{pads}");
+    }
+}
+
 /// `tests/fixtures/handed_values` (see its README): where a catch handler
 /// goes back into the body, a register the handler wrote, or that the body
 /// changed between the calls that throw, has a name of its own from there

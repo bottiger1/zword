@@ -992,6 +992,40 @@ fn a_register_save_nothing_reads_is_hidden_and_counted_as_an_assumption() {
     );
 }
 
+/// The function a landing pad belongs to saved the preserved registers. A pad
+/// that stores one into the frame fills an object there, which a destructor
+/// may reach by an address the function put in memory (`Box b{{p}}; q = &b;`).
+#[test]
+fn a_register_a_landing_pad_stores_into_the_frame_is_shown() {
+    use crate::decompile::pad_entry::{Entry, Held};
+
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rsp", 0x10), read("r12")),
+            store(absolute(0x2000), load(based("rsp", 0x18))),
+            ret(),
+        ],
+    )]);
+    let text_of = |landing_pad: bool| {
+        let mut side = side("elf", "x86_64");
+        side.landing_pad = landing_pad;
+        side.continuation = true;
+        side.pad_entry = Some(Entry {
+            registers: vec![("rsp".to_owned(), Held::Frame(-0x50))],
+            var_number_base: 0,
+        });
+        text(&run(&ir, Some(side)))
+    };
+    let pad = text_of(true);
+    assert!(pad.contains("*(uint64_t*)(rsp - 0x40) = r12;"), "{pad}");
+    assert!(!pad.contains("not shown"), "{pad}");
+    // The same code as a function of its own saves the register.
+    let other = text_of(false);
+    assert!(other.contains("saves of r12 not shown"), "{other}");
+}
+
 #[test]
 fn a_shared_bare_return_is_repeated_instead_of_jumped_to() {
     // Two paths leave through the bare return at 0x30 and a third through

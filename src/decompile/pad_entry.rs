@@ -498,6 +498,17 @@ fn plus(function: &mut Function, base: ValueId, offset: i64) -> ValueId {
     push(function, Op::Bin(BinaryOp::Add, base, constant), true)
 }
 
+/// What [`apply`] built a routine to start with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Started {
+    /// Whether its stack pointer has its place in the function's frame.
+    placed: bool,
+    registers: Vec<(String, Held)>,
+    /// Whether its own code names the stack pointer, which holds its entry
+    /// value throughout where it does not.
+    names_sp: bool,
+}
+
 /// Build `function`, a landing pad's routine just constructed, as starting
 /// in `entry`. Returns whether anything changed.
 pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
@@ -508,9 +519,19 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
             .find(|(name, _)| name == root)
             .map(|(_, held)| held)
     };
-    let Some(sp) = register(function, "rsp") else {
-        return false;
-    };
+    // A routine that calls nothing and reaches the frame through `rbp` may
+    // not name the stack pointer.
+    let named_sp = register(function, "rsp");
+    let sp = named_sp.unwrap_or_else(|| {
+        function.vars.push(super::hir::Var {
+            variable: Variable::Register {
+                root: "rsp".to_owned(),
+            },
+            bits: 64,
+            class: Class::Int,
+        });
+        (function.vars.len() - 1) as VarId
+    });
     // Without the depth at the calls the routine's stack pointer is not
     // placed in the frame, and neither is anything held relative to it.
     let depth = match held("rsp") {
@@ -606,9 +627,16 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
         replaced.insert(own, replacement);
     }
     if replaced.is_empty() {
+        if named_sp.is_none() {
+            function.vars.pop();
+        }
         return false;
     }
-    function.entry_held = Some((placed(Some(entry)), entry.registers.clone()));
+    function.entry_held = Some(Started {
+        placed: placed(Some(entry)),
+        registers: entry.registers.clone(),
+        names_sp: named_sp.is_some(),
+    });
     function.var_number_base = function.var_number_base.max(base);
     let map = |id: ValueId| replaced.get(&id).copied().unwrap_or(id);
     for value in function.values.iter_mut().take(count) {
@@ -681,13 +709,13 @@ pub(crate) fn exits(
 /// register `root` at an exit, is what the routine started with there, as
 /// its function's text shows it: the register is then not handed over.
 pub(crate) fn keeps_entry(function: &Function, root: &str, value: ValueId) -> bool {
-    let Some((placed, registers)) = &function.entry_held else {
+    let Some(started) = &function.entry_held else {
         return false;
     };
-    registers.iter().any(|(name, held)| {
+    started.registers.iter().any(|(name, held)| {
         name == root
             && *held != Held::Written
-            && left(function, value, *placed, 0).as_ref() == Some(held)
+            && left(function, value, started.placed, 0).as_ref() == Some(held)
     })
 }
 
@@ -738,13 +766,17 @@ fn untouched(function: &Function, entry: Option<&Entry>) -> Vec<(String, Held)> 
     let Some(entry) = entry else {
         return Vec::new();
     };
+    let names = |root: &str| {
+        register(function, root).is_some()
+            && (root != "rsp" || (function.entry_held.as_ref()).is_none_or(|one| one.names_sp))
+    };
     entry
         .registers
         .iter()
         .filter(|(root, held)| {
             (super::ssa_build::OBSERVED_PRESERVED.contains(&root.as_str())
                 || *held == Held::Written)
-                && register(function, root).is_none()
+                && !names(root)
         })
         .cloned()
         .collect()
@@ -779,7 +811,7 @@ fn written(
 
 /// Whether `entry` places a routine's stack pointer in its function's
 /// frame.
-fn placed(entry: Option<&Entry>) -> bool {
+pub(crate) fn placed(entry: Option<&Entry>) -> bool {
     entry.is_some_and(|entry| {
         entry
             .registers

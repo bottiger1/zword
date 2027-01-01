@@ -279,6 +279,47 @@ fn a_landing_pad_names_the_same_frame() {
     assert_eq!(text.matches("rsp - ").count(), 2, "{text}");
 }
 
+/// A routine has the structures of its pointers declared above it.
+#[test]
+fn a_landing_pad_below_its_structures_names_the_frame() {
+    let routine = "struct s_19ca_1 {\n\
+        \x20   uint64_t field_0;\n\
+        };\n\
+        void landing_pad_19ca() {\n\
+        \x20   struct s_19ca_1 *v1 = (struct s_19ca_1 *)*(uint64_t*)(rsp - 0x40);\n\
+        \x20   v1->field_0 = 1;\n\
+        \x20   Box::~Box(rsp - 0x38);\n\
+        }";
+    let text = with_pad(GUARDED, &pad(SAME, routine));
+    for line in [
+        "    frame.slot_40 = rdi;\n    Box::Box(&frame.obj_38, rdi);\n",
+        "void landing_pad_19ca() {\n\
+         \x20   struct frame_f &frame = *(struct frame_f *)(rsp - 0x48);\n\
+         \x20   struct s_19ca_1 *v1 = (struct s_19ca_1 *)frame.slot_40;\n\
+         \x20   v1->field_0 = 1;\n\
+         \x20   Box::~Box(&frame.obj_38);\n\
+         }",
+    ] {
+        assert!(text.contains(line), "{line}\n---\n{text}");
+    }
+}
+
+/// The symbol table can name the code a pad starts with (`f_cold`).
+#[test]
+fn a_landing_pad_with_a_name_of_its_own_names_the_frame() {
+    let routine = "void f_cold() {\n    Box::~Box(rsp - 0x38);\n}";
+    let text = with_pad(GUARDED, &pad(SAME, routine));
+    assert!(
+        text.contains(
+            "void f_cold() {\n\
+             \x20   struct frame_f &frame = *(struct frame_f *)(rsp - 0x48);\n\
+             \x20   Box::~Box(&frame.obj_38);\n}"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches(" &frame = ").count(), 1, "{text}");
+}
+
 /// The object the only address is of would be a variable of the function;
 /// a routine beside it needs the place in the frame.
 #[test]

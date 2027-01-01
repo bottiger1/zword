@@ -1084,9 +1084,11 @@ pub fn apply(
 /// known (`super::pad_entry::note`).
 const SAME_FRAME: &str = "; rsp is this function's entry stack pointer, as above";
 
-/// The lines of the routines behind the body, from the header on: `None`
-/// where one that names `rsp` is not a landing pad's whose `rsp` is the
-/// function's.
+/// The lines of the routines behind the body that name `rsp`, from the header
+/// on: `None` where the note above one of them does not say that its `rsp`
+/// is the function's. A routine can have a name of the symbol table
+/// (`f_cold`) in place of `landing_pad_<address>`; the routines of a PE
+/// function (`exception_continuation_<address>`) are none of these.
 fn landing_pads(lines: &[String], from: usize) -> Option<Vec<std::ops::Range<usize>>> {
     let mut pads = Vec::new();
     let mut same = false;
@@ -1098,10 +1100,17 @@ fn landing_pads(lines: &[String], from: usize) -> Option<Vec<std::ops::Range<usi
             at += 1;
             continue;
         }
-        let name = line.strip_suffix("() {")?;
-        let name = name.rsplit(' ').next().unwrap_or_default();
+        // The structures a routine has declared above it.
+        if line.starts_with("struct ") && line.ends_with(" {") && !line.contains('(') {
+            let end = (at + 1..lines.len()).find(|&end| lines[end].starts_with('}'))?;
+            at = end + 1;
+            continue;
+        }
         let end = routine(lines, at).end;
-        if end == lines.len() || !name.starts_with("landing_pad_") {
+        if end == lines.len()
+            || !line.ends_with("() {")
+            || line.contains(" exception_continuation_")
+        {
             return None;
         }
         if names(&lines[at..end], "rsp") {
@@ -1185,12 +1194,13 @@ pub(super) fn with_landing_pads(
     }) else {
         return 0;
     };
+    let heads: Vec<String> = pads.iter().map(|pad| lines[pad.start].clone()).collect();
     write(lines, declaration, vec![edits]);
     let mut at = lines.len();
-    while let Some(head) = lines[..at]
-        .iter()
-        .rposition(|line| line.ends_with("() {") && line.contains(" landing_pad_"))
-    {
+    for own in heads.iter().rev() {
+        let Some(head) = lines[..at].iter().rposition(|line| line == own) else {
+            break;
+        };
         let end = routine(lines, head).end;
         if names(&lines[head..end], "frame") {
             lines.insert(head + 1, reference.clone());
