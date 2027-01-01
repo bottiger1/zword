@@ -1524,6 +1524,24 @@ fn pointers_only_an_address_names_are_declared_together() {
     );
 }
 
+/// Code that two tests of the other arm lead to runs for them and for its own
+/// arm, and then the loop goes on; it stands once, behind the `if`.
+#[test]
+fn code_that_several_tests_lead_to_stands_behind_the_if() {
+    let (text, _) = readable(
+        "void f(uint32_t a, uint32_t b) {\n    while (a < b) {\n        a += 1;\n        if (a == 7) {\n            \
+         if (g(a) != 0) goto L_10;\n            h(b);\n            if (g(b) != 0) goto L_10;\n        \
+         } else {\n        L_10:\n            k(a, 1);\n            k(a, 2);\n            k(a, 3);\n            k(a, 4);\n            \
+         k(a, 5);\n            k(a, 6);\n            k(a, 7);\n            k(a, 8);\n        \
+         }\n    }\n}",
+    );
+    assert!(!text.contains("goto"), "{text}");
+    for call in ["g(a)", "h(b)", "g(b)", "k(a, 1)", "k(a, 5)", "k(a, 8)"] {
+        assert_eq!(text.matches(call).count(), 1, "{call}: {text}");
+    }
+    assert!(text.contains("\n        k(a, 1);\n"), "{text}");
+}
+
 /// A mark in a tail that is written twice is there twice.
 #[test]
 fn marks_in_copied_lines_are_counted() {

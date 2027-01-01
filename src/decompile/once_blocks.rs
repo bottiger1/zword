@@ -96,6 +96,9 @@ fn find(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize)>) {
 /// and jumps alone, not by what the statements are.
 type Form = fn(&mut Vec<Item>, usize, bool) -> Option<()>;
 
+/// What [`proved`] is given: changes the list at a path.
+pub(super) type Change<'a> = &'a dyn Fn(&mut Vec<Item>) -> Option<()>;
+
 fn rewritten(
     tree: &Vec<Item>,
     path: &Path,
@@ -108,12 +111,33 @@ fn rewritten(
         Some((_, label)) => jumps_to(tree, label, 2),
         None => false,
     };
-    let mut next = tree.clone();
-    form(list_at_mut(&mut next, path)?, index, named)?;
+    let change = |list: &mut Vec<Item>| form(list, index, named);
+    let next = proved(tree, path, &change, own, bools, false)?;
+    let (was, now) = (Shape::of(tree), Shape::of(&next));
+    (now.lines <= was.lines
+        && now.gotos <= was.gotos
+        && now.deepest <= was.deepest
+        && (now.gotos < was.gotos || now.indented <= was.indented))
+        .then_some(next)
+}
+
+/// `tree` with the list at `path` changed: every way runs the statements it
+/// ran, in the same order, and every name is the variable it was. `copies`:
+/// whether a statement may stand at several places then.
+pub(super) fn proved(
+    tree: &[Item],
+    path: &[(usize, usize)],
+    change: Change<'_>,
+    own: &[String],
+    bools: &Bools,
+    copies: bool,
+) -> Option<Vec<Item>> {
+    let mut next = tree.to_vec();
+    change(list_at_mut(&mut next, path)?)?;
 
     let old = numbered(tree, &mut 0);
     let mut new = old.clone();
-    form(list_at_mut(&mut new, path)?, index, named)?;
+    change(list_at_mut(&mut new, path)?)?;
     let (was, now) = (lines_of(&old), lines_of(&new));
     let places: HashMap<&str, usize> = (was.iter().enumerate())
         .map(|(at, line)| (line.trim_start(), at))
@@ -121,7 +145,12 @@ fn rewritten(
     let from: Vec<Option<usize>> = (now.iter())
         .map(|line| places.get(line.trim_start()).copied())
         .collect();
-    if !same_order::same_statements(&was, &now, &from) {
+    let same = if copies {
+        same_order::same_with_copies(&was, &now, &from)
+    } else {
+        same_order::same_statements(&was, &now, &from)
+    };
+    if !same {
         return None;
     }
     let (was, now) = (Names::of(tree, &old, own)?, Names::of(&next, &new, own)?);
@@ -142,24 +171,19 @@ fn rewritten(
         list_at_mut(&mut next, path)?[*index] = item;
     }
     chain(&mut next);
-    let (was, now) = (Shape::of(tree), Shape::of(&next));
-    (now.lines <= was.lines
-        && now.gotos <= was.gotos
-        && now.deepest <= was.deepest
-        && (now.gotos < was.gotos || now.indented <= was.indented))
-        .then_some(next)
+    Some(next)
 }
 
 /// What a text must not have more of.
-struct Shape {
-    lines: usize,
-    gotos: usize,
-    deepest: usize,
+pub(super) struct Shape {
+    pub(super) lines: usize,
+    pub(super) gotos: usize,
+    pub(super) deepest: usize,
     indented: usize,
 }
 
 impl Shape {
-    fn of(tree: &[Item]) -> Shape {
+    pub(super) fn of(tree: &[Item]) -> Shape {
         let lines = printed(tree);
         let level = |line: &String| line.len() - line.trim_start().len();
         Shape {
@@ -191,7 +215,7 @@ fn touched(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize)>) {
 }
 
 /// Whether nothing of `list` runs.
-fn empty(list: &[Item]) -> bool {
+pub(super) fn empty(list: &[Item]) -> bool {
     list.iter().all(remark)
 }
 
@@ -293,7 +317,7 @@ fn without_breaks(list: &mut Vec<Item>) -> Option<()> {
 }
 
 /// Both arms of an `if`, which will be printed anew.
-fn arms(item: &mut Item) -> Option<[&mut Vec<Item>; 2]> {
+pub(super) fn arms(item: &mut Item) -> Option<[&mut Vec<Item>; 2]> {
     let Item::If {
         head,
         then_,
@@ -566,12 +590,16 @@ fn lines_of(tree: &[Item]) -> Vec<String> {
     printed(&simple(tree))
 }
 
+/// A name and the line that declares it.
+type Meant = (String, Option<usize>);
+
 /// What the names of a text mean.
 #[derive(Default)]
 struct Names {
     /// By the number of a line, each name it uses and the line that declares
-    /// it.
-    meant: BTreeMap<usize, Vec<(String, Option<usize>)>>,
+    /// it; for a line that stands at several places, what they say that
+    /// differs.
+    meant: BTreeMap<usize, BTreeSet<Vec<Meant>>>,
     /// A label or `case`, and the line that gives a variable its first value
     /// between it and a jump there.
     passed: BTreeSet<(String, usize)>,
@@ -610,7 +638,10 @@ impl Names {
             let line = line.map(|&(line, _)| line);
             (name, line)
         });
-        self.meant.entry(number).or_default().extend(meant);
+        self.meant
+            .entry(number)
+            .or_default()
+            .insert(meant.collect());
     }
 
     fn list(&mut self, list: &[Item], numbers: &[Item], scopes: &mut Vec<Scope>) -> Option<()> {

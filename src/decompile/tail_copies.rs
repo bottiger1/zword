@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 
+use super::equal_ends::Shared;
 use super::guesses::{closing, code_ranges, declaration, ident_byte, in_code};
 use super::region_marks;
 use super::unread_text::parameter_names;
@@ -89,7 +90,7 @@ pub(super) type Path = Vec<(usize, usize)>;
 /// Where control is: before an item of a list, or at the end of a loop's body
 /// or of the function.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Point {
+pub(super) enum Point {
     Before(Path, usize),
     EndOfBody(Path),
     End,
@@ -106,10 +107,10 @@ pub(super) fn apply(lines: &mut Vec<String>) {
 
 /// Put what `rewrite` makes of the header and body of the function `lines` in
 /// place of the body, where the landing pads behind it allow it
-/// ([`super::equal_ends::Shared`]).
-fn in_front_of_pads(
+/// ([`Shared`]).
+pub(super) fn in_front_of_pads(
     lines: &mut Vec<String>,
-    rewrite: impl Fn(&str, &[String]) -> Option<Vec<String>>,
+    rewrite: impl Fn(&str, &[String], &Shared) -> Option<Vec<String>>,
 ) {
     let Some(at) = declaration(lines) else {
         return;
@@ -120,13 +121,13 @@ fn in_front_of_pads(
     let behind = lines.split_off(at + end + 1);
     let header = &lines[at];
     let old = &lines[at + 1..];
-    let body = rewrite(header, old).filter(|new| {
-        behind.is_empty()
-            || tree_of(header, old)
-                .and_then(|tree| {
-                    super::equal_ends::Shared::of(&tree, &parameter_names(header), &behind)
-                })
-                .is_some_and(|shared| shared.kept(old, new))
+    let shared = if behind.is_empty() {
+        Some(Shared::default())
+    } else {
+        tree_of(header, old).and_then(|tree| Shared::of(&tree, &parameter_names(header), &behind))
+    };
+    let body = shared.and_then(|shared| {
+        rewrite(header, old, &shared).filter(|new| behind.is_empty() || shared.kept(old, new))
     });
     if let Some(body) = body {
         lines.truncate(at + 1);
@@ -145,7 +146,7 @@ pub(super) fn drop_jumps_to_next(lines: &mut Vec<String>) {
     in_front_of_pads(lines, without_jumps_to_next);
 }
 
-fn without_jumps_to_next(header: &str, lines: &[String]) -> Option<Vec<String>> {
+fn without_jumps_to_next(header: &str, lines: &[String], _: &Shared) -> Option<Vec<String>> {
     let mut tree = tree_of(header, lines)?;
     let mut labels = Vec::new();
     names(&tree, &mut labels);
@@ -206,7 +207,7 @@ pub(super) fn tree_of(header: &str, lines: &[String]) -> Option<Vec<Item>> {
     (rest.len() == 1 && printed(&tree) == lines[..lines.len() - 1]).then_some(tree)
 }
 
-fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
+fn rewritten(header: &str, lines: &[String], _: &Shared) -> Option<Vec<String>> {
     let mut lines = lines.to_vec();
     if !region_marks::mark(&mut lines) {
         return None;
@@ -262,7 +263,7 @@ fn copied(tree: &[Item], void: bool) -> Option<Vec<Item>> {
 
 /// Whether a function declared as `header` gives nothing: `void f(..)`, not
 /// `void *f(..)` or `void (*f(..))(..)`.
-fn gives_nothing(header: &str) -> bool {
+pub(super) fn gives_nothing(header: &str) -> bool {
     // (`void /*~*/ f(..)`)
     let header = code(header);
     (header.strip_prefix("void ")).is_some_and(|rest| {
@@ -577,7 +578,7 @@ pub(super) fn list_at_mut<'a>(
     list_at_mut(inner, rest)
 }
 
-fn count_jumps(list: &[Item], count: &mut HashMap<String, usize>) {
+pub(super) fn count_jumps(list: &[Item], count: &mut HashMap<String, usize>) {
     for item in list {
         if let Item::Line(text) = item
             && let Some(label) = jump(text)
@@ -614,7 +615,7 @@ pub(super) fn names(list: &[Item], labels: &mut Vec<String>) {
     }
 }
 
-fn find_jumps(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize, String)>) {
+pub(super) fn find_jumps(list: &[Item], path: &mut Path, found: &mut Vec<(Path, usize, String)>) {
     for (index, item) in list.iter().enumerate() {
         if let Item::Line(text) = item
             && let Some(label) = jump(text)
@@ -651,7 +652,7 @@ pub(super) fn remark(item: &Item) -> bool {
 }
 
 /// What runs next at `index` of the list at `path`.
-fn point(tree: &Vec<Item>, path: &[(usize, usize)], index: usize) -> Point {
+pub(super) fn point(tree: &Vec<Item>, path: &[(usize, usize)], index: usize) -> Point {
     let mut path = path.to_vec();
     let mut index = index;
     loop {
@@ -739,7 +740,7 @@ fn collected(list: &[Item]) -> Option<(Vec<Item>, bool)> {
     Some((out, false))
 }
 
-fn plain(item: &Item) -> bool {
+pub(super) fn plain(item: &Item) -> bool {
     match item {
         Item::Line(text) => !text.starts_with("//") && jump(text).is_none(),
         Item::If { then_, else_, .. } => (then_.iter().chain(else_.iter().flatten())).all(plain),
@@ -1102,7 +1103,7 @@ fn replaced(
 }
 
 /// Take out a label no jump names any more, and what only the jump reached.
-fn unnamed(tree: &mut Vec<Item>, label: &str) -> Option<()> {
+pub(super) fn unnamed(tree: &mut Vec<Item>, label: &str) -> Option<()> {
     let mut jumps = HashMap::new();
     count_jumps(tree, &mut jumps);
     if jumps.contains_key(label) {

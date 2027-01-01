@@ -106,3 +106,29 @@ fn a_return_is_the_end_of_the_body() {
     let from = [Some(0), None, Some(3), Some(4), None, Some(1)];
     assert!(!same(&was, &now, &from));
 }
+
+/// `h();` runs behind `g();` and behind the jump: two of it run what one ran,
+/// each with its own way on.
+#[test]
+fn a_copied_line_runs_on_as_the_old_one() {
+    let body = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let was = body("if (a) goto L_1;\ng();\nL_1:\nh();\nk();");
+    let now = body("if (a) goto L_1;\ng();\nh();\ngoto L_2;\nL_1:\nh();\nL_2:\nk();");
+    let from = [
+        Some(0),
+        Some(1),
+        Some(3),
+        None,
+        None,
+        Some(3),
+        None,
+        Some(4),
+    ];
+    assert!(same_with_copies(&was, &now, &from));
+    assert!(!same(&was, &now, &from));
+    assert!(!same_statements(&was, &now, &from));
+    // The first of them leaves `k();` out.
+    let now = body("if (a) goto L_1;\ng();\nh();\nreturn;\nL_1:\nh();\nk();");
+    let from = [Some(0), Some(1), Some(3), None, None, Some(3), Some(4)];
+    assert!(!same_with_copies(&was, &now, &from));
+}

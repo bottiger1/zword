@@ -93,28 +93,42 @@ impl Order {
 /// Whether `new`, whose line `at` was line `from[at]` of `old`, runs what
 /// `old` runs. A new line is `None` there and may run nothing.
 pub(super) fn same(old: &[String], new: &[String], from: &[Option<usize>]) -> bool {
-    same_order(old, new, from, false).is_some()
+    same_order(old, new, from, false, false).is_some()
 }
 
 /// The same where a `do { } while (0);` may come or go: its lines, and the
 /// head of a loop without a test, count as none that run.
 pub(super) fn same_statements(old: &[String], new: &[String], from: &[Option<usize>]) -> bool {
-    same_order(old, new, from, true).is_some()
+    same_order(old, new, from, true, false).is_some()
 }
 
-fn same_order(old: &[String], new: &[String], from: &[Option<usize>], blocks: bool) -> Option<()> {
+/// The same where a line of `old` may stand at several places of `new`: each
+/// of them runs on as the line did.
+pub(super) fn same_with_copies(old: &[String], new: &[String], from: &[Option<usize>]) -> bool {
+    same_order(old, new, from, true, true).is_some()
+}
+
+fn same_order(
+    old: &[String],
+    new: &[String],
+    from: &[Option<usize>],
+    blocks: bool,
+    copies: bool,
+) -> Option<()> {
     let (was, now) = (Order::of(old, blocks)?, Order::of(new, blocks)?);
     if from.len() != new.len() {
         return None;
     }
     let from: Vec<Option<usize>> = from.iter().copied().chain([None]).collect();
-    let mut place = HashMap::new();
+    let mut places: HashMap<usize, Vec<usize>> = HashMap::new();
     for (at, text) in now.texts.iter().enumerate() {
         if now.passes(at) || text == "}" {
             continue;
         }
         let line = from[at]?;
-        if old[line].trim_start() != new[at].trim_start() || place.insert(line, at).is_some() {
+        let place = places.entry(line).or_default();
+        place.push(at);
+        if old[line].trim_start() != new[at].trim_start() || place.len() > 1 && !copies {
             return None;
         }
     }
@@ -124,9 +138,11 @@ fn same_order(old: &[String], new: &[String], from: &[Option<usize>], blocks: bo
         return None;
     }
     for line in (0..old.len()).filter(runs) {
-        let at = *place.get(&line)?;
-        if now.after(at, known)? != was.after(line, |line| line)? {
-            return None;
+        let after = was.after(line, |line| line)?;
+        for &at in places.get(&line)? {
+            if now.after(at, known)? != after {
+                return None;
+            }
         }
     }
     Some(())

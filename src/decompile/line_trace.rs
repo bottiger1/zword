@@ -357,6 +357,12 @@ impl<'t> Change<'t> {
             Step::Join => (0..self.after.len()).collect(),
             _ => hunks.iter().flat_map(|hunk| hunk.1.clone()).collect(),
         };
+        // A jump left out may turn the test in front of it round and take it
+        // to another place.
+        let elsewhere = match step {
+            Step::Fall => places.clone(),
+            _ => Vec::new(),
+        };
         for new in places.into_iter().rev() {
             moved.entry(self.after[new].trim()).or_default().push(new);
         }
@@ -440,7 +446,12 @@ impl<'t> Change<'t> {
             let kept: Vec<&str> = (asked.iter().copied())
                 .filter(|word| !folded.contains(word))
                 .collect();
-            let place = across.into_iter().chain(run.clone()).find(|new| {
+            let elsewhere: &[usize] = match said.keyword {
+                "if" => &elsewhere,
+                _ => &[],
+            };
+            let near = across.into_iter().chain(run.clone());
+            let place = near.chain(elsewhere.iter().copied()).find(|new| {
                 let there = &self.new[new];
                 if equal(*new, there) {
                     return true;
@@ -843,6 +854,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The other way through the tests: the lines between keep their place, and
+    /// the second test goes in front of them.
+    #[test]
+    fn a_test_turned_round_for_a_jump_is_shown() {
+        let before = "f() {
+    if ((v3 & 8) == 0) {
+    L_1:
+        v6 = v2[2];
+        note(v6);
+        note(v2);
+        v1 += v6;
+    } else if (v5 != 7) {
+        v5 = v5[1];
+        goto L_1;
+    }
+}";
+        let after = "f() {
+    if ((v3 & 8) != 0) {
+        if (v5 == 7) return;
+        v5 = v5[1];
+    }
+    v6 = v2[2];
+    note(v6);
+    note(v2);
+    v1 += v6;
+}";
+        let told = fates(&[before, after], Step::Fall);
+        assert_eq!((told[1], told[7]), (Shown, Shown), "{told:?}");
+        assert_eq!(fates(&[before, after], Step::Rewrite)[7], Lost);
+        // Another test.
+        let other = after.replace("v5 == 7", "v4 == 7");
+        assert_eq!(fates(&[before, &other], Step::Fall)[7], Lost);
     }
 
     /// A line that gets a line for each of its statements is shown where all

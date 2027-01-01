@@ -759,6 +759,10 @@ fn rewrite(
         guesses.joined_writes = super::equal_ends::apply(lines, &prior.bools, &prior.calls);
         seen(lines, Step::Join);
         guesses.joined = before.saturating_sub(marks(lines));
+        let before = marks(lines);
+        super::forward_jumps::apply(lines, &prior.bools);
+        seen(lines, Step::Fall);
+        guesses.written_again += marks(lines).saturating_sub(before);
         super::switch_text::bare_selectors(lines);
         seen(lines, Step::Rewrite);
         if !prior.signed {
