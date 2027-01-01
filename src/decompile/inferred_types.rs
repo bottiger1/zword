@@ -3071,6 +3071,11 @@ impl Pass<'_> {
                 structure: Some(index as u16),
             });
         }
+        // Bytes other code of the function reads or writes too, in a text of
+        // its own.
+        for &(low, high) in &function.shared_slots {
+            refused.push((i128::from(low), i128::from(high)));
+        }
         if let Some(frame) = frame {
             for &(offset, size) in &frame.buffers {
                 refused.push((i128::from(offset), i128::from(offset) + i128::from(size)));

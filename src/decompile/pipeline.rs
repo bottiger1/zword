@@ -152,6 +152,11 @@ pub struct GraphSideInfo {
     /// (`pad_entry::apply`). Not stored.
     #[serde(skip)]
     pub(crate) pad_entry: Option<super::pad_entry::Entry>,
+    /// The bytes of the frame that carry a value between this code and a
+    /// landing pad's routine, or another one of the function
+    /// (`pad_slots::shared`). Not stored.
+    #[serde(skip)]
+    pub(crate) shared_slots: Vec<super::pad_slots::Bytes>,
     /// The PE x64 language handler that only its owners' data identifies,
     /// and the runtime handler it is taken to be (from the graph's handler
     /// provenance warning). Not stored.
@@ -516,6 +521,7 @@ impl GraphSideInfo {
             landing_pad: false,
             continuation: false,
             pad_entry: None,
+            shared_slots: Vec::new(),
             handler_by_data: handler_by_data(&graph.warnings),
             handled_frame: handled_frame(graph),
             returns_twice: (graph.warnings.iter())
@@ -867,14 +873,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         with_part_owner(
             with_detached_documents(
                 with_try_regions(
-                    || {
-                        with_exception_continuations(
-                            run_lifted(ir, side, profile, callees),
-                            continuations,
-                            profile,
-                            callees,
-                        )
-                    },
+                    || run_with_continuations(ir, side, continuations, profile, callees),
                     &regions,
                     profile,
                 ),
@@ -917,14 +916,7 @@ pub fn run_owned_with(
         with_part_owner(
             with_detached_documents(
                 with_try_regions(
-                    || {
-                        with_exception_continuations(
-                            run_lifted(ir, side, profile, callees),
-                            continuations,
-                            profile,
-                            callees,
-                        )
-                    },
+                    || run_with_continuations(ir, side, continuations, profile, callees),
                     &regions,
                     profile,
                 ),
@@ -1171,14 +1163,18 @@ fn exception_continuations(
 /// with `own_status` (an x86-64 ELF landing pad) also prints a partial
 /// routine's first reason as a `// partial:` line of its own, so that the
 /// text says which routine is partial.
+///
+/// `shared` is what the runs before this one found of the frame. Also returns
+/// what this one finds, where a text has a variable that it may change.
 fn with_exception_continuations(
     mut output: Output,
     sections: Vec<pe_catch::Section>,
+    shared: &SharedSlots,
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
-) -> Output {
+) -> (Output, Option<SharedSlots>) {
     if sections.is_empty() {
-        return output;
+        return (output, None);
     }
     if !profile.passes.contains(PassSet::EMIT) || output.fallback.is_some() {
         // No structured text to put the routines after.
@@ -1186,7 +1182,7 @@ fn with_exception_continuations(
             None,
             "exception continuations are not rendered: the function's own text is a fallback",
         );
-        return output;
+        return (output, None);
     }
     let mut bytes: usize = output
         .decompilation
@@ -1295,6 +1291,7 @@ fn with_exception_continuations(
         }
     }
     let mut prepared: Vec<Prepared> = (0..count).map(|_| Prepared::Cancelled).collect();
+    let mut entries: Vec<Option<super::pad_entry::Entry>> = vec![None; count];
     let mut left: Vec<BTreeMap<u64, Vec<(String, super::pad_entry::Held)>>> =
         vec![BTreeMap::new(); count];
     for &index in &order {
@@ -1345,6 +1342,7 @@ fn with_exception_continuations(
             side.handed_reads = handed_reads.clone();
             side.continuation = true;
             side.pad_entry = entry.clone();
+            side.shared_slots = shared.routines.get(&address).cloned().unwrap_or_default();
         }
         let again = entry
             .as_ref()
@@ -1381,9 +1379,11 @@ fn with_exception_continuations(
         if landing_pad {
             section.notes.push(super::pad_entry::note(entry.as_ref()));
         }
+        entries[index] = entry.clone();
         let named = entry.map(|entry| entry.names()).unwrap_or_default();
         prepared[index] = Prepared::Ran(Box::new(routine), named);
     }
+    let found = shared_slots(&output, &sections, &prepared, &entries);
     for (section, prepared) in sections.into_iter().zip(prepared) {
         let address = section.address;
         for reason in section.open {
@@ -1507,7 +1507,141 @@ fn with_exception_continuations(
             total.min = total.min.min(part.min);
         }
     }
-    output
+    (output, found)
+}
+
+/// The bytes of a function's frame that no variable of a text stands for,
+/// since they carry a value between its body and its landing pads' routines
+/// (`pad_slots::shared`).
+#[derive(Default)]
+struct SharedSlots {
+    body: Vec<super::pad_slots::Bytes>,
+    /// By the address of the routine.
+    routines: BTreeMap<u64, Vec<super::pad_slots::Bytes>>,
+}
+
+/// What `pad_slots::shared` finds for the body `output` and the landing pads'
+/// routines in `prepared`. None where the text of none of them has a variable
+/// that may stand for one of the bytes.
+fn shared_slots(
+    output: &Output,
+    sections: &[pe_catch::Section],
+    prepared: &[Prepared],
+    entries: &[Option<super::pad_entry::Entry>],
+) -> Option<SharedSlots> {
+    let mut texts = vec![&output.decompilation.lines];
+    let mut routines = vec![super::pad_slots::Routine {
+        address: None,
+        function: output.ssa.hir()?,
+        sites: &[],
+        entry: None,
+    }];
+    for ((section, prepared), entry) in sections.iter().zip(prepared).zip(entries) {
+        let Prepared::Ran(routine, _) = prepared else {
+            continue;
+        };
+        if let Some(function) = routine.ssa.hir()
+            && (routine.side.as_ref()).is_some_and(|side| side.landing_pad)
+        {
+            texts.push(&routine.decompilation.lines);
+            routines.push(super::pad_slots::Routine {
+                address: Some(section.address),
+                function,
+                sites: &section.sites,
+                entry: entry.as_ref(),
+            });
+        }
+    }
+    if routines.len() == 1 || !texts.iter().any(|lines| names_slots(lines, i64::MAX)) {
+        return None;
+    }
+    let mut found = super::pad_slots::shared(&routines);
+    let changes = (found.iter().zip(&texts))
+        .any(|(bytes, lines)| (bytes.last()).is_some_and(|&(_, high)| names_slots(lines, high)));
+    if !changes {
+        return None;
+    }
+    let body = std::mem::take(&mut found[0]);
+    let routines = (routines.iter().zip(found).skip(1))
+        .filter_map(|(routine, bytes)| Some((routine.address?, bytes)))
+        .collect();
+    Some(SharedSlots { body, routines })
+}
+
+/// Whether `lines` declare a variable for a part of the frame that starts
+/// below `high`, an offset from the entry stack pointer.
+fn names_slots(lines: &[super::SourceLine], high: i64) -> bool {
+    lines.iter().any(|line| {
+        ["local_", "buf_"].iter().any(|prefix| {
+            line.text.split(prefix).skip(1).any(|rest| {
+                let digits = rest
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_hexdigit())
+                    .count();
+                i64::from_str_radix(&rest[..digits], 16).is_ok_and(|below| -below < high)
+            })
+        })
+    })
+}
+
+impl SharedSlots {
+    /// Adds what `found` has. Whether that is more than there was.
+    fn add(&mut self, found: SharedSlots) -> bool {
+        let within = |known: &[super::pad_slots::Bytes], found: &[super::pad_slots::Bytes]| {
+            (found.iter()).all(|new| known.iter().any(|old| old.0 <= new.0 && new.1 <= old.1))
+        };
+        let mut more = !within(&self.body, &found.body);
+        self.body.extend(found.body);
+        for (address, bytes) in found.routines {
+            let known = self.routines.entry(address).or_default();
+            more |= !within(known, &bytes);
+            known.extend(bytes);
+        }
+        more
+    }
+}
+
+/// The function and its exception continuations. A variable of one text that
+/// stands for bytes another one uses too would lose the value: where there
+/// may be one, all are made again without it. What a pad's routine starts
+/// with depends on the text of the function, so the new texts are looked at
+/// again; after [`MAX_SHARED_RUNS`] none has a variable in the frame.
+fn run_with_continuations(
+    ir: FunctionIr,
+    side: Option<GraphSideInfo>,
+    sections: Vec<pe_catch::Section>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Output {
+    const MAX_SHARED_RUNS: usize = 3;
+    let pads =
+        (sections.iter().flat_map(|section| &section.graph)).any(|graph| graph.format == "elf");
+    if !pads {
+        let output = run_lifted(ir, side, profile, callees);
+        let none = SharedSlots::default();
+        return with_exception_continuations(output, sections, &none, profile, callees).0;
+    }
+    let mut shared = SharedSlots::default();
+    for run in 1.. {
+        let mut side = side.clone();
+        if let Some(side) = side.as_mut() {
+            side.shared_slots.clone_from(&shared.body);
+        }
+        let output = run_lifted(ir.clone(), side, profile, callees);
+        let (output, found) =
+            with_exception_continuations(output, sections.clone(), &shared, profile, callees);
+        if run > MAX_SHARED_RUNS || !found.is_some_and(|found| shared.add(found)) {
+            return output;
+        }
+        if run == MAX_SHARED_RUNS {
+            let frame = vec![super::pad_slots::FRAME];
+            shared.body.clone_from(&frame);
+            for section in &sections {
+                shared.routines.insert(section.address, frame.clone());
+            }
+        }
+    }
+    unreachable!("the last run returns")
 }
 
 /// A routine of `with_exception_continuations`, built before the text is
@@ -5380,6 +5514,9 @@ fn native_keeping(
             // what the function's text names there (`pad_entry`).
             if let Some(entry) = side.as_ref().and_then(|side| side.pad_entry.as_ref()) {
                 super::pad_entry::apply(&mut function, entry);
+            }
+            if let Some(side) = side.as_ref() {
+                function.shared_slots.clone_from(&side.shared_slots);
             }
             // The graph of such a routine is followed from the routine's own
             // stack pointer, and its text counts from the function's.

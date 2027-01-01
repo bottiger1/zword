@@ -85,6 +85,7 @@ impl Sketch {
                 entry_names: Vec::new(),
                 var_number_base: 0,
                 entry_held: None,
+                shared_slots: Vec::new(),
                 forwarded_returns: Vec::new(),
                 ambiguous_returns: Vec::new(),
                 kept_tail_results: Vec::new(),

@@ -158,6 +158,7 @@ pub(super) fn warnings(graph: &FunctionGraph) -> Vec<String> {
 
 /// One continuation: the comment lines that say what names it, and the
 /// graph of the routine that starts there or the reason there is none.
+#[derive(Clone)]
 pub(crate) struct Section {
     pub address: u64,
     /// The name the routine's text shows.

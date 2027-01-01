@@ -2326,6 +2326,13 @@ impl<'a> Pass<'a> {
                 }),
             }
         }
+        // A buffer is not declared whose bytes other code of the function
+        // uses too, in a text of its own.
+        found.retain(|buffer| {
+            let end = buffer.offset + buffer.size as i64;
+            !(self.function.shared_slots.iter())
+                .any(|&(low, high)| low < end && buffer.offset < high)
+        });
         // Buffers that overlap are not declared.
         found.sort_by_key(|buffer| buffer.offset);
         let overlaps: Vec<bool> = (0..found.len())

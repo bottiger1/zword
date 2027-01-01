@@ -1433,6 +1433,12 @@ pub struct Function {
     /// same is not handed over. Not stored.
     #[serde(skip)]
     pub(crate) entry_held: Option<(bool, Vec<(String, super::pad_entry::Held)>)>,
+    /// The bytes of the frame, by their offsets from the entry stack pointer,
+    /// that carry a value between this code and other code of its function
+    /// printed on its own (`pad_slots`): no variable of this text stands for
+    /// them. Not stored.
+    #[serde(skip)]
+    pub(crate) shared_slots: Vec<super::pad_slots::Bytes>,
     /// The width of the integer result when it is narrower than the return
     /// register: every return shows a `setcc` byte written over the x87
     /// status word FNSTSW AX left there (`x87_results::narrow_status_returns`),

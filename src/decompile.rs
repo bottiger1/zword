@@ -138,6 +138,7 @@ mod owner_frame_tests;
 pub mod pac;
 mod packed_shifts;
 pub(crate) mod pad_entry;
+pub(crate) mod pad_slots;
 mod parked_values;
 #[cfg(test)]
 mod partial_causes_tests;
