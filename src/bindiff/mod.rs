@@ -12,6 +12,7 @@
 //! tables, string bytes. Inferred: function starts and extents, every
 //! match, similarity and classification, and the pseudocode.
 
+mod address_reads;
 mod align;
 pub(crate) mod carry;
 mod class_tables;

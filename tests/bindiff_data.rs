@@ -7881,3 +7881,87 @@ fn a_reader_of_written_data_is_the_same_and_its_changed_writer_is_listed() {
         assert_eq!(rows["read_options"]["class"], "identical", "{rows:?}");
     }
 }
+
+/// The class of each function that `table_rest.c` or one like it exports,
+/// between the first build and that of `edit`.
+fn table_rest(store: &Path, stem: &str, edit: u32, suffix: &str) -> HashMap<String, String> {
+    let old = fixture(&format!("{stem}_0{suffix}"));
+    let new = fixture(&format!("{stem}_{edit}{suffix}"));
+    let mut classes = HashMap::new();
+    for view in ["changed", "same_code", "identical"] {
+        let args = ["diff", &old, &new, "--view", view, "--limit", "256"];
+        for row in zword(store, &args)["rows"].as_array().unwrap() {
+            if let Some(name) = row["old"]["name"].as_str() {
+                classes.insert(name.to_owned(), view.to_owned());
+            }
+        }
+    }
+    classes
+}
+
+#[test]
+fn a_writable_table_that_changed_behind_what_others_read_of_it_is_not_identical() {
+    // No symbol says how long the table is, and fifth() reads one element
+    // of it on its own. The edit lies behind that element, where all the
+    // table's readers and writers reach.
+    let scratch = Scratch::new("bindiff-data-table-rest");
+    let store = scratch.0.join("store");
+    for suffix in [".so", ".dll"] {
+        let classes = table_rest(&store, "table_rest", 1, suffix);
+        for name in ["step_at", "set_step"] {
+            assert_ne!(classes[name], "identical", "{suffix}: {classes:?}");
+        }
+        // It reads an element that is the same.
+        assert_ne!(classes["fifth"], "changed", "{suffix}: {classes:?}");
+        // The value before the table is read whole, also through its address.
+        assert_eq!(classes["read_level"], "identical", "{suffix}: {classes:?}");
+        // The value a list's last node starts with, two pointers away.
+        let classes = table_rest(&store, "table_rest", 2, suffix);
+        for name in ["weight_behind", "set_head", "weigh_last"] {
+            assert_ne!(classes[name], "identical", "{suffix}: {classes:?}");
+        }
+        assert_eq!(classes["fifth"], "identical", "{suffix}: {classes:?}");
+    }
+}
+
+#[test]
+fn a_thread_s_pointer_is_compared_by_the_text_it_starts_with() {
+    let scratch = Scratch::new("bindiff-data-thread-pointer");
+    let store = scratch.0.join("store");
+    let classes = table_rest(&store, "table_rest", 3, ".so");
+    for name in ["current_word", "set_word"] {
+        assert_eq!(classes[name], "changed", "{classes:?}");
+    }
+    assert_eq!(classes["read_level"], "identical", "{classes:?}");
+}
+
+#[test]
+fn tables_alike_only_at_their_start_place_no_variable_beside_them() {
+    // bump() counts in another variable, one total does not point to. The
+    // tables around the two hold other data behind their first elements.
+    let scratch = Scratch::new("bindiff-data-table-anchors");
+    let store = scratch.0.join("store");
+    let classes = table_rest(&store, "table_banks", 1, ".so");
+    for name in ["look", "look_seven", "peek", "peek_five", "bump"] {
+        assert_ne!(classes[name], "identical", "{name}: {classes:?}");
+    }
+}
+
+#[test]
+fn a_call_through_a_variable_reads_nothing_behind_it() {
+    // The edit changes one number of the table behind the two variables.
+    let scratch = Scratch::new("bindiff-data-slot-hooks");
+    let store = scratch.0.join("store");
+    let classes = table_rest(&store, "slot_hooks", 1, ".so");
+    for name in [
+        "call_first",
+        "tail_first",
+        "call_second",
+        "tail_second",
+        "set_first",
+        "set_second",
+    ] {
+        assert_eq!(classes[name], "identical", "{name}: {classes:?}");
+    }
+    assert_ne!(classes["reader"], "identical", "{classes:?}");
+}

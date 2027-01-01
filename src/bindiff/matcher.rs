@@ -726,7 +726,12 @@ fn places_that_lead_to_writable(features: &Features) -> Vec<bool> {
     // A descriptor of MSVC's lies in writable data for what the runtime keeps
     // in it; it is the class' name, whole though no symbol sizes it.
     let is_type_descriptor = |place: &Place| {
-        place.whole && place.width == 0 && place.pointer_count == 1 && !place.sized && !place.text
+        place.whole
+            && place.width == 0
+            && place.view == 0
+            && place.pointer_count == 1
+            && !place.sized
+            && !place.text
     };
     let mut found: Vec<bool> = features
         .places
@@ -1998,6 +2003,9 @@ impl DataMap {
         use_names: bool,
     ) -> Self {
         let mut votes: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        // Places read alike up to where the next begins, with other data
+        // behind that: one of two such tables may stand for the other.
+        let mut ends_differ: HashSet<u64> = HashSet::new();
         let pairs: Vec<(u32, u32, u32, u8)> = pairs.collect();
         let twinned = twinned_pairs(old, new, &pairs);
         let pairs: Vec<(u32, u32, u32)> =
@@ -2047,13 +2055,17 @@ impl DataMap {
                 if !same_initial(left_place, right_place) {
                     continue;
                 }
+                let ends = |place: Option<&Place>| place.map(|place| place.open);
+                if ends(left_place) != ends(right_place) {
+                    ends_differ.insert(l.target);
+                }
                 let list = votes.entry(l.target).or_default();
                 if !list.contains(&(r.target, at)) {
                     list.push((r.target, at));
                 }
             }
         }
-        let mut map = Self::from_votes(votes, &twinned);
+        let mut map = Self::from_votes(votes, &twinned, &ends_differ);
         for (side, resolver) in [old, new].into_iter().enumerate() {
             for place in resolver
                 .features
@@ -2077,15 +2089,20 @@ impl DataMap {
 
     /// Whether the old place `old` and the new place `new`, accessed
     /// `width` bytes at a time, run to their next places over extents of
-    /// different lengths: what each holds past its last byte that is not
-    /// zero is not proven the same.
+    /// different lengths, or with other data behind them: what each holds
+    /// past its last byte that is not zero is not proven the same.
     pub fn open_differs(&self, old: u64, new: u64, width: u8) -> bool {
         self.open[0].get(&(old, width)) != self.open[1].get(&(new, width))
     }
 
     /// `twinned` lists the pairs whose votes anchor no place by
-    /// themselves (see [`twinned_pairs`]).
-    fn from_votes(votes: HashMap<u64, Vec<(u64, u32)>>, twinned: &HashSet<u32>) -> Self {
+    /// themselves (see [`twinned_pairs`]), `ends_differ` the places no
+    /// vote anchors.
+    fn from_votes(
+        votes: HashMap<u64, Vec<(u64, u32)>>,
+        twinned: &HashSet<u32>,
+        ends_differ: &HashSet<u64>,
+    ) -> Self {
         let mut voted = HashMap::new();
         let mut conflicted = HashSet::new();
         // Each place's voting pairs, and whether one of them is proven
@@ -2147,9 +2164,10 @@ impl DataMap {
         let anchors: BTreeMap<u64, u64> = voted
             .iter()
             .filter(|(place, _)| {
-                voters
-                    .get(*place)
-                    .is_some_and(|(count, proven)| *count >= 2 && *proven)
+                !ends_differ.contains(*place)
+                    && voters
+                        .get(*place)
+                        .is_some_and(|(count, proven)| *count >= 2 && *proven)
             })
             .map(|(place, target)| (*place, *target))
             .collect();
@@ -3004,8 +3022,12 @@ impl KeyContext<'_, '_> {
             }
             PlaceKind::Named(key, initial) => match initial {
                 // As for a plain place below: open extents of different
-                // lengths prove nothing past the bytes that are equal.
-                Some(initial) if self.map.named_open_differs(key, initial.width) => {
+                // lengths, or with other data behind them, prove nothing past
+                // the bytes that are equal. A place with none holds all the
+                // function reads.
+                Some(initial)
+                    if initial.open != 0 && self.map.named_open_differs(key, initial.width) =>
+                {
                     (6 | UNPROVEN, key, initial)
                 }
                 Some(initial) => (6, key, initial),
@@ -3036,12 +3058,15 @@ impl KeyContext<'_, '_> {
                 match initial {
                     // Equal bytes over open extents of different lengths
                     // (an object the next place follows after another
-                    // gap, or one that grew by trailing zeros): nothing
-                    // says what lies past them is the same.
+                    // gap, or one that grew by trailing zeros), or with other
+                    // data behind the next place (which may be a part of the
+                    // object that other code reads): nothing says what lies
+                    // past them is the same.
                     Some(initial)
-                        if mapped.is_some_and(|(old, new)| {
-                            self.map.open_differs(old, new, initial.width)
-                        }) =>
+                        if initial.open != 0
+                            && mapped.is_some_and(|(old, new)| {
+                                self.map.open_differs(old, new, initial.width)
+                            }) =>
                     {
                         (tag | UNPROVEN, at, initial)
                     }
@@ -7907,7 +7932,7 @@ mod tests {
         for (old, new, pair) in votes {
             list.entry(*old).or_default().push((*new, *pair));
         }
-        DataMap::from_votes(list, &Default::default())
+        DataMap::from_votes(list, &Default::default(), &Default::default())
     }
 
     #[test]

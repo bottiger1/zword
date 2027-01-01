@@ -999,3 +999,17 @@ gzip -9nf neighbours_*.so
 #   for c in 1 2 3; do for e in '' _edit; do
 #     cl /nologo /O2 /std:c++17 /EHsc /MD /LD /w /DCASE=$c ${e:+/DEDIT} /Brepro /Tp neighbours.cc /Fe:neighbours_$c$e.dll /link /Brepro
 #   done; done; gzip -9n neighbours_*.dll
+
+# table_rest.c and table_banks.c, by g++ 13's gcc. All but the functions is
+# hidden, so level is reached by its address where the compiler loaded that
+# from the GOT.
+echo '{ global: step_at; set_step; fifth; read_level; set_level; weight_behind; set_head; weigh_last; current_word; set_word; local: *; };' > table_rest.map
+R='-O2 -fPIC -shared -nostdlib -fno-toplevel-reorder'
+for e in 0 1 2 3; do gcc $R -Wl,--version-script=table_rest.map -s -DEDIT=$e -o table_rest_$e.so table_rest.c; done
+gcc $R -fvisibility=hidden -s -o table_banks_0.so table_banks.c
+gcc $R -fvisibility=hidden -s -DEDIT -o table_banks_1.so table_banks.c
+rm table_rest.map
+# slot_hooks.c, by the same gcc.
+for e in 0 1; do gcc -O2 -fPIC -shared -nostdlib -s -DEDIT=$e -o slot_hooks_$e.so slot_hooks.c; done
+# Where cl is:
+#   for e in 0 1 2; do cl /nologo /O2 /LD /GS- /DEDIT=$e /Tc table_rest.c /Fe:table_rest_$e.dll /link /Brepro /NOENTRY /NODEFAULTLIB; done

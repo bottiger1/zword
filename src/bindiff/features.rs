@@ -449,6 +449,15 @@ impl Decoded {
         });
     }
 
+    /// A call or jump through the slot at `target`, which reads the slot
+    /// and nothing behind it.
+    fn slot(&mut self, kind: RefKind, target: u64, instruction: &iced_x86::Instruction) {
+        self.reference(kind, target);
+        if let Some(reference) = self.references.last_mut() {
+            reference.width = instruction.memory_size().size() as u8;
+        }
+    }
+
     /// A conditional jump that leaves the function's extent.
     fn conditional_jump(&mut self, target: u64) {
         self.reference(RefKind::Jump, target);
@@ -2076,7 +2085,7 @@ fn decode_x86(
             }
             FlowControl::IndirectCall => {
                 if let Some(slot) = slot {
-                    decoded.reference(RefKind::SlotCall, slot);
+                    decoded.slot(RefKind::SlotCall, slot, &instruction);
                 }
                 Flow::Call
             }
@@ -2101,7 +2110,7 @@ fn decode_x86(
             },
             FlowControl::IndirectBranch => match slot {
                 Some(slot) => {
-                    decoded.reference(RefKind::SlotJump, slot);
+                    decoded.slot(RefKind::SlotJump, slot, &instruction);
                     Flow::Jump(None)
                 }
                 None => {
@@ -2642,8 +2651,13 @@ pub(crate) struct Place {
     pub sized: bool,
     /// For a writable place that is not whole, the bytes to the next
     /// place: they are no length of the object's, so they are left out of
-    /// `content`, and two places whose open extents differ are not proven
-    /// to hold the same (see `KeyContext::place`). For a place of the view
+    /// `content`. The object may go on past the next place, which may be a
+    /// part of it that other code reads: where the file holds bytes from
+    /// there to the start of the next object known, or bytes that are not
+    /// zero to the end of the section, this is a hash of them and of the
+    /// length (see [`Rest`]). Two places whose open extents
+    /// differ are not proven to hold the same (see `KeyContext::place`).
+    /// For a place of the view
     /// [`FOLLOWED`], a hash of what the image holds from the last bound of
     /// an object before the address to the next behind it, or zero where no
     /// such data is compared by its bytes (only text not whole is). Zero
@@ -4405,6 +4419,9 @@ enum TableView {
     },
     /// A table of byte indices into a jump table, up to this address.
     Bytes(u64),
+    /// Writable data the function accesses up to this address and no
+    /// further (see [`super::address_reads`]).
+    Accessed(u64),
 }
 
 /// A switch the analysis proves from its bytes.
@@ -4476,6 +4493,77 @@ fn jump_load(image: &Image, decoded: &Decoded, jump: u32) -> Option<u32> {
         }
     }
     None
+}
+
+/// The bytes from one place to the next bound of an object, hashed from
+/// the end on, so that what is left of them from any place on is known.
+struct Rest {
+    bytes: Vec<u8>,
+    /// What is hashed goes from here to the end.
+    at: usize,
+    /// `None` while all of it is zero.
+    hash: Option<Hash>,
+}
+
+impl Rest {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            at: bytes.len(),
+            bytes,
+            hash: None,
+        }
+    }
+
+    /// Whether the file has all of the `length` bytes asked for.
+    fn is_in_file(&self, length: u64) -> bool {
+        self.bytes.len() as u64 == length
+    }
+
+    /// What the bytes from `offset` on hold, less the zeros that end them;
+    /// `None` where all are zero, as is what the file has no bytes for.
+    /// `first` is the address of the first, and no later call has a higher
+    /// `offset`. A slot for which `holds` is true has an address, which
+    /// differs between builds and is not followed: `build`, which no other
+    /// build shares, stands for it.
+    fn from(
+        &mut self,
+        first: u64,
+        offset: usize,
+        holds: impl Fn(u64, &[u8]) -> bool,
+        build: &str,
+    ) -> Option<u64> {
+        while self.at > offset {
+            let slot = first.wrapping_add(self.at as u64).wrapping_sub(8);
+            // One that starts before `offset` too: part of it lies behind.
+            if slot.is_multiple_of(8)
+                && self.at >= 8
+                && holds(slot, &self.bytes[self.at - 8..self.at])
+            {
+                self.hash
+                    .get_or_insert_with(|| Hash::new(b'z'))
+                    .bytes(build.as_bytes());
+            }
+            self.at -= 1;
+            let byte = self.bytes[self.at];
+            if byte != 0 || self.hash.is_some() {
+                self.hash.get_or_insert_with(|| Hash::new(b'z')).byte(byte);
+            }
+        }
+        self.hash.map(Hash::finish)
+    }
+}
+
+/// Whether the instruction loads the address `target` into a register.
+fn holds_address(instruction: &iced_x86::Instruction, target: u64) -> bool {
+    match instruction.mnemonic() {
+        iced_x86::Mnemonic::Lea => {
+            instruction.is_ip_rel_memory_operand() && instruction.ip_rel_memory_address() == target
+        }
+        iced_x86::Mnemonic::Mov => instruction
+            .try_immediate(1)
+            .is_ok_and(|held| held == target),
+        _ => false,
+    }
 }
 
 fn place_rows(
@@ -5002,6 +5090,68 @@ fn place_rows(
                 }
             }
         }
+        // The address of writable data of no known extent, and what the
+        // function accesses through it.
+        let windows = image.info.format == "pe";
+        for row in tables.functions.as_chunks::<FUNC_BYTES>().0 {
+            let (start, count) = (u32_at(row, 24) as usize, u32_at(row, 28) as usize);
+            let Some(rows) = references.get_mut(start..start + count) else {
+                continue;
+            };
+            let is_wanted = |reference: &Reference| {
+                reference.kind == RefKind::Data
+                    && reference.access() == (0, 0)
+                    && !(reference.indexed || reference.through)
+                    && tls_offset(reference.target).is_none()
+                    && read_only.end_of(reference.target).is_none()
+                    && is_place(reference.target)
+                    && object_end(reference.target).is_none()
+            };
+            if !rows.iter().any(is_wanted) {
+                continue;
+            }
+            let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
+            let next = unread.partition_point(|(_, end)| *end <= function_start);
+            if unread
+                .get(next)
+                .is_some_and(|(start, _)| *start < function_end)
+                || windows && !image.pe_x64_no_handler_covers(function_start)
+            {
+                continue;
+            }
+            let bytes = mapped_bytes(image, function_start, function_end);
+            if bytes.len() as u64 != function_end.saturating_sub(function_start) {
+                continue;
+            }
+            let code: Vec<iced_x86::Instruction> = iced_x86::Decoder::with_ip(
+                64,
+                &bytes,
+                function_start,
+                iced_x86::DecoderOptions::NONE,
+            )
+            .iter()
+            .collect();
+            let first = entered.partition_point(|address| *address <= function_start);
+            let is_entered = entered
+                .get(first)
+                .is_some_and(|address| *address < function_end);
+            for reference in rows.iter_mut().filter(|reference| is_wanted(reference)) {
+                // The rows count the instructions in this order.
+                let at = reference.instruction as usize;
+                let reach = code.get(at).and_then(|taken| {
+                    holds_address(taken, reference.target)
+                        .then(|| super::address_reads::reach(&code, at, is_entered, windows))?
+                });
+                if let Some(reach) = reach
+                    && let Some(view) = view_of(
+                        reference.target,
+                        TableView::Accessed(reference.target + reach),
+                    )
+                {
+                    reference.view = view;
+                }
+            }
+        }
     }
     let is_place = |target: u64| is_place(target) || in_code.contains_key(&target);
     let relative: Vec<(u64, u64)> = {
@@ -5472,8 +5622,16 @@ fn place_rows(
             // write no more than the image does.
             let table = view
                 .checked_sub(1)
-                .filter(|_| width == 0 && !writable)
-                .and_then(|at| views.get(&target)?.get(usize::from(at)));
+                .filter(|_| width == 0)
+                .and_then(|at| views.get(&target)?.get(usize::from(at)))
+                .filter(|table| !writable || matches!(table, TableView::Accessed(_)));
+            // How far the function accesses writable data. The place compares
+            // by what it holds up to the next, as for every other reader (the
+            // other build may not show how far the function goes).
+            let accessed = match table {
+                Some(TableView::Accessed(end)) => Some(*end),
+                _ => None,
+            };
             let (jump, proven) = match table {
                 Some(TableView::Jump {
                     landing,
@@ -5481,7 +5639,7 @@ fn place_rows(
                     all,
                 }) => (Some((landing, outside, all)), None),
                 Some(TableView::Bytes(end)) => (None, Some(*end)),
-                None => (None, None),
+                Some(TableView::Accessed(_)) | None => (None, None),
             };
             // Text: data points to it, or code takes it and it is not whole
             // (see `whole_texts`). Read-only text is keyed by its text alone,
@@ -5536,8 +5694,35 @@ fn place_rows(
                 bytes.resize((end - offset) as usize, 0);
                 hash.byte(b'T');
                 hash.u32(bytes.len() as u32);
-                for byte in bytes {
-                    hash.byte(byte);
+                // Where the variable ends is not known (a width says what is
+                // read).
+                if width == 0 && end < tls.file_size {
+                    whole = false;
+                    open = end - offset;
+                }
+                let mut at = 0;
+                while at < bytes.len() {
+                    let slot = tls.address + offset + at as u64;
+                    if slot.is_multiple_of(8)
+                        && at + 8 <= bytes.len()
+                        && slot < tls.address + tls.file_size
+                    {
+                        if let Some(symbol) = named.get(&slot).filter(|symbol| !symbol.defined) {
+                            symbol_in(&mut hash, at, symbol);
+                            at += 8;
+                            continue;
+                        }
+                        if let Some(pointee) = pointer_at(slot, &bytes[at..at + 8]) {
+                            hash.byte(b'*');
+                            hash.u32(at as u32);
+                            pointers.extend_from_slice(&pointee.to_le_bytes());
+                            pointees.push(pointee);
+                            at += 8;
+                            continue;
+                        }
+                    }
+                    hash.byte(bytes[at]);
+                    at += 1;
                 }
             } else if let Some((landing, outside, all)) = jump {
                 hash.byte(b'J');
@@ -5683,7 +5868,8 @@ fn place_rows(
                         length = length.max(extent);
                     } else {
                         length = u64::MAX;
-                        open = extent;
+                        whole = accessed.is_some_and(|accessed| accessed <= end);
+                        open = if whole { 0 } else { extent };
                     }
                 }
                 hash.u64(length);
@@ -5854,6 +6040,53 @@ fn place_rows(
             && let Some(open) = surrounded(*address)
         {
             row[32..40].copy_from_slice(&open.to_le_bytes());
+        }
+    }
+    // What lies past writable data of no known extent, up to the next bound
+    // of an object (see `Place::open`): the object may go on there.
+    let mut ends: Vec<(u64, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, row))| u32_at(row, 24) & 2 != 0 && u64_at(row, 32) != 0)
+        .map(|(at, ((address, ..), row))| (address.saturating_add(u64_at(row, 32)), at))
+        .collect();
+    ends.sort_unstable();
+    let mut ends = &ends[..];
+    while let Some((end, at)) = ends.first().copied() {
+        let (space, limit) = match (rows[at].0.0 >= TLS_SPACE, &tls) {
+            (true, Some(tls)) => (
+                tls.address.wrapping_sub(TLS_SPACE),
+                TLS_SPACE + tls.file_size,
+            ),
+            _ => (0, section_end(end - 1).unwrap_or(end)),
+        };
+        let bound = next_after(&text_ends, end - 1).map_or(limit, |next| next.min(limit));
+        let run = ends.partition_point(|(end, _)| *end <= bound).max(1);
+        let (run, others) = ends.split_at(run);
+        ends = others;
+        // From the start of a slot: the place may end inside one.
+        let first = end.wrapping_add(space) & !7;
+        let mut rest = Rest::new(mapped_bytes(image, first, bound.wrapping_add(space)));
+        for (next, at) in run.iter().rev() {
+            let holds = |slot: u64, word: &[u8]| {
+                named.contains_key(&slot) || pointer_at(slot, word).is_some()
+            };
+            let offset = (next.wrapping_add(space) - first) as usize;
+            let held = rest.from(first, offset, holds, index.index_id());
+            // The next object's start says how far this one may go. A section
+            // ends where the last of them all does, and what the file holds
+            // no bytes of is zero on both sides of a start.
+            let length = (bound < limit && rest.is_in_file(bound.wrapping_add(space) - first))
+                .then_some(bound - next);
+            if held.is_none() && length.is_none_or(|length| length == 0) {
+                continue;
+            }
+            let row = &mut rows[*at].1;
+            let mut hash = Hash::new(b'O');
+            hash.u64(u64_at(row, 32));
+            hash.u64(held.unwrap_or(0));
+            hash.u64(length.unwrap_or(u64::MAX));
+            row[32..40].copy_from_slice(&hash.finish().max(1).to_le_bytes());
         }
     }
     let places = rows.into_iter().flat_map(|row| row.1).collect();
