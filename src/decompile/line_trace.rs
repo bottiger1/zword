@@ -348,6 +348,71 @@ impl<'t> Change<'t> {
         })
     }
 
+    /// The lines that went into the head of a loop that tested behind its body
+    /// and now tests in front of it: its `do {` and `} while (c);`, the `if`
+    /// around it, and the start and the step of a `for`.
+    fn headed(&self, hunks: &[(Range, Range)]) -> HashMap<usize, usize> {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let mut heads: Vec<usize> = (hunks.iter().flat_map(|hunk| hunk.1.clone())).collect();
+        let gone: HashSet<usize> = hunks.iter().flat_map(|hunk| hunk.0.clone()).collect();
+        let mut found = HashMap::new();
+        for end in hunks.iter().flat_map(|hunk| hunk.0.clone()) {
+            let Some(test) = (self.before[end].trim().strip_prefix("} while ("))
+                .and_then(|text| text.strip_suffix(");"))
+            else {
+                continue;
+            };
+            let (plain, middle) = (format!("while ({test}) {{"), format!("; {test}; "));
+            let Some(at) = heads.iter().position(|&at| {
+                let text = self.after[at].trim();
+                text == plain || text.starts_with("for (") && text.contains(&middle)
+            }) else {
+                continue;
+            };
+            let depth = indent(&self.before[end]);
+            let level = |at: &usize| indent(&self.before[*at]);
+            let Some(start) = (0..end)
+                .rev()
+                .find(|at| level(at) == depth && self.before[*at].trim() == "do {")
+            else {
+                continue;
+            };
+            let Some(around) = (0..start).rev().find(|at| level(at) < depth) else {
+                continue;
+            };
+            // (The other arm went in the same pass.)
+            let text = |at: usize| self.before[at].trim();
+            let guard = match text(around) {
+                "} else {" => (0..around).rev().find(|at| level(at) <= level(&around)),
+                _ => Some(around),
+            };
+            let Some(guard) = guard.filter(|&at| {
+                gone.contains(&at)
+                    && ["if (", "} else if ("]
+                        .iter()
+                        .any(|head| text(at).starts_with(head))
+            }) else {
+                continue;
+            };
+            let head = heads.remove(at);
+            found.extend([guard, start, end].map(|old| (old, head)));
+            if let Some((first, step)) = (self.after[head].trim().strip_prefix("for ("))
+                .and_then(|text| text.strip_suffix(") {"))
+                .and_then(|text| text.split_once(&middle))
+            {
+                let says = |at: &usize, what: &str| {
+                    (self.before[*at].trim().strip_suffix(';')).is_some_and(|text| text == what)
+                };
+                let first = (around + 1..start).find(|at| says(at, first));
+                let step = (start + 1..end)
+                    .rev()
+                    .find(|at| level(at) == depth + 4 && says(at, step));
+                found.extend(first.into_iter().chain(step).map(|old| (old, head)));
+            }
+        }
+        found
+    }
+
     fn places(&mut self, hunks: &[(Range, Range)], step: Step) -> Vec<(usize, Place)> {
         let mut found: Vec<(usize, Place)> = Vec::new();
         let mut left: Vec<(usize, Range)> = Vec::new();
@@ -366,9 +431,18 @@ impl<'t> Change<'t> {
         for new in places.into_iter().rev() {
             moved.entry(self.after[new].trim()).or_default().push(new);
         }
+        let headed = match step {
+            Step::Join => self.headed(hunks),
+            _ => HashMap::new(),
+        };
         for (old, new) in hunks {
             for at in old.clone() {
                 let text = self.before[at].trim();
+                if let Some(&place) = headed.get(&at) {
+                    self.new.insert(place, Said::default());
+                    found.push((at, Place::Line(place)));
+                    continue;
+                }
                 let places = moved.get_mut(text);
                 let place = match step {
                     Step::Join => places.and_then(|places| places.last().copied()),
@@ -389,6 +463,26 @@ impl<'t> Change<'t> {
                     left.push((at, new.clone()));
                 }
             }
+        }
+        // `g(v);` in the line `if (c) g(v);`, by each of `left` that is alone in
+        // such a run.
+        if step == Step::Join {
+            left.retain(|(at, run)| {
+                let text = self.before[*at].trim();
+                let mut behind = run.clone().filter(|new| {
+                    (self.after[*new].trim().strip_suffix(text)).is_some_and(|head| {
+                        head.starts_with("if (") && head.ends_with(") ") && text.ends_with(';')
+                    })
+                });
+                let (Some(new), None) = (behind.next(), behind.next()) else {
+                    return true;
+                };
+                if let Some(there) = self.new.get_mut(&new) {
+                    there.take(&self.old[at].words);
+                }
+                found.push((*at, Place::Line(new)));
+                false
+            });
         }
         // The variables whose value a pass may have written where they were
         // read: assigned in a line that is gone, and named less often.
@@ -795,6 +889,34 @@ mod tests {
     }
 
     /// A value written into the line that read its variable.
+    #[test]
+    fn a_guard_whose_other_arm_went_is_shown() {
+        let before = "if (n <= 0) {\n    g(1);\n    return 1;\n} else {\n    v1 = 0;\n    do {\n        v1 = v1 + 1;\n    } while (v1 < n);\n    g(1);\n    return 1;\n}";
+        let after = "for (v1 = 0; v1 < n; v1 = v1 + 1) {\n}\ng(1);\nreturn 1;";
+        let fates = fates(&[before, after], Step::Join);
+        assert_eq!(fates[..3], [Shown; 3]);
+        assert_eq!(fates[4..10], [Shown; 6]);
+    }
+
+    #[test]
+    fn a_statement_behind_its_new_test_is_shown() {
+        let before = "if (v1 == 0) {\n    *b = v2;\n    return v2;\n}\nv2 = v2 + k(v1);\n*b = v2;\nreturn v2;";
+        let after = "if (v1 != 0) v2 = v2 + k(v1);\n*b = v2;\nreturn v2;";
+        let fates = fates(&[before, after], Step::Join);
+        assert_eq!(fates[..3], [Shown; 3]);
+        assert_eq!(fates[4..], [Shown; 3]);
+    }
+
+    #[test]
+    fn a_guard_that_went_into_the_head_of_its_loop_is_shown() {
+        let before = "a();\nif (n > 0) {\n    v1 = 0;\n    do {\n        g(v1);\n        v1 = v1 + 1;\n    } while (v1 < n);\n}\nb();";
+        let after = "a();\nfor (v1 = 0; v1 < n; v1 = v1 + 1) {\n    g(v1);\n}\nb();";
+        let fates = fates(&[before, after], Step::Join);
+        // (The brace of the `if` is gone.)
+        assert_eq!(fates[..7], [Shown; 7]);
+        assert_eq!(fates[8], Shown);
+    }
+
     #[test]
     fn a_folded_value_is_followed_to_its_reader() {
         let before =

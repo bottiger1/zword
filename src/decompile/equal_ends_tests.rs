@@ -384,9 +384,10 @@ fn another_variable_of_the_same_name_is_no_copy() {
 }
 
 #[test]
-fn a_way_out_with_a_variable_of_its_own_stays() {
-    // The arm prints its own `v1`, the code behind the other.
-    stays(
+fn a_way_out_with_a_variable_of_its_own_keeps_it() {
+    // The arm prints its own `v1`, the code behind the other: no copies. What
+    // follows is one.
+    becomes(
         "
     uint32_t v1 = k(b);
     if (a == 0) {
@@ -397,6 +398,17 @@ fn a_way_out_with_a_variable_of_its_own_stays() {
     }
     k(2);
     g(v1);
+    h(b);
+    return 0;",
+        "
+    uint32_t v1 = k(b);
+    if (a == 0) {
+        uint32_t v1 = k(1);
+        g(v1);
+    } else {
+        k(2);
+        g(v1);
+    }
     h(b);
     return 0;",
     );
@@ -1753,4 +1765,96 @@ fn calls_with_different_landing_pads_are_not_joined() {
 fn a_landing_pad_that_goes_on_at_a_label_keeps_the_text() {
     with_pads(&["    __continue_in_body(0x30);"], false);
     with_pads(&["    __continue_in_body(0x34);"], true);
+}
+
+#[test]
+fn a_short_tail_of_another_variable_is_no_copy() {
+    // The arm stores the outer `v1`, what follows one of its own.
+    stays(
+        "
+    uint32_t v1 = k(b);
+    if (m(b) != 0) {
+        if (a == 0) {
+            *b = v1;
+            return v1;
+        }
+        uint32_t v1 = k(2);
+        *b = v1;
+        return v1;
+    }
+    return 0;",
+    );
+}
+
+#[test]
+fn a_short_tail_of_an_arm_and_of_what_follows_stands_once() {
+    // The arm is the tail alone.
+    becomes(
+        "
+    uint32_t *v1 = k(a);
+    if (v1 == 0) {
+        *b = v1;
+        return v1;
+    }
+    *v1 = 7;
+    h(v1);
+    v1[2] = 0;
+    v1[3] = 1;
+    *b = v1;
+    return v1;",
+        "
+    uint32_t *v1 = k(a);
+    if (v1 != 0) {
+        *v1 = 7;
+        h(v1);
+        v1[2] = 0;
+        v1[3] = 1;
+    }
+    *b = v1;
+    return v1;",
+    );
+    // Little moves.
+    becomes(
+        "
+    if (a > 3) {
+        g(1);
+        h(2);
+        *b = a;
+        return 1;
+    }
+    k(a);
+    *b = a;
+    return 1;",
+        "
+    if (a > 3) {
+        g(1);
+        h(2);
+    } else {
+        k(a);
+    }
+    *b = a;
+    return 1;",
+    );
+    // Much would go one level in for two lines less.
+    stays(
+        "
+    if (a > 3) {
+        g(1);
+        *b = a;
+        return 1;
+    }
+    k(a);
+    k(2);
+    k(3);
+    k(4);
+    *b = a;
+    return 1;",
+    );
+    // `return 0;` is as short as the block it would save.
+    stays(
+        "
+    if (a > 3) return 0;
+    k(a);
+    return 0;",
+    );
 }

@@ -24,8 +24,8 @@
 //! one are read by the next statement alone ([`one_value`]).
 //! `if (a) { if (b) { X } }` is `if (a && b) { X }` ([`nested`]).
 //!
-//! A loop whose test stands twice, or in it as its first statement, has it in
-//! its head ([`early_tests`]).
+//! A loop whose test stands twice ([`super::loop_guards`]), or in it as its
+//! first statement, has it in its head ([`early_tests`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +37,7 @@ use super::jump_tests::{
     COMPARES, Given, Join, assigned, beside, both, compared, condition, converted, find_ifs,
     inside, is_type, kind_of, made, one as operand, opposed,
 };
+use super::loop_guards;
 use super::region_marks;
 use super::tail_copies::{
     Item, Kind, MAX_LINES, Path, declared, declares, leaves, list_at, list_at_mut, lists, mentions,
@@ -56,6 +57,9 @@ const CONDITION_LINES: usize = 10;
 /// Lines of a tail for which the code before it goes one level in, and how
 /// many of those for each line of the tail.
 const LONG_TAIL: usize = 3;
+/// Lines a shorter tail needs, and how many lines may move then.
+const SHORT_TAIL: usize = 2;
+const SHORT_TAIL_MOVES: usize = 3;
 const MOVED_PER_LINE: usize = 6;
 /// Assignments looked at in front of one test.
 const MOST_VALUES: usize = 4;
@@ -124,13 +128,18 @@ fn body(
         return none;
     };
     let first = super::jump_tests::joined_late(&mut tree, &own, bools);
+    let function = Function {
+        header: &held[0],
+        own: &own,
+        shared: &shared,
+    };
     let before = tree.clone();
     let blocks = super::once_blocks::apply(&mut tree, &own, bools);
-    let mut changed = joined(&mut tree, &own, bools);
+    let mut changed = joined(&mut tree, &function, bools);
     if blocks {
         // What follows may print an end of the new text again.
         let mut kept = before;
-        let ends = joined(&mut kept, &own, bools);
+        let ends = joined(&mut kept, &function, bools);
         if super::once_blocks::grown(&kept, &tree) {
             (tree, changed) = (kept, ends);
         } else {
@@ -258,6 +267,17 @@ impl Shared {
         Some(shared)
     }
 
+    /// Whether the head of the loop that ends `list`, or what stands in front
+    /// of it, names such a variable.
+    fn named_in_front(&self, list: &[Item]) -> bool {
+        let Some((Item::Block { head, .. }, starts)) = list.split_last() else {
+            return false;
+        };
+        let starts = printed(starts);
+        (starts.iter().map(String::as_str).chain([head.as_str()]))
+            .any(|line| words(line).any(|word| self.names.contains(word)))
+    }
+
     /// Whether each line that names such a variable stands in the text `new`
     /// as often as in `old`. Statements keep their order on every path, so
     /// the variables then hold at each call what they held.
@@ -325,8 +345,16 @@ fn numbered_last(line: &str) -> impl Iterator<Item = &str> {
     names.into_iter()
 }
 
+/// What is known of the function beside its statements.
+struct Function<'a> {
+    header: &'a str,
+    /// The names of its parameters.
+    own: &'a [String],
+    shared: &'a Shared,
+}
+
 /// Join equal arms and ends of `tree`. False: there are none.
-fn joined(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
+fn joined(tree: &mut Vec<Item>, function: &Function<'_>, bools: &Bools) -> bool {
     let mut changed = false;
     for _ in 0..MAX_ROUNDS {
         let mut ifs = Vec::new();
@@ -352,7 +380,8 @@ fn joined(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
                 Some((first, _)) => *first += above,
                 None => index += above,
             }
-            if let Some((next, more)) = tests_again::split(tree, &path, index, own, bools) {
+            if let Some((next, more)) = tests_again::split(tree, &path, index, function.own, bools)
+            {
                 *tree = next;
                 above += more;
                 split = true;
@@ -363,7 +392,7 @@ fn joined(tree: &mut Vec<Item>, own: &[String], bools: &Bools) -> bool {
         }
         changed = true;
     }
-    changed |= early_tests(tree, &mut Vec::new(), bools);
+    changed |= early_tests(tree, &mut Vec::new(), function, bools);
     if changed {
         chain(tree);
     }
@@ -419,59 +448,46 @@ pub(super) fn notes(notes: &[&str]) -> String {
     }
 }
 
-/// `if (c) { do { S } while (c); }` and `while (true) { if (!c) break; S }` as
+/// `if (c) { do { S } while (c); }`, also with the start of a counter in front
+/// of the loop ([`loop_guards`]), and `while (true) { if (!c) break; S }` as
 /// `while (c) { S }`. Whether any was in `list`, which stands at `path`.
 ///
 /// Each way runs `c` once before each `S` and once before control leaves, a
 /// call or an assignment in it too, and `continue` goes to it.
-fn early_tests(tree: &mut Vec<Item>, path: &mut Path, bools: &Bools) -> bool {
+fn early_tests(
+    tree: &mut Vec<Item>,
+    path: &mut Path,
+    function: &Function<'_>,
+    bools: &Bools,
+) -> bool {
     let mut changed = false;
-    for index in 0..list_at(tree, path).len() {
-        let item = &list_at(tree, path)[index];
-        if let Some(next) = tested_twice(item).or_else(|| tested_first(tree, path, index, bools))
+    let mut index = 0;
+    while index < list_at(tree, path).len() {
+        let guarded = loop_guards::apart(&loop_guards::Place {
+            tree,
+            path,
+            index,
+            header: function.header,
+        })
+        .filter(|next| !function.shared.named_in_front(next));
+        let next = guarded.or_else(|| Some(vec![tested_first(tree, path, index, bools)?]));
+        if let Some(next) = next
             && let Some(list) = list_at_mut(tree, path)
         {
             // (`else if` that is no `if` any more is one in the `else`.)
-            list[index] = next;
+            let loop_ = index + next.len() - 1;
+            list.splice(index..=index, next);
+            index = loop_;
             changed = true;
         }
         for slot in 0..lists(&list_at(tree, path)[index]).len() {
             path.push((index, slot));
-            changed |= early_tests(tree, path, bools);
+            changed |= early_tests(tree, path, function, bools);
             path.pop();
         }
+        index += 1;
     }
     changed
-}
-
-fn tested_twice(item: &Item) -> Option<Item> {
-    let Item::If {
-        head,
-        then_,
-        else_: None,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    let [
-        Item::Block {
-            kind: Kind::Loop,
-            head: first,
-            body,
-            close,
-        },
-    ] = then_.as_slice()
-    else {
-        return None;
-    };
-    let test = condition(head)?;
-    (first == "do" && *close == format!("}} while ({test});")).then(|| Item::Block {
-        kind: Kind::Loop,
-        head: format!("while ({test})"),
-        body: body.clone(),
-        close: "}".to_owned(),
-    })
 }
 
 fn tested_first(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Option<Item> {
@@ -1269,7 +1285,10 @@ fn exit_behind(tree: &Vec<Item>, path: &Path, index: usize, bools: &Bools) -> Op
     let (mut read, mut again) = (Vec::new(), Vec::new());
     mentions(&list[end - count..], &mut read, &mut again);
     if !moved.is_empty()
-        && (long < LONG_TAIL
+        && (long < SHORT_TAIL
+            // `if (c) { T } M T` loses a block, and `if (c) { A T } M T` of a
+            // short one is as easy to read only where little moves.
+            || long < LONG_TAIL && count < then_.len() && printed(moved).len() > SHORT_TAIL_MOVES
             || printed(moved).len() > long * MOVED_PER_LINE
             // A jump back to it would find its variables gone.
             || labelled(moved)
