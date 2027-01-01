@@ -61,7 +61,13 @@ fn a_number_is_all_a_call_before_a_bool_result_gives() {
                 .collect::<Vec<_>>();
             assert_eq!(given.len(), if call == "number(text)" { 1 } else { 2 });
             assert!(
-                given.iter().all(|line| line.trim().starts_with("double v")),
+                given.iter().all(|line| {
+                    // Or where it is compared or converted.
+                    line.trim().starts_with("double v")
+                        || readable
+                            && (line.contains(&format!("(float){call}"))
+                                || line.contains(&format!("if ({call} == 3.0)")))
+                }),
                 "{text}"
             );
         }

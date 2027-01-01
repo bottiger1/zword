@@ -472,6 +472,7 @@ struct s_1000_1 {
                 &[],
                 &Default::default(),
                 Default::default(),
+                Default::default(),
             );
             let text = answer["pseudocode"].as_str().unwrap().to_owned();
             ["s_1000_1", "s_1000_2", "s_1000_4"].map(|name| {
@@ -504,6 +505,7 @@ struct s_1000_1 {
             None,
             &[],
             &Default::default(),
+            Default::default(),
             Default::default(),
         );
         let text = answer["pseudocode"].as_str().unwrap();

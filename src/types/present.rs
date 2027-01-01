@@ -92,7 +92,7 @@ use crate::{
         callees::c_identifier,
         guesses,
         scan::{in_name, name_end, name_start},
-        tokens::{EntityRef, TokenKind},
+        tokens::{EntityRef, Token, TokenKind},
     },
 };
 
@@ -2695,6 +2695,10 @@ fn apply_under(
         let known = context.shown_bools(lines, &edits, &bools);
         if !known.is_empty() {
             summary[crate::decompile::BOOLS] = known.to_json();
+        }
+        let results = context.shown_results(lines, &edits);
+        if !results.0.is_empty() {
+            summary[crate::decompile::RESULTS] = results.to_json();
         }
     }
     if !context.used_types.is_empty() {
@@ -12394,6 +12398,98 @@ impl Context<'_> {
         )
     }
 
+    /// The function the `token` of `line` calls, and the name the text with
+    /// `edits` shows for it. None where the call is written another way.
+    fn callee_shown(
+        &self,
+        line: &SourceLine,
+        token: &Token,
+        edits: &[LineEdit],
+    ) -> Option<(u64, String)> {
+        let address = called(token)?;
+        let start = token.start as usize;
+        let end = start + usize::from(token.len);
+        let over = edits
+            .iter()
+            .find(|edit| edit.start < end && start < edit.end);
+        let name = match over {
+            Some(edit) if (edit.start, edit.end) == (start, end) => {
+                crate::ident::display_text(&edit.text).into_owned()
+            }
+            Some(_) => return None,
+            None => match self.set.function_name(address) {
+                Some(name) => store::in_text::shown(self.set, name),
+                None => line.text.get(start..end).unwrap_or_default().to_owned(),
+            },
+        };
+        Some((address, name))
+    }
+
+    /// What the callees the text of `lines` under `edits` names return, as a
+    /// variable of that type is declared, where the debug information or a
+    /// user says so. `?` is any other type, and two functions of one name
+    /// that differ.
+    fn shown_results(
+        &self,
+        lines: &[SourceLine],
+        edits: &[Vec<LineEdit>],
+    ) -> crate::decompile::Results {
+        let mut found: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (line, edits) in lines.iter().zip(edits) {
+            for token in &line.tokens {
+                let Some((address, name)) = self.callee_shown(line, token, edits) else {
+                    continue;
+                };
+                let callee = self.bound_callees.get(&address).copied().unwrap_or(address);
+                let says = self.result_stated(address)
+                    && !self.result_differs(callee)
+                    && !self.result_differs(address);
+                let signature = self.callee_signature(address).filter(|_| says);
+                let ty = signature.map(|signature| {
+                    let shown = (signature.ret.as_ref()).and_then(|ret| self.number_spelled(ret));
+                    shown.unwrap_or_else(|| "?".to_owned())
+                });
+                let known = found.entry(name).or_insert_with(|| ty.clone());
+                if *known != ty {
+                    *known = Some("?".to_owned());
+                }
+            }
+        }
+        crate::decompile::Results(
+            (found.into_iter())
+                .filter(|(name, _)| !name.is_empty())
+                .filter_map(|(name, ty)| Some((name, ty?)))
+                .collect(),
+        )
+    }
+
+    /// The type `ty` of a number or a pointer as the text declares a variable
+    /// of it.
+    fn number_spelled(&self, ty: &Ty) -> Option<String> {
+        Some(match self.strip(ty) {
+            Ty::Base { encoding, size, .. } => match (encoding, size) {
+                (Encoding::Bool, 1) => "bool".to_owned(),
+                (Encoding::Signed | Encoding::SignedChar, 1 | 2 | 4 | 8) => {
+                    format!("int{}_t", size * 8)
+                }
+                (Encoding::Unsigned | Encoding::UnsignedChar, 1 | 2 | 4 | 8) => {
+                    format!("uint{}_t", size * 8)
+                }
+                (Encoding::Float, 4) => "float".to_owned(),
+                (Encoding::Float, 8) => "double".to_owned(),
+                _ => return None,
+            },
+            Ty::Pointer {
+                reference: false, ..
+            }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => c::render(ty, ""),
+            _ => return None,
+        })
+    }
+
     /// What the text of `lines` under `edits` calls the functions that
     /// return `bool` and the `_Bool`s in memory (`bools`, by line), where a
     /// prototype or a declaration of the debug information or a user says so
@@ -12407,24 +12503,8 @@ impl Context<'_> {
         let mut calls: BTreeMap<String, bool> = BTreeMap::new();
         for (line, edits) in lines.iter().zip(edits) {
             for token in &line.tokens {
-                let Some(address) = called(token) else {
+                let Some((address, name)) = self.callee_shown(line, token, edits) else {
                     continue;
-                };
-                let start = token.start as usize;
-                let end = start + usize::from(token.len);
-                let over = edits
-                    .iter()
-                    .find(|edit| edit.start < end && start < edit.end);
-                let name = match over {
-                    Some(edit) if (edit.start, edit.end) == (start, end) => {
-                        crate::ident::display_text(&edit.text).into_owned()
-                    }
-                    // The call is written another way.
-                    Some(_) => continue,
-                    None => match self.set.function_name(address) {
-                        Some(name) => store::in_text::shown(self.set, name),
-                        None => line.text.get(start..end).unwrap_or_default().to_owned(),
-                    },
                 };
                 let callee = self.bound_callees.get(&address).copied().unwrap_or(address);
                 let says = self.result_stated(address)

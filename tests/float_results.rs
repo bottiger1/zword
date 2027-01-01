@@ -795,13 +795,13 @@ fn a_number_made_for_something_else_is_no_sure_argument() {
     };
     for (function, callee, number) in [
         ("step_down", "(**(uint64_t*)(*", "/*float*/ 1.0f"),
-        ("drawn", " rolled(", "/*xmm0*/ 0"),
+        ("drawn", "rolled(", "/*xmm0*/ 0"),
     ] {
         let line = call(function, callee);
         assert!(line.contains(&format!("/*?*/ {number}")), "{line}");
     }
     for function in ["announced", "reported"] {
-        let line = call(function, " emitted(");
+        let line = call(function, "emitted(");
         let sure = line.matches(", /*float*/").count() + line.matches(", /*double*/").count();
         assert!(sure <= 1, "{line}");
     }
@@ -1303,8 +1303,10 @@ fn the_low_half_of_a_double_is_not_its_value() {
         assert!(!low.contains("= sub_"), "{low}");
         assert!(low.contains("__result_xmm0()"), "{low}");
         let float = text("whole_float");
-        assert!(float.contains("float v1 = sub_"), "{float}");
+        assert!(float.contains("float *rcx"), "{float}");
+        assert!(float.contains("rcx[0] = sub_"), "{float}");
         let double = text("whole_double");
-        assert!(double.contains("double v1 = sub_"), "{double}");
+        assert!(double.contains("double *rcx"), "{double}");
+        assert!(double.contains("rcx[1] = sub_"), "{double}");
     }
 }

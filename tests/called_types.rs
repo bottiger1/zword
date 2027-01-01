@@ -157,6 +157,14 @@ fn based() -> impl Iterator<Item = Image> {
 fn memory(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in text.lines() {
+        // `e->any = (uint64_t)take(v2);`, of the variable that was.
+        if let Some((_, cast)) = line.split_once(" = (")
+            && let Some((kind, call)) = cast.split_once(')')
+            && (call.starts_with("take(") || call.starts_with("grow("))
+        {
+            found.push(kind.to_owned());
+            continue;
+        }
         let Some((place, _)) = [" = take(", " = grow("]
             .iter()
             .find_map(|call| line.split_once(call))

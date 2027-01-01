@@ -89,6 +89,13 @@ fn joined(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Whether the statement `call` gives a `double` what a call returns.
+fn takes_all(text: &str, call: &str) -> bool {
+    let (place, _) = call.split_once(" = ").unwrap();
+    place.starts_with("double ")
+        || (text.lines()).any(|line| line.trim() == format!("double {place};"))
+}
+
 /// `memcpy(&body->part, &value, 4)` of a `float` and `memcpy(&body->mass,
 /// &value, 8)` of a `double`: all of the result.
 #[test]
@@ -128,7 +135,7 @@ fn the_low_half_of_a_double_is_not_the_call() {
     );
     for text in dll {
         for call in joined(&text) {
-            assert!(call.starts_with("double "), "{text}");
+            assert!(takes_all(&text, call), "{text}");
         }
         assert!(!text.contains("of another type"), "{text}");
     }
@@ -198,7 +205,7 @@ fn a_library_function_returns_what_c_declares() {
         assert!(!float.contains("__result_xmm0()"), "{float}");
         assert!(half.contains("sin("), "{half}");
         for call in joined(&half) {
-            assert!(call.starts_with("double "), "{half}");
+            assert!(takes_all(&half, call), "{half}");
         }
         assert!(double.contains("sin("), "{double}");
         assert!(!double.contains("__result_xmm0()"), "{double}");

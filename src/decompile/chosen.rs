@@ -161,7 +161,7 @@ fn handed_on(
 }
 
 /// How often `line` names `name`, in its comments as well.
-fn named(line: &str, name: &str) -> usize {
+pub(super) fn named(line: &str, name: &str) -> usize {
     line.match_indices(name)
         .filter(|&(at, _)| {
             let bytes = line.as_bytes();
@@ -253,7 +253,7 @@ fn same_number(target: &Shown, a: &Shown, b: &Shown) -> Option<bool> {
     same.then_some(true)
 }
 
-fn indent(line: &str) -> usize {
+pub(super) fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
@@ -308,7 +308,7 @@ fn condition(line: &str) -> Option<&str> {
 }
 
 /// Whether `code` changes something it names.
-fn has_assignment(code: &str) -> bool {
+pub(super) fn has_assignment(code: &str) -> bool {
     let bytes = code.as_bytes();
     code.contains("++")
         || code.contains("--")
@@ -339,7 +339,7 @@ fn assignment(line: &str) -> Option<(&str, &str)> {
 
 /// What the text shows of the type of a value.
 #[derive(Debug, Clone, PartialEq)]
-enum Shown {
+pub(super) enum Shown {
     /// An integer of this many bits.
     Integer {
         signed: bool,
@@ -362,9 +362,9 @@ enum Shown {
     Unknown,
 }
 
-struct Types<'t> {
-    lines: &'t [String],
-    header: usize,
+pub(super) struct Types<'t> {
+    pub(super) lines: &'t [String],
+    pub(super) header: usize,
 }
 
 impl Types<'_> {
@@ -410,7 +410,7 @@ impl Types<'_> {
     }
 
     /// The type of the expression `text`.
-    fn of(&self, text: &str) -> Shown {
+    pub(super) fn of(&self, text: &str) -> Shown {
         self.typed(text.trim()).unwrap_or(Shown::Unknown)
     }
 
@@ -512,7 +512,7 @@ impl Types<'_> {
 }
 
 /// The type `statement` declares `name` with, if it does: `uint32_t v1, *v2`.
-fn declaration_of(statement: &str, name: &str) -> Option<String> {
+pub(super) fn declaration_of(statement: &str, name: &str) -> Option<String> {
     let statement = statement.trim_start();
     let left = statement.split(" = ").next()?.trim_end();
     if [
@@ -562,7 +562,7 @@ fn declaration_of(statement: &str, name: &str) -> Option<String> {
 }
 
 /// Whether `text` is a type and no expression.
-fn type_name(text: &str) -> bool {
+pub(super) fn type_name(text: &str) -> bool {
     let base = text.trim_end_matches(['*', ' ']);
     let base = base.strip_prefix("const ").unwrap_or(base);
     integer(base).is_some()
@@ -588,7 +588,7 @@ fn integer(name: &str) -> Option<(bool, u32)> {
     })
 }
 
-fn spelled(ty: &str) -> Option<Shown> {
+pub(super) fn spelled(ty: &str) -> Option<Shown> {
     let ty = ty.trim();
     let stars = ty.matches('*').count();
     let base = ty.trim_end_matches(['*', ' ']);

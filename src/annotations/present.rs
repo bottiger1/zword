@@ -366,13 +366,15 @@ pub fn finish_view(
     let facts = facts.unwrap_or_default();
     let mut private_slots = Vec::new();
     let mut calls = Default::default();
+    let mut functions = Default::default();
     if let Some(page) = &mut page {
         page.typed = shaped["types"]["partial"].as_str().map(str::to_owned);
         page.partial &= shaped["types"]["settled"] != true;
     }
     if let Some(page) = page {
         if view.quiet {
-            (private_slots, calls) = page.apply(session, &mut shaped, view.readable, &facts);
+            (private_slots, calls, functions) =
+                page.apply(session, &mut shaped, view.readable, &facts);
         } else if view.partial_line {
             page.head(session, &mut shaped);
         }
@@ -392,6 +394,7 @@ pub fn finish_view(
             &private_slots,
             &session.local_names.borrow(),
             calls,
+            functions,
         );
         let locals = session.local_names.borrow();
         if !locals.named.is_empty()
@@ -758,16 +761,22 @@ impl QuietPage {
     /// page of a partial decompilation. Paging still counts stored lines.
     /// A text that does not line up with the stored page is left as it is.
     /// The `readable` view of a whole text leaves private stores out too
-    /// (`crate::decompile::private_stores`); returns their slots, and which
-    /// calls are alike by the function's graph, `facts`.
+    /// (`crate::decompile::private_stores`); returns their slots, which
+    /// calls are alike by the function's graph, `facts`, and which callees are
+    /// functions.
     fn apply(
         self,
         session: &Session<'_>,
         shaped: &mut Value,
         readable: bool,
         facts: &crate::decompile::stack_floor::GraphFacts,
-    ) -> (Vec<i64>, crate::decompile::call_pads::Calls) {
+    ) -> (
+        Vec<i64>,
+        crate::decompile::call_pads::Calls,
+        BTreeSet<String>,
+    ) {
         let mut calls = Default::default();
+        let mut functions = BTreeSet::new();
         let whole = crate::decompile::guesses::is_whole(shaped);
         let Some(text) = shaped["pseudocode"].as_str() else {
             self.head(session, shaped);
@@ -801,6 +810,9 @@ impl QuietPage {
                 &lines,
                 &|at| shown.get(at).map(|&line| line.to_owned()),
             );
+            functions = crate::decompile::call_pads::functions(&lines, &|at| {
+                shown.get(at).map(|&line| line.to_owned())
+            });
         }
         let mut out = String::with_capacity(text.len());
         let partial = self.partial_line(session);
@@ -840,7 +852,7 @@ impl QuietPage {
             out.push('\n');
         }
         shaped["pseudocode"] = json!(out);
-        (slots, calls)
+        (slots, calls, functions)
     }
 }
 

@@ -30,7 +30,7 @@ use super::calls::CalleeKind;
 use super::guesses::{code_ranges, ident_byte, in_code};
 use super::provenance::Provenance;
 use super::stack_floor::GraphFacts;
-use super::tokens::{Token, TokenKind};
+use super::tokens::{EntityRef, Token, TokenKind};
 
 /// The way of a call that no row covers.
 const UNCOVERED: usize = 0;
@@ -366,6 +366,68 @@ fn calls(
     } else {
         Calls::ByTarget(Some(names))
     }
+}
+
+/// The names `shown` has for functions of the image and for imports, which no
+/// store changes, by what the calls of the `stored` lines name. A call through
+/// memory names neither there, whatever a view calls the object.
+pub(crate) fn functions(
+    stored: &[SourceLine],
+    shown: &dyn Fn(usize) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut doubtful = BTreeSet::new();
+    for (at, line) in stored.iter().enumerate() {
+        let direct = |open: usize| {
+            (line.tokens.iter()).any(|token| {
+                matches!(token.kind, TokenKind::Function | TokenKind::Import)
+                    && matches!(token.entity, Some(EntityRef::Address { .. }))
+                    && token.start as usize + usize::from(token.len) + 1 == open
+            })
+        };
+        let mut before: Vec<(String, bool)> = (callees(&line.text).into_iter())
+            .filter_map(|(name, open)| open.map(|open| (name, direct(open))))
+            .collect();
+        if before.is_empty() {
+            continue;
+        }
+        let Some(text) = shown(at) else {
+            continue;
+        };
+        // By name, or through an object or an address.
+        let mut after: Vec<(String, bool)> = (callees(&text).into_iter())
+            .filter_map(|(name, open)| {
+                let front = &text[..text[..open?].rfind(&name).unwrap_or(0)];
+                let named = name != COMPUTED && !front.ends_with("->") && !front.ends_with('.');
+                Some((name, named))
+            })
+            .collect();
+        // What else the line calls by a name is there by the same one.
+        before.retain(|(name, direct)| {
+            let same = (!direct && name != COMPUTED)
+                .then(|| after.iter().position(|(other, _)| other == name))
+                .flatten();
+            if let Some(place) = same {
+                doubtful.insert(after.remove(place).0);
+            }
+            same.is_none()
+        });
+        // The conversions of the one text stand in the other in another way.
+        before.retain(|(name, direct)| *direct || !intrinsic(name));
+        after.retain(|(name, _)| !intrinsic(name) || before.iter().any(|(other, _)| other == name));
+        let fits = before.len() == after.len()
+            && (before.iter().zip(&after)).all(|((_, direct), (_, named))| direct == named);
+        let names = after.into_iter().filter(|(_, named)| *named);
+        if fits { &mut found } else { &mut doubtful }.extend(names.map(|(name, _)| name));
+    }
+    // A pointer may have the name of a function of another file.
+    found.retain(|name| !doubtful.contains(name));
+    found
+}
+
+/// Whether `name` is of those the compiler keeps for itself.
+pub(super) fn intrinsic(name: &str) -> bool {
+    name.starts_with("__") || name.starts_with("_mm_")
 }
 
 /// The callees of the calls in the code of `line`, each with the place behind

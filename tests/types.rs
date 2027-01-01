@@ -2184,12 +2184,19 @@ fn memory_a_call_returns_is_what_the_member_it_is_kept_in_says() {
         let mut kinds: Vec<String> = text
             .lines()
             .filter(|line| {
-                calls
-                    .iter()
-                    .any(|call| line.contains(&format!(" = {call}")))
+                calls.iter().any(|call| {
+                    line.contains(&format!(" = {call}")) || line.contains(&format!("){call}"))
+                })
             })
             .map(|line| {
-                let place = line.split(" = ").next().unwrap().trim();
+                let (place, value) = line.split_once(" = ").unwrap();
+                let place = place.trim();
+                // `l->any = (uint64_t)take(v2);`, of the variable that was.
+                if let Some((kind, _)) =
+                    (value.strip_prefix('(')).and_then(|cast| cast.split_once(')'))
+                {
+                    return kind.to_owned();
+                }
                 let (kind, name) = match place.rsplit_once([' ', '*']) {
                     Some((_, name)) => (place.strip_suffix(name).unwrap(), name),
                     None => ("", place),

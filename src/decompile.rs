@@ -32,6 +32,9 @@ pub(crate) mod call_agreement;
 pub(crate) mod call_leftovers;
 pub(crate) mod call_pads;
 pub mod call_results;
+mod call_values;
+#[cfg(test)]
+mod call_values_tests;
 mod called_parameters;
 pub mod callee_reads;
 pub mod callees;
@@ -208,6 +211,7 @@ pub(crate) mod text_flow;
 pub mod tokens;
 mod truth;
 pub(crate) mod try_regions;
+pub use call_values::{RESULTS, Results};
 pub use truth::{BOOLS, Bools, keys as bool_keys};
 #[cfg(test)]
 mod truth_tests;

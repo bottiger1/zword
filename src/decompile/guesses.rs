@@ -106,7 +106,7 @@
 //! static type's slot function); they hand their counts to [`apply`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use serde_json::{Value, json};
@@ -341,6 +341,11 @@ pub struct Guesses {
     /// What the text calls the `bool`s of the loaded types
     /// ([`Self::with_references`]).
     bools: super::truth::Bools,
+    /// What the callees of the text return ([`Self::with_references`]).
+    results: super::call_values::Results,
+    /// The callees that are functions, and no pointers to some
+    /// ([`Self::with_functions`]).
+    functions: BTreeSet<String>,
     /// The variables the loaded types name ([`Self::with_locals`]).
     locals: Vec<Named>,
     /// The loaded types have a signature of the function, or its decorated
@@ -417,12 +422,21 @@ impl Guesses {
         self
     }
 
+    /// With what the text calls functions of the image and imports
+    /// ([`super::call_pads::functions`]).
+    pub(crate) fn with_functions(mut self, functions: BTreeSet<String>) -> Self {
+        self.functions = functions;
+        self
+    }
+
     /// These with what the loaded types say of the text, in a decompile
-    /// answer's `types`: the parameters that are `references`, and the `bools`.
+    /// answer's `types`: the parameters that are `references`, the `bools`, and
+    /// the `results` of its callees.
     #[must_use]
     pub fn with_references(mut self, types: &Value) -> Self {
         self.references = references(types);
         self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
+        self.results = super::call_values::Results::from_json(&types[super::call_values::RESULTS]);
         self.signed = types["signature"].is_object() || types[SIGNATURE_NOT_APPLIED] == true;
         self.used_types = (types["types_used"].as_array().into_iter().flatten())
             .filter_map(|used| Some(used["name"].as_str()?.to_owned()))
@@ -802,6 +816,15 @@ fn rewrite(
             prior.locals.iter().any(|local| local.was == name)
         });
         seen(lines, Step::Rewrite);
+        let named = |name: &str| prior.locals.iter().any(|local| local.was == name);
+        let known = super::call_values::Known {
+            results: &prior.results,
+            bools: &prior.bools,
+            functions: &prior.functions,
+        };
+        while super::call_values::round(lines, known, named) {
+            seen(lines, Step::Rewrite);
+        }
         super::compound::apply(lines);
         seen(lines, Step::Rewrite);
         guesses.shared = super::shared_structs::apply(lines, &prior.used_types);
@@ -981,6 +1004,7 @@ pub fn apply_answer(answer: &mut Value) {
         &[],
         &Names::default(),
         Default::default(),
+        BTreeSet::new(),
     );
 }
 
@@ -1001,6 +1025,7 @@ pub(crate) fn apply_answer_framed(
     private_slots: &[i64],
     names: &Names,
     calls: super::call_pads::Calls,
+    functions: BTreeSet<String>,
 ) -> BTreeMap<String, usize> {
     let Some(text) = answer["pseudocode"].as_str() else {
         return BTreeMap::new();
@@ -1009,7 +1034,8 @@ pub(crate) fn apply_answer_framed(
     let prior = Guesses::from_json(&answer["classes"]["readable"])
         .with_references(&answer["types"])
         .with_locals(names)
-        .with_calls(calls);
+        .with_calls(calls)
+        .with_functions(functions);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
     let guesses = apply_framed_with(&mut lines, whole, &prior, stack, convention, private_slots);
     if !lines
@@ -1034,6 +1060,7 @@ pub(crate) fn apply_answer_framed(
     // Said to the passes over the text alone.
     if let Some(types) = answer.get_mut("types").and_then(Value::as_object_mut) {
         types.remove(super::truth::BOOLS);
+        types.remove(super::call_values::RESULTS);
     }
     if answer.is_object() {
         let mut readable = json!({

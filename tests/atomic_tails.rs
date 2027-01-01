@@ -37,6 +37,15 @@ fn what_an_atomic_operation_gives_is_read_behind_it_in_every_copy() {
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
             let mut copies = 0;
             for (at, line) in lines.iter().enumerate() {
+                // The operation stands in what is computed from it.
+                if line.starts_with("return ") && line.contains(builtin) {
+                    assert!(
+                        (lines[..at].iter()).any(|line| line.starts_with("*(uint16_t*)")),
+                        "{function}: no store before the operation:\n{text}"
+                    );
+                    copies += 1;
+                    continue;
+                }
                 let Some((old, _)) = line.split_once(" = ").filter(|_| line.contains(builtin))
                 else {
                     continue;

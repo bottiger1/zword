@@ -1638,6 +1638,12 @@ pub(super) fn read_row_text<'a>(
             crate::decompile::stack_floor::stored_facts(root, binary_id, address, graph)
         });
         let facts = facts.unwrap_or_default();
+        let shown_line = |at: usize| {
+            let stored = || lines.lines.get(at).map(|line| line.text.clone());
+            shown
+                .as_ref()
+                .map_or_else(stored, |shown| shown.get(at).cloned())
+        };
         let calls = crate::decompile::call_pads::stored_calls(
             root,
             binary_id,
@@ -1645,12 +1651,7 @@ pub(super) fn read_row_text<'a>(
             pin,
             &facts,
             &lines.lines,
-            &|at| {
-                let stored = || lines.lines.get(at).map(|line| line.text.clone());
-                shown
-                    .as_ref()
-                    .map_or_else(stored, |shown| shown.get(at).cloned())
-            },
+            &shown_line,
         );
         let stack = presenter
             .session
@@ -1662,7 +1663,10 @@ pub(super) fn read_row_text<'a>(
             .iter()
             .find(|line| line.text.starts_with("// assumes: "))
             .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
-        let prior = (prior.with_locals(&presenter.session.local_names.borrow())).with_calls(calls);
+        let functions = crate::decompile::call_pads::functions(&lines.lines, &shown_line);
+        let prior = (prior.with_locals(&presenter.session.local_names.borrow()))
+            .with_calls(calls)
+            .with_functions(functions);
         let guesses = crate::decompile::guesses::apply_traced(
             &mut texts,
             true,

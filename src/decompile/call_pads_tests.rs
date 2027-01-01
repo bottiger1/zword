@@ -97,3 +97,91 @@ fn near_calls_and_jumps_have_a_target() {
     );
     assert_eq!(stated_target(0x1000, "ff5008"), None);
 }
+
+/// What a line calls through memory is no function, though a view has a name
+/// for the pointer.
+#[test]
+fn functions_are_what_the_stored_lines_call_directly() {
+    let line = |text: &str, calls: &[(&str, TokenKind)]| {
+        let tokens = (calls.iter())
+            .map(|(name, kind)| {
+                let at = text.find(name).unwrap();
+                Token {
+                    start: at as u32,
+                    len: name.len() as u16,
+                    kind: *kind,
+                    origin: Default::default(),
+                    basis: crate::decompile::origin::Basis::Derived,
+                    origin_truncated: false,
+                    entity: Some(EntityRef::Address { address: 0x1000 }),
+                    assumption: None,
+                }
+            })
+            .collect();
+        SourceLine {
+            text: text.to_owned(),
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens,
+            frame_store: None,
+        }
+    };
+    let (function, import) = (TokenKind::Function, TokenKind::Import);
+    // A stored line, what it calls directly, and the line as shown.
+    type Row<'a> = (&'a str, &'a [(&'a str, TokenKind)], &'a str);
+    let of = |rows: &[Row]| -> Vec<String> {
+        let stored: Vec<_> = rows.iter().map(|row| line(row.0, row.1)).collect();
+        functions(&stored, &|at| Some(rows[at].2.to_owned()))
+            .into_iter()
+            .collect()
+    };
+    let install = ("v1 = sub_1000(rcx);", "v1 = install(h);");
+    let direct: &[(&str, TokenKind)] = &[("sub_1000", function)];
+    assert_eq!(of(&[(install.0, direct, install.1)]), ["install"]);
+    assert_eq!(
+        of(&[("return read(v1);", &[("read", import)], "return read(v1);")]),
+        ["read"]
+    );
+    // `on_open` is a pointer: the stored line loads it.
+    let through = "return (*(uint64_t*)0x5000)(v1);";
+    let rows = [
+        (install.0, direct, install.1),
+        (through, &[], "return on_open(v1);"),
+    ];
+    assert_eq!(of(&rows), ["install"]);
+    // A name nothing says to be a function's.
+    assert!(of(&[("return on_open(v1);", &[], "return on_open(v1);")]).is_empty());
+    // One line with both: nothing tells which is which.
+    let both = (
+        "return (*(uint64_t*)0x5000)(sub_1000(rcx));",
+        direct,
+        "return on_open(install(h));",
+    );
+    assert!(of(&[both]).is_empty());
+    // Through an object, and with a conversion the view adds.
+    let virtual_call = (
+        "sub_1000((**(uint64_t*)(*rcx + 8))(rcx));",
+        direct,
+        "install(p->__vftable->get(p), __double_bits(v2));",
+    );
+    assert_eq!(of(&[virtual_call]), ["install"]);
+    let bits = (
+        "v1 = _mm_cvtsi32_si128(sub_1000(rcx));",
+        direct,
+        "v1 = install(h);",
+    );
+    assert_eq!(of(&[bits]), ["install"]);
+    let bits = (
+        "v1 = _mm_cvtsi32_si128((**(uint64_t*)0x5000)(rcx));",
+        &[][..],
+        "v1 = on_open(h);",
+    );
+    assert!(of(&[bits]).is_empty());
+    // The call of the function is no longer there by a name.
+    let gone = (both.0, direct, "return on_open(new T);");
+    assert!(of(&[gone]).is_empty());
+    // Of two objects with one name the pointer counts.
+    let rows = [(install.0, direct, "v1 = on_open(h);"), rows[1]];
+    assert!(of(&rows).is_empty());
+}
