@@ -28,12 +28,17 @@ impl Fixture {
     }
 
     fn text(&self, function: &str) -> String {
+        self.view(function, &[])
+    }
+
+    fn view(&self, function: &str, options: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
             .env("ZWORD_SYMBOL_PATH", "")
             .arg("decompile")
             .arg(&self.image)
             .args([function, "--text", "--no-pdb", "--store"])
             .arg(&self.store)
+            .args(options)
             .output()
             .unwrap();
         assert!(
@@ -152,6 +157,80 @@ fn a_method_with_a_marked_register_keeps_its_class() {
     );
     assert!(text.contains("this->field_8;\n}"), "{text}");
     assert!(header(&text).contains("/*?*/ uint64_t rcx"), "{text}");
+}
+
+/// `sink->flag(true)` is `mov dl, 1` in MSVC's code, which leaves the bits the
+/// caller had above the byte: the text shows them, and RDX is a parameter by
+/// nothing else.
+#[test]
+fn a_register_read_only_above_a_byte_argument_is_marked() {
+    let msvc = Fixture::of("own.dll");
+    // `turned(Sink *)` and `turned_both(Sink *, u64)`.
+    for (function, listed, doubtful) in [
+        ("turned", &["rcx", "rdx"][..], "rdx"),
+        ("turned_both", &["rcx", "rdx", "r8"], "r8"),
+    ] {
+        let text = msvc.text(function);
+        assert_eq!(parameters(&text), listed, "{text}");
+        assert_eq!(marked(&text), [doubtful], "{text}");
+        assert!(
+            text.contains(&format!("({doubtful} & 0xffffffffffffff00) | 1")),
+            "{text}"
+        );
+    }
+    // `turned_after(Sink *, int times)` compares `times`.
+    let text = msvc.text("turned_after");
+    assert_eq!(parameters(&text), ["rcx", "rdx"], "{text}");
+    assert!(marked(&text).is_empty(), "{text}");
+}
+
+/// `void Issue::run()` and `void Lone::alone()` ignore their object and call
+/// `enable(true)`, which is `mov cl, 1`. A vtable holds both functions, so
+/// RCX is `this`.
+#[test]
+fn the_object_of_a_virtual_method_is_not_marked() {
+    for image in ["members.dll", "members_plain.dll"] {
+        let msvc = Fixture::of(image);
+        let run = msvc.text("0x180001040");
+        assert!(run.contains("enable("), "{run}");
+        assert_eq!(parameters(&run), ["rcx"], "{run}");
+        assert!(marked(&run).is_empty(), "{run}");
+    }
+    let msvc = Fixture::of("members.dll");
+    let run = msvc.view("0x180001040", &["--readable"]);
+    assert!(
+        header(&run).contains("(struct Class_Issue *this /*~*/) {"),
+        "{run}"
+    );
+    // One method makes no table for the decompiler, the class's type
+    // information does.
+    let alone = msvc.text("0x180001000");
+    assert!(
+        header(&alone).contains("(struct Class_Lone *this "),
+        "{alone}"
+    );
+    assert!(!header(&alone).contains("/*?*/ struct"), "{alone}");
+}
+
+/// A value whose low byte the source changes and whose other bits it passes
+/// on: MSVC masks the register or goes through memory, g++ writes the
+/// register's low byte, as it does for no `bool` argument.
+#[test]
+fn a_value_passed_on_with_another_low_byte_is_a_parameter() {
+    let msvc = Fixture::of("own.dll");
+    // `two(value, true)`: R8 holds the `bool`.
+    for function in ["low_byte", "low_byte_stored"] {
+        let text = msvc.text(function);
+        assert_eq!(parameters(&text), ["rcx", "rdx", "r8"], "{text}");
+        assert_eq!(marked(&text), ["r8"], "{text}");
+    }
+    let gcc = Fixture::of("own_gcc.so");
+    for function in ["low_byte", "low_byte_handed"] {
+        let text = gcc.text(function);
+        assert!(text.contains("(rsi & 0xffffffffffffff00) | 1"), "{text}");
+        assert_eq!(parameters(&text), ["rdi", "rsi"], "{text}");
+        assert!(marked(&text).is_empty(), "{text}");
+    }
 }
 
 /// `float scale_of(Node *)`, whose callers ignore the number: the line above

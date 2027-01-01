@@ -5794,6 +5794,11 @@ fn native_keeping(
                 {
                     summary::doubt_parameters(&mut summary, own);
                 }
+                if profile.has_explicit_call_arguments() {
+                    let method =
+                        callees.name_evidence(function.entry).as_deref() == Some("vtable_slot");
+                    summary::doubt_kept_bits(&mut summary, &function, method);
+                }
                 if profile.has_explicit_call_arguments()
                     && let Some(own) =
                         convention.and_then(|own| callees.declared_arguments(function.entry, own))

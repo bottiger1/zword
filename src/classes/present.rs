@@ -2860,6 +2860,7 @@ fn declaration_classes(
             ),
         );
     }
+    let object = notes.contains_key(&1);
     // Parameters whose class the callers give: only where the function's
     // virtual calls are resolved (the record the virtual layer read).
     if let Some(graph) = answer["graph"]["artifact_id"].as_str()
@@ -2961,6 +2962,13 @@ fn declaration_classes(
         return None;
     }
     rows.reverse();
+    // The register of `this` is a parameter, whatever the code reads of it.
+    if object
+        && let Some(&(first, _)) = ends.first()
+        && registers.first() == Some(&first)
+    {
+        edited = edited.replacen(&format!("({DOUBTFUL}"), "(", 1);
+    }
     if *text != edited {
         *text = edited;
         changed.insert(position);

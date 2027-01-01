@@ -43,8 +43,9 @@ pub struct Param {
     /// `Medium` for a location the body uses; `Low` for one listed only
     /// because a later location is used.
     pub confidence: Confidence,
-    /// The function's own symbols allow no parameter here: the header marks it
-    /// `/*?*/`.
+    /// The function's own symbols allow no parameter here, or its code reads
+    /// the register only for the bits above an argument it writes: the header
+    /// marks it `/*?*/`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub doubtful: bool,
 }
@@ -593,6 +594,76 @@ pub(super) fn doubt_parameters(
                 .is_some_and(|(at, most)| at >= most.into())
         };
         param.doubtful = past(integers, own.most) || past(numbers, own.floats_most);
+    }
+}
+
+/// Mark the last parameters of a Microsoft x64 function whose registers it
+/// reads only for the bits above a byte or word it writes and hands to a call:
+/// `mov dl, 1` for a `bool` argument leaves what the caller had in RDX above
+/// it. MSVC does not write a register so to change a value it keeps (it masks
+/// the whole register, or goes through memory), which is evidence and no
+/// proof: the text shows the bits, and the parameter may be one. A parameter
+/// before one that is read otherwise is one by its position.
+/// So is the first of a `method`, a function named after its vtable slot: its
+/// `this`.
+pub(super) fn doubt_kept_bits(summary: &mut FunctionSummary, function: &Function, method: bool) {
+    if summary.convention != Some(CallConvention::MicrosoftX64) {
+        return;
+    }
+    let sites = (function.values.iter())
+        .filter_map(|value| match &value.op {
+            Op::Call(site) => Some(&**site),
+            _ => None,
+        })
+        .chain(
+            function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.term {
+                    Terminator::TailCall { site, .. } => Some(&**site),
+                    _ => None,
+                }),
+        );
+    // How many times a call takes each value as an argument.
+    let mut handed = vec![0u32; function.values.len()];
+    for site in sites.filter(|site| site.convention == Some(CallConvention::MicrosoftX64)) {
+        for arg in &site.args {
+            if let Some(count) = handed.get_mut(arg.value as usize) {
+                *count += 1;
+            }
+        }
+    }
+    // How many times each value is only the bits above such an argument.
+    let mut above = vec![0u32; function.values.len()];
+    for (value, &handed) in function.values.iter().zip(&handed) {
+        if let Op::Insert { lo: 0, into, v } = value.op
+            && value.uses != 0
+            && value.uses == handed
+            && function.value(v).bits <= 16
+        {
+            above[into as usize] += 1;
+        }
+    }
+    let kept_only = |register: VarId| {
+        let mut entries = function
+            .values
+            .iter()
+            .zip(&above)
+            .filter(|(value, _)| {
+                value.uses != 0 && matches!(value.op, Op::LiveIn(var) if var == register)
+            })
+            .peekable();
+        entries.peek().is_some() && entries.all(|(value, &above)| value.uses == above)
+    };
+    for param in summary.params.iter_mut().rev() {
+        match param.place {
+            ParamPlace::Register(register)
+                if kept_only(register) && !(method && param.name == "rcx") =>
+            {
+                param.doubtful = true;
+            }
+            _ => break,
+        }
     }
 }
 
