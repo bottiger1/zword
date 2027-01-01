@@ -1672,6 +1672,18 @@ impl CallerIndex {
         answer
     }
 
+    /// Whether some direct caller of `entry` reads XMM1 after the call before
+    /// it writes it: the second part of a structure returned, or a value the
+    /// caller had there and knows the callee to leave alone.
+    pub fn xmm1_read(&self, entry: u64) -> bool {
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = Callees::default();
+        (targeted(&self.calls, entry).iter().take(MAX_READERS)).any(|&(_, next)| {
+            let walked = self.walk(next, XMM1, Mode::Readers, 0, &mut factory, &mut callees);
+            walked.is_some_and(|outcome| outcome.read & XMM1 != 0)
+        })
+    }
+
     /// Where the code at `entry` jumps at once, for a function that is only
     /// a jump; `entry` otherwise.
     pub fn jumped_to(&self, entry: u64) -> u64 {

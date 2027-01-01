@@ -5658,8 +5658,9 @@ fn native_keeping(
                     );
                     function.float_result =
                         (stated_float.map(super::emit::stated_result)).or(settled);
-                    function.second_beside =
-                        super::emit::second_beside(&function, &table, second_held);
+                    function.second_beside = super::emit::second_beside(&function, &table, || {
+                        second_held || callees.xmm1_read(function.entry)
+                    });
                 }
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not

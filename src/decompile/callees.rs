@@ -2713,6 +2713,10 @@ impl CalleeSource for CalleeNames {
                 .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
     }
 
+    fn xmm1_read(&self, address: u64) -> bool {
+        (self.reads.as_ref()).is_some_and(|reads| reads.xmm1_read(address))
+    }
+
     fn clears_call_used(&self) -> bool {
         self.reads
             .as_ref()

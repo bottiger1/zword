@@ -683,6 +683,13 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether some direct caller of the function at `address` reads the XMM1
+    /// it leaves (`CallerIndex::xmm1_read`). A function of the image and the
+    /// address alone.
+    fn xmm1_read(&self, _address: u64) -> bool {
+        false
+    }
+
     /// Whether the image's code clears call-used registers before its
     /// returns (`CallerIndex::clears_call_used`). A function of the image
     /// alone.

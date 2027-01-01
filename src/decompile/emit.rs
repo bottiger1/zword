@@ -1445,7 +1445,7 @@ pub(crate) fn float_result(
 pub(crate) fn second_beside(
     function: &Function,
     calls: &CallTable,
-    second_held: bool,
+    second_held: impl FnOnce() -> bool,
 ) -> Option<SecondPart> {
     let open = function.sysv_float_returns
         && function.float_result.is_none()
@@ -1456,7 +1456,7 @@ pub(crate) fn second_beside(
     }
     let second = SecondPart {
         rax: !rax_unset(function, calls),
-        xmm1: second_held,
+        xmm1: second_held(),
     };
     (second.rax || second.xmm1).then_some(second)
 }

@@ -258,3 +258,21 @@ fn a_callee_that_aligns_its_stack_takes_none() {
         }
     }
 }
+
+/// A caller reads the second part of the structure, which the function leaves
+/// in XMM1 as it received it: the text of the number in XMM0 says that it
+/// shows that one alone. Nothing of the kind stands at a plain number.
+#[test]
+fn a_second_part_only_a_caller_shows_is_said() {
+    for level in ["o1", "o2"] {
+        let pair = text_of("second_part", level, "loop_sum", false);
+        assert!(pair.contains("double loop_sum("), "{level}\n{pair}");
+        assert!(
+            pair.contains("the result is XMM0 alone: XMM1 may hold a second one"),
+            "{level}\n{pair}"
+        );
+        let plain = text_of("second_part", level, "plain_sum", false);
+        assert!(plain.contains("double plain_sum("), "{level}\n{plain}");
+        assert!(!plain.contains("XMM1"), "{level}\n{plain}");
+    }
+}

@@ -4625,6 +4625,13 @@ impl StoredReads {
             .is_some_and(|index| index.xmm0_vector_read(entry, lane_bits))
     }
 
+    /// Whether some direct caller of `entry` reads the XMM1 it leaves
+    /// (`CallerIndex::xmm1_read`).
+    pub fn xmm1_read(&self, entry: u64) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.xmm1_read(entry))
+    }
+
     /// Whether some caller of `entry` the image shows is not proven to use
     /// only the low lane of `lane_bits` of XMM0
     /// (`CallerIndex::xmm0_vector_possible`).
