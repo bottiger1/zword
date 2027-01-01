@@ -15,7 +15,11 @@
 //! nothing else to pass its exception object to. This module follows each
 //! such pad's first instructions from its entry, tracking which registers
 //! and frame slots still hold the value `rax` had there, up to the first
-//! direct call whose first argument register (`rdi`) holds it. A routine
+//! direct call whose first argument register (`rdi`) holds it. It does not
+//! go past a call that does not return, such as the `__stack_chk_fail` a
+//! function with a stack canary ends in: one known by its name ends the path,
+//! and so does the end of the code's row in the unwind table, where the next
+//! function's code follows, whose registers hold something else. A routine
 //! that [`MIN_PADS`] distinct pads end with in this way is taken to resume
 //! unwinding. That is an inference from the image's own tables and code,
 //! and the graph warning of each call states it as one.
@@ -71,8 +75,11 @@ pub(crate) fn routines(image: &Image) -> BTreeMap<u64, usize> {
         }
     }
     let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+    let rows: BTreeMap<u64, u64> = (image.x64_function_rows().unwrap_or_default().into_iter())
+        .map(|(start, end, _)| (start, end))
+        .collect();
     for pad in pads {
-        for target in sinks(image, pad) {
+        for target in sinks(image, &rows, pad) {
             *counts.entry(target).or_default() += 1;
         }
     }
@@ -82,8 +89,8 @@ pub(crate) fn routines(image: &Image) -> BTreeMap<u64, usize> {
 
 /// The targets of the direct calls that the code from `pad` reaches with
 /// the pad's entry `rax` in `rdi`, following each path up to the first such
-/// call.
-fn sinks(image: &Image, pad: u64) -> BTreeSet<u64> {
+/// call, within the unwind rows `rows` (start and end).
+fn sinks(image: &Image, rows: &BTreeMap<u64, u64>, pad: u64) -> BTreeSet<u64> {
     let mut found = BTreeSet::new();
     let mut info = InstructionInfoFactory::new();
     let mut pending = vec![(
@@ -99,6 +106,12 @@ fn sinks(image: &Image, pad: u64) -> BTreeSet<u64> {
         if !seen.insert(start) {
             continue;
         }
+        let Some(end) = (rows.range(..=start).next_back())
+            .map(|(_, &end)| end)
+            .filter(|&end| start < end)
+        else {
+            continue;
+        };
         let Ok(bytes) = image.read_code(start, WINDOW) else {
             continue;
         };
@@ -106,6 +119,9 @@ fn sinks(image: &Image, pad: u64) -> BTreeSet<u64> {
         while decoder.can_decode() {
             if budget == 0 {
                 break 'paths;
+            }
+            if decoder.ip() >= end {
+                continue 'paths;
             }
             budget -= 1;
             let instruction = decoder.decode();
@@ -118,6 +134,9 @@ fn sinks(image: &Image, pad: u64) -> BTreeSet<u64> {
                         if instruction.is_call_near() {
                             found.insert(instruction.near_branch_target());
                         }
+                        continue 'paths;
+                    }
+                    if crate::analysis::named_noreturn(image, instruction.near_branch_target()) {
                         continue 'paths;
                     }
                     for register in CALLER_SAVED {
@@ -245,6 +264,19 @@ mod tests {
         assert!(pads >= 9, "{pads}");
         assert_eq!(image.elf_x64_resume_routine(routine), Some(pads));
         assert!(!image.noreturn_names().entries.contains_key(&routine));
+    }
+
+    /// `tests/fixtures/elf_resume_guard` (see its README): each cold part
+    /// ends in a call of `__stack_chk_fail`. The code behind it is another
+    /// function's, which passes the address of an object to `note` in the
+    /// register that held the exception object before. `note` returns.
+    #[test]
+    fn the_code_behind_a_stack_check_is_not_the_pads() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/elf_resume_guard/guard.so");
+        let image = Image::open(&path).unwrap();
+        // 9 pads of `single_*` and 18 of `inner_*` end in `_Unwind_Resume`.
+        assert_eq!(routines(&image), BTreeMap::from([(0x690, 27)]));
     }
 
     /// Code that calls the routine, traversed as a function of its own (as

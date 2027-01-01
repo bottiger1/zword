@@ -4019,6 +4019,13 @@ fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, 
         .map(|name| (slot, name))
 }
 
+/// Whether the function at `target`, or the import its stub jumps to, is
+/// known by its name not to return (x86-64).
+pub(crate) fn named_noreturn(image: &Image, target: u64) -> bool {
+    image.noreturn_names().entries.contains_key(&target)
+        || import_stub(image, target, InstructionSet::X86).is_some()
+}
+
 /// The instruction of `block` that last writes the x86-64 `register` (a
 /// 64-bit one) before `block.instructions[index]`, with its position, when
 /// no call lies between the two.
