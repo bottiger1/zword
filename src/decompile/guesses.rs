@@ -573,6 +573,8 @@ fn rewrite(
     // The members of the frame that are variables of their own, and the guesses
     // the structure is.
     let mut variables = (Vec::new(), 0);
+    // What is known of a stack that got no structure.
+    let mut typed_stack = None;
     if whole {
         crate::types::present::wide::own_lines(lines);
         seen(lines, Step::Split);
@@ -622,6 +624,7 @@ fn rewrite(
                 guesses.add(Candidate::StackFrame, typed);
                 variables = (made.variables, made.guessed);
             }
+            typed_stack = (!frame && variables.1 == 0).then_some(stack);
         }
         seen(lines, Step::Rewrite);
         let unordered = unordered_operands(lines);
@@ -768,6 +771,15 @@ fn rewrite(
     let (variables, guessed) = variables;
     if variables.is_empty() || !super::stack_objects::name_variables(lines, &variables) {
         guesses.add(Candidate::StackFrame, guessed);
+    }
+    if let Some(stack) = typed_stack
+        && let Some(at) = declaration(lines)
+    {
+        guesses.add(
+            Candidate::StackFrame,
+            super::stack_objects::with_landing_pads(lines, at, &stack, private_slots),
+        );
+        seen(lines, Step::Rewrite);
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);

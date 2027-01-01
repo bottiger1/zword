@@ -223,6 +223,146 @@ fn any_other_use_of_the_stack_pointer_is_its_address_in_the_frame() {
     );
 }
 
+/// What the printer writes above the routine of a landing pad.
+fn pad(note: &str, routine: &str) -> String {
+    format!(
+        "\n// landing pad 0x19ca (cleanup): code of this function that only an exception reaches\n\
+         // inferred: registers it reads before writing hold what the code before it left, shown by their names; {note}\n\
+         {routine}"
+    )
+}
+
+const SAME: &str = "rsp is this function's entry stack pointer, as above";
+
+const GUARDED: &str = "uint64_t f(uint64_t rdi) {\n\
+    \x20   *(uint64_t*)(rsp - 0x40) = rdi;\n\
+    \x20   Box::Box(rsp - 0x38, rdi);\n\
+    \x20   uint64_t v1 = may(rdi + *(uint32_t*)(rsp - 0x34));\n\
+    \x20   Box::~Box(rsp - 0x38);\n\
+    \x20   return v1;\n\
+    }";
+
+fn with_pad(body: &str, pad: &str) -> String {
+    let (text, _) = framed(&format!("{body}{pad}"), Some(-0x48));
+    text
+}
+
+/// `Box` has its constructor and destructor called on `rsp - 0x38`, the
+/// cleanup runs on the same object: one structure says so, and every byte
+/// keeps its distance from `rsp` in both routines.
+#[test]
+fn a_landing_pad_names_the_same_frame() {
+    let routine = "void landing_pad_19ca() {\n\
+        \x20   *(uint8_t*)(rsp - 0x34) = 1;\n\
+        \x20   *(uint32_t*)(rsp - 0x30) = 5;\n\
+        \x20   Box::~Box(rsp - 0x38);\n\
+        \x20   __continue_in_body(0x1240); // rbx = *(uint64_t*)(rsp - 0x40), rcx = rsp - 0x38\n\
+        }";
+    let text = with_pad(GUARDED, &pad(SAME, routine));
+    for line in [
+        "struct obj_38 {\n    uint8_t pad_0[4];\n    uint32_t f_4;\n    uint32_t f_8;\n}",
+        "struct frame_f {\n    uint8_t pad_0[8];\n    uint64_t slot_40;\n    struct obj_38 obj_38;\n    uint8_t pad_1c[0x2c];\n}",
+        "// guesses: 1 marked /*~*/ (stack frame 1)\n",
+        "    struct frame_f frame __attribute__((aligned(16))) /*~*/; /*~ 0x48 bytes from rsp - 0x48 */\n",
+        "    frame.slot_40 = rdi;\n    Box::Box(&frame.obj_38, rdi);\n",
+        "may(rdi + frame.obj_38.f_4);\n    Box::~Box(&frame.obj_38);\n",
+        "void landing_pad_19ca() {\n\
+         \x20   struct frame_f &frame = *(struct frame_f *)(rsp - 0x48);\n\
+         \x20   *(uint8_t*)&frame.obj_38.f_4 = 1;\n\
+         \x20   frame.obj_38.f_8 = 5;\n\
+         \x20   Box::~Box(&frame.obj_38);\n\
+         \x20   __continue_in_body(0x1240); // rbx = frame.slot_40, rcx = (uint64_t)&frame.obj_38\n\
+         }",
+    ] {
+        assert!(text.contains(line), "{line}\n---\n{text}");
+    }
+    assert_eq!(text.matches("rsp - ").count(), 2, "{text}");
+}
+
+/// The object the only address is of would be a variable of the function;
+/// a routine beside it needs the place in the frame.
+#[test]
+fn the_only_object_stays_in_the_frame_with_a_landing_pad() {
+    let body = "void f(uint64_t rdi) {\n\
+        \x20   Box::Box(rsp - 0x48, rdi);\n\
+        \x20   Box::~Box(rsp - 0x48);\n\
+        }";
+    let routine = "void landing_pad_19ca() {\n    Box::~Box(rsp - 0x48);\n}";
+    assert!(with_pad(body, "").contains("local_48"));
+    let text = with_pad(body, &pad(SAME, routine));
+    assert!(!text.contains("local_48"), "{text}");
+    assert!(
+        text.contains(
+            "void landing_pad_19ca() {\n\
+             \x20   struct frame_f &frame = *(struct frame_f *)(rsp - 0x48);\n\
+             \x20   Box::~Box(&frame.obj_48);\n}"
+        ),
+        "{text}"
+    );
+}
+
+/// Everything else that may run behind the function, or a frame that is not
+/// known or not the function's alone, keeps the addresses.
+#[test]
+fn a_frame_not_shown_to_be_the_functions_keeps_its_addresses() {
+    let cleanup = "void landing_pad_19ca() {\n    Box::~Box(rsp - 0x38);\n}";
+    let kept = |body: &str, pad: &str| {
+        let text = with_pad(body, pad);
+        assert!(!text.contains("frame_f"), "{text}");
+        assert!(text.contains("Box::Box(rsp - 0x38, rdi);"), "{text}");
+    };
+    assert!(with_pad(GUARDED, &pad(SAME, cleanup)).contains("frame_f"));
+    // The routine's `rsp` is not said to be the function's.
+    let slots = "frame slots are read through the registers that address the frame";
+    kept(GUARDED, &pad(slots, cleanup));
+    // Two routines, and only the first is said to be.
+    let second = cleanup.replace("19ca", "19de");
+    kept(
+        GUARDED,
+        &format!("{}{}", pad(SAME, cleanup), pad(slots, &second)),
+    );
+    // Not a landing pad.
+    let other = cleanup.replace("landing_pad", "exception_continuation");
+    kept(GUARDED, &pad(SAME, &other));
+    for line in [
+        // The return address, and an access that runs across it.
+        "*(uint64_t*)rsp = 1;",
+        "*(uint64_t*)(rsp + 8) = 1;",
+        "*(uint64_t*)(rsp - 4) = 1;",
+        // An index that may end above.
+        "*(uint64_t*)(rsp - 0x20 + rbx * 8 + 0x28) = 1;",
+        "rsp = rbx;",
+        // The name is taken.
+        "frame = 1;",
+        "obj_38 = 1;",
+    ] {
+        let routine = cleanup.replace("() {\n", &format!("() {{\n    {line}\n"));
+        kept(GUARDED, &pad(SAME, &routine));
+    }
+    // No frame of a known size.
+    let (text, _) = framed(&format!("{GUARDED}{}", pad(SAME, cleanup)), None);
+    assert!(!text.contains("frame_f"), "{text}");
+    let mut shown: Vec<String> = format!("{GUARDED}{}", pad(SAME, cleanup))
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let facts = StackFacts {
+        entered_by_call: true,
+        lowest: -0x48,
+        variable: [-0x48].into(),
+        ..StackFacts::default()
+    };
+    apply_framed_with(
+        &mut shown,
+        true,
+        &Guesses::default(),
+        Some(&facts),
+        None,
+        &[],
+    );
+    assert!(!shown.join("\n").contains("frame_f"), "{shown:?}");
+}
+
 #[test]
 fn a_frame_named_by_a_later_routine_keeps_the_default_text() {
     let source = "void f() {\n\

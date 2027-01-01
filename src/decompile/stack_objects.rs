@@ -52,9 +52,14 @@
 //! elsewhere in its expression, which names no object it starts at, is
 //! `((uint64_t)&frame + 0x10)`; and
 //! any other use of the entry stack pointer is `((uint64_t)&frame + N)`,
-//! its address relative to the frame. A function with a routine printed
-//! after its own that names stack bytes (a landing pad) keeps the default
-//! text, as there the frame would be another object.
+//! its address relative to the frame.
+//!
+//! The landing pads printed after a function run in its frame. Where one
+//! names bytes of it, the structure is declared for all of them together
+//! (`with_landing_pads`), and each routine that names it says where it is:
+//! `struct frame_f &frame = *(struct frame_f *)(rsp - 0x48);`. A function
+//! with any other routine behind it that names stack bytes keeps the
+//! default text.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1057,7 +1062,7 @@ pub fn apply(
         // An instruction the text does not show may use the bytes.
         (None, 0)
     } else {
-        let edits = structure_of(lines, declaration, &lower, facts, private_slots);
+        let edits = structure_of(lines, declaration, &lower, facts, private_slots, true);
         let guessed = usize::from(edits.is_some());
         (edits, guessed)
     };
@@ -1073,6 +1078,126 @@ pub fn apply(
         frame: structure,
         variables,
     }
+}
+
+/// What the text says of `rsp` in a landing pad's routine whose frame is
+/// known (`super::pad_entry::note`).
+const SAME_FRAME: &str = "; rsp is this function's entry stack pointer, as above";
+
+/// The lines of the routines behind the body, from the header on: `None`
+/// where one that names `rsp` is not a landing pad's whose `rsp` is the
+/// function's.
+fn landing_pads(lines: &[String], from: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut pads = Vec::new();
+    let mut same = false;
+    let mut at = from;
+    while at < lines.len() {
+        let line = &lines[at];
+        if line.is_empty() || line.starts_with("//") {
+            same |= line.starts_with("// inferred: ") && line.ends_with(SAME_FRAME);
+            at += 1;
+            continue;
+        }
+        let name = line.strip_suffix("() {")?;
+        let name = name.rsplit(' ').next().unwrap_or_default();
+        let end = routine(lines, at).end;
+        if end == lines.len() || !name.starts_with("landing_pad_") {
+            return None;
+        }
+        if names(&lines[at..end], "rsp") {
+            if !same {
+                return None;
+            }
+            pads.push(at..end);
+        }
+        same = false;
+        at = end + 1;
+    }
+    Some(pads)
+}
+
+/// The frame structure of a function whose landing pads name bytes of its
+/// frame: [`apply`] leaves those alone. The text and its routines name the
+/// bytes from one `rsp`, so one structure over what all of them name keeps
+/// every address; each routine declares `frame` as a reference to the place
+/// it has in the frame. It runs behind the steps that fold and drop values:
+/// some of them read the body alone and have to see memory there, which a routine
+/// may read after a call that throws. Returns how many guesses that is.
+pub(super) fn with_landing_pads(
+    lines: &mut Vec<String>,
+    declaration: usize,
+    facts: &StackFacts,
+    private_slots: &[i64],
+) -> usize {
+    let body = routine(lines, declaration);
+    if facts.microsoft || !facts.variable.is_empty() || body.end == lines.len() {
+        return 0;
+    }
+    let Some(pads) = landing_pads(lines, body.end + 1) else {
+        return 0;
+    };
+    if pads.is_empty() {
+        return 0;
+    }
+    let mut all = Vec::new();
+    let mut blank = lines.clone();
+    for index in body.clone().chain(pads.iter().cloned().flatten()) {
+        let line = &mut blank[index];
+        if !line.contains("rsp") {
+            continue;
+        }
+        // What a routine hands over stands in a comment:
+        // `__continue_in_body(0x1240); // rbx = *(uint64_t*)(rsp - 0x20)`.
+        if line.trim_start().starts_with("__continue_in") {
+            *line = line.replacen("; // ", ";    ", 1);
+        }
+        if line.contains("/*") {
+            *line = without_comments(line);
+        }
+        occurrences(index, line, &mut all);
+    }
+    // The bytes below the return address alone, as in `apply`.
+    let below = all.iter().all(|occurrence| match &occurrence.kind {
+        Kind::Access { bytes, .. } => {
+            occurrence.offset < 0 && occurrence.offset + bytes.unwrap_or(1) <= 0
+        }
+        Kind::Address { reach, .. } => occurrence.offset < 0 && *reach < 8,
+        Kind::Register { reach } => *reach < 8,
+    });
+    let found: Vec<&Occurrence> = all.iter().collect();
+    let registers: Vec<&Occurrence> = (found.iter().copied())
+        .filter(|occurrence| matches!(occurrence.kind, Kind::Register { .. }))
+        .collect();
+    let own = all.iter().any(|occurrence| body.contains(&occurrence.line));
+    if !below || !own || register_written(&blank, &registers) {
+        return 0;
+    }
+    let Some(edits) = structure_of(&blank, declaration, &found, facts, private_slots, false) else {
+        return 0;
+    };
+    let Some(reference) = edits.locals.iter().find_map(|(ty, declarator)| {
+        let low = declarator
+            .split_once(" bytes from rsp - ")?
+            .1
+            .split([';', ' '])
+            .next()?;
+        Some(format!("    {ty} &frame = *({ty} *)(rsp - {low});"))
+    }) else {
+        return 0;
+    };
+    write(lines, declaration, vec![edits]);
+    let mut at = lines.len();
+    while let Some(head) = lines[..at]
+        .iter()
+        .rposition(|line| line.ends_with("() {") && line.contains(" landing_pad_"))
+    {
+        let end = routine(lines, head).end;
+        if names(&lines[head..end], "frame") {
+            lines.insert(head + 1, reference.clone());
+        }
+        at = head;
+    }
+    1
 }
 
 /// What [`apply`] did.
@@ -1528,13 +1653,15 @@ fn constants(line: &str) -> impl Iterator<Item = i64> + '_ {
         })
 }
 
-/// The frame bytes `found` names as one structure local.
+/// The frame bytes `found` names as one structure local. `apart`: whether
+/// its members may be variables of their own instead.
 fn structure_of(
     lines: &[String],
     declaration: usize,
     found: &[&Occurrence],
     facts: &StackFacts,
     private_slots: &[i64],
+    apart: bool,
 ) -> Option<Edits> {
     let structure_name = format!("frame_{}", function_name(&lines[declaration]));
     if names(lines, "frame") || names(lines, &structure_name) {
@@ -1673,7 +1800,9 @@ fn structure_of(
         ));
     }
     fields.sort_by_key(|field| field.0);
-    let alone = lone(lines, found, facts, private_slots, &fields, &named);
+    let alone = apart
+        .then(|| lone(lines, found, facts, private_slots, &fields, &named))
+        .flatten();
     let taken = objects
         .iter()
         .map(|&(start, _)| start)
@@ -1884,7 +2013,7 @@ fn structure_of(
         alone.declare(&mut edits, found, lines);
         return Some(edits);
     }
-    if variables(lines, found, facts, fields.len(), &named) {
+    if apart && variables(lines, found, facts, fields.len(), &named) {
         edits.variables = (named.iter())
             .map(|(&start, object)| {
                 let place = start..start + object.bytes;
