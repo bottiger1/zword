@@ -3,7 +3,9 @@
 //! `tests/fixtures/part_rows` (see its README): `walk` prints its parts in
 //! `parts.dll`, `start` leaves out what its test decides, and
 //! `reserve` jumps to a cold part in `parts.so`. `tests/fixtures/owner_frame`
-//! has parts that use the frame of their function.
+//! has parts that use the frame of their function, and
+//! `tests/fixtures/owner_slots` one that uses a home slot of it and one that
+//! saves registers in two.
 
 use std::{
     collections::BTreeMap,
@@ -22,6 +24,7 @@ mod named_exports;
 
 const DLL: &str = "part_rows/parts.dll";
 const ELF: &str = "part_rows/parts.so";
+const SLOTS: &str = "owner_slots/slots.dll";
 const FRAMES: &str = "owner_frame/frames.dll";
 
 /// Status, text and details of a row by its address.
@@ -211,6 +214,55 @@ fn decompile_names_the_owner_and_how_to_get_the_part_s_text() {
     let text = answer["pseudocode"].as_str().unwrap();
     assert!(text.contains("the queue is misplaced"), "{text}");
     assert_eq!(answer["status"], "complete");
+}
+
+/// In `home` the union `u` is in the home slot of `rcx`, 8 bytes above the
+/// stack pointer the function is entered with, 0x50 above the part's. The
+/// part of `saves` stores `rbx` and `r12` in two more, which its unwind row
+/// says, and only the code that restores them reads the slots.
+#[test]
+fn a_part_names_a_home_slot_and_leaves_out_its_register_saves() {
+    let scratch = fixtures::Scratch::new("part-slots");
+    let (rows, _) = export(&scratch.0, "s", SLOTS, "r.tsv", &["--readable"]);
+    let (owner, part) = (&rows["0x180001050"].1, &rows["0x18000106f"].1);
+    let head = "// part of home: chained unwind record";
+    assert!(part.starts_with(head), "{part}");
+    let slot = "    uint64_t &home_8 = *(uint64_t *)(rsp + 0x50); /*~ named by their distance from the stack pointer home is entered with */";
+    assert_eq!(part.matches(slot).count(), 1, "{part}");
+    assert_eq!(part.matches("rsp").count(), 1, "{part}");
+    // `set(&u.whole, ..)`, `u.half[1]`, `u.byte[6] ^= ..`.
+    for (line, count) in [
+        ("(&home_8, ", 2),
+        ("*(uint32_t*)((uint8_t*)&home_8 + 4)", 1),
+        ("*(uint8_t*)((uint8_t*)&home_8 + 6) ^= ", 1),
+    ] {
+        assert_eq!(part.matches(line).count(), count, "{line}: {part}");
+    }
+    assert!(owner.contains("(&home_8, "), "{owner}");
+
+    let part = &rows["0x1800011ef"].1;
+    let head = "// part of saves: chained unwind record";
+    assert!(part.contains(head), "{part}");
+    for gone in ["= rbx;", "= r12;", "home_", "rsp + "] {
+        assert!(!part.contains(gone), "{gone}: {part}");
+    }
+    let said = part.lines().find(|line| line.starts_with("// assumes: "));
+    let said = said.unwrap();
+    assert!(said.contains("rbx, r12"), "{said}");
+
+    // The part's own text and the default view have the stores.
+    let text = |more: &[&str]| {
+        let answer = named_exports::decompile(&scratch.0, SLOTS, "0x1800011ef", more);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    for more in [&["--readable", "--assume-entry"][..], &[]] {
+        let own = text(more);
+        for store in ["(rsp + 0x60) = rbx;", "(rsp + 0x70) = r12;"] {
+            assert!(own.contains(store), "{more:?}: {own}");
+        }
+    }
+    let answer = text(&["--readable"]);
+    assert!(!answer.contains("= r12;"), "{answer}");
 }
 
 /// The loops of `loop` and `indexed` are parts that keep their text. `p` and
