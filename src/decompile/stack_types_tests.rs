@@ -743,3 +743,27 @@ fn a_pointer_converts_to_the_same_type_a_first_base_or_void() {
         assert!(taken(&row, at, "struct Seen") && taken(&row, at, "struct Hit"));
     }
 }
+
+/// A pointer member converted to an address and back to its own type is that
+/// member: not to another type, and not a member that is a number.
+#[test]
+fn a_pointer_member_is_read_without_a_way_round() {
+    let mut object = hit();
+    object.scalars.get_mut(&8).unwrap().spelled = "struct Item *".to_owned();
+    let mut lines: Vec<String> = [
+        "    struct Item *v1 = (struct Item *)(uint64_t)hit.what;",
+        "    v1 = (struct Item *)(void *)hit.what;",
+        "    struct Other *v2 = (struct Other *)(uint64_t)hit.what;",
+        "    uint64_t v3 = (uint64_t)hit.what;",
+        "    struct Item *v4 = (struct Item *)(uint64_t)hit.state;",
+        "    struct Item *v5 = (struct Item *)(uint64_t)hit.what + 1;",
+        "    struct Item *v6 = (struct Item *)(uint32_t)hit.what;",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut expected = lines.clone();
+    expected[0] = "    struct Item *v1 = hit.what;".to_owned();
+    expected[1] = "    v1 = hit.what;".to_owned();
+    bare_loads(&mut lines, &[("hit".to_owned(), object)]);
+    assert_eq!(lines, expected);
+}

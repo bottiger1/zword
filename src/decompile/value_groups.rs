@@ -334,7 +334,7 @@ fn declares_for(body: &[String], at: usize, used: &[usize]) -> bool {
 
 /// The groups of values of one variable that one line declares `uint64_t`, in
 /// the lines of a whole function.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Parts {
     pub name: String,
     /// The line that declares it, and the group of the value it gives there.
