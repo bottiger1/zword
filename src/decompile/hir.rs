@@ -641,6 +641,12 @@ pub struct Arg {
     /// (`xmm_results::Sites::copied`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copied: bool,
+    /// An integer argument register that holds at a jump out of the function
+    /// what the function received in it, and counts as [`Self::written`] only
+    /// because an instruction moved that back there
+    /// (`xmm_results::Sites::put_back`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_back: bool,
 }
 
 /// The registers recorded before a protected call

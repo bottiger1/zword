@@ -3769,6 +3769,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         let mut elsewhere: Vec<VarId> = Vec::new();
         let mut for_more: Vec<VarId> = Vec::new();
         let mut carried: Vec<VarId> = Vec::new();
+        let mut put_back: Vec<VarId> = Vec::new();
         if let Some(sites) = side.map(|side| &side.float_sites) {
             let handed = sites.results.get(&address).copied().unwrap_or(0);
             let mask = sites.candidates(address) | handed;
@@ -3867,6 +3868,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             elsewhere.extend(registers(&sites.read_elsewhere));
             for_more.extend(registers(&sites.read_for_more));
             carried.extend(registers(&sites.carried));
+            put_back.extend(registers(&sites.put_back));
         }
         let args: Vec<Arg> = inputs
             .iter()
@@ -3874,18 +3876,20 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                 let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
                 // Whether the register was written is not recorded at a
                 // jump. A register that still holds its entry value was
-                // either never written, restored, or kept by the calls
-                // on the way.
-                let written = !entry_on_every_path(function, var, value);
+                // either never written, moved back for the jump
+                // (`Sites::put_back`), or kept by the calls on the way.
+                let held = entry_on_every_path(function, var, value);
+                let moved_back = held && put_back.contains(&var);
                 Some(Arg {
                     loc: ArgLoc::Register(var),
                     value,
-                    written,
+                    written: !held || moved_back,
                     spare: spare.contains(&var),
                     elsewhere: elsewhere.contains(&var),
                     for_more: for_more.contains(&var),
                     carried: carried.contains(&var),
                     copied: false,
+                    moved_back,
                 })
             })
             .collect();
@@ -4336,6 +4340,7 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                     for_more: false,
                     carried: false,
                     copied: false,
+                    moved_back: false,
                 });
                 added += 1;
             }
@@ -7419,6 +7424,59 @@ fn exception_state_slot(
         .then_some(index)
 }
 
+/// Mark those of the integer arguments `args` of a jump out of the function
+/// that are in the list, or not in doubt there, only because the function
+/// moved back what it received in them ([`Arg::moved_back`]) or in a later
+/// one, as ones the callee may not take: the move may have been made for a
+/// call on another path. One the callee's code reads is an argument. `plain`
+/// is the call without that evidence. Returns whether any was marked, nothing
+/// the callee reads says how far its arguments go and the list of `plain` is
+/// open.
+fn doubt_moved_back(
+    function: &Function,
+    site: &CallSite,
+    args: &mut [RecoveredArg],
+    plain: &RecoveredCall,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention) = site.convention else {
+        return false;
+    };
+    let reads = integer_reads(function, site, convention, callees).unwrap_or(0);
+    let registers = argument_registers(convention);
+    let integers = match convention {
+        CallConvention::SysvAmd64 => {
+            let numbers = plain.args.iter().rev();
+            plain.args.len() - numbers.take_while(|arg| arg.float.is_some()).count()
+        }
+        _ => plain.args.len(),
+    };
+    let firm = &plain.args[..integers.saturating_sub(plain.possible[0].into())];
+    let (mut marked, mut read) = (false, false);
+    for arg in args.iter_mut().filter(|arg| arg.float.is_none()) {
+        let ArgPlace::Register(var) = arg.place else {
+            continue;
+        };
+        let Some(raw) = (site.args.iter()).find(|raw| raw.loc == ArgLoc::Register(var)) else {
+            continue;
+        };
+        let taken = (registers.iter().enumerate()).any(|(index, root)| {
+            reads & (1 << index) != 0 && register(function, root) == Some(var)
+        });
+        read |= taken;
+        if (raw.moved_back || held(function, raw) == Held::Entry)
+            && !taken
+            && !(firm.iter()).any(|arg| {
+                arg.place == ArgPlace::Register(var) && arg.confidence != Confidence::Low
+            })
+        {
+            arg.confidence = Confidence::Low;
+            marked = true;
+        }
+    }
+    marked && !read && (plain.incomplete_arguments || plain.args.is_empty() && !plain.takes_nothing)
+}
+
 /// Whether the direct callee of a call (System V or Microsoft x64) reads an
 /// argument register at entry past the arguments `args` shows, or lists one
 /// among the parameters of its own text
@@ -8930,6 +8988,29 @@ fn describe(
     since: Option<&[[super::register_flow::Since; 2]; 4]>,
     after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
 ) -> RecoveredCall {
+    // The call without the evidence that registers were moved back for it.
+    let plain = (tail && site.args.iter().any(|arg| arg.moved_back)).then(|| {
+        let mut plain = site.clone();
+        for arg in plain.args.iter_mut().filter(|arg| arg.moved_back) {
+            (arg.moved_back, arg.written) = (false, false);
+        }
+        describe(
+            function,
+            &plain,
+            instruction,
+            callees,
+            frame,
+            tail,
+            further,
+            calls_at,
+            objc_arc,
+            explicit_call_arguments,
+            arc_contracts,
+            guard_dispatch,
+            since,
+            after,
+        )
+    });
     let import = function
         .insns
         .get(instruction as usize)
@@ -9489,6 +9570,13 @@ fn describe(
     possible[0] += waiting[0];
     possible[1] += waiting[1];
     let integers = args.len() - numbers;
+    let marked = usize::from(possible[0] - waiting[0]);
+    let moved_back = arity == Source::Heuristic
+        && plain.is_some_and(|plain| {
+            let args = &mut args[..integers - marked];
+            doubt_moved_back(function, site, args, &plain, callees)
+        });
+    let incomplete_arguments = incomplete_arguments || moved_back;
     args.splice(integers..integers, kept.integers);
     args.extend(kept.numbers);
     let object = (explicit_call_arguments && !hide_arguments && !placed)

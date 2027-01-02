@@ -77,6 +77,7 @@ impl Code {
                     for_more: false,
                     carried: false,
                     copied: false,
+                    moved_back: false,
                 }
             })
             .collect();

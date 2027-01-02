@@ -351,32 +351,36 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 }
             }
         }
-        let [read, elsewhere, for_more, carried] = side.map_or_else(Default::default, |side| {
-            let sites = &side.float_sites;
-            [
-                &sites.read_integers,
-                &sites.read_elsewhere,
-                &sites.read_for_more,
-                &sites.carried,
-            ]
-            .map(|read| super::calls::read_integers(function, read, address, convention))
-        });
+        let [read, elsewhere, for_more, carried, put_back] =
+            side.map_or_else(Default::default, |side| {
+                let sites = &side.float_sites;
+                [
+                    &sites.read_integers,
+                    &sites.read_elsewhere,
+                    &sites.read_for_more,
+                    &sites.carried,
+                    &sites.put_back,
+                ]
+                .map(|read| super::calls::read_integers(function, read, address, convention))
+            });
         let args: Vec<Arg> = inputs
             .iter()
             .map(|&var| (var, read.contains(&var)))
             .chain(float)
             .filter_map(|(var, spare)| {
                 let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
-                let written = !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
+                let held = matches!(function.value(value).op, Op::LiveIn(same) if same == var);
+                let moved_back = held && put_back.contains(&var);
                 Some(Arg {
                     loc: ArgLoc::Register(var),
                     value,
-                    written,
+                    written: !held || moved_back,
                     spare,
                     elsewhere: elsewhere.contains(&var),
                     for_more: for_more.contains(&var),
                     carried: carried.contains(&var),
                     copied: false,
+                    moved_back,
                 })
             })
             .collect();

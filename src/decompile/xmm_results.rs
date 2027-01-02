@@ -280,6 +280,10 @@ pub struct Sites {
     /// that place alone after all, before calls that leave it alone
     /// ([`carried`]).
     pub carried: BTreeMap<u64, u8>,
+    /// The integer argument registers that some path reaches a jump out of
+    /// the function with a value written and not read since, by an instruction
+    /// other than a `pop` ([`put_back`]).
+    pub put_back: BTreeMap<u64, u8>,
     /// Microsoft x64: at a call or a jump out whose callee may hand its
     /// stack arguments on, what the calls since each argument register was
     /// last written may have done to it
@@ -302,6 +306,7 @@ impl Sites {
         read_elsewhere: BTreeMap::new(),
         read_for_more: BTreeMap::new(),
         carried: BTreeMap::new(),
+        put_back: BTreeMap::new(),
         since_written: BTreeMap::new(),
     };
 
@@ -424,7 +429,8 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
 /// argument for certain.
 fn list_below_arguments(ir: &FunctionIr, sites: &mut Sites) {
     const ALL: u8 = (1 << ARGUMENTS) - 1;
-    let read = read_integers_by(ir, Abi::Microsoft, false);
+    let mut read = read_integers_by(ir, Abi::Microsoft, false, false);
+    read.retain(|_, mask| *mask != 0);
     let read_at_all = read_integers(ir, Abi::Microsoft);
     let targets = target_integers(ir);
     for (address, written) in written_numbers(ir) {
@@ -622,13 +628,40 @@ fn written_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
 /// the instruction writes RDX whether or not anything wants it.
 /// Empty when the analysis does not settle.
 pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
-    read_integers_by(ir, abi, true)
+    let mut read = read_integers_by(ir, abi, true, false);
+    read.retain(|_, mask| *mask != 0);
+    read
+}
+
+/// [`Sites::put_back`]: where a register still holds what the function
+/// received in it, such a write is one that moved a saved copy back for the
+/// jump (`mov rdx, rsi`). GCC drops the slot that aligned the stack with a
+/// `pop` of any free register, which puts nothing there for the callee, and
+/// an instruction without a model is no evidence. Empty when the analysis
+/// does not settle.
+pub(crate) fn put_back(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    let jumps: BTreeSet<u64> = ir
+        .blocks
+        .iter()
+        .filter_map(|block| Some(block.instructions.last()?.address))
+        .collect();
+    let all = match abi {
+        Abi::Microsoft => 0xf,
+        Abi::SystemV => 0x3f,
+    };
+    read_integers_by(ir, abi, true, true)
+        .into_iter()
+        .map(|(address, read)| (address, all & !read))
+        .filter(|(address, mask)| *mask != 0 && jumps.contains(address))
+        .collect()
 }
 
 /// [`read_integers`], where a register read only to compute another argument
 /// register from it (`lea r8d, [rdx+2]`) counts as read if `copies`: what was
-/// wanted there alone would have been computed there.
-fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8> {
+/// wanted there alone would have been computed there. `certain`: a register
+/// counts as written only where a modeled instruction other than a `pop` did
+/// it ([`put_back`]), and as read otherwise.
+fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool, certain: bool) -> BTreeMap<u64, u8> {
     let registers = super::calls::argument_registers(match abi {
         Abi::Microsoft => crate::ir::CallConvention::MicrosoftX64,
         Abi::SystemV => crate::ir::CallConvention::SysvAmd64,
@@ -673,6 +706,7 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                 let mut call = false;
                 let mut unknown = false;
                 let mut computes = !copies;
+                let (mut loads, mut steps) = (false, false);
                 for effect in &instruction.effects {
                     if matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }) {
                         call = true;
@@ -683,6 +717,10 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                                 && written.iter().all(|variable| bit(variable) != 0);
                             low |= read.iter().any(|variable| {
                                 matches!(variable, Variable::Register { root } if root == "rax")
+                            });
+                            loads |= read.contains(&Variable::Memory);
+                            steps |= written.iter().any(|variable| {
+                                matches!(variable, Variable::Register { root } if root == "rsp")
                             });
                             reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
                             writes |= written.iter().map(bit).fold(0, |mask, bit| mask | bit);
@@ -714,7 +752,9 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                     0
                 } else if unknown {
                     // An unmodeled instruction may have written any.
-                    all
+                    if certain { 0 } else { all }
+                } else if certain && loads && steps {
+                    unread & !reads & !writes
                 } else {
                     (unread & !reads) | writes
                 };
@@ -738,7 +778,7 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
         settled = !changed;
     }
     let places = call_places(ir);
-    found.retain(|address, mask| *mask != 0 && places.contains(address));
+    found.retain(|address, _| places.contains(address));
     found
 }
 

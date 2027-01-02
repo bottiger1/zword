@@ -1949,6 +1949,7 @@ impl<S: Sink> Lower<'_, S> {
                     for_more: false,
                     carried: false,
                     copied: false,
+                    moved_back: false,
                 }]
             }
             (Some(convention), _) => self.sink.call_args(convention)?,
@@ -1976,6 +1977,7 @@ impl<S: Sink> Lower<'_, S> {
                         for_more: false,
                         carried: false,
                         copied: false,
+                        moved_back: false,
                     });
                 }
             }
@@ -6649,6 +6651,7 @@ impl Sink for Builder<'_> {
                     for_more: false,
                     carried: false,
                     copied: false,
+                    moved_back: false,
                 });
                 continue;
             }
@@ -6698,6 +6701,7 @@ impl Sink for Builder<'_> {
                     for_more,
                     carried: among(carried_here),
                     copied,
+                    moved_back: false,
                 });
             }
         }

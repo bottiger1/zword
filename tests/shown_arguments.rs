@@ -39,14 +39,15 @@ fn number<'a>(text: &'a str, ty: &str) -> &'a str {
 
 /// The number is 1.0f, 2.5 or a loaded one on one path and what a call
 /// returned on the other: the last call passes it in XMM1, and the argument
-/// after it, whatever the call goes through.
+/// after it, whatever the call goes through: marked at the jump, where the
+/// register only holds again what the function received.
 #[test]
 fn a_number_a_call_returned_on_one_path_is_passed_with_what_follows_it() {
     for image in ["o1.dll", "o2.dll"] {
         for (function, ty, open, close) in [
             ("merged_virtual", "float", "(rcx, r8, /*float*/ ", ", r9);"),
             ("merged_pointer", "float", "(rdx, /*float*/ ", ", r8);"),
-            ("merged_tail", "float", "(rdx, /*float*/ ", ", ?)"),
+            ("merged_tail", "float", "(rdx, /*float*/ ", ", /*?*/ r8, ?)"),
             ("merged_wide", "double", "(rdx, /*double*/ ", ", r8);"),
             ("merged_loaded", "float", "(rdx, /*float*/ ", ", r8);"),
             ("merged_loop", "float", "(rdx, /*float*/ ", ", r8);"),

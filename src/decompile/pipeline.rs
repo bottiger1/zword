@@ -5347,6 +5347,7 @@ fn native_keeping(
         sites.read_integers = super::xmm_results::read_integers(ir, float_abi);
         sites.read_elsewhere = super::xmm_results::read_elsewhere(ir, float_abi);
         sites.read_for_more = super::xmm_results::read_for_more(ir, float_abi);
+        sites.put_back = super::xmm_results::put_back(ir, float_abi);
         if calls_pass && !sysv_float {
             // Where a callee may hand on the stack arguments it was given.
             let at = calls_to(ir, side, |address| {
