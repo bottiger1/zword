@@ -175,7 +175,6 @@ fn an_argument_does_not_have_the_name_of_the_next_local() {
     assert!(!text.contains("left = p->weight"), "{text}");
 }
 
-/// Each name says what it is and what it stands for in the stored text.
 /// The one local has its name, the other steps twice and has none: what is
 /// known of the one does not rest on the other.
 #[test]
@@ -195,6 +194,7 @@ fn a_register_two_variables_have_in_turn_names_the_proven_one() {
     lacks(&text, &["left", "last"]);
 }
 
+/// Each name says what it is and what it stands for in the stored text.
 #[test]
 fn the_answer_lists_the_names() {
     let library = library("listed");
