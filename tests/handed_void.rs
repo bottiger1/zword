@@ -99,3 +99,67 @@ fn a_number_handed_on_is_not_taken_for_nothing() {
         }
     }
 }
+
+/// `crt_registered.dll` of `void_proofs`, with a word of its data that is
+/// zero there (0x180003020) set to `word`.
+fn registered_beside(name: &str, word: &[u8]) -> serde_json::Value {
+    let scratch = fixtures::Scratch::new(name);
+    let mut bytes = std::fs::read(exports::fixture("void_proofs/crt_registered.dll")).unwrap();
+    let at = 0xa20;
+    assert!(bytes[at..at + 8].iter().all(|&byte| byte == 0));
+    bytes[at..at + word.len()].copy_from_slice(word);
+    let image = scratch.0.join("image.dll");
+    std::fs::write(&image, bytes).unwrap();
+    exports::decompile(
+        &scratch.0.join("store"),
+        image.to_str().unwrap(),
+        "0x1800011f0",
+        &[],
+    )
+}
+
+/// A number of the program's data that equals the offset of an entry in the
+/// table `_initterm` is given is not its address: what the table calls is
+/// `void (*)(void)` all the same. The entry's address itself may be one
+/// other code reads the table through.
+#[test]
+fn a_number_is_no_reference_to_the_table_of_initializers() {
+    // The entry of `dyn_init_a`, at 0x180002020.
+    let found = registered_beside("handed_void_number", &0x2020_u32.to_le_bytes());
+    let claim = &found["decompilation"]["return_type"];
+    assert_eq!(claim["status"], "proven", "{found}");
+    let evidence = claim["evidence"].as_str().unwrap();
+    assert!(
+        evidence.ends_with("void (*)(void) (_initterm)"),
+        "{evidence}"
+    );
+    let text = exports::body(&found);
+    assert_eq!(declared(&text, "sub_1800011f0"), "void ", "{text}");
+
+    let found = registered_beside("handed_void_address", &0x1_8000_2020_u64.to_le_bytes());
+    let claim = &found["decompilation"]["return_type"];
+    assert_ne!(claim["status"], "proven", "{found}");
+}
+
+/// The `static` function of `handed_void/tables.dll` at `address`, by the
+/// readable view.
+fn in_a_table(address: u64) -> String {
+    let text = shown("tables.dll", &format!("{address:#x}"));
+    declared(&text, &format!("sub_{address:x}")).to_owned()
+}
+
+/// The program hands `_initterm` a table of its own. What only the runtime
+/// calls is `void (*)(void)`. A table the image exports is called through by
+/// other modules too, which the image does not show: `shared_a` and
+/// `shared_b` return a pointer.
+#[test]
+fn an_exported_table_of_initializers_has_other_callers() {
+    // quiet_a, quiet_b.
+    for address in [0x1_8000_1020, 0x1_8000_1030] {
+        assert_eq!(in_a_table(address), "void ", "{address:#x}");
+    }
+    // shared_a, shared_b: at most a guess.
+    for address in [0x1_8000_1000, 0x1_8000_1010] {
+        assert_ne!(in_a_table(address), "void ", "{address:#x}");
+    }
+}

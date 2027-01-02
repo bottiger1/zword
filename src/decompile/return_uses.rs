@@ -49,8 +49,8 @@
 //!   one those routines declare for it, `_PVFV` (`void (*)(void)`) for
 //!   `_initterm` and the `atexit` family, `_PIFV` or `_onexit_t` (`int
 //!   (*)(void)`) for the others. A table only that call refers to (no
-//!   other instruction's operand and no data word, absolute or relative,
-//!   points into it) takes no address with its entries, and such a `lea`
+//!   other instruction's operand, no absolute address in the data and no
+//!   address the image exports points into it) takes no address with its entries, and such a `lea`
 //!   takes none either. A function the runtime alone reaches this way,
 //!   with no other reference the scan sees, is answered as `registered`:
 //!   its return type is proven by the type it is registered as. One that
@@ -832,15 +832,21 @@ struct Registrations {
 ///   function in the code.
 ///
 /// A table is kept only when nothing but those `lea`s refers into it: no
-/// RIP-relative operand of any decoded instruction and no data word, an
-/// absolute address or (outside the exception and base relocation
-/// directories) an image-relative one, points into `[first, last)`. Its
-/// words that hold an address in the code are the runtime's calls.
+/// RIP-relative operand of any decoded instruction, no data word that holds
+/// an absolute address and no address the image exports (`exports`; `None`
+/// where they are not all known, and then no table is kept) points into
+/// `[first, last)`. Any other 32-bit word that equals an image-relative
+/// address in the table says nothing: a table of some thousand entries spans
+/// enough addresses that unrelated numbers fall into it. No C or C++ constant
+/// is the image-relative address of an object, and of the tables the
+/// toolchain writes such addresses in, the export table is the one that
+/// names the program's own objects. Its words that hold an address in the
+/// code are the runtime's calls.
 fn registrations(
     code: &[(u64, Vec<u8>)],
     data: &[(u64, Vec<u8>)],
-    pe: &PeLayout,
     rows: &[(u64, u64, Option<u64>)],
+    exports: Option<&[u64]>,
     registrars: &Registrars,
 ) -> Registrations {
     let executable = |address: u64| {
@@ -961,9 +967,9 @@ fn registrations(
             }
         }
     }
-    if tables.is_empty() {
+    let Some(exports) = exports.filter(|_| !tables.is_empty()) else {
         return found;
-    }
+    };
     tables.sort_unstable();
     tables.dedup();
     operands.sort_unstable();
@@ -978,35 +984,21 @@ fn registrations(
         {
             blocked[index] = true;
         }
+        blocked[index] |= exports
+            .iter()
+            .any(|address| (first..last).contains(address));
     }
-    let directories = [&pe.exception_directory, &pe.base_relocations];
-    let contributions = section_contribution_words(data, pe);
-    let mut block = |value: u64| {
-        for (index, &(first, last, ..)) in tables.iter().enumerate() {
-            if value >= first && value < last {
-                blocked[index] = true;
+    for (_, bytes) in data {
+        for offset in (0..bytes.len()).step_by(4) {
+            let Some(value) = bytes.get(offset..offset + 8) else {
+                break;
+            };
+            let value = u64::from_le_bytes(value.try_into().expect("eight bytes"));
+            for (index, &(first, last, ..)) in tables.iter().enumerate() {
+                if value >= first && value < last {
+                    blocked[index] = true;
+                }
             }
-        }
-    };
-    for (start, bytes) in data {
-        let mut offset = 0usize;
-        while offset + 4 <= bytes.len() {
-            let address = start.wrapping_add(offset as u64);
-            if let Some(word) = bytes.get(offset..offset + 8) {
-                block(u64::from_le_bytes(word.try_into().expect("eight bytes")));
-            }
-            if !contributions.contains(&address)
-                && !directories.iter().any(|directory| {
-                    directory
-                        .as_ref()
-                        .is_some_and(|range| range.contains(&address))
-                })
-            {
-                let rva =
-                    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
-                block(pe.image_base.wrapping_add(u64::from(rva)));
-            }
-            offset += 4;
         }
     }
     let word = |address: u64| -> Option<u64> {
@@ -1169,11 +1161,11 @@ impl CallerIndex {
         let rows = image.x64_function_rows();
         // The C runtime's tables and registration arguments.
         let found = match &pe {
-            Some(pe) if !registrars.is_empty() => registrations(
+            Some(_) if !registrars.is_empty() => registrations(
                 &code,
                 &data,
-                pe,
                 rows.as_deref().unwrap_or_default(),
+                image.pe_all_export_addresses().as_deref(),
                 registrars,
             ),
             _ => Registrations::default(),

@@ -3796,6 +3796,19 @@ impl Image {
         ))
     }
 
+    /// The address of each export of a PE image that is not forwarded;
+    /// `None` where the export table cannot be read whole.
+    pub(crate) fn pe_all_export_addresses(&self) -> Option<Vec<u64>> {
+        let file = self.file.lock().ok()?.try_clone().ok()?;
+        let (image_base, page) =
+            crate::pe_metadata::read_exports_for_discovery(file, usize::MAX).ok()?;
+        (page.status == "complete" && page.next_offset.is_none()).then_some(())?;
+        (page.records.iter())
+            .filter(|export| export.forwarder.is_none())
+            .map(|export| image_base.checked_add(u64::from(export.target_rva)))
+            .collect()
+    }
+
     /// [`Self::pe_export_addresses`] with the name of each that has one.
     pub(crate) fn pe_named_exports(&self, limit: usize) -> Result<(NamedExports, bool)> {
         let file = self
