@@ -36,7 +36,7 @@
 //! slots are not followed into called functions, whose own stack
 //! arguments start below the return address the call pushes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::mem::Discriminant;
 use std::path::PathBuf;
@@ -58,6 +58,7 @@ use super::calls::{
 };
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
+use super::passed_numbers::Passed;
 use super::profile::ProfileId;
 use super::register_flow::{Late, LateUses, Registers, Writes};
 use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
@@ -81,6 +82,12 @@ pub const MAX_RESULT_DEPTH: usize = 5;
 /// body may forward to many functions, so the depth alone does not bound
 /// the work of one query.
 pub const MAX_BODIES: usize = 64;
+/// As [`MAX_DEPTH`] and [`MAX_BODIES`], for what a register carries
+/// ([`StoredReads::number_arguments`]): callees and callers together.
+const MAX_NUMBER_DEPTH: usize = 6;
+const MAX_NUMBER_BODIES: usize = 512;
+/// Calls, and jumps, of a function looked at for what they pass.
+const MAX_NUMBER_SITES: usize = 1024;
 /// Answers one process keeps per image.
 const MAX_CACHED: usize = 1 << 18;
 
@@ -173,6 +180,12 @@ pub struct BodyReads {
     /// reads above its low 32 bits other than in moving it to such a place
     /// again (`read_pairs`).
     pub pairs: u8,
+    /// What the body does with the numbers in the XMM argument registers.
+    pub numbers: Numbers,
+    /// What those registers hold where the body calls or jumps elsewhere, by
+    /// the instruction's address and the register, ascending, without
+    /// `Passed::Other` (`passed_numbers::passed_numbers`).
+    pub passed: Arc<Vec<(u64, u8, Passed)>>,
     /// The calls of functions by address that hand on what this one
     /// received: how much of that their lists show depends on the callee.
     pub listings: Arc<Vec<Listing>>,
@@ -195,6 +208,28 @@ pub struct BodyReads {
     /// System V and Microsoft x64: what becomes of the RAX the body is
     /// called with; `None` where not every path of it is known.
     pub entry_rax: Option<Arc<super::register_flow::EntryRax>>,
+}
+
+/// What a body does with the entry values of XMM0 to XMM7, bit N of a mask
+/// for XMM N ([`StoredReads::number_arguments`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Numbers {
+    /// Each use but a call's or a jump's takes the low 32 bits as a `float`,
+    /// and there is one: scalar operations of that width and MOVSS stores.
+    pub single: u8,
+    /// Those of `single` that only MOVSS stores speak for.
+    pub only_stored: u8,
+    /// As `single`, for the low 64 bits, a `double`.
+    pub double: u8,
+    /// Something uses the value in another way, or may.
+    pub other: u8,
+    /// Some code of the function was not found, or it is a part of another one
+    /// and received nothing there: the rest says less than the function does.
+    pub unseen: bool,
+    /// The calls and the jumps to another function that find an entry value
+    /// in an argument register: the callee (`None` for one called through a
+    /// pointer), the register the value came in and the one it is handed in.
+    pub handed: Vec<(Option<u64>, u8, u8)>,
 }
 
 /// What a call's argument list may name of the registers the function
@@ -837,9 +872,10 @@ pub fn body_reads(
         if floats & (1 << index) == 0 {
             continue;
         }
-        match float_read_width(function, &format!("xmm{index}"), &save_area) {
-            Some(64) => result.direct |= 1 << (FLOAT_DOUBLE_SHIFT + u32::from(index)),
-            Some(32) => result.direct |= 1 << (FLOAT_SINGLE_SHIFT + u32::from(index)),
+        let stores = &HashSet::new();
+        match float_read_width(function, &format!("xmm{index}"), &save_area, stores, true) {
+            Some((64, _)) => result.direct |= 1 << (FLOAT_DOUBLE_SHIFT + u32::from(index)),
+            Some((32, _)) => result.direct |= 1 << (FLOAT_SINGLE_SHIFT + u32::from(index)),
             _ => {}
         }
     }
@@ -2348,15 +2384,24 @@ fn al_gated_vector_stores(function: &Function, stored: &[(ValueId, ValueId)]) ->
 
 /// The one width (32 or 64) at which the body reads the entry value of
 /// `root` as a number, when every such read is a scalar operation of that
-/// width: arithmetic, a comparison, a conversion from it. `None` when the
-/// reads disagree or one of them has no width. The uses
-/// [`read_as_number`] does not count as reads are skipped.
-fn float_read_width(function: &Function, root: &str, ignored: &[ValueId]) -> Option<u16> {
+/// width: arithmetic, a comparison, a conversion from it, a store by MOVSS or
+/// MOVSD (`scalar_stores`, by address). `None` when the reads disagree or one
+/// of them has no width. The uses [`read_as_number`] does not count as reads
+/// are skipped. With `calls`, what a call is given is such a read; without,
+/// it is skipped too, and so is a read of the bits of the number, or of some
+/// of them. With the width, whether anything but those stores reads it.
+fn float_read_width(
+    function: &Function,
+    root: &str,
+    ignored: &[ValueId],
+    scalar_stores: &HashSet<u64>,
+    calls: bool,
+) -> Option<(u16, bool)> {
     use crate::ir::{Location, Value, X86FloatOp};
     let var = function.vars.iter().position(
         |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
     )?;
-    let mut width = None;
+    let (mut width, mut part, mut computed) = (None, 0, false);
     let mut pending: Vec<(ValueId, u8)> = function
         .values
         .iter()
@@ -2381,9 +2426,38 @@ fn float_read_width(function: &Function, root: &str, ignored: &[ValueId]) -> Opt
             if !reads {
                 continue;
             }
+            let mut only_store = false;
             let here = match &value.op {
                 Op::Phi { .. } if depth < 4 => {
                     pending.push((id as ValueId, depth + 1));
+                    continue;
+                }
+                Op::Call(_) if !calls => continue,
+                Op::Extract { lo: 0, .. }
+                    if matches!(value.bits, 32 | 64)
+                        && only_stored(function, id as ValueId, scalar_stores) =>
+                {
+                    only_store = true;
+                    value.bits
+                }
+                Op::Extract { lo, .. }
+                    if !calls && u32::from(*lo) + u32::from(value.bits) <= 64 =>
+                {
+                    part = part.max(u32::from(*lo) + u32::from(value.bits));
+                    continue;
+                }
+                // Some of the low bits, `movd eax, xmm0; and eax, mask`.
+                Op::Bin(BinaryOp::And, a, b) if !calls => {
+                    let mask = [a, b].into_iter().find_map(|&side| {
+                        match function.values.get(side as usize)?.op {
+                            Op::Const(mask) => Some(u128::from(mask)),
+                            _ => None,
+                        }
+                    });
+                    match mask.map(|mask| u128::BITS - mask.leading_zeros()) {
+                        Some(bits) if bits <= 64 => part = part.max(bits),
+                        _ => return None,
+                    }
                     continue;
                 }
                 // The old value under a partial write of the low lane.
@@ -2442,9 +2516,162 @@ fn float_read_width(function: &Function, root: &str, ignored: &[ValueId]) -> Opt
                 return None;
             }
             width = Some(here);
+            computed |= !only_store;
         }
     }
     width
+        .filter(|&width| part <= u32::from(width))
+        .map(|width| (width, computed))
+}
+
+/// What the body does with the numbers in the XMM argument registers, but for
+/// what calls and jumps hand on ([`Numbers`]). `joined` are the registers a
+/// call finds with their entry value on some paths only.
+fn numbers(
+    ir: &FunctionIr,
+    function: &Function,
+    convention: CallConvention,
+    joined: u8,
+) -> Numbers {
+    let mut result = Numbers::default();
+    let stores = scalar_stores(ir);
+    let mut stored: Vec<(ValueId, ValueId)> = Vec::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::Store { v, .. } = value.op {
+            stored.push((id as ValueId, v));
+        }
+    }
+    let ignored = match convention {
+        CallConvention::SysvAmd64 => al_gated_vector_stores(function, &stored),
+        _ => Vec::new(),
+    };
+    for index in 0..8u8 {
+        let root = format!("xmm{index}");
+        let Some(var) = function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if *name == root),
+        ) else {
+            continue;
+        };
+        let used = function.values.iter().enumerate().any(|(id, value)| {
+            matches!(value.op, Op::LiveIn(same) if usize::from(same) == var)
+                && used_by_the_body(function, id as ValueId, &ignored, &mut Vec::new())
+        });
+        let bit = 1 << index;
+        match float_read_width(function, &root, &ignored, &stores, false) {
+            Some((32, computed)) => {
+                result.single |= bit;
+                if !computed {
+                    result.only_stored |= bit;
+                }
+            }
+            Some((64, _)) => result.double |= bit,
+            _ if used => result.other |= bit,
+            _ => {}
+        }
+    }
+    // A vector read by an instruction without a model is not seen here.
+    let modeled = ir.blocks.iter().all(|block| {
+        block.instructions.iter().all(|instruction| {
+            instruction.status == crate::ir::LiftStatus::Exact
+                || (instruction.effects.iter())
+                    .any(|effect| matches!(effect, Effect::AbiCall { .. } | Effect::Call { .. }))
+                || !names_a_vector(instruction)
+        })
+    });
+    result.other |= if modeled { joined } else { u8::MAX };
+    result
+}
+
+/// Whether `instruction` may name a vector register.
+fn names_a_vector(instruction: &crate::ir::InstructionIr) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory};
+    let Some(bytes) = crate::ir::decode_hex(instruction.bytes.as_str()) else {
+        return true;
+    };
+    let decoded = Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE).decode();
+    decoded.is_invalid()
+        || (InstructionInfoFactory::new()
+            .info(&decoded)
+            .used_registers()
+            .iter())
+        .any(|used| used.register().is_vector_register())
+}
+
+/// Whether anything but a call's list takes `entry`, alone or joined.
+fn used_by_the_body(
+    function: &Function,
+    entry: ValueId,
+    ignored: &[ValueId],
+    seen: &mut Vec<ValueId>,
+) -> bool {
+    if seen.contains(&entry) {
+        return false;
+    }
+    seen.push(entry);
+    function.values.iter().enumerate().any(|(id, value)| {
+        let id = id as ValueId;
+        let mut uses = false;
+        value
+            .op
+            .for_each_operand(|operand| uses |= operand == entry);
+        uses && !ignored.contains(&id)
+            && match value.op {
+                Op::Call(_) => false,
+                Op::Phi { .. } => used_by_the_body(function, id, ignored, seen),
+                _ => true,
+            }
+    })
+}
+
+/// Whether the instructions at `stores` alone use `part`, each to store it.
+fn only_stored(function: &Function, part: ValueId, stores: &HashSet<u64>) -> bool {
+    let mut stored = false;
+    let values = function.values.iter().all(|value| {
+        let mut uses = false;
+        value.op.for_each_operand(|operand| uses |= operand == part);
+        let store = || {
+            let origins = function.origins.members(value.origin);
+            matches!(value.op, Op::Store { v, addr, .. } if v == part && addr != part)
+                && !origins.is_empty()
+                && origins.iter().all(|&at| {
+                    (function.insns.get(at as usize))
+                        .is_some_and(|insn| stores.contains(&insn.address))
+                })
+        };
+        if uses && !store() {
+            return false;
+        }
+        stored |= uses;
+        true
+    });
+    let mut ends = false;
+    for block in &function.blocks {
+        block
+            .term
+            .for_each_operand(|operand| ends |= operand == part);
+    }
+    values && stored && !ends
+}
+
+/// The addresses of the instructions of `ir` that store the low lane of an XMM
+/// register by MOVSS or MOVSD.
+fn scalar_stores(ir: &FunctionIr) -> HashSet<u64> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            crate::ir::decode_hex(instruction.bytes.as_str()).is_some_and(|bytes| {
+                let decoded =
+                    Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE)
+                        .decode();
+                matches!(decoded.mnemonic(), Mnemonic::Movss | Mnemonic::Movsd)
+                    && decoded.op0_kind() == OpKind::Memory
+                    && decoded.op1_kind() == OpKind::Register
+            })
+        })
+        .map(|instruction| instruction.address)
+        .collect()
 }
 
 /// Whether some use of `entry`, the entry value of `root`, reads it as a
@@ -4041,6 +4268,40 @@ fn analyze_within(
     }
     if let Some(abi) = abi {
         let (handed, joined) = super::xmm_results::entries_handed_on(&ir, abi, &tail_jumps);
+        reads.numbers = numbers(&ir, &build.function, convention, joined);
+        reads.numbers.handed.extend(&handed);
+        // Code that is not found may read anything, and lead back here with
+        // other values. A jump through a pointer out of the function hands on
+        // what `handed` says.
+        let unseen = !text_whole
+            || build.function.blocks.iter().any(|block| match &block.term {
+                Terminator::IndirectJump { targets, .. } => targets.is_empty(),
+                Terminator::Unrecovered {
+                    target, targets, ..
+                } => {
+                    !targets.is_empty()
+                        || target.is_none_or(|target| !reads.stack_forwarded.contains(&target))
+                }
+                _ => false,
+            });
+        reads.numbers.unseen = part || unseen;
+        if !unseen && !handler_gap {
+            let resumed: Vec<u64> = (pads.iter())
+                .flat_map(|(pads, _)| &pads.blocks)
+                .flat_map(|block| block.successors.iter().copied())
+                .collect();
+            let passed = super::passed_numbers::passed_numbers(&ir, abi, part, &resumed);
+            reads.passed = Arc::new(
+                (passed.into_iter())
+                    .flat_map(|(site, held)| {
+                        (0u8..).zip(held).map(move |(at, held)| (site, at, held))
+                    })
+                    .filter(|&(_, at, held)| {
+                        usize::from(at) < abi.arguments() && held != Passed::Other
+                    })
+                    .collect(),
+            );
+        }
         reads.listed |= u32::from(joined) << 8;
         // A result some paths compute and the others leave as it came in is
         // a variable of the text both assign.
@@ -4447,6 +4708,8 @@ pub struct StoredReads {
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
     bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    /// Answers of [`Self::number_arguments`], by entry.
+    number_arguments: Mutex<HashMap<(u64, Discriminant<CallConvention>), u32>>,
     /// Answers of [`Self::argument_reads`]: a call list asks for those of
     /// every function its callee's text hands a register to.
     argument_reads: Mutex<KnownReads>,
@@ -4475,6 +4738,358 @@ impl fmt::Debug for StoredReads {
     }
 }
 
+/// What is known of a register a function receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Received {
+    Number(Number),
+    /// Nothing says what it is.
+    Nothing,
+    /// Something reads it as more than one number, or as another one.
+    Other,
+}
+
+/// A number a function receives in an XMM register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Number {
+    bits: u16,
+    /// Something computes with it as a number of that width, or stores all 64
+    /// bits of it; otherwise MOVSS stores alone say that it is a `float`.
+    computed: bool,
+    /// It may be the low half of a `double` otherwise: nothing but the low 32
+    /// bits is read, and that is all that is known.
+    proven: bool,
+}
+
+/// One search of [`StoredReads::number_arguments`].
+struct NumberSearch<'a> {
+    reads: &'a StoredReads,
+    convention: CallConvention,
+    import: &'a dyn Fn(u64) -> bool,
+    /// The bodies that may still be looked at.
+    budget: usize,
+    /// The functions and registers being looked at: those that led here.
+    chain: Vec<(u64, u8)>,
+    /// A callee was taken to find the register in place by chance
+    /// ([`NumberSearch::leaves_alone`]).
+    by_chance: bool,
+}
+
+impl NumberSearch<'_> {
+    /// The body of `entry`, where the search may go on to it.
+    fn body(&mut self, entry: u64) -> Option<BodyReads> {
+        if self.chain.len() >= MAX_NUMBER_DEPTH || (self.import)(entry) {
+            return None;
+        }
+        self.budget = self.budget.checked_sub(1)?;
+        self.reads.body(entry, self.convention)
+    }
+
+    /// What the function at `entry` receives in XMM `register`
+    /// ([`StoredReads::number_arguments`]). A function of `chain` is taken to
+    /// receive the same there, and says nothing more.
+    fn received(&mut self, entry: u64, register: u8) -> Received {
+        let Some(reads) = self.body(entry) else {
+            return Received::Nothing;
+        };
+        self.chain.push((entry, register));
+        let found = self.received_by(&reads, entry, register);
+        self.chain.pop();
+        found
+    }
+
+    fn received_by(&mut self, reads: &BodyReads, entry: u64, register: u8) -> Received {
+        let numbers = &reads.numbers;
+        let bit = 1 << register;
+        if numbers.other & bit != 0 {
+            return Received::Other;
+        }
+        let computed = numbers.only_stored & bit == 0;
+        let mut number = match (numbers.single & bit != 0, numbers.double & bit != 0) {
+            (true, _) => Some(Number {
+                bits: 32,
+                computed,
+                proven: computed,
+            }),
+            (_, true) => Some(Number {
+                bits: 64,
+                computed: true,
+                proven: true,
+            }),
+            _ => None,
+        };
+        let (mut handed_on, mut unknown) = (false, numbers.unseen);
+        for &(callee, from, to) in &numbers.handed {
+            if from != register || (callee, to) == (Some(entry), register) {
+                continue;
+            }
+            let Some(callee) = callee.filter(|&callee| !(self.import)(callee)) else {
+                unknown = true;
+                continue;
+            };
+            if self.chain.contains(&(callee, to)) {
+                handed_on = true;
+                continue;
+            }
+            match (self.received(callee, to), number) {
+                (Received::Other, _) => return Received::Other,
+                (Received::Number(there), here) => {
+                    handed_on = true;
+                    match here {
+                        // The low half of a `double`, or a `float`.
+                        Some(_) if !there.proven => {}
+                        Some(here) if there.bits == here.bits => {
+                            number = Some(Number {
+                                bits: there.bits,
+                                computed: there.computed || here.computed,
+                                proven: true,
+                            });
+                        }
+                        Some(here) if here.proven => return Received::Other,
+                        _ => number = Some(there),
+                    }
+                }
+                (Received::Nothing, _) => {
+                    unknown |= !self.leaves_alone(callee, to, from == to);
+                }
+            }
+        }
+        let Some(mut number) = number else {
+            return Received::Nothing;
+        };
+        if self.other_left(entry, register, number.bits) {
+            return if number.proven {
+                Received::Other
+            } else {
+                Received::Number(number)
+            };
+        }
+        if unknown {
+            match self.left_by_callers(entry, register, number.bits, true) {
+                Some(1..) => number.proven = true,
+                _ => return Received::Nothing,
+            }
+        } else if number.bits == 32 && number.computed {
+            number.proven = !self.doubted(entry, register, &mut Vec::new());
+        } else if number.bits == 32 {
+            number.proven = match self.left_by_callers(entry, register, 32, false) {
+                Some(1..) => true,
+                Some(0) => !handed_on,
+                None => false,
+            };
+        }
+        // A caller may find it in place. Microsoft x64 has no whole register to
+        // hand back but the vectors of `__vectorcall`.
+        let kept = |at: usize| {
+            (reads.results.as_ref()).is_none_or(|paths| paths[at].entry || paths[at].unknown)
+        };
+        let handed_back = match (register, self.convention) {
+            (0, CallConvention::SysvAmd64) => {
+                kept(0) && self.reads.xmm0_vector_possible(entry, number.bits)
+            }
+            (0, _) => kept(0) && self.reads.xmm0_vector_read(entry, number.bits),
+            (1, CallConvention::SysvAmd64) => {
+                number.bits == 32 && kept(1) && self.reads.xmm1_read(entry)
+            }
+            _ => false,
+        };
+        if handed_back {
+            return Received::Nothing;
+        }
+        Received::Number(number)
+    }
+
+    /// Whether `callee`, of which nothing else is known, does not take what it
+    /// finds in XMM `register`: it leaves the register alone, or, for one the
+    /// caller received there and did not move (`in_place`), it reads the integer
+    /// register of the same position (Microsoft x64, `__vectorcall` too).
+    fn leaves_alone(&mut self, callee: u64, register: u8, in_place: bool) -> bool {
+        let untouched = 1 << (super::register_flow::UNTOUCHED_SHIFT + u32::from(register));
+        let import = |address| (self.import)(address);
+        if self.reads.left_alone(callee, self.convention, import) & untouched != 0 {
+            return true;
+        }
+        let by_chance = in_place
+            && self.convention == CallConvention::MicrosoftX64
+            && (self.reads.argument_reads(callee, self.convention))
+                .is_some_and(|reads| reads & 1 << register != 0);
+        self.by_chance |= by_chance;
+        by_chance
+    }
+
+    /// Whether each direct call of `entry`, and each jump to it, leaves a
+    /// `float` in XMM `register`, and there is one: by its own code, or as what
+    /// its function received from such calls. Zeros do not count. With `alone`,
+    /// nothing of another value may stand above it. What a function does with
+    /// the register says nothing here: that may be the low half of a `double`.
+    fn float_left(&self, entry: u64, register: u8, alone: bool) -> bool {
+        let import = |address| (self.import)(address).then_some(Import::Convention);
+        let (mut seen, mut work) = (Vec::new(), vec![(entry, register)]);
+        let mut found = false;
+        while let Some(at) = work.pop() {
+            if seen.contains(&at) {
+                continue;
+            }
+            if seen.len() >= MAX_NUMBER_BODIES {
+                return false;
+            }
+            seen.push(at);
+            let Some(sites) = self.left(at.0, at.1) else {
+                return false;
+            };
+            let mut sites = sites.peekable();
+            if sites.peek().is_none() {
+                return false;
+            }
+            for site in sites {
+                match site {
+                    Some((_, Passed::Zero)) => {}
+                    Some((_, Passed::Single)) => found = true,
+                    Some((_, Passed::LowSingle)) if !alone => found = true,
+                    Some((owner, Passed::Received(from))) => work.push((owner, from)),
+                    Some((_, Passed::Result(callee)))
+                        if !alone
+                            && (self.reads.float_results(callee, self.convention, import))
+                                .is_some_and(|left| left.lane == Some(32)) =>
+                    {
+                        found = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        found
+    }
+
+    /// What each direct call of `entry`, and each jump to it, leaves in XMM
+    /// `register`, and the function it stands in. `None` past
+    /// [`MAX_NUMBER_SITES`].
+    fn left(
+        &self,
+        entry: u64,
+        register: u8,
+    ) -> Option<impl Iterator<Item = Option<(u64, Passed)>> + use<'_>> {
+        let index = self.reads.caller_index()?;
+        let (calls, jumps) = index.sites_of(entry, MAX_NUMBER_SITES)?;
+        let calls = calls.into_iter().map(|site| (site, false));
+        let jumps = jumps.into_iter().map(|site| (site, true));
+        Some(calls.chain(jumps).filter_map(move |(site, jump)| {
+            let found = index.owner(site).and_then(|owner| {
+                let passed = self.reads.body(owner, self.convention)?.passed;
+                let at = passed
+                    .binary_search_by_key(&(site, register), |&(site, at, _)| (site, at))
+                    .ok()?;
+                Some((owner, passed[at].2))
+            });
+            let none = found.is_none() && jump && index.instruction_starts(site) == Some(false);
+            (!none).then_some(found)
+        }))
+    }
+
+    /// Whether some direct call of `entry`, or jump to it, leaves a number of
+    /// the other width than `bits` in XMM `register`. MOVSD may have loaded two
+    /// `float`s: no `float` either.
+    fn other_left(&self, entry: u64, register: u8, bits: u16) -> bool {
+        let import = |address| (self.import)(address).then_some(Import::Convention);
+        (self.left(entry, register).into_iter().flatten()).any(|found| match found {
+            Some((_, Passed::Double | Passed::Loaded)) => bits == 32,
+            Some((_, Passed::Single | Passed::LowSingle)) => bits == 64,
+            Some((_, Passed::Result(callee))) => {
+                (self.reads.float_results(callee, self.convention, import))
+                    .and_then(|left| left.lane)
+                    .is_some_and(|lane| lane != bits)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether some direct call of `entry`, or jump to it, leaves in XMM
+    /// `register` what is not known to be a `float`, a function that received
+    /// it there from such a caller included: the low half of a `double` can be
+    /// computed with too. What a function without such callers received is no
+    /// sign against the `float` its callee computes with.
+    fn doubted(&self, entry: u64, register: u8, seen: &mut Vec<(u64, u8)>) -> bool {
+        if seen.contains(&(entry, register)) {
+            return false;
+        }
+        if seen.len() >= MAX_NUMBER_BODIES {
+            return true;
+        }
+        seen.push((entry, register));
+        let import = |address| (self.import)(address).then_some(Import::Convention);
+        let Some(mut sites) = self.left(entry, register) else {
+            return true;
+        };
+        sites.any(|site| match site {
+            Some((_, Passed::Zero | Passed::Single | Passed::LowSingle)) => false,
+            Some((owner, Passed::Received(from))) => self.doubted(owner, from, seen),
+            Some((_, Passed::Result(callee))) => {
+                (self.reads.float_results(callee, self.convention, import))
+                    .is_none_or(|left| left.lane != Some(32))
+            }
+            Some((_, Passed::Double | Passed::Loaded | Passed::Other)) | None => true,
+        })
+    }
+
+    /// How many direct calls of `entry`, and jumps to it, leave a number of
+    /// `bits` in XMM `register`. `None` where one leaves something else or
+    /// something not known; a zero and what a function of `chain` hands on are
+    /// not counted. With `alone`, nothing of another value may stand above the
+    /// number.
+    fn left_by_callers(
+        &mut self,
+        entry: u64,
+        register: u8,
+        bits: u16,
+        alone: bool,
+    ) -> Option<usize> {
+        let sites: Vec<Option<(u64, Passed)>> = self.left(entry, register)?.collect();
+        let mut count = 0;
+        for site in sites {
+            let (owner, held) = site?;
+            let proven = match held {
+                Passed::Zero => continue,
+                Passed::Single => bits == 32,
+                Passed::LowSingle => bits == 32 && !alone,
+                Passed::Double => bits == 64,
+                Passed::Received(from) => {
+                    if self.chain.contains(&(owner, from)) {
+                        continue;
+                    }
+                    self.handed_by(owner, from, bits, alone)
+                }
+                Passed::Result(callee) => {
+                    let import = |address| (self.import)(address).then_some(Import::Convention);
+                    !alone
+                        && (self.reads.float_results(callee, self.convention, import))
+                            .is_some_and(|left| left.lane == Some(bits))
+                }
+                Passed::Loaded | Passed::Other => false,
+            };
+            if !proven {
+                return None;
+            }
+            count += 1;
+        }
+        Some(count)
+    }
+
+    /// Whether what `owner` received in XMM `register` is a number of `bits`:
+    /// by what is done with it, or as each of its own direct calls leaves one.
+    fn handed_by(&mut self, owner: u64, register: u8, bits: u16, alone: bool) -> bool {
+        if !alone {
+            return matches!(self.received(owner, register),
+                Received::Number(number) if number.bits == bits && number.proven);
+        }
+        if self.body(owner).is_none() {
+            return false;
+        }
+        self.chain.push((owner, register));
+        let left = self.left_by_callers(owner, register, bits, true);
+        self.chain.pop();
+        left.is_some_and(|count| count > 0)
+    }
+}
+
 impl StoredReads {
     pub fn new(root: PathBuf, binary_id: String) -> Self {
         Self {
@@ -4483,6 +5098,7 @@ impl StoredReads {
             snapshot: None,
             image: OnceLock::new(),
             bodies: Mutex::new(HashMap::new()),
+            number_arguments: Mutex::new(HashMap::new()),
             argument_reads: Mutex::new(HashMap::new()),
             signatures: Mutex::new(HashMap::new()),
             callers: Mutex::new(None),
@@ -4623,6 +5239,99 @@ impl StoredReads {
     pub fn xmm0_vector_read(&self, entry: u64, lane_bits: u16) -> bool {
         self.caller_index()
             .is_some_and(|index| index.xmm0_vector_read(entry, lane_bits))
+    }
+
+    /// The XMM registers in which the function at `entry` receives a `float`
+    /// (bit N for XMM N) or a `double` (bit `8 + N`), and no more of the
+    /// register. Bit `16 + N` says that it computes with the low 32 bits as a
+    /// `float`, and no more, where one of its direct calls leaves something not
+    /// known to be one: a `float` a call is known to leave is that there. Both conventions may pass more there (System V vectors and
+    /// structures, Microsoft x64 the vectors of `__vectorcall`), so:
+    ///
+    /// - every use of it in the function's own code reads that number
+    ///   ([`Numbers`]), and a caller does not read above it in an XMM0 or XMM1
+    ///   handed back;
+    /// - no direct call of it leaves a number of the other width there;
+    /// - each function of the image it is handed on to leaves it alone or
+    ///   receives the same number there. One that reads the integer register of
+    ///   the position instead (Microsoft x64) is taken to find the number there
+    ///   by chance, if the function did not move it;
+    /// - where it is handed on to code that is not known (an import, a pointer),
+    ///   the image calls the function directly, and each of these calls leaves
+    ///   such a number and nothing above it;
+    /// - 32 bits may be the low half of a `double`: each direct call has to
+    ///   leave a `float`, or what its function received without a call that
+    ///   leaves something else. What is stored and never computed with has to
+    ///   be known for a `float` at each call; of a function without one that
+    ///   does not hand the number on, that it is a `float` is an assumption.
+    ///
+    /// Bit `24 + N` tells whether each direct call leaves a `float` in XMM N,
+    /// and one does ([`NumberSearch::float_left`]). The declaration marks a
+    /// `float` without it (`Printer::assumed_float`).
+    pub fn number_arguments(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: &dyn Fn(u64) -> bool,
+    ) -> u32 {
+        let count = match convention {
+            CallConvention::SysvAmd64 => 8,
+            CallConvention::MicrosoftX64 => 4,
+            _ => return 0,
+        };
+        let key = (entry, std::mem::discriminant(&convention));
+        let known = |answers: &Mutex<HashMap<_, u32>>| {
+            (answers.lock().unwrap_or_else(|error| error.into_inner()))
+                .get(&key)
+                .copied()
+        };
+        if let Some(known) = known(&self.number_arguments) {
+            return known;
+        }
+        let mut search = NumberSearch {
+            reads: self,
+            convention,
+            import,
+            budget: MAX_NUMBER_BODIES,
+            chain: Vec::new(),
+            by_chance: false,
+        };
+        let found = (0..count).fold(0, |all, register| {
+            search.budget = MAX_NUMBER_BODIES;
+            search.by_chance = false;
+            let received = search.received(entry, register);
+            let all = if search.float_left(entry, register, search.by_chance) {
+                all | 1 << (24 + register)
+            } else {
+                all
+            };
+            match received {
+                Received::Number(Number {
+                    bits: 32,
+                    proven: true,
+                    ..
+                }) => all | 1 << register,
+                Received::Number(Number {
+                    bits: 64,
+                    proven: true,
+                    ..
+                }) => all | 1 << (8 + register),
+                Received::Number(Number {
+                    bits: 32,
+                    computed: true,
+                    ..
+                }) => all | 1 << (16 + register),
+                _ => all,
+            }
+        });
+        if (self.image()).is_none_or(|image| image.capture_failure().is_some()) {
+            return found;
+        }
+        let mut answers = (self.number_arguments.lock()).unwrap_or_else(|error| error.into_inner());
+        if answers.len() < MAX_CACHED {
+            answers.insert(key, found);
+        }
+        found
     }
 
     /// Whether some direct caller of `entry` reads the XMM1 it leaves

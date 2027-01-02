@@ -96,6 +96,13 @@
 //!   the calls list and gives what the function reads, nothing where it
 //!   ignores that, and `/*?*/ auto` where it only hands it back.
 //!
+//! - float parameter: `float xmm1 /*~*/`, in the default text too: the
+//!   function, or one it hands the parameter to, computes with the low 32 bits
+//!   of the register or stores them with MOVSS, and no direct call shows that a
+//!   `float` is there. The low half of a `double` is read in the same way. No
+//!   mark where each direct call leaves a `float`, or where the parameter goes
+//!   to one a library function declares `float`.
+//!
 //! - vtable by its form: the class layer names a table without a `_ZTV`
 //!   symbol, `&Dog::vftable`, when it has the form {offset, typeinfo of the
 //!   class, code...}. The `// assumes:` line says so and lists the tables;
@@ -228,10 +235,14 @@ pub enum Candidate {
     CalledParameter,
     /// `void *` for a function each of whose returns gives a pointer.
     PointerResult,
+    /// A `float` parameter whose function reads only the low 32 bits of its
+    /// register, where no call shows a `float` there. The default text has this
+    /// mark too.
+    FloatParameter,
 }
 
 impl Candidate {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -255,6 +266,7 @@ impl Candidate {
         Self::PrototypeArguments,
         Self::CalledParameter,
         Self::PointerResult,
+        Self::FloatParameter,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -283,6 +295,7 @@ impl Candidate {
             Self::PrototypeArguments => "prototype_arguments",
             Self::CalledParameter => "called_parameter",
             Self::PointerResult => "pointer_result",
+            Self::FloatParameter => "float_parameter",
         }
     }
 
@@ -312,6 +325,7 @@ impl Candidate {
             Self::PrototypeArguments => "arguments past a prototype",
             Self::CalledParameter => "called parameter",
             Self::PointerResult => "pointer result",
+            Self::FloatParameter => "float parameter",
         }
     }
 
@@ -574,6 +588,7 @@ fn rewrite(
         }
     };
     let mut guesses = prior.clone();
+    let floats = unmark_floats(lines);
     let written = match whole {
         true => write_references(lines, &prior.references),
         false => Vec::new(),
@@ -799,6 +814,10 @@ fn rewrite(
         );
         seen(lines, Step::Rewrite);
     }
+    if let Some(at) = declaration(lines) {
+        let marked = float_marks(&lines[at], &floats).len();
+        guesses.add(Candidate::FloatParameter, marked);
+    }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
         lines.insert(at, line);
@@ -839,6 +858,11 @@ fn rewrite(
         seen(lines, Step::Rewrite);
         if let Some(part) = stack.and_then(|stack| stack.part.as_deref()) {
             declare_part(lines, part);
+        }
+    }
+    if let Some(at) = declaration(lines) {
+        for end in float_marks(&lines[at], &floats).into_iter().rev() {
+            lines[at].insert_str(end, &format!(" {MARKER}"));
         }
     }
     seen(lines, Step::Rewrite);
@@ -1980,6 +2004,54 @@ pub(crate) fn declaration(lines: &[String]) -> Option<usize> {
             && line.ends_with(") {")
             && line.contains('(')
     })
+}
+
+/// Takes the mark off each parameter the declaration has as a `float` that no
+/// call shows (`float xmm1 /*~*/`): their names and positions. The passes of
+/// [`rewrite`] read the declaration without it.
+fn unmark_floats(lines: &mut [String]) -> Vec<(String, usize)> {
+    let mut marked = Vec::new();
+    let Some(at) = declaration(lines) else {
+        return marked;
+    };
+    let mark = format!(" {MARKER}");
+    let mut from = 0;
+    while let Some(end) = lines[at][from..].find(&mark).map(|found| from + found) {
+        from = end;
+        let name = crate::ident::after_last(&lines[at][..end], |c: char| {
+            !c.is_ascii_alphanumeric() && c != '_'
+        });
+        if name < end && lines[at][..name].ends_with("float ") {
+            let position = lines[at][..name].matches(", ").count();
+            marked.push((lines[at][name..end].to_owned(), position));
+            lines[at].replace_range(end..end + mark.len(), "");
+        } else {
+            from += mark.len();
+        }
+    }
+    marked
+}
+
+/// Where the marks of `floats` ([`unmark_floats`]) go in the declaration
+/// `header`: behind each that is still a `float`, by its name, or by its
+/// position where a pass gave it another.
+fn float_marks(header: &str, floats: &[(String, usize)]) -> Vec<usize> {
+    let mut ends: Vec<usize> = (floats.iter())
+        .filter_map(|(name, position)| {
+            let named = parameter_place(header, name).map(|place| (place, place + name.len()));
+            let (place, end) = named.or_else(|| {
+                let from = header.find('(')? + 1;
+                let part = header[from..].split(", ").nth(*position)?;
+                let start = part.as_ptr() as usize - header.as_ptr() as usize;
+                let end = start + part.trim_end_matches(") {").len();
+                Some((header[..end].rfind(' ')? + 1, end))
+            })?;
+            header[..place].ends_with("float ").then_some(end)
+        })
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    ends
 }
 
 /// Leaves out the empty lines of the body: the read of a number the types

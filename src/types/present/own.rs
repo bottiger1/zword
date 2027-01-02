@@ -1720,13 +1720,20 @@ impl Context<'_> {
     }
 
     /// The bytes of the `float` or `double` parameter `value` is the
-    /// register of.
+    /// register of. None where the stored text declares it as the number of
+    /// the other width ([`Self::float_use`]).
     fn float_register(&self, value: &str) -> Option<u64> {
         let whole = value.starts_with("xmm")
             && self.typed_params.contains(&value)
             && (self.stored_params.contains_key(value)
                 || self.caller_left_floats.contains_key(value));
-        self.number(&self.vars.get(value).filter(|_| whole)?.ty)
+        let size = self.number(&self.vars.get(value).filter(|_| whole)?.ty)?;
+        let other = match self.stored_params.get(value).map(String::as_str) {
+            Some("float") => size != 4,
+            Some("double") => size != 8,
+            _ => false,
+        };
+        (!other).then_some(size)
     }
 
     /// Shows the register of a `float` or `double` parameter stored in a

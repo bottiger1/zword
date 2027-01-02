@@ -740,9 +740,9 @@ fn a_result_handed_to_the_next_call_is_an_argument() {
     for image in RUNNING {
         let text = exports::body(&exports::decompile(&store.0, image, "clamped", &[]));
         assert!(text.contains("\nfloat clamped("), "{image}\n{text}");
-        assert!(text.contains(" = __result_xmm0();"), "{image}\n{text}");
+        assert!(!text.contains("__result_xmm0()"), "{image}\n{text}");
         assert!(
-            text.contains("/*xmm0*/ v1, /*float*/ 1.0f"),
+            text.contains("/*float*/ v1, /*float*/ 1.0f"),
             "{image}\n{text}"
         );
     }
@@ -1308,5 +1308,329 @@ fn the_low_half_of_a_double_is_not_its_value() {
         let double = text("whole_double");
         assert!(double.contains("double *rcx"), "{double}");
         assert!(double.contains("rcx[1] = sub_"), "{double}");
+    }
+}
+
+/// The text of `function` by default and as `--readable` prints it.
+fn both_texts(store: &std::path::Path, image: &str, function: &str) -> [String; 2] {
+    [&[][..], &["--readable"]]
+        .map(|flags| exports::body(&exports::decompile(store, image, function, flags)))
+}
+
+/// A parameter that is only stored by MOVSS or MOVSD, or only handed to a
+/// function that reads it so, is that number; a constant and a result handed
+/// to such a function are too.
+#[test]
+fn a_number_only_passed_on_has_the_type_of_its_use() {
+    let store = fixtures::Scratch::new("float_results_passed");
+    let image = "passed_numbers/numbers.dll";
+    for (function, parameter) in [
+        ("set_width", "float xmm1 /*~*/) {"),
+        ("set_depth", "double xmm1) {"),
+        ("hand_on", "float xmm1 /*~*/) {"),
+        ("hand_on_twice", "float xmm1 /*~*/) {"),
+        ("hand_on_depth", "double xmm1) {"),
+        ("down", "float xmm2 /*~*/) {"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains(parameter), "{text}");
+            assert!(!text.contains("(uint32_t)xmm"), "{text}");
+            assert!(!text.contains("(uint64_t)xmm"), "{text}");
+        }
+    }
+    for text in both_texts(&store.0, image, "zeros") {
+        for call in ["/*float*/ 0.0f)", "/*double*/ 0.0)"] {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+        assert!(!text.contains("/*xmm1*/"), "{text}");
+    }
+    for text in both_texts(&store.0, image, "result_handed_on") {
+        assert!(!text.contains("uint128_t"), "{text}");
+        assert!(!text.contains("__result_xmm0"), "{text}");
+    }
+    // The readable text guesses that a call through a pointer returns it.
+    let [stated, readable] = both_texts(&store.0, image, "result_stored");
+    for text in [&stated, &readable] {
+        assert!(!text.contains("uint128_t"), "{text}");
+    }
+    assert!(stated.contains("__result_xmm0()"), "{stated}");
+    assert!(!readable.contains("__result_xmm0()"), "{readable}");
+    assert!(readable.contains(") /*~*/;"), "{readable}");
+    // Only the function itself is ever handed the number.
+    for text in both_texts(&store.0, image, "nothing_known") {
+        assert!(!text.contains("float"), "{text}");
+    }
+}
+
+/// MOVSS also stores the low half of a `double`: where a caller passes one, the
+/// parameter is no `float`.
+#[test]
+fn the_low_half_of_a_double_is_no_float_parameter() {
+    let store = fixtures::Scratch::new("float_results_low_half_passed");
+    let image = "passed_numbers/numbers.dll";
+    for text in both_texts(&store.0, image, "set_low_half") {
+        assert!(text.contains("uint128_t xmm1) {"), "{text}");
+        assert!(text.contains("= (uint32_t)xmm1;"), "{text}");
+    }
+    for function in ["hand_half_on", "hand_half_on_again"] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains("double xmm1) {"), "{text}");
+            assert!(!text.contains("/*float*/"), "{text}");
+            assert!(!text.contains("_mm_cvtss_f32"), "{text}");
+        }
+    }
+}
+
+/// System V passes a vector and a structure of two floats in the same
+/// registers: the whole register stays wherever it may be one of them.
+#[test]
+fn a_vector_passed_on_stays_whole() {
+    let store = fixtures::Scratch::new("float_results_passed_whole");
+    let image = "passed_numbers/numbers.so";
+    for text in both_texts(&store.0, image, "hand_on_depth") {
+        assert!(text.contains("double xmm0) {"), "{text}");
+    }
+    for text in both_texts(&store.0, image, "result_handed_on") {
+        assert!(!text.contains("uint128_t"), "{text}");
+    }
+    for function in [
+        "set_corner",
+        "hand_corner_on",
+        "set_sides",
+        "hand_sides_on",
+        "either_side",
+        "seen",
+        "seen_twice",
+        "nothing_known",
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains("uint128_t xmm0) {"), "{text}");
+        }
+    }
+    for (function, call) in [
+        ("hand_corner_on", "set_corner(rdi, /*xmm0*/ xmm0"),
+        ("no_corner", "set_corner(rdi, /*xmm0*/ 0"),
+        ("either_side", "set_sides(rdi, /*xmm0*/ xmm0"),
+        ("seen_twice", "seen(rdi, /*xmm0*/ xmm0"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+    }
+    for text in both_texts(&store.0, image, "both_halves") {
+        assert!(text.contains("*(uint128_t*)("), "{text}");
+        assert!(text.contains("seen(rdi, /*xmm0*/ xmm0)"), "{text}");
+    }
+}
+
+/// The check of the stack cookie stands between a result in XMM0 and the
+/// return, and hides none: two functions return a `float`, and five leave a
+/// number in XMM0 that is no result.
+#[test]
+fn a_cookie_check_hides_no_float_result() {
+    let store = fixtures::Scratch::new("float_results_cookie");
+    let image = "passed_numbers/cookie.dll";
+    for function in ["limit", "last_field"] {
+        for text in both_texts(&store.0, image, function) {
+            let header = format!("\nfloat {function}(");
+            assert!(text.contains(&header), "{text}");
+            assert!(!text.contains("return /*?*/"), "{text}");
+        }
+    }
+    for function in ["whole", "same", "sum", "loop", "looked_at"] {
+        for header in declared(&store.0, image, function) {
+            assert!(!one_number(&header), "{header}");
+        }
+    }
+}
+
+/// MOVSS stores a `float` or the low half of a `double`. Each of the setters
+/// here receives a `double`, and its one caller leaves it in another way: a
+/// call's result, a converted integer, a changed sign, one of two constants, a
+/// result through a pointer, a parameter of its own. None is called a `float`.
+#[test]
+fn a_stored_half_is_no_float_where_a_caller_is_not_known_to_leave_one() {
+    let store = fixtures::Scratch::new("float_results_halves");
+    for (image, register) in [
+        ("passed_numbers/halves.dll", "xmm1"),
+        ("passed_numbers/halves.so", "xmm0"),
+    ] {
+        for way in ["result", "int", "sign", "choice", "pointer", "received"] {
+            for text in both_texts(&store.0, image, &format!("of_{way}")) {
+                let header = format!("uint128_t {register}) {{");
+                assert!(text.contains(&header), "{text}");
+                assert!(!text.contains("float "), "{text}");
+                assert!(!text.contains("float*"), "{text}");
+            }
+            for text in both_texts(&store.0, image, &format!("pass_{way}")) {
+                assert!(text.contains(&format!("of_{way}(")), "{text}");
+                assert!(!text.contains("/*float*/"), "{text}");
+                assert!(!text.contains("_mm_cvtss_f32"), "{text}");
+            }
+        }
+        // This one's callers all leave a `float`. System V: the setter hands the
+        // register back to callers that hand it on.
+        if image.ends_with(".dll") {
+            for text in both_texts(&store.0, image, "set_level") {
+                assert!(text.contains(&format!("float {register}) {{")), "{text}");
+            }
+            for caller in ["level_loaded", "level_result", "level_int", "level_choice"] {
+                for text in both_texts(&store.0, image, caller) {
+                    assert!(!text.contains("uint128_t"), "{text}");
+                }
+            }
+        }
+        // A half the callee computes with keeps the whole result at the call,
+        // whether the function called is known or not.
+        for caller in ["pass_computed", "pass_given"] {
+            for text in both_texts(&store.0, image, caller) {
+                assert!(text.contains(&format!(", /*{register}*/ v1)")), "{text}");
+                assert!(text.contains("uint128_t v1 = __result_xmm0();"), "{text}");
+            }
+        }
+    }
+}
+
+/// The low half of a `double` that no call speaks against is shown as a `float`,
+/// with the mark of a guess at the parameter. A `float` that each caller leaves
+/// has none, nor has the `double` the debug information gives.
+#[test]
+fn a_float_no_call_shows_is_marked() {
+    let store = fixtures::Scratch::new("float_results_marked");
+    for (image, types, register) in [
+        (
+            "passed_numbers/halves.dll",
+            "passed_numbers/halves.pdb",
+            "xmm1",
+        ),
+        (
+            "passed_numbers/halves.so",
+            "passed_numbers/halves.so",
+            "xmm0",
+        ),
+    ] {
+        let marked = [
+            "of_nobody",
+            "computed",
+            "compute_given",
+            "compute_received",
+            "pass_through",
+        ];
+        for function in marked {
+            // System V: this one may also hand the register back, and shows it whole.
+            if function == "of_nobody" && image.ends_with(".so") {
+                continue;
+            }
+            let [stated, readable] = both_texts(&store.0, image, function);
+            let header = format!("float {register} /*~*/) {{");
+            assert!(stated.contains(&header), "{stated}");
+            assert!(readable.contains(&header), "{readable}");
+            let counted = "// guesses: 1 marked /*~*/ (float parameter 1)";
+            assert!(readable.contains(counted), "{readable}");
+        }
+        if image.ends_with(".dll") {
+            for text in both_texts(&store.0, image, "set_level") {
+                assert!(text.contains(&format!("float {register}) {{")), "{text}");
+                assert!(!text.contains("/*~*/"), "{text}");
+            }
+        }
+        let typed = fixtures::Scratch::new("float_results_marked_typed");
+        load_types(&typed.0, image, types);
+        for function in marked {
+            for text in both_texts(&typed.0, image, function) {
+                assert!(text.contains("double v) {"), "{text}");
+                assert!(!text.contains("/*~*/"), "{text}");
+            }
+        }
+    }
+}
+
+/// `__vectorcall` passes the members of a vector structure in registers whose
+/// integer partner takes another argument: a callee that reads RDX may take XMM1
+/// too. The parameter keeps the mark, unless each caller leaves a `float` with
+/// nothing above it.
+#[test]
+fn a_callee_that_takes_both_registers_of_a_position_leaves_the_mark() {
+    let store = fixtures::Scratch::new("float_results_pairs");
+    let image = "passed_numbers/pairs.dll";
+    for (function, parameter) in [
+        ("of_nobody@@32", "float xmm1 /*~*/) {"),
+        ("of_lanes@@32", "float xmm1 /*~*/) {"),
+        ("of_one@@32", "float xmm1) {"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains(parameter), "{text}");
+        }
+    }
+}
+
+/// `__vectorcall` passes whole vectors where Microsoft x64 has a `float`: a
+/// function that also hands the register to one that stores all of it receives
+/// no number there, whatever it computes with the low lane.
+#[test]
+fn a_vector_of_vectorcall_keeps_its_lanes() {
+    let store = fixtures::Scratch::new("float_results_vectorcall");
+    let image = "passed_numbers/halves.dll";
+    for (function, call) in [
+        ("both@@24", "set_sides"),
+        ("first_kept@@24", "set_sides"),
+        ("both_again@@24", "both"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains("uint128_t xmm1) {"), "{text}");
+            assert!(text.contains(call), "{text}");
+            assert!(text.contains(", /*xmm1*/ xmm1)"), "{text}");
+        }
+    }
+    // Handed on through a pointer, and no caller is found.
+    for text in both_texts(&store.0, image, "through@@32") {
+        assert!(!text.contains("/*float*/"), "{text}");
+    }
+}
+
+/// Where the types say `double` and the code reads the low half as a `float`,
+/// the text takes the bits of the half and never the value of the parameter.
+#[test]
+fn the_low_half_of_a_typed_double_is_read_as_its_bits() {
+    for (image, types) in [
+        ("passed_numbers/halves.dll", "passed_numbers/halves.pdb"),
+        ("passed_numbers/halves.so", "passed_numbers/halves.so"),
+    ] {
+        let store = fixtures::Scratch::new("float_results_typed_halves");
+        load_types(&store.0, image, types);
+        for function in [
+            "of_result",
+            "of_int",
+            "of_sign",
+            "of_choice",
+            "of_pointer",
+            "of_received",
+            "of_nobody",
+            "and_count",
+        ] {
+            for text in both_texts(&store.0, image, function) {
+                assert!(text.contains("double v) {"), "{text}");
+                assert!(
+                    text.contains("level = *(float*)&v;")
+                        || text.contains("level = (uint32_t)__double_bits(v);"),
+                    "{text}"
+                );
+            }
+        }
+        for text in both_texts(&store.0, image, "computed") {
+            assert!(text.contains("*(float*)&v + *(float*)&v;"), "{text}");
+        }
+        for text in both_texts(&store.0, image, "pass_result") {
+            assert!(!text.contains("/*float*/"), "{text}");
+            assert!(!text.contains("_mm_cvtss_f32"), "{text}");
+        }
+        // The caller passes the `double`, whatever the callee reads of it.
+        for text in both_texts(&store.0, image, "pass_through") {
+            assert!(text.contains("compute_received(t, /*double*/ v)"), "{text}");
+        }
+        for text in both_texts(&store.0, image, "pass_given") {
+            assert!(text.contains(", /*double*/ v1)"), "{text}");
+            assert!(!text.contains("/*float*/"), "{text}");
+        }
     }
 }

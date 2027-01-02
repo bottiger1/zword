@@ -64,7 +64,7 @@ const ARGUMENTS: usize = 4;
 /// XMM0 to XMM7: the floating-point argument registers of System V.
 const MAX_ARGUMENTS: usize = 8;
 /// Passes over the blocks before a fixed point is given up.
-const MAX_PASSES: usize = 64;
+pub(super) const MAX_PASSES: usize = 64;
 
 /// The convention whose XMM registers the analysis follows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl Abi {
     }
 
     /// The XMM registers a call leaves undefined.
-    fn volatile(self) -> u16 {
+    pub(super) fn volatile(self) -> u16 {
         match self {
             Self::Microsoft => 0x3f,
             Self::SystemV => 0xffff,
@@ -97,7 +97,7 @@ impl Abi {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     /// XMM roots read and written, and whether the instruction also writes
     /// state the text shows.
     Plain {
@@ -138,7 +138,7 @@ fn control_state(variable: &Variable) -> bool {
     matches!(variable, Variable::Register { root } if root == "mxcsr" || root == "mxcsr_status")
 }
 
-fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> Step {
+pub(super) fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> Step {
     let (mut reads, mut writes, mut shown) = (0, 0, false);
     for effect in &instruction.effects {
         match effect {
@@ -1191,7 +1191,7 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
 /// The position of the block `ir` starts with. The blocks are in address
 /// order, and a jump may lead to code before the entry (a function in tail
 /// position, a part of its own).
-fn entry_block(ir: &FunctionIr) -> usize {
+pub(super) fn entry_block(ir: &FunctionIr) -> usize {
     ir.blocks
         .iter()
         .position(|block| block.start == ir.entry)

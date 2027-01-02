@@ -633,8 +633,9 @@ def rt_proto(name):
 
 
 def ctype_of_param(decl):
-    """`uint32_t rdi`, `const char *rdi`, `float xmm0` -> (type text, name)."""
-    decl = decl.strip()
+    """`uint32_t rdi`, `const char *rdi`, `float xmm0` -> (type text, name). A
+    `float` no call shows is marked as a guess, `float xmm0 /*~*/`."""
+    decl = re.sub(r"\s*/\*~\*/$", "", decl.strip())
     m = re.match(r"^(.*?)([A-Za-z_]\w*)$", decl)
     if not m:
         raise Limit(f"parameter {decl!r}")

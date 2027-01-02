@@ -9534,6 +9534,13 @@ impl Printer<'_> {
                 EMPTY_ORIGIN,
                 Basis::Assumed,
             );
+            if let ParamPlace::Register(var) = param.place
+                && float
+                && self.assumed_float(var)
+            {
+                line.text.push(' ');
+                line.text.push_str(super::guesses::MARKER);
+            }
         }
         line.text.push_str(") {");
         if let Some(text) = claim_line {
@@ -11045,13 +11052,22 @@ fn emit_tree(
         printer = next;
     }
     // The last printing holds a register as its low lane that some reader
-    // takes whole: without the lanes.
-    if !printer.lanes_hold() {
+    // takes whole: without the lanes, and with such a parameter whole. Each
+    // round takes one of them away for good.
+    loop {
+        let lanes = printer.lanes_hold();
+        let whole = printer.whole_scalar_params();
+        if lanes && whole.is_empty() {
+            break;
+        }
         let hoisted = printer.hoisted.clone();
         let condensed = printer.condensed.clone();
         let mut vectors = printer.vectors.clone();
         drop(printer);
-        vectors.lanes = None;
+        if !lanes {
+            vectors.lanes = None;
+        }
+        vectors.scalar_params.retain(|var, _| !whole.contains(var));
         printer = print(hoisted, condensed, vectors, printed);
     }
     if !printer.ride_failed.is_empty() {

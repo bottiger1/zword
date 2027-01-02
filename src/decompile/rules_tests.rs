@@ -75,6 +75,8 @@ impl Sketch {
                 read_only: Default::default(),
                 image_masks: false,
                 scalar_results: Vec::new(),
+                received_numbers: Vec::new(),
+                floats_left: Vec::new(),
                 forgotten_results: Vec::new(),
                 joined_scalars: false,
                 rax_kept: false,

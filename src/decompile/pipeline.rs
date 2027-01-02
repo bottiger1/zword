@@ -5224,6 +5224,44 @@ const RAX_BESIDE: &str = "RAX may hold the result, and the text shows no integer
 /// after they join is partial where the return type is unknown.
 const RESULT_UNSHOWN: &str = "RAX or XMM0 may hold a result, and the text shows none";
 
+/// The entry values of the XMM argument registers of `function` that are one
+/// number, with its width, and those in which each direct call leaves a `float`
+/// (`CalleeSource::number_arguments`).
+fn received_numbers(
+    function: &super::hir::Function,
+    convention: Option<CallConvention>,
+    callees: &dyn CalleeSource,
+) -> (Vec<(super::hir::ValueId, u16)>, Vec<super::hir::ValueId>) {
+    let (mut received, mut floats) = (Vec::new(), Vec::new());
+    let Some(convention) = convention else {
+        return (received, floats);
+    };
+    let mut numbers = None;
+    for (id, value) in function.values.iter().enumerate() {
+        let super::hir::Op::LiveIn(var) = value.op else {
+            continue;
+        };
+        let Some(index) = (function.var_name(var).strip_prefix("xmm"))
+            .and_then(|index| index.parse::<u32>().ok())
+            .filter(|&index| index < 8)
+        else {
+            continue;
+        };
+        let id = id as super::hir::ValueId;
+        let numbers =
+            *numbers.get_or_insert_with(|| callees.number_arguments(function.entry, convention));
+        if numbers >> index & 1 != 0 {
+            received.push((id, 32));
+        } else if numbers >> (8 + index) & 1 != 0 {
+            received.push((id, 64));
+        }
+        if numbers >> (24 + index) & 1 != 0 {
+            floats.push(id);
+        }
+    }
+    (received, floats)
+}
+
 /// [`native`] with RAX kept over the calls at `rax_kept`, whatever reads it,
 /// and the calls the text still misreads RAX after
 /// (`call_results::rax_misread`), which make it partial where it is to
@@ -5806,6 +5844,8 @@ fn native_keeping(
                     .is_some_and(|bits| callees.xmm0_vector_read(function.entry, bits))
                     || negated
                         .is_some_and(|bits| callees.xmm0_vector_possible(function.entry, bits));
+                (function.received_numbers, function.floats_left) =
+                    received_numbers(&function, entry_convention, callees);
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -5869,16 +5909,19 @@ fn native_keeping(
                         .filter_map(|&insn| function.insns.get(insn as usize))
                         .map(|insn| insn.address)
                         .collect();
+                    let unchecked = super::return_uses::without_cookie_checks(&ir, &xmm0_kept);
                     let second_held = sysv_float && super::xmm_results::second_held(&ir);
                     let settled = super::emit::float_result(
                         &function,
                         &table,
-                        super::xmm_results::written_for_return(&ir, float_abi, 0, &fixed),
+                        super::xmm_results::written_for_return(&unchecked, float_abi, 0, &fixed),
                         sysv_float
-                            && super::xmm_results::written_for_return(&ir, float_abi, 1, &fixed)
-                                .is_some(),
+                            && super::xmm_results::written_for_return(
+                                &unchecked, float_abi, 1, &fixed,
+                            )
+                            .is_some(),
                         second_held,
-                        super::xmm_results::rax_spent(&ir),
+                        super::xmm_results::rax_spent(&unchecked),
                     );
                     function.float_result =
                         (stated_float.map(super::emit::stated_result)).or(settled);

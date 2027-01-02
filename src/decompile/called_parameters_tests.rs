@@ -62,6 +62,44 @@ fn numbers_a_call_passes_and_gives_are_in_the_prototype() {
     );
 }
 
+/// The mark of a `float` no call shows stands behind the parameter, and the
+/// passes that read the declaration find the same as without it.
+#[test]
+fn the_mark_of_a_float_parameter_hides_nothing_from_the_passes() {
+    let text = |mark: &str| {
+        format!(
+            "float f(float xmm0{mark}, uint64_t rdx, float xmm2{mark}) {{\n\
+             \x20   float v1 = (*rdx)(/*float*/ xmm2, 2) /*~*/;\n\
+             \x20   return v1 + xmm0;\n\
+             }}"
+        )
+    };
+    let (marked, count) = readable(&text(" /*~*/"));
+    assert_eq!(count, 1, "{marked}");
+    assert!(
+        marked.contains(
+            "f(float xmm0 /*~*/, float (*rdx)(float, uint64_t) /*~*/, float xmm2 /*~*/) {"
+        ),
+        "{marked}"
+    );
+    assert!(
+        marked.contains("(called parameter 1, float parameter 2)"),
+        "{marked}"
+    );
+    let code = |text: &str| -> String {
+        (text.lines().filter(|line| !line.starts_with("//")))
+            .map(|line| line.to_owned() + "\n")
+            .collect()
+    };
+    let (plain, _) = readable(&text(""));
+    assert_eq!(
+        code(&marked)
+            .replace("xmm0 /*~*/", "xmm0")
+            .replace("xmm2 /*~*/", "xmm2"),
+        code(&plain)
+    );
+}
+
 /// The text does not know what such calls pass: the prototype says nothing
 /// of its parameters.
 #[test]

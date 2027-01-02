@@ -68,7 +68,13 @@ fn parameters(text: &str) -> Vec<&str> {
     let list = header(text).split_once('(').unwrap().1;
     list.trim_end_matches(") {")
         .split(", ")
-        .map(|parameter| parameter.rsplit([' ', '*']).next().unwrap())
+        .map(|parameter| {
+            parameter
+                .trim_end_matches(" /*~*/")
+                .rsplit([' ', '*'])
+                .next()
+                .unwrap()
+        })
         .collect()
 }
 
@@ -78,7 +84,13 @@ fn marked(text: &str) -> Vec<&str> {
     list.trim_end_matches(") {")
         .split(", ")
         .filter(|parameter| parameter.starts_with("/*?*/ "))
-        .map(|parameter| parameter.rsplit([' ', '*']).next().unwrap())
+        .map(|parameter| {
+            parameter
+                .trim_end_matches(" /*~*/")
+                .rsplit([' ', '*'])
+                .next()
+                .unwrap()
+        })
         .collect()
 }
 

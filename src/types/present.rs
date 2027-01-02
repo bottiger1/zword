@@ -2244,6 +2244,7 @@ fn apply_under(
                 && stated_source(source)
             {
                 context.ignored_floats(line, sig, &mut line_edits);
+                context.stated_floats(line, sig, &mut line_edits);
             }
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
@@ -4696,7 +4697,13 @@ impl Context<'_> {
             self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
             self.string_arguments(text, call.end, &call.signature, &mut prototyped);
             self.number_arguments(text, call.end, &call.signature, &mut prototyped);
-            self.float_arguments(text, call.end, &call.signature, &mut forwarded);
+            self.float_arguments(
+                text,
+                call.end,
+                &call.signature,
+                &mut forwarded,
+                &mut prototyped,
+            );
             // An argument no parameter takes stays: what is called is not
             // known.
             self.prototyped_call(
@@ -4952,6 +4959,7 @@ impl Context<'_> {
                             start + original.len(),
                             &signature,
                             &mut forwarded,
+                            &mut prototyped,
                         );
                         if callee.is_some_and(|callee| !self.folded(callee)) {
                             self.string_arguments(
@@ -5912,23 +5920,64 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    /// Whether the function stands for several whose parameters differ.
+    fn folded_differ(&self) -> bool {
+        (self.set)
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| {
+                let value = store::unpack(&entry.value);
+                value["folded_passing_differs"] == true || value["folded_params_differ"] == true
+            })
+    }
+
+    /// Takes the mark of a guess off each `float` of the stored header `line`
+    /// that `sig` declares one. For a header the prototype does not replace.
+    fn stated_floats(&self, line: &SourceLine, sig: &Signature, edits: &mut Vec<LineEdit>) {
+        if !own_header(line, self.entry) || self.folded_differ() {
+            return;
+        }
+        let placed = self.parameter_registers(sig);
+        for token in (line.tokens.iter()).filter(|token| token.kind == TokenKind::Param) {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let mark = format!(" {}", crate::decompile::guesses::MARKER);
+            if !line.text[end..].starts_with(&mark) {
+                continue;
+            }
+            let float = (placed.iter())
+                .find(|(register, _)| line.text.get(start..end) == Some(*register))
+                .and_then(|&(_, index)| sig.params.get(index))
+                .is_some_and(|(_, ty)| {
+                    matches!(
+                        self.strip(ty),
+                        Ty::Base {
+                            encoding: Encoding::Float,
+                            size: 4,
+                            ..
+                        }
+                    )
+                });
+            if float {
+                let place = edits.partition_point(|other| other.end <= end);
+                let edit = LineEdit {
+                    start: end,
+                    end: end + mark.len(),
+                    text: String::new(),
+                    kind: "parameter",
+                    was: mark,
+                };
+                edits.insert(place, edit);
+            }
+        }
+    }
+
     /// The parameters of the stored header `line` that stand for a position
     /// nothing in the body reads, in the integer register of that position,
     /// where `sig` passes a `float` or `double` there: Microsoft x64 passes
     /// it in the XMM register, so it is declared as the prototype has it.
     /// For a header the prototype does not replace.
     fn ignored_floats(&self, line: &SourceLine, sig: &Signature, edits: &mut Vec<LineEdit>) {
-        if self.abi.name != "win64" || !own_header(line, self.entry) {
-            return;
-        }
-        let differs = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(self.entry))
-            .is_some_and(|entry| {
-                let value = store::unpack(&entry.value);
-                value["folded_passing_differs"] == true || value["folded_params_differ"] == true
-            });
-        if differs {
+        if self.abi.name != "win64" || !own_header(line, self.entry) || self.folded_differ() {
             return;
         }
         let placed = self.parameter_registers(sig);
@@ -6188,13 +6237,16 @@ impl Context<'_> {
     /// the callee reads for that scalar alone: the parameter's name says
     /// all the callee reads of it. `after` is the end of the callee's name.
     /// The register an argument arrives in is the one its note names
-    /// (`/*xmm3*/`), else its own.
+    /// (`/*xmm3*/`), else its own. A `double` of which the callee's code reads
+    /// the low half as a `float` (`/*float*/ xmm1`) is such an argument too:
+    /// the call passes the `double`, and `edits` corrects the note.
     fn float_arguments(
         &self,
         text: &str,
         after: usize,
         signature: &Signature,
         out: &mut HashSet<usize>,
+        edits: &mut Vec<LineEdit>,
     ) {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return;
@@ -6215,8 +6267,19 @@ impl Context<'_> {
         // The registers a note says may pass more (`/* xmm1=xmm0? */`).
         let listed = spans.len();
         let noted = calls::note_entries(text, after);
+        let mut numbers = Some(0);
         for (position, (from, to)) in spans.into_iter().chain(noted).enumerate() {
             let argument = text[from..to].trim();
+            // System V counts the numbers apart from the other arguments.
+            let place = if win64 { Some(position) } else { numbers };
+            if argument.starts_with("/*xmm")
+                || argument.starts_with("/*float*/ ")
+                || argument.starts_with("/*double*/ ")
+            {
+                numbers = numbers.map(|numbers| numbers + 1);
+            } else if argument.starts_with("xmm") || argument.starts_with('?') {
+                numbers = None;
+            }
             let note = argument.split_once('=').filter(|_| position >= listed);
             let (arrives, value) = match argument.strip_prefix("/*") {
                 None if position >= listed => match note {
@@ -6229,6 +6292,14 @@ impl Context<'_> {
                 },
                 None => (argument, argument),
             };
+            let half = arrives == "float"
+                && position < listed
+                && self
+                    .stored_params
+                    .get(value)
+                    .is_some_and(|kind| kind == "float");
+            let passed = (place.filter(|_| half)).map(|place| format!("xmm{place}"));
+            let arrives = passed.as_deref().unwrap_or(arrives);
             if !arrives.starts_with("xmm")
                 || !self.typed_params.contains(&value)
                 || !value.starts_with("xmm")
@@ -6253,9 +6324,13 @@ impl Context<'_> {
                 continue;
             };
             if signature.params.get(index).and_then(|(_, ty)| scalar(ty)) == Some(own) {
-                out.insert(
-                    to - (text[from..to].len() - text[from..to].trim_end().len()) - value.len(),
-                );
+                let at =
+                    to - (text[from..to].len() - text[from..to].trim_end().len()) - value.len();
+                out.insert(at);
+                let note = at - "/*float*/ ".len().min(at);
+                if half && own == 8 {
+                    own::replace(edits, text, note, at, "/*double*/ ".to_owned(), "argument");
+                }
             }
         }
     }
@@ -8199,6 +8274,26 @@ impl Context<'_> {
                 });
             }
             return Some(register);
+        }
+        // A number of the other width, which C would convert by its value: the
+        // low half of a `double`, or a `float` and what stands above it.
+        match (spelled.as_str(), size) {
+            ("float", 8) => {
+                return Some(LineEdit {
+                    start,
+                    end,
+                    text: format!("*(float*)&{shown}"),
+                    kind: "parameter",
+                    was: ident.to_owned(),
+                });
+            }
+            ("double", 4) => {
+                return Some(LineEdit {
+                    text: format!("_mm_cvtsd_f64((__m128d){ident})"),
+                    ..register
+                });
+            }
+            _ => {}
         }
         match self.read_of(spelled)? {
             Read::Integer { .. } => {

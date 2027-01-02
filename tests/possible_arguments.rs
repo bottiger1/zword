@@ -63,7 +63,13 @@ fn parameters(text: &str) -> Vec<&str> {
     let list = header.split_once('(').unwrap().1;
     list.trim_end_matches(") {")
         .split(", ")
-        .map(|parameter| parameter.rsplit([' ', '*']).next().unwrap())
+        .map(|parameter| {
+            parameter
+                .trim_end_matches(" /*~*/")
+                .rsplit([' ', '*'])
+                .next()
+                .unwrap()
+        })
         .collect()
 }
 
