@@ -2921,7 +2921,9 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// falling through, from outside the target's own range, is not taken: a
 /// separated cold part of this function is entered that way. Nor is, on ELF,
 /// a target whose code reads a register no function is called with
-/// ([`reads_callers_registers`]). Whether the
+/// ([`reads_callers_registers`]), nor a part the unwind tables name, nor a
+/// target whose code goes on in this function where nothing shows a function
+/// of its own there ([`Around::no_function`]). Whether the
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
@@ -2930,11 +2932,8 @@ fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<
     }
     // The function this graph's entry is a compiler-split part of: a jump
     // from the part to its start is not shown as a call.
-    let owner = image.pe_x64_chained_owner(graph.entry).or_else(|| {
-        image
-            .elf_x64_cold_part_owner(graph.entry)
-            .map(|owner| owner.owner)
-    });
+    let owner = image.part_owner(graph.entry);
+    let no_function = |target| image.elf_x64_no_sign_of_a_function(target, graph.entry);
     let mut found = select_conditional_tail_jumps(
         graph,
         image.function_extents(),
@@ -2958,6 +2957,14 @@ fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<
         image.info.format == "pe",
         |address| image.read_code(address, 1).ok(),
         &conditional,
+        &Around {
+            part: &|target| {
+                image
+                    .part_owner(target)
+                    .is_some_and(|whole| whole == graph.entry || Some(whole) == owner)
+            },
+            no_function: &no_function,
+        },
         isa,
     ));
     found
@@ -3053,6 +3060,20 @@ struct Leaving {
     targets: BTreeSet<u64>,
 }
 
+/// What a graph does not show of the code around it.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    /// Whether the unwind tables name the address as the start of a part of
+    /// this function.
+    part: &'a dyn Fn(u64) -> bool,
+    /// Whether only jumps of this function are found to enter the address
+    /// and nothing else says that a function of its own starts there
+    /// ([`Image::elf_x64_no_sign_of_a_function`]). A function followed as a
+    /// part loses what its own unwind row says of it: its catch clauses and
+    /// the cleanups of an exception.
+    no_function: &'a dyn Fn(u64) -> bool,
+}
+
 /// The target a tail jump warning names ("jump at 0x.. to 0x..").
 fn warning_target(warning: &str) -> u64 {
     warning
@@ -3093,6 +3114,7 @@ fn select_tail_jumps(
     pe: bool,
     read: impl Fn(u64) -> Option<Vec<u8>>,
     conditional: &Leaving,
+    around: &Around<'_>,
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
     let range_of = |start: u64| declared_range(extents, start);
@@ -3139,6 +3161,7 @@ fn select_tail_jumps(
         if record.flow != "branch"
             || target == graph.entry
             || own.contains(&target)
+            || (around.part)(target)
             || !(declared || thunk || called || (pe_leaf || leaf) && padded_start(target))
             || offsets
                 .get_or_insert_with(|| x86_stack_offsets(graph))
@@ -3167,16 +3190,96 @@ fn select_tail_jumps(
             } else {
                 "inferred: from a PE leaf function to a 16-byte aligned start after int3 padding"
             };
-            found.push((
-                record.address,
-                format!(
-                    "{TAIL_JUMP_WARNING_PREFIX}jump at 0x{:x} to 0x{target:x}, {evidence}",
-                    record.address
-                ),
-            ));
+            found.push((record.address, target, evidence));
+        }
+    }
+    // Where the code behind a jump goes on in code of this function's range
+    // that it reaches without the jumps found here, or this function also
+    // enters the target's range behind its start, the jump enters a part of
+    // this function unless something says that it is a function. (Two
+    // functions may both end in a third one, or in a linker's stub.) A jump
+    // given up makes more code this function's.
+    let blocks = BlockEdges::new(graph);
+    let mut behind: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for &(_, target, _) in &found {
+        behind.entry(target).or_insert_with(|| {
+            if (around.no_function)(target) {
+                blocks.reached(target, |_| false)
+            } else {
+                BTreeSet::new()
+            }
+        });
+    }
+    loop {
+        let jumps: BTreeSet<u64> = found.iter().map(|&(jump, ..)| jump).collect();
+        let body = blocks.reached(graph.entry, |jump| {
+            jumps.contains(&jump) || conditional.jumps.contains(&jump)
+        });
+        let before = found.len();
+        found.retain(|(_, target, _)| {
+            let range = range_of(*target);
+            !behind[target].iter().any(|at| {
+                body.contains(at) && (own.contains(at) || at != target && range.contains(at))
+            })
+        });
+        if found.len() == before {
+            break;
         }
     }
     found
+        .into_iter()
+        .map(|(jump, target, evidence)| {
+            (
+                jump,
+                format!("{TAIL_JUMP_WARNING_PREFIX}jump at 0x{jump:x} to 0x{target:x}, {evidence}"),
+            )
+        })
+        .collect()
+}
+
+/// The blocks of a graph and where each leads, by start.
+struct BlockEdges<'a> {
+    entry: u64,
+    blocks: BTreeMap<u64, &'a Block>,
+}
+
+impl<'a> BlockEdges<'a> {
+    fn new(graph: &'a FunctionGraph) -> Self {
+        Self {
+            entry: graph.entry,
+            blocks: graph
+                .blocks
+                .iter()
+                .map(|block| (block.start, block))
+                .collect(),
+        }
+    }
+
+    /// The blocks reached from the one at `start`, it included. A jump
+    /// `left` names is not followed (a conditional one goes on to the next
+    /// instruction), and nothing is followed into the graph's entry: a jump
+    /// there calls the function again.
+    fn reached(&self, start: u64, left: impl Fn(u64) -> bool) -> BTreeSet<u64> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![start];
+        while let Some(at) = pending.pop() {
+            let Some(block) = self.blocks.get(&at) else {
+                continue;
+            };
+            if !found.insert(at) {
+                continue;
+            }
+            let jump = block.instructions.last().filter(|last| left(last.address));
+            pending.extend(block.successors.iter().copied().filter(|&next| {
+                next != self.entry
+                    && jump.is_none_or(|jump| {
+                        jump.flow == "conditional_branch"
+                            && next == jump.address.wrapping_add(u64::from(jump.size))
+                    })
+            }));
+        }
+        found
+    }
 }
 
 /// Whether the code of `range`, entered at its start `target`, reads r10,
@@ -6059,6 +6162,7 @@ mod tests {
             false,
             read,
             &Leaving::default(),
+            &ALONE,
             InstructionSet::X86,
         );
         assert_eq!(found.len(), 1);
@@ -6083,9 +6187,108 @@ mod tests {
             false,
             read,
             &Leaving::default(),
+            &ALONE,
             InstructionSet::X86,
         );
         assert!(none.is_empty());
+    }
+
+    /// Nothing known of the code around a graph.
+    const ALONE: Around<'static> = Around {
+        part: &|_| false,
+        no_function: &|_| false,
+    };
+    /// No sign of another function either.
+    const UNSIGNED: Around<'static> = Around {
+        no_function: &|_| true,
+        ..ALONE
+    };
+
+    /// The tail jumps of `first` (at 0x1000, in a row that ends at 0x1040),
+    /// with `part` at 0x1040 and `second` at 0x1080, each in a row of its own.
+    fn tails_to_parts(
+        first: &[u8],
+        part: &[u8],
+        second: &[u8],
+        pe: bool,
+        around: &Around<'_>,
+    ) -> Vec<u64> {
+        let mut bytes = vec![0xcc; 0xc0];
+        let mut declared = BTreeMap::new();
+        for (at, code) in [(0, first), (0x40, part), (0x80, second)] {
+            bytes[at..at + code.len()].copy_from_slice(code);
+            let end = if at == 0 { 0x40 } else { at + code.len() };
+            declared.insert(0x1000 + at as u64, Some(0x1000 + end as u64));
+        }
+        let code = TestCode(bytes);
+        let graph = analyze_x64(&code, 0x1000, &BTreeMap::new());
+        let read = |address: u64| code.read_code(address, 1).ok();
+        let none = Leaving::default();
+        let found = select_tail_jumps(
+            &graph,
+            &declared,
+            pe,
+            read,
+            &none,
+            around,
+            InstructionSet::X86,
+        );
+        found.into_iter().map(|(jump, _)| jump).collect()
+    }
+
+    /// gcc -O2 moves `b = 0` of a loop to a cold part that jumps back into
+    /// the loop. The part reads nothing itself, the loop goes on with its
+    /// counter: a call of the part would lose it.
+    #[test]
+    fn a_jump_to_code_that_comes_back_is_followed() {
+        // 0x1000: mov ecx, edi; jmp 0x1040; 0x1007: add eax, ecx; ret, which
+        // `first` itself reaches: test edi, edi; je 0x100b
+        let first = [
+            0x85, 0xff, 0x74, 0x07, 0x89, 0xf9, 0xe9, 0x35, 0, 0, 0, 0x01, 0xc8, 0xc3,
+        ];
+        let tails = |part: &[u8], second: &[u8], around: &Around<'_>| {
+            tails_to_parts(&first, part, second, false, around)
+        };
+        // xor eax, eax; jmp 0x100b
+        let back: &[u8] = &[0x31, 0xc0, 0xe9, 0xc4, 0xff, 0xff, 0xff];
+        // test edi, edi; je 0x104b; xor eax, eax; jmp 0x100b; ret
+        let one_way: &[u8] = &[
+            0x85, 0xff, 0x74, 0x07, 0x31, 0xc0, 0xe9, 0xc0, 0xff, 0xff, 0xff, 0xc3,
+        ];
+        // xor eax, eax; jmp 0x1080, a second part: jmp 0x100b
+        let on: &[u8] = &[0x31, 0xc0, 0xe9, 0x39, 0, 0, 0];
+        let second: &[u8] = &[0xe9, 0x86, 0xff, 0xff, 0xff];
+        for (part, second) in [(back, &[][..]), (one_way, &[]), (on, second)] {
+            assert!(tails(part, second, &UNSIGNED).is_empty(), "{part:x?}");
+            // Code with a sign of a function of its own stays one.
+            assert_eq!(tails(part, second, &ALONE)[0], 0x1006, "{part:x?}");
+        }
+        // Where the second is a function that returns, or the jump goes to
+        // this function's start, both leave.
+        assert_eq!(tails(on, &[0xc3], &UNSIGNED), [0x1006, 0x1042]);
+        let again = [0x31, 0xc0, 0xe9, 0xb9, 0xff, 0xff, 0xff];
+        assert_eq!(tails(&again, &[], &UNSIGNED), [0x1006]);
+        // So do a function and its caller that both end in the second one:
+        // test edi, edi; je 0x1080; xor eax, eax; jmp 0x1040
+        let shared = [
+            0x85, 0xff, 0x0f, 0x84, 0x78, 0, 0, 0, 0x31, 0xc0, 0xe9, 0x31, 0, 0, 0,
+        ];
+        let found = tails_to_parts(&shared, on, &[0xc3], false, &UNSIGNED);
+        assert!(found.contains(&0x100a), "{found:x?}");
+        // A part entered at two places is one: test edi, edi; je 0x1042;
+        // xor eax, eax; jmp 0x1040, where nop; nop; ret is.
+        let twice = [
+            0x85, 0xff, 0x0f, 0x84, 0x3a, 0, 0, 0, 0x31, 0xc0, 0xe9, 0x31, 0, 0, 0,
+        ];
+        let code = [0x90, 0x90, 0xc3];
+        assert!(tails_to_parts(&twice, &code, &[], false, &UNSIGNED).is_empty());
+        assert_eq!(tails_to_parts(&twice, &code, &[], false, &ALONE), [0x100a]);
+        // A part the unwind tables name is followed whatever it does.
+        let part = Around {
+            part: &|target| target == 0x1040,
+            ..ALONE
+        };
+        assert!(tails(&[0xc3], &[], &part).is_empty());
     }
 
     /// gcc -O2 keeps `t` in r10 and jumps to the cold block, which has an
@@ -6096,18 +6299,8 @@ mod tests {
     #[test]
     fn a_jump_to_code_that_reads_what_no_call_passes_is_followed() {
         // 0x1000: mov r10d, edi; jmp 0x1040 (e9 rel32 = 0x1040 - 0x1008)
-        let tails = |code: &[u8], pe: bool| {
-            let mut bytes = vec![0xcc; 0x60];
-            bytes[..8].copy_from_slice(&[0x41, 0x89, 0xfa, 0xe9, 0x38, 0, 0, 0]);
-            bytes[0x40..0x40 + code.len()].copy_from_slice(code);
-            let end = 0x1040 + code.len() as u64;
-            let code = TestCode(bytes);
-            let graph = analyze_x64(&code, 0x1000, &BTreeMap::new());
-            let declared = BTreeMap::from([(0x1000, Some(0x1008)), (0x1040, Some(end))]);
-            let read = |address: u64| code.read_code(address, 1).ok();
-            let none = Leaving::default();
-            select_tail_jumps(&graph, &declared, pe, read, &none, InstructionSet::X86).len()
-        };
+        let first = [0x41, 0x89, 0xfa, 0xe9, 0x38, 0, 0, 0];
+        let tails = |code: &[u8], pe| tails_to_parts(&first, code, &[], pe, &ALONE).len();
         for (reads, code) in [
             // mov eax, r10d; ret
             (true, &[0x44, 0x89, 0xd0, 0xc3][..]),
@@ -6253,6 +6446,7 @@ mod tests {
             false,
             |_| None,
             &conditional,
+            &ALONE,
             InstructionSet::X86,
         );
         assert_eq!(unconditional.len(), 1, "{unconditional:?}");
@@ -6275,6 +6469,7 @@ mod tests {
                 false,
                 |_| None,
                 &Leaving::default(),
+                &ALONE,
                 InstructionSet::X86,
             )
             .is_empty()
@@ -6303,6 +6498,7 @@ mod tests {
                 false,
                 read,
                 &Leaving::default(),
+                &ALONE,
                 InstructionSet::X86
             )
             .is_empty()
@@ -6333,6 +6529,7 @@ mod tests {
             true,
             read,
             &Leaving::default(),
+            &ALONE,
             InstructionSet::X86,
         );
         assert!(found.iter().all(|(address, _)| *address == jump));
@@ -6395,6 +6592,7 @@ mod tests {
             false,
             read,
             &Leaving::default(),
+            &ALONE,
             InstructionSet::X86,
         );
         assert_eq!(found.len(), 1);
@@ -6411,6 +6609,7 @@ mod tests {
             true,
             read,
             &Leaving::default(),
+            &ALONE,
             InstructionSet::X86,
         );
         assert_eq!(found.len(), 1);
@@ -6424,6 +6623,7 @@ mod tests {
                 false,
                 read,
                 &Leaving::default(),
+                &ALONE,
                 InstructionSet::X86
             )
             .is_empty()
@@ -6450,6 +6650,7 @@ mod tests {
                 pe,
                 read,
                 &Leaving::default(),
+                &ALONE,
                 InstructionSet::X86,
             )
         };

@@ -77,6 +77,16 @@ pub(crate) struct Owners {
     /// as one the function that jumps there may run; where a symbol names
     /// the row as a function, it takes neither side.
     pub branched: BTreeSet<u64>,
+    /// The rows that only direct jumps of the code found enter, with the
+    /// rows those jumps are in: no direct call names the start, no reached
+    /// instruction names it as an address, and the loader is not known to
+    /// be handed it. Not one laid out as a function is, at a multiple of 16
+    /// bytes behind padding. Bytes no decoding reaches are not asked, and
+    /// neither are the absolute addresses a position-dependent image holds,
+    /// so this proves no part. A jump to such a row is followed where its code
+    /// also goes on in the function (see
+    /// `Image::elf_x64_no_sign_of_a_function`).
+    pub jumped_from: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 /// Every cold part of `image` whose owner is known, by part start.
@@ -159,6 +169,7 @@ pub(crate) fn owners(image: &Image) -> Owners {
     // names.
     let mut jumped: BTreeSet<u64> = BTreeSet::new();
     let mut jumped_always: BTreeSet<u64> = BTreeSet::new();
+    let mut jumped_from: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut jumps_into: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut called: BTreeSet<u64> = BTreeSet::new();
     let mut pending: BTreeSet<u64> = facts.ranges.keys().copied().collect();
@@ -209,6 +220,7 @@ pub(crate) fn owners(image: &Image) -> Owners {
             match row_of(target) {
                 Some(row) if row == target && row != start => {
                     jumped.insert(target);
+                    jumped_from.entry(target).or_default().insert(start);
                     if !conditional {
                         jumped_always.insert(target);
                     }
@@ -278,6 +290,23 @@ pub(crate) fn owners(image: &Image) -> Owners {
             && !called.contains(start)
     });
     let branched: BTreeSet<u64> = jumped.difference(&jumped_always).copied().collect();
+    // A function starts at a multiple of 16 bytes behind padding, which gcc
+    // does not put before a cold part.
+    let laid_out = |start: u64| {
+        start.is_multiple_of(16)
+            && facts
+                .ranges
+                .range(..start)
+                .next_back()
+                .is_some_and(|(_, &end)| end < start && start - end < 16)
+    };
+    jumped_from.retain(|&start, _| {
+        jumped.contains(&start)
+            && !laid_out(start)
+            && loader()
+                .as_ref()
+                .is_none_or(|loader| !loader.contains(&start))
+    });
     if (!landed.is_empty() || !jumped.is_empty())
         && let Some(loader) = loader()
     {
@@ -365,6 +394,7 @@ pub(crate) fn owners(image: &Image) -> Owners {
         cold,
         with_jumps,
         branched,
+        jumped_from,
     }
 }
 

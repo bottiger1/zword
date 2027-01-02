@@ -19,5 +19,5 @@ Its exception directory, read with `objdump -s -j .pdata`:
 
 `report` (`0x140001060`) is a leaf without a row. `parse_name` reaches rows 4
 and 5 with its frame allocated, so its graph holds their code. `check` jumps
-to row 6 with nothing allocated, a tail jump to a start the image declares,
-so its graph does not reach row 6.
+to row 6 with nothing allocated, as in a tail call, but row 6 is chained to
+its own row: a part of it, which its graph holds too.

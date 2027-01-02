@@ -5883,6 +5883,39 @@ impl Image {
         &self.elf_x64_owners().branched
     }
 
+    /// Whether the x86-64 ELF row at `address` is entered only by direct
+    /// jumps, as far as they are found, all of them in the code of the
+    /// function at `function`, its cold parts or further rows entered only so,
+    /// and has no sign of a function of its own: no symbol names one there, it
+    /// has no exception table and is not laid out as one (see
+    /// [`crate::elf_cold_parts::Owners::jumped_from`]). That proves no part: a
+    /// function with one caller in a stripped image may look the same.
+    pub(crate) fn elf_x64_no_sign_of_a_function(&self, address: u64, function: u64) -> bool {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return false;
+        }
+        let jumped_from = &self.elf_x64_owners().jumped_from;
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![address];
+        while let Some(at) = pending.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            let Some(rows) = jumped_from.get(&at) else {
+                return false;
+            };
+            if self.function_start_proof(at).is_some() || self.unwind_facts().lsda.contains_key(&at)
+            {
+                return false;
+            }
+            pending.extend(
+                rows.iter()
+                    .filter(|&&row| row != function && self.part_owner(row) != Some(function)),
+            );
+        }
+        true
+    }
+
     fn elf_x64_owners(&self) -> &crate::elf_cold_parts::Owners {
         self.function_evidence
             .elf_x64_cold_owners

@@ -443,3 +443,53 @@ fn a_number_a_callee_ignores_is_not_what_an_earlier_call_returned() {
         assert!(!text.contains("the prototype has"), "{text}");
     }
 }
+
+/// GCC -O2 moves `b = 0` of the loop to a cold part with an unwind row of
+/// its own, a function's, and jumps to it with the stack as at entry. The
+/// part jumps back into the loop, whose variables are in registers no call
+/// passes. So `b = 0` stands in the loop and nothing is called there but what
+/// the source calls. A function's last call stays one.
+#[test]
+fn a_cold_part_that_comes_back_is_no_tail_call() {
+    let cold = Fixture::of("cold.so");
+    for flags in [&["--no-pdb", "--readable"][..], &["--no-pdb"]] {
+        let text = cold.view("loop", flags);
+        complete(&text);
+        assert!(!text.contains("tail call"), "{text}");
+        assert!(!text.contains("loop_cold("), "{text}");
+        assert_eq!(text.matches("return ").count() - 1, 2, "{text}");
+        assert!(text.contains(" = 0;\n"), "{text}");
+        let text = cold.view("tail", flags);
+        complete(&text);
+        assert!(text.contains("return mix("), "{text}");
+        assert!(text.contains("; /* tail call */"), "{text}");
+    }
+}
+
+/// The image is stripped and built without alignment, and each of the five
+/// functions writes rax before it jumps to a function only it enters. That
+/// function never comes back, so it is called: its own text has its catch
+/// clauses, its cleanup, and what the view cannot show of it. `f_end` and what
+/// it calls both end in the same import.
+#[test]
+fn a_function_with_one_caller_is_no_part_of_it() {
+    let own = Fixture::of("own.so");
+    for flags in [&["--no-pdb", "--readable"][..], &["--no-pdb"]] {
+        for (function, calls) in [
+            ("f_try", 2),
+            ("f_guard", 1),
+            ("f_flags", 1),
+            ("f_long", 1),
+            ("f_end", 2),
+        ] {
+            let text = own.view(function, flags);
+            complete(&text);
+            assert_eq!(text.matches("/* tail call").count(), calls, "{text}");
+            let steps = usize::from(function == "f_end");
+            assert_eq!(text.matches("step(").count(), steps, "{text}");
+            for inside in ["leave(", "__opaque", "long double"] {
+                assert!(!text.contains(inside), "{text}");
+            }
+        }
+    }
+}

@@ -10,8 +10,8 @@
 #   check (row 3)             jumps with nothing allocated to
 #   check_slow (row 6)        which chains to row 3 and adds its own saves.
 #
-# The jump to check_slow leaves with the stack pointer as at entry, so the
-# graph of check treats it as a tail call and never reaches check_slow.
+# The jump to check_slow leaves with the stack pointer as at entry, as a tail
+# call does; only the chained row says that it stays in check.
 	.intel_syntax noprefix
 	.text
 	.globl	main
