@@ -51,6 +51,8 @@ pub struct LineTrace {
     settled: Vec<Option<Fate>>,
     /// How many lines the first text has.
     count: usize,
+    /// The first text and what each step made of it, where that is asked for.
+    texts: Option<Vec<Vec<String>>>,
 }
 
 /// The most pairs of lines a step compares.
@@ -69,7 +71,18 @@ impl LineTrace {
             line_of: (0..lines.len()).map(Some).collect(),
             settled: lines.iter().map(read_in_place).collect(),
             count: lines.len(),
+            texts: None,
         }
+    }
+
+    /// Keeps the text behind each step from here on.
+    pub(crate) fn keep_texts(&mut self) {
+        self.texts = Some(vec![self.lines.clone()]);
+    }
+
+    /// The texts kept, the first one in front.
+    pub(crate) fn kept_texts(&mut self) -> Vec<Vec<String>> {
+        self.texts.take().unwrap_or_default()
     }
 
     /// What became of each line of the first text: shown where each of its
@@ -107,6 +120,9 @@ impl LineTrace {
     pub fn step(&mut self, after: &[String], step: Step) {
         if self.lines == after {
             return;
+        }
+        if let Some(texts) = &mut self.texts {
+            texts.push(after.to_vec());
         }
         let before = std::mem::replace(&mut self.lines, after.to_vec());
         let from = std::mem::take(&mut self.from);
@@ -152,7 +168,7 @@ type Range = std::ops::Range<usize>;
 
 /// The runs of lines that differ but for their indentation. `same` gets each
 /// pair of equal lines.
-fn hunks(
+pub(super) fn hunks(
     before: &[String],
     after: &[String],
     mut same: impl FnMut(usize, usize),

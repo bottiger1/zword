@@ -51,7 +51,7 @@ fn named_in(owner: &str, stack: &StackFacts, body: &str, depth: i64) -> Option<S
     let frame = OwnerFrame::read(&lines(owner), stack)?;
     let mut part = lines(&format!("{PART}{body}\n}}"));
     let before = part.clone();
-    let Some(at) = frame.name_in(&mut part, depth, &facts(0), "f") else {
+    let Some(at) = frame.name_in(&mut part, depth, &facts(0), "f", &|_, _| true) else {
         assert_eq!(part, before);
         return None;
     };
@@ -218,7 +218,7 @@ fn a_part_names_the_members_of_a_known_type() {
     let part = |stack: &StackFacts, body: &str| {
         let frame = OwnerFrame::read(&lines(owner), stack)?;
         let mut part = lines(&format!("{PART}    {body}\n}}"));
-        let at = frame.name_in(&mut part, 0x48, &facts(0), "f")?;
+        let at = frame.name_in(&mut part, 0x48, &facts(0), "f", &|_, _| true)?;
         assert!(part[at].contains(" = *(struct frame_f *)rsp; /*~ "));
         Some(part[at + 1].trim().to_owned())
     };

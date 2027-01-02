@@ -3,7 +3,8 @@
 //! `tests/fixtures/part_rows` (see its README): `walk` prints its parts in
 //! `parts.dll`, `start` leaves out what its test decides, and
 //! `reserve` jumps to a cold part in `parts.so`. `tests/fixtures/owner_frame`
-//! has parts that use the frame of their function, and
+//! has parts that use the frame of their function, `tests/fixtures/tail_frame`
+//! one that ends in a jump to a function with a frame like it, and
 //! `tests/fixtures/owner_slots` one that uses a home slot of it and one that
 //! saves registers in two.
 
@@ -26,6 +27,7 @@ const DLL: &str = "part_rows/parts.dll";
 const ELF: &str = "part_rows/parts.so";
 const SLOTS: &str = "owner_slots/slots.dll";
 const FRAMES: &str = "owner_frame/frames.dll";
+const TAIL: &str = "tail_frame/tail.dll";
 
 /// Status, text and details of a row by its address.
 type Rows = BTreeMap<String, (String, String, Value)>;
@@ -263,6 +265,38 @@ fn a_part_names_a_home_slot_and_leaves_out_its_register_saves() {
     }
     let answer = text(&["--readable"]);
     assert!(!answer.contains("= r12;"), "{answer}");
+}
+
+/// The part of `place` goes on with the code of `settle`. Both store their
+/// `sum` in the first member of an `s` at `rsp + 0x20`, and a guess gives both
+/// sums one name, so the two lines read the same. Only the first is of
+/// `place`, whose frame the structure is.
+#[test]
+fn a_store_of_another_function_has_no_name_of_the_owners_frame() {
+    let scratch = fixtures::Scratch::new("part-tail");
+    let (rows, _) = export(&scratch.0, "s", TAIL, "r.tsv", &["--readable"]);
+    let part = &rows["0x180001077"].1;
+    assert!(
+        part.starts_with("// part of place: chained unwind record"),
+        "{part}"
+    );
+    let (own, other) = part.split_once("    for (").expect("the loop of `place`");
+    let stores = |text: &str, place: &str| -> Vec<String> {
+        let values = text.lines().filter_map(|line| {
+            let (to, value) = line.trim().split_once(" = ")?;
+            (to == place).then(|| value.to_owned())
+        });
+        values.collect()
+    };
+    let sum = stores(own, "frame.obj_48.f_0");
+    assert_eq!(sum.len(), 1, "{part}");
+    assert!(own.contains("(&frame.obj_48, &frame.obj_38);"), "{part}");
+    assert!(!other.contains("frame."), "{part}");
+    assert_eq!(stores(other, "local_48"), sum, "{part}");
+
+    let answer = named_exports::decompile(&scratch.0, TAIL, "0x180001077", &["--readable"]);
+    let text = answer["pseudocode"].as_str().unwrap();
+    assert_eq!(text.trim_end(), part.trim_end());
 }
 
 /// The loops of `loop` and `indexed` are parts that keep their text. `p` and

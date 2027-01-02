@@ -140,6 +140,7 @@ mod outcomes;
 pub(crate) mod owner_frame;
 #[cfg(test)]
 mod owner_frame_tests;
+pub(crate) mod owner_lines;
 pub(crate) mod owner_slots;
 pub mod pac;
 mod packed_shifts;

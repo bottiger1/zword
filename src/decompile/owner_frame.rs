@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use super::guesses::{MARKER, declaration};
+use super::owner_lines::Place;
 use super::stack_floor::StackFacts;
 use super::stack_locals;
 use super::stack_objects::{
@@ -187,13 +188,16 @@ impl OwnerFrame {
     /// function's name. The place of the line this puts in, or None where the
     /// text stays: where it names no byte the structure has, writes the stack
     /// pointer, has another `frame`, or where the function's own code does not
-    /// say `depth` too.
+    /// say `depth` too. An address stays where `own` does not say of the
+    /// line and the place there (`super::owner_lines`) that it is the
+    /// function's.
     pub(crate) fn name_in(
         &self,
         lines: &mut Vec<String>,
         depth: i64,
         facts: &StackFacts,
         owner: &str,
+        own: &dyn Fn(usize, Place) -> bool,
     ) -> Option<usize> {
         let at = declaration(lines)?;
         let body = routine(lines, at);
@@ -226,6 +230,13 @@ impl OwnerFrame {
         // From the stack pointer of the part to the start of the structure.
         let start = self.layout.bytes - depth;
         let mut edits: Vec<(usize, Range<usize>, String)> = (found.iter())
+            .filter(|occurrence| {
+                let reach = match occurrence.kind {
+                    Kind::Access { .. } => occurrence.offset,
+                    Kind::Address { reach, .. } | Kind::Register { reach } => reach,
+                };
+                own(occurrence.line, (occurrence.offset, reach))
+            })
             .filter_map(|occurrence| {
                 let line = &code[occurrence.line];
                 let edits = (self.spelled(occurrence, start, line, facts))

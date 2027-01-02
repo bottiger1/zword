@@ -1630,6 +1630,12 @@ pub(super) fn read_row_text<'a>(
         };
         let before = follow.then(|| texts.clone());
         let mut trace = follow.then(|| LineTrace::new(&texts));
+        if let Some(trace) = &mut trace
+            && let Ok((_, image)) = presenter.session.kept_image()?
+            && image.part_owner(address).is_some()
+        {
+            trace.keep_texts();
+        }
         crate::annotations::present::declare_in(&mut texts, &variables);
         if let Some(trace) = &mut trace {
             trace.step(&texts, Step::Rewrite);
@@ -1692,6 +1698,7 @@ pub(super) fn read_row_text<'a>(
                 &left_out,
             )?;
             code.stack = stack;
+            code.texts = trace.kept_texts();
             Some(code)
         });
         readable = Some(serde_json::json!({
@@ -1725,6 +1732,9 @@ pub(super) fn read_row_text<'a>(
     };
     let code = code.map(|mut code| {
         code.status = Some(status);
+        if !code.texts.is_empty() {
+            code.texts.push(texts.clone());
+        }
         code.frame = (code.stack.as_ref())
             .and_then(|stack| crate::decompile::owner_frame::OwnerFrame::read(&texts, stack));
         code.slots = (code.stack.as_ref())

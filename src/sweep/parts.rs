@@ -19,14 +19,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
+use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, Register};
 use serde_json::{Value, json};
 
 use super::export::{RowSource, read_row_text};
 use super::view::{Presenter, ReadLayers};
 use crate::decompile::line_trace::Fate;
 use crate::decompile::owner_frame::OwnerFrame;
+use crate::decompile::owner_lines::{Places, follow};
 use crate::decompile::owner_slots::{self, OwnerSlots};
 use crate::decompile::private_stores::FrameStore;
+use crate::decompile::provenance::Provenance;
 use crate::decompile::return_uses::CallerIndex;
 use crate::decompile::stack_floor::StackFacts;
 use crate::decompile::{DecompilationStatus, SourceLine};
@@ -43,6 +46,8 @@ pub(super) struct ShownCode {
     printed: BTreeSet<u64>,
     /// Those of a line whose content it may have.
     cited: BTreeSet<u64>,
+    /// Every instruction the stored text was made of.
+    made_of: Vec<u64>,
     /// A line whose instructions are not all known: an origin cut to its
     /// size bound, or a call that names none.
     unknown: bool,
@@ -55,6 +60,12 @@ pub(super) struct ShownCode {
     /// that stores the register there; none where that is another one, or
     /// where more such lines read the same.
     saves: HashMap<String, Option<u64>>,
+    /// Of a part: its text before the guesses and what each pass over it
+    /// made of that, the last one as printed.
+    pub(super) texts: Vec<Vec<String>>,
+    /// The instructions each line of the first of `texts` was made of; none
+    /// for a line where they are not all known.
+    made_by: Vec<Option<BTreeSet<u64>>>,
 }
 
 impl ShownCode {
@@ -82,11 +93,17 @@ impl ShownCode {
         )
         .ok()??;
         let cut: BTreeSet<u32> = provenance.truncated_origins.iter().copied().collect();
-        let mut code = Self::default();
+        let made_of = provenance.instructions.iter().map(|&(address, ..)| address);
+        let mut code = Self {
+            made_of: made_of.collect(),
+            ..Self::default()
+        };
         for ((text, place), &fate) in texts.iter().zip(places).zip(fates) {
             let Some(line) = place.and_then(|at| lines.get(at)) else {
+                code.made_by.push(None);
                 continue;
             };
+            code.made_by.push(instructions_of(line, &provenance, &cut));
             if fate == Fate::Unread {
                 continue;
             }
@@ -256,20 +273,22 @@ impl Parts {
         })
     }
 
-    /// Whether each instruction of `cited` has an unwind row of `owner`. The
-    /// text of a part that ends in a jump to another function may go on with
-    /// that function's code, where the bytes are its own frame's.
-    fn all_in(&self, image: &Image, owner: u64, cited: &BTreeSet<u64>) -> bool {
+    /// Those of `instructions` that have no unwind row of `owner`. The text of
+    /// a part that ends in a jump to another function may go on with that
+    /// function's code, where the bytes are its own frame's.
+    fn outside(&self, image: &Image, owner: u64, instructions: &[u64]) -> Vec<u64> {
         let mut row = None;
-        cited.iter().all(|at| {
+        let mut outside = instructions.to_vec();
+        outside.retain(|at| {
             if !row.is_some_and(|(start, end)| (start..end).contains(at)) {
                 row = image.unwind_row_range(*at);
             }
-            row.is_some_and(|(start, end)| {
+            !row.is_some_and(|(start, end)| {
                 (start..end).contains(at)
                     && (start == owner || self.owners.get(&start) == Some(&owner))
             })
-        })
+        });
+        outside
     }
 
     /// Names the bytes of its owner's frame in the text `lines` of the part at
@@ -297,18 +316,38 @@ impl Parts {
             let store = code.saves.get(line).copied().flatten();
             store.is_some_and(|store| image.saves_at(store, register, offset - depth))
         };
+        let printed = lines.clone();
         let mut changed = owner_slots::leave_out_saves(lines, &saved);
         let shown =
             (self.shown.get(&owner)).and_then(|slot| slot.get_or_init(|| read(owner)).clone());
         if let (Some(shown), Some(stack)) = (shown, code.stack.as_ref()) {
             let name = owner_name(lines).unwrap_or_else(|| format!("sub_{owner:x}"));
+            // The variables of the owner are none of another function's. Code
+            // that does not address the stack names none.
+            let foreign = self.outside(image, owner, &code.made_of);
+            let own = !foreign.iter().any(|&at| addresses_stack_at(image, at));
+            let foreign: BTreeSet<u64> = foreign.into_iter().collect();
             if let Some(frame) = &shown.frame {
-                changed |= frame.name_in(lines, depth, stack, &name).is_some();
+                // By what each address was made of, never by the text of its
+                // line: two lines of both functions may read the same.
+                let places = match own || code.texts.last() != Some(&printed) {
+                    true => Vec::new(),
+                    false => {
+                        let made_by = code.made_by.iter().map(|made_of| {
+                            (made_of.as_ref()).is_some_and(|made_of| made_of.is_disjoint(&foreign))
+                        });
+                        let known = follow(&code.texts, &made_by.collect::<Vec<_>>());
+                        without_lines(lines, &printed, &known)
+                    }
+                };
+                let named = |line: usize, place| {
+                    own || (places.get(line)).is_some_and(|known| known.get(&place) == Some(&true))
+                };
+                changed |= (frame.name_in(lines, depth, stack, &name, &named)).is_some();
             }
             if let Some(slots) = &shown.slots {
-                // The variables of the owner are none of another function's.
                 let bare;
-                let slots = match self.all_in(image, owner, &code.cited) {
+                let slots = match own {
                     true => slots,
                     false => {
                         bare = slots.without_variables();
@@ -320,6 +359,69 @@ impl Parts {
         }
         changed
     }
+}
+
+/// The instructions `line` was made of; None where one is not known, as where
+/// a set was cut to its size bound, and where it names none.
+fn instructions_of(
+    line: &SourceLine,
+    provenance: &Provenance,
+    cut: &BTreeSet<u32>,
+) -> Option<BTreeSet<u64>> {
+    let mut made_of = BTreeSet::new();
+    for token in &line.tokens {
+        if token.origin_truncated || cut.contains(&token.origin) {
+            return None;
+        }
+        for &at in provenance.members(token.origin) {
+            made_of.insert(provenance.instructions.get(at as usize)?.0);
+        }
+    }
+    (!made_of.is_empty()).then_some(made_of)
+}
+
+/// What is known of the places each of `lines` names, where `lines` are
+/// `printed`, of which `known` is known, without some of them and perhaps
+/// with a line more in the header.
+fn without_lines(lines: &[String], printed: &[String], known: &[Places]) -> Vec<Places> {
+    let mut old = printed.iter().zip(known).rev();
+    let mut places: Vec<Places> = (lines.iter().rev())
+        .map_while(|line| Some(old.find(|(printed, _)| *printed == line)?.1.clone()))
+        .collect();
+    places.resize(lines.len(), Places::new());
+    places.reverse();
+    places
+}
+
+/// Whether the instruction at `address` may address the stack; so where it
+/// cannot be read.
+fn addresses_stack_at(image: &Image, address: u64) -> bool {
+    /// The longest instruction of x86.
+    const LONGEST: usize = 15;
+    let Ok(bytes) = image.read_code(address, LONGEST) else {
+        return true;
+    };
+    addresses_stack(&Decoder::with_ip(64, &bytes, address, DecoderOptions::NONE).decode())
+}
+
+/// Whether `instruction` reads or writes bytes by the stack pointer, or puts
+/// that in another register. A call and a return use only the return address,
+/// and adding a number to the stack pointer uses no byte.
+fn addresses_stack(instruction: &Instruction) -> bool {
+    if instruction.is_invalid() {
+        return true;
+    }
+    let is_stack = |register: Register| register.full_register() == Register::RSP;
+    let given = is_stack(instruction.memory_base());
+    let moved = matches!(instruction.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+        && is_stack(instruction.op0_register())
+        && instruction.op1_register() == Register::None
+        && instruction.memory_base() == Register::None;
+    if moved || matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Ret) {
+        return given;
+    }
+    let mut info = InstructionInfoFactory::new();
+    (info.info(instruction).used_registers().iter()).any(|used| is_stack(used.register()))
 }
 
 /// The name of its owner in the text of a part.
@@ -511,12 +613,146 @@ mod tests {
         let image = Image::open(std::path::Path::new(path)).unwrap();
         let parts = Parts::of(&image);
         let (home, saves) = (0x1_8000_1050, 0x1_8000_11a0);
-        let all_in =
-            |owner, cited: &[u64]| parts.all_in(&image, owner, &cited.iter().copied().collect());
-        assert!(all_in(home, &[0x1_8000_1053, 0x1_8000_106f, 0x1_8000_107c]));
-        assert!(all_in(saves, &[0x1_8000_11a3, 0x1_8000_11f4]));
+        let outside = |owner, instructions: &[u64]| parts.outside(&image, owner, instructions);
+        assert_eq!(
+            outside(home, &[0x1_8000_1053, 0x1_8000_106f, 0x1_8000_107c]),
+            [0; 0]
+        );
+        assert_eq!(outside(saves, &[0x1_8000_11a3, 0x1_8000_11f4]), [0; 0]);
         // One instruction of another function's, and one without a row.
-        assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_11f4]));
-        assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_1010]));
+        for other in [0x1_8000_11f4, 0x1_8000_1010] {
+            assert_eq!(
+                outside(home, &[0x1_8000_106f, other, 0x1_8000_1053]),
+                [other]
+            );
+        }
+    }
+
+    #[test]
+    fn an_instruction_that_takes_the_stack_pointer_addresses_the_stack() {
+        let addresses =
+            |bytes: &[u8]| addresses_stack(&Decoder::new(64, bytes, DecoderOptions::NONE).decode());
+        for bytes in [
+            &[0x48, 0x89, 0x4c, 0x24, 0x08][..], // mov [rsp+8], rcx
+            &[0x8b, 0x44, 0x24, 0x28],           // mov eax, [rsp+28h]
+            &[0x48, 0x8d, 0x44, 0x24, 0x20],     // lea rax, [rsp+20h]
+            &[0x48, 0x8b, 0xc4],                 // mov rax, rsp
+            &[0x49, 0x89, 0xe3],                 // mov r11, rsp
+            &[0x53],                             // push rbx
+            &[0x5b],                             // pop rbx
+            &[0xff, 0x54, 0x24, 0x20],           // call qword ptr [rsp+20h]
+            &[0x48, 0x01, 0xe0],                 // add rax, rsp
+            &[0x48, 0x29, 0xc4],                 // sub rsp, rax
+            &[0x48, 0x03, 0x64, 0x24, 0x08],     // add rsp, [rsp+8]
+            &[0x06],                             // no instruction
+        ] {
+            assert!(addresses(bytes), "{bytes:x?}");
+        }
+        for bytes in [
+            &[0x48, 0x83, 0xec, 0x28][..], // sub rsp, 28h
+            &[0x48, 0x83, 0xc4, 0x28],     // add rsp, 28h
+            &[0xe8, 0, 0, 0, 0],           // call
+            &[0xff, 0x50, 0x08],           // call qword ptr [rax+8]
+            &[0xc3],                       // ret
+            &[0xe9, 0, 0, 0, 0],           // jmp
+            &[0x48, 0x01, 0x51, 0x28],     // add [rcx+28h], rdx
+            &[0x48, 0x8d, 0x45, 0x08],     // lea rax, [rbp+8]
+        ] {
+            assert!(!addresses(bytes), "{bytes:x?}");
+        }
+    }
+
+    /// The part of `home` runs 0x48 bytes below where that is entered, so its
+    /// `rsp + 8` is the `f_0` of a structure that fills the frame. Where the
+    /// text is made of a store of `saves` by the stack pointer too, the bytes
+    /// may be those of its frame, and `home` has no name for them. The
+    /// function at 0x180001010 does not touch the stack.
+    #[test]
+    fn code_of_another_function_has_no_member_of_the_owners_frame() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/owner_slots/slots.dll"
+        );
+        let image = Image::open(std::path::Path::new(path)).unwrap();
+        let parts = Parts::of(&image);
+        let callers = CallerIndex::build(&image).map(Arc::new);
+        let (home, part, saves) = (0x1_8000_1050, 0x1_8000_106f, 0x1_8000_11f4);
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let stack = |lowest| StackFacts {
+            lowest,
+            microsoft: true,
+            ..StackFacts::default()
+        };
+        let owner = lines(
+            "struct obj_40 {\n\
+             \x20   uint32_t f_0;\n\
+             \x20   uint8_t pad_4[0x3c];\n\
+             } __attribute__((packed));\n\
+             struct frame_home {\n\
+             \x20   uint8_t pad_0[8];\n\
+             \x20   struct obj_40 obj_40;\n\
+             } __attribute__((packed));\n\
+             void home() {\n\
+             \x20   struct frame_home frame __attribute__((aligned(16))) /*~*/; /*~ 0x48 bytes from rsp - 0x48 */\n\
+             \x20   uint32_t home_10[2];\n\
+             \x20   g(&frame.obj_40, home_10);\n\
+             }",
+        );
+        let shown = Arc::new(ShownCode {
+            frame: OwnerFrame::read(&owner, &stack(-0x48)),
+            slots: OwnerSlots::read(&owner, &stack(-0x48)),
+            ..ShownCode::default()
+        });
+        assert!(shown.frame.is_some());
+        let body = "    *(uint32_t*)(rsp + 8) = 1;";
+        let named_by = |made_of: &[u64], texts: &[&str], made_by: &[Option<&[u64]>]| {
+            let text = "// part of home: chained unwind record (observed)\nvoid sub_106f() {";
+            let texts = (texts.iter()).map(|body| lines(&format!("{text}\n{body}\n}}")));
+            let texts: Vec<Vec<String>> = texts.collect();
+            let mut text = texts.last().unwrap().clone();
+            let made_by = (made_by.iter()).map(|by| by.map(|by| by.iter().copied().collect()));
+            let code = ShownCode {
+                stack: Some(stack(0)),
+                made_of: made_of.to_vec(),
+                made_by: [None, None].into_iter().chain(made_by).collect(),
+                texts,
+                ..ShownCode::default()
+            };
+            let read = |_| Some(shown.clone());
+            let callers = || callers.clone();
+            parts.name_frame(&image, part, &code, &mut text, read, callers);
+            text[2..text.len() - 1].join("\n")
+        };
+        let named = |made_of: &[u64], body: &str| named_by(made_of, &[body], &[]);
+        let own = named(&[part, home], body);
+        assert!(own.ends_with("\n    frame.obj_40.f_0 = 1;"), "{own}");
+        assert_eq!(named(&[part, saves], body), body);
+        assert_eq!(
+            named(&[part, home, 0x1_8000_1010, 0x1_8000_1041], body),
+            own
+        );
+        // Each line counts for itself: one made of the instructions of `home`
+        // alone has its names, and keeps them where a pass rewrites it. The
+        // store of `saves` has none, where a pass makes it read the same too.
+        let store = |value: &str| format!("    *(uint32_t*)(rsp + 8) = {value};");
+        let before = format!("{}\n{}", store("v1"), store("v2"));
+        let after = format!("{}\n{}", store("v3 /*~ a note */"), store("v3"));
+        let by = |one: Option<&[u64]>| {
+            let by = [one, Some(&[saves][..])];
+            let text = named_by(&[part, saves], &[&before, &after], &by);
+            text.split_once('\n').unwrap().1.to_owned()
+        };
+        let text = by(Some(&[part, home]));
+        assert!(text.contains("    frame.obj_40.f_0 = v3 /*~"), "{text}");
+        assert!(text.ends_with(&store("v3")), "{text}");
+        for other in [Some(&[part, saves][..]), None] {
+            assert!(!by(other).contains("frame"), "{other:?}");
+        }
+        // Nor is the array of `home` one there.
+        let body = "    *(uint32_t*)(rsp + 0x58) = *(uint32_t*)(rsp + 0x58) + 1;";
+        let own = named(&[part, home], body);
+        assert!(own.ends_with("    home_10[0] = home_10[0] + 1;"), "{own}");
+        let other = named(&[part, saves], body);
+        assert!(other.ends_with("    home_10 = home_10 + 1;"), "{other}");
     }
 }
