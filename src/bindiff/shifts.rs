@@ -40,7 +40,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Member => "member_offset",
             Self::Slot => "call_slot",
@@ -75,7 +75,7 @@ pub(super) fn instructions(
     }
     let bytes = mapped_bytes(image, function.address, end);
     let mut decoder = Decoder::with_ip(bits, &bytes, function.address, DecoderOptions::NONE);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len() / 4);
     while decoder.can_decode() {
         let instruction = decoder.decode();
         if instruction.is_invalid() {

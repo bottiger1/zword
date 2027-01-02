@@ -116,6 +116,19 @@ done
 for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
   gcc -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o shifts_many_$e.so shifts_many.c
 done
+# one_sided.cpp: slots and offsets that one function of a pair has alone
+# (gcc, with symbols and stripped; MSVC).
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  g++ -O2 -fPIC -shared -nostdlib -fno-exceptions -fcf-protection=none -Wl,--build-id=none $D -o one_sided_$e.so one_sided.cpp
+  strip -o one_sided_s_$e.so one_sided_$e.so
+done
+#   cl /nologo /O2 /GS- /GR- /LD /TP [/DEDIT_new] /Feone_sided_$e.dll one_sided.cpp /link /NOENTRY /NODEFAULTLIB /Brepro
+# one_sided_forms.cpp: the same in other forms, and numbers that are no offset.
+for e in base new; do D=""; [ $e = new ] && D="-DEDIT_new"
+  g++ -O2 -fPIC -shared -fcf-protection=none -Wl,--build-id=none $D -o one_sided_forms_$e.so one_sided_forms.cpp
+  strip one_sided_forms_$e.so
+done
+#   cl /nologo /O2 /EHs /GS- /GR- /MD /LD /TP [/DEDIT_new] /Feone_sided_forms_$e.dll one_sided_forms.cpp /link vcruntime.lib ucrt.lib /NOENTRY /Brepro
 # A function of 12,000 stores, more than the decompiler prints; the new
 # build changes only the last 100. The source is written here and the
 # images are kept compressed.
