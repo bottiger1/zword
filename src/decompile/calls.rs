@@ -28,6 +28,7 @@ use super::hir::{
 };
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx};
 use super::pipeline::GraphSideInfo;
+pub use super::return_uses::unset_arguments::{Called, UnsetArguments};
 use super::ssa_build::integer_return_register;
 
 #[path = "calls_i386.rs"]
@@ -578,6 +579,14 @@ pub trait CalleeSource {
         _convention: CallConvention,
     ) -> Option<DeclaredArguments> {
         None
+    }
+
+    /// The argument registers some direct call of the function of this image
+    /// at `address` leaves unset, so that they pass it nothing
+    /// (`return_uses::unset_arguments`). A register not given is not known to
+    /// pass something.
+    fn unset_arguments(&self, _address: u64, _convention: CallConvention) -> UnsetArguments {
+        UnsetArguments::default()
     }
 
     /// The volatile registers that a call of the function of the image at
@@ -5477,7 +5486,7 @@ fn integer_reads(
                 && !uses.unfollowed
                 && callees.handed_unknown(address, convention) == 0
                 && callees.stack_argument_reads(address, convention) == Some(0)
-                && !callees.hands_on_stack(address, convention))
+                && !may_hand_on_stack(callees, address, convention))
             .then_some(reads)
         })
         .reduce(|left, right| Some(left? | right?))?
@@ -6564,7 +6573,7 @@ fn ordered_arguments(
             stack_reads = callees
                 .stack_argument_reads(address, convention)
                 .unwrap_or(0);
-            if callees.hands_on_stack(address, convention) {
+            if may_hand_on_stack(callees, address, convention) {
                 // One the callee is not seen to load is an argument where the
                 // registers before it are, or where it was written whole and
                 // no local variable is seen to begin there.
@@ -6625,7 +6634,7 @@ fn ordered_arguments(
         stack_reads = callees
             .stack_argument_reads(address, convention)
             .unwrap_or(0);
-        if callees.hands_on_stack(address, convention) {
+        if may_hand_on_stack(callees, address, convention) {
             stack_reads |= stored_slots(
                 stack_slots(
                     function,
@@ -7366,19 +7375,80 @@ fn exception_state_slot(
         .then_some(index)
 }
 
+/// [`CalleeSource::hands_on_stack`], unless a call of the function shows that
+/// it takes nothing there ([`CalleeSource::unset_arguments`]).
+fn may_hand_on_stack(callees: &dyn CalleeSource, address: u64, convention: CallConvention) -> bool {
+    callees.hands_on_stack(address, convention)
+        && !callees.unset_arguments(address, convention).no_stack
+}
+
+/// Whether the list of a call stays open although another call of the
+/// callee leaves the register or the stack unset that would speak for more
+/// arguments. That says nothing of a register set for the call that the list
+/// leaves out, nor of an XMM register
+/// ([`UnsetArguments::nothing_behind`]). And where the list shows a register
+/// left unset elsewhere as an argument like any other, one of the two calls
+/// is not understood: it may hold what other code left there. So may an XMM
+/// register the callee is not seen to read. `args` end with `numbers` listed
+/// by themselves (System V); the text marks the last `possible` of those
+/// before them, and of these.
+fn stays_open(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    numbers: usize,
+    possible: [usize; 2],
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some((address, convention)) = site
+        .convention
+        .and_then(|convention| Some((reads_address(function, site, convention)?, convention)))
+    else {
+        return true;
+    };
+    let (args, apart) = args.split_at(args.len() - numbers);
+    let registers = (args.iter())
+        .filter(|arg| matches!(arg.place, ArgPlace::Register(_)))
+        .count();
+    let win64 = convention == CallConvention::MicrosoftX64;
+    let known = callees.unset_arguments(address, convention);
+    if !known.nothing_behind(win64, registers, numbers, 0) {
+        return true;
+    }
+    let known = known.unset | known.disputed;
+    let reads = callees.argument_reads(address, convention).unwrap_or(0);
+    let floats = reads >> super::callee_reads::FLOAT_READS_SHIFT;
+    let doubtful = |args: &[RecoveredArg], possible: usize| {
+        args.iter()
+            .take(args.len().saturating_sub(possible))
+            .take(8)
+            .enumerate()
+            .any(|(position, arg)| {
+                let number = arg.float.is_some();
+                arg.confidence != Confidence::Low
+                    && matches!(arg.place, ArgPlace::Register(_))
+                    && (known & 1 << (position + if number { 8 } else { 0 }) != 0
+                        || number && floats & 1 << position == 0)
+            })
+    };
+    doubtful(args, possible[0]) || doubtful(apart, possible[1])
+}
+
 /// Whether the direct callee of a call (System V or Microsoft x64) reads an
 /// argument register at entry past the arguments `args` shows, or lists one
 /// among the parameters of its own text
 /// ([`ArgumentUses::listed`](super::callee_reads::ArgumentUses)): a register
 /// the call leaves unknown, or that it did not set, ended the list before it
 /// (`ordered_arguments`), so the text shows `?` there. No call has fewer
-/// arguments than its callee's header without saying so.
+/// arguments than its callee's header without saying so. A register in
+/// `unset` ([`UnsetArguments::unset`]) is none the callee only lists.
 fn reads_past(
     function: &Function,
     site: &CallSite,
     args: &[RecoveredArg],
     callees: &dyn CalleeSource,
     after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+    unset: u16,
 ) -> bool {
     let Some(convention) = site.convention else {
         return false;
@@ -7442,6 +7512,7 @@ fn reads_past(
     // argument: nothing this function relies on is left in it.
     if listed & !(reads | numbers << 8) != 0 {
         listed &= !after().map_or(0, |after| after.lost);
+        listed &= !u32::from(unset);
     }
     // What the callee's text names past its symbols' parameters is left over
     // there.
@@ -7573,12 +7644,13 @@ fn carried_over(
 /// shows: an argument register past them (one that function hands on)
 /// still holds what this function received, or every register position is
 /// shown and the stack arguments this function received are handed on with
-/// them.
+/// them. `unset` as for [`reads_past`].
 fn hands_on_received(
     function: &Function,
     site: &CallSite,
     args: &[RecoveredArg],
     callees: &dyn CalleeSource,
+    unset: u16,
 ) -> bool {
     let Some(convention) = site.convention else {
         return false;
@@ -7596,7 +7668,7 @@ fn hands_on_received(
     // (`CalleeSource::handed_unknown`).
     let open = match reads_address(function, site, convention) {
         Some(address) if callees.argument_reads(address, convention).is_some() => {
-            callees.handed_unknown(address, convention)
+            callees.handed_unknown(address, convention) & !u32::from(unset)
         }
         _ => u32::MAX,
     };
@@ -8211,15 +8283,29 @@ fn takes_nothing(function: &Function, site: &CallSite, callees: &dyn CalleeSourc
     };
     let whole = (1u32 << argument_registers(convention).len()) - 1;
     let uses = callees.argument_uses(address, convention);
-    uses.unread & whole == whole
-        && uses.listed == 0
-        && !uses.unfollowed
-        && callees.argument_reads(address, convention) == Some(0)
-        && callees.stack_argument_reads(address, convention) == Some(0)
-        && !callees.hands_on_stack(address, convention)
-        && told.least == 0
-        && told.floats == 0
-        && told.saved == 0
+    if callees.argument_reads(address, convention) != Some(0)
+        || callees.stack_argument_reads(address, convention) != Some(0)
+        || told.least != 0
+        || told.floats != 0
+        || told.saved != 0
+        || may_hand_on_stack(callees, address, convention)
+    {
+        return false;
+    }
+    let followed = uses.listed == 0 && !uses.unfollowed;
+    if uses.unread & whole == whole && followed {
+        return true;
+    }
+    // Every register the symbols leave open is one the callee is proven not
+    // to use or one that another call leaves unset.
+    let known = callees.unset_arguments(address, convention);
+    let past = |most: Option<u8>| {
+        (most.filter(|_| !told.by_value)).map_or(0, |most| !0u32 << u32::from(most).min(31))
+    };
+    let win64 = convention == CallConvention::MicrosoftX64;
+    let unread = if uses.unfollowed { 0 } else { uses.unread };
+    (u32::from(known.unset) | unread | past(told.most)) & whole == whole
+        && known.nothing_behind(win64, 0, 0, past(told.floats_most))
 }
 
 /// How many of the last arguments of a call (System V: of its integer ones
@@ -9177,6 +9263,17 @@ fn describe(
             argument.confidence = argument.confidence.min(Confidence::Medium);
         }
     }
+    // What other calls of the callee leave unset, asked where this one would
+    // show a `?` without it.
+    let elsewhere = || {
+        site.convention
+            .and_then(|convention| Some((reads_address(function, site, convention)?, convention)))
+            .map_or_else(UnsetArguments::default, |(address, convention)| {
+                callees.unset_arguments(address, convention)
+            })
+    };
+    // Whether that speaks against a `?` for a register, or for the stack.
+    let mut settled = false;
     let show_objc_receiver = hide_arguments
         && register(function, "x0").is_some_and(|receiver| {
             args.first()
@@ -9221,6 +9318,7 @@ fn describe(
         _ => (0, 0),
     };
     // Without explicit call arguments there is no mark to give: partial.
+    let mut stack_settled = stale.0 != 0 && elsewhere().no_stack;
     let stale_stack = stale.0 != 0 && stale.0 & stale.1 == 0 && explicit_call_arguments;
     // A prototype that says how many there are settles it.
     let all_declared = prototype.is_some_and(|prototype| {
@@ -9251,16 +9349,25 @@ fn describe(
     let placed = arity == Source::Heuristic
         && prototype.is_none()
         && placed_slot_left_out(function, site, frame, &args, since, tail, callees);
+    stack_settled |= placed && elsewhere().no_stack;
+    let mut settle = |open: &dyn Fn(u16) -> bool| {
+        let unset = elsewhere().unset;
+        let closed = unset != 0 && !open(unset);
+        settled |= closed;
+        closed
+    };
     let incomplete_arguments = explicit_call_arguments
         && (further
             || i386::incomplete(site.convention, args.len())
             || (tail
                 && arity == Source::Heuristic
-                && hands_on_received(function, site, &args, callees))
+                && hands_on_received(function, site, &args, callees, 0)
+                && !settle(&|unset| hands_on_received(function, site, &args, callees, unset)))
             || (arity != Source::Prototype
                 && prototype.is_none()
                 && declared_numbers.is_none()
-                && reads_past(function, site, &args, callees, after))
+                && reads_past(function, site, &args, callees, after, 0)
+                && !settle(&|unset| reads_past(function, site, &args, callees, after, unset)))
             || (arity != Source::Prototype
                 && numbers_left_out(function, site, prototype, &args, callees))
             || (arity == Source::Heuristic
@@ -9413,7 +9520,7 @@ fn describe(
     let takes_nothing = args.is_empty()
         && arity == Source::Heuristic
         && !incomplete_arguments
-        && !placed
+        && (!placed || stack_settled)
         // A jump may enter a part of a function, which reads what the
         // function computed in any register.
         && !tail
@@ -9436,6 +9543,16 @@ fn describe(
     possible[0] += waiting[0];
     possible[1] += waiting[1];
     let integers = args.len() - numbers;
+    let marked = [0, 1].map(|kind| usize::from(possible[kind] - waiting[kind]));
+    let open =
+        (settled || stack_settled) && stays_open(function, site, &args, numbers, marked, callees);
+    let incomplete_arguments = incomplete_arguments || settled && open;
+    // Nothing is passed on the stack.
+    let (stale_stack, narrow_stack) = if stack_settled && !open {
+        (false, narrow_stack && (further || narrow.is_some()))
+    } else {
+        (stale_stack, narrow_stack)
+    };
     args.splice(integers..integers, kept.integers);
     args.extend(kept.numbers);
     let maybe_more = if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {

@@ -3416,7 +3416,7 @@ mod callee_log {
     use crate::decompile::callee_reads::FloatResults;
     use crate::decompile::calls::{
         Callee, CalleeSource, DeclaredArguments, ObjcArcRegister, PartKind, PartOwner, Prototype,
-        Start,
+        Start, UnsetArguments,
     };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::return_uses::UnreadResult;
@@ -4995,6 +4995,7 @@ mod callee_log {
             fn xmm0_vector_read(address: u64, lane_bits: u16) -> bool;
             fn xmm0_vector_possible(address: u64, lane_bits: u16) -> bool;
             fn xmm1_read(address: u64) -> bool;
+            fn unset_arguments(address: u64, convention: CallConvention) -> UnsetArguments;
             fn string_at(address: u64) -> Option<(String, bool)>;
             fn data_name(address: u64) -> Option<String>;
             fn function_start(address: u64) -> Option<(String, bool)>;
@@ -5056,6 +5057,11 @@ mod callee_log {
 
         fn xmm1_read(&self, address: u64) -> bool {
             self.inner.xmm1_read(address)
+        }
+
+        /// Not recorded: the image's own calls answer it.
+        fn unset_arguments(&self, address: u64, convention: CallConvention) -> UnsetArguments {
+            self.inner.unset_arguments(address, convention)
         }
 
         /// Not recorded. It decides what the evidence of an unknown return

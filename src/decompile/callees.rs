@@ -49,7 +49,7 @@ use crate::{
 
 use super::abi::{AbiId, AssignStatus, Place};
 use super::address_constants::{AddressModel, ELF_HEADER, Header};
-use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
+use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype, UnsetArguments};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
 
@@ -2612,6 +2612,20 @@ impl CalleeSource for CalleeNames {
             .map_or(0, |reads| reads.left_alone(address, convention, import))
     }
 
+    fn unset_arguments(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> UnsetArguments {
+        let Some(reads) = &self.reads else {
+            return UnsetArguments::default();
+        };
+        if self.import_kind(address, &keeps_registers).is_some() {
+            return UnsetArguments::default();
+        }
+        reads.unset_arguments(address, convention, |called| self.returns_no_number(called))
+    }
+
     fn argument_uses(
         &self,
         address: u64,
@@ -2796,6 +2810,44 @@ impl CalleeNames {
         } else {
             Import::Convention
         })
+    }
+
+    /// Whether what a call returns is declared and is nothing, an integer or
+    /// a pointer: by its symbol, or as a library's function.
+    fn returns_no_number(&self, called: calls::Called) -> bool {
+        use super::protos::TypeKind;
+        let (callee, entry) = match called {
+            calls::Called::Function(at) => (Callee::Address(at), self.functions.get(&at)),
+            calls::Called::Slot(at) => (Callee::Slot(at), self.slots.get(&at)),
+            _ => return false,
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let import = matches!(
+            entry.source,
+            NameSource::ImportStub | NameSource::ImportSlot
+        );
+        self.returns_void(&callee)
+            || self.symbol_no_result(&callee).is_some()
+            // `operator new`.
+            || self.itanium && (entry.raw.starts_with("_Znw") || entry.raw.starts_with("_Zna"))
+            || import
+                && self
+                    .database_row(entry.library.as_deref(), &entry.raw)
+                    .filter(|&(_, proven)| proven)
+                    .and_then(|(row, _)| protos::by_row_id(protos::RowId(row.row)))
+                    .is_some_and(|row| {
+                        matches!(
+                            row.return_type().resolved().kind(),
+                            TypeKind::Void
+                                | TypeKind::Bool
+                                | TypeKind::Int(_)
+                                | TypeKind::Enum(_)
+                                | TypeKind::Pointer { .. }
+                                | TypeKind::Handle
+                        )
+                    })
     }
 
     /// What the image holds at `address` (`CalleeSource::address_name`):

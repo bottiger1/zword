@@ -370,6 +370,9 @@ pub struct CallerIndex {
     /// What the call sites and jumps of each function say on their own
     /// ([`Local`]), by entry, computed once.
     locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+    /// What each function says at its calls ([`unset_arguments`]), by entry
+    /// and whether Microsoft's convention is asked about.
+    caller_facts: std::sync::Mutex<unset_arguments::FactsByCaller>,
     /// The code clears call-used registers before its returns
     /// ([`clears_call_used`](Self::clears_call_used)).
     clears_call_used: bool,
@@ -1244,6 +1247,7 @@ impl CallerIndex {
         self.rows = kept;
         self.rows_of = rows_of;
         self.locals = Default::default();
+        self.caller_facts = Default::default();
     }
 
     /// The function whose row holds `address`: `None` outside every row
@@ -4278,6 +4282,9 @@ pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
 fn is_zero(value: &u8) -> bool {
     *value == 0
 }
+
+#[path = "unset_arguments.rs"]
+pub(super) mod unset_arguments;
 
 #[cfg(test)]
 #[path = "return_uses_tests.rs"]
