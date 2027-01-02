@@ -8827,6 +8827,22 @@ impl Printer<'_> {
                 "a call of a function with no known prototype may also take {kind}arguments this function received"
             ));
         }
+        // A number other code reads too, still in the register the next
+        // argument would be in: the list leaves it out as a temporary.
+        let mut calls: Vec<u64> = (self.calls.calls.iter())
+            .filter(|call| call.number_left)
+            .filter_map(|call| self.function.insns.get(call.instruction as usize))
+            .map(|insn| insn.address)
+            .collect();
+        calls.sort_unstable();
+        calls.dedup();
+        if !calls.is_empty() {
+            let calls: Vec<String> = calls.iter().map(|at| format!("{at:#x}")).collect();
+            parts.push(format!(
+                "a call of a function with no known prototype may also take a number this function works with and leaves in an XMM register (at {})",
+                calls.join(", ")
+            ));
+        }
         // Nothing says whether the function received a number in the XMM
         // register beside the table a call is shown with.
         let mut calls: Vec<u64> = (self.calls.calls.iter())

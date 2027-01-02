@@ -1,13 +1,18 @@
 //! What a call passes is shown at the call, or the call says what is not.
-//! The sources are in tests/fixtures/shown_arguments/shown.cpp, and what
+//! The sources are in tests/fixtures/shown_arguments (shown.cpp, left.cpp), and what
 //! each test expects is what they pass there.
 
 use std::process::Command;
 
 /// The readable text of `function` in the image `shown-LEVEL`.
 fn text(image: &str, function: &str) -> String {
+    image_text(&format!("shown-{image}"), function)
+}
+
+/// The readable text of `function` in `image`.
+fn image_text(image: &str, function: &str) -> String {
     let path = format!(
-        "{}/tests/fixtures/shown_arguments/shown-{image}",
+        "{}/tests/fixtures/shown_arguments/{image}",
         env!("CARGO_MANIFEST_DIR")
     );
     let name = format!("zword-shown-{}-{image}-{function}", std::process::id());
@@ -362,5 +367,54 @@ fn a_value_kept_over_a_call_that_passes_it_by_is_no_left_over_one() {
         let sure = call.split("/*?*/").next().unwrap();
         let sure = sure.trim_end_matches([' ', ',', ')', ';']);
         assert!(sure.ends_with(", 4"), "{image} {call}");
+    }
+}
+
+/// The clause for a call whose next XMM register holds a number of the
+/// function's.
+const NUMBER_LEFT: &str =
+    "may also take a number this function works with and leaves in an XMM register";
+
+/// `total = t * 2; passed(*p, total);` and the same with `one(*p)` are the
+/// same code: whether the number is an argument is open, and each text says so,
+/// in the list or above the function. What is no number, and what the callee's
+/// own code settles, is not said.
+#[test]
+fn a_number_left_in_its_register_may_be_an_argument_and_the_text_says_so() {
+    for image in ["left-o1.dll", "left-o2.dll", "left-o1.so", "left-o2.so"] {
+        for function in [
+            "stored_and_passed",
+            "stored_alone",
+            "read_and_passed",
+            "stored_and_passed_last",
+        ] {
+            let text = image_text(image, function);
+            let call = text
+                .lines()
+                .find(|line| {
+                    line.contains(")(") && line.ends_with(";") || line.contains("tail call")
+                })
+                .unwrap_or_else(|| panic!("{image} {text}"));
+            assert!(
+                text.contains(NUMBER_LEFT) || call.contains("xmm") || call.contains(", ?)"),
+                "{image} {function} {text}"
+            );
+        }
+        for function in [
+            "zero_stored",
+            "block_copied",
+            "passed_alone",
+            "stored_before_a_known_one",
+        ] {
+            let text = image_text(image, function);
+            assert!(!text.contains(NUMBER_LEFT), "{image} {function} {text}");
+        }
+    }
+    // Here nothing but the clause says it.
+    for image in ["left-o1.dll", "left-o2.dll"] {
+        for function in ["stored_and_passed", "stored_alone", "read_and_passed"] {
+            let text = image_text(image, function);
+            assert!(text.contains(NUMBER_LEFT), "{image} {function} {text}");
+        }
     }
 }

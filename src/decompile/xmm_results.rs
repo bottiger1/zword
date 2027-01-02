@@ -1538,6 +1538,133 @@ pub(crate) fn entry_held_before(
     found
 }
 
+/// At each call, by its address: the XMM argument registers of `abi` that hold
+/// on some path a number the function works with, made by an instruction that
+/// computes (`addss`, `cvtsi2sd`), or loaded or returned by a call and read by
+/// one that does. Nothing says whether it lies there for the call as well:
+/// `g = t * 2; (*p)(s, t);` and `g = t * 2; (*p)(s);` compile alike. Not one: a
+/// zero, a vector, and a value only stored, which is how a structure is copied.
+pub(crate) fn numbers_at_calls(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    /// Loaded, or left by a call: a number if code computes with it.
+    const MAYBE: u8 = 1;
+    const NUMBER: u8 = 2;
+    let index: BTreeMap<u64, usize> = (ir.blocks.iter().enumerate())
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_in = vec![[0_u8; 16]; ir.blocks.len()];
+    let mut found = BTreeMap::new();
+    let numbers = |held: &[u8; 16]| {
+        (held.iter().enumerate())
+            .take(abi.arguments())
+            .filter(|&(_, &state)| state == NUMBER)
+            .fold(0_u8, |mask, (register, _)| mask | 1 << register)
+    };
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut held = held_in[position];
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { reads, writes, .. } => {
+                        let copy = copies(instruction);
+                        // What a store or a copy reads may be any data.
+                        let computes = !copy && reads != 0 && !moves_to_memory(instruction);
+                        if computes {
+                            for (register, slot) in held.iter_mut().enumerate() {
+                                if reads & (1 << register) != 0 && *slot == MAYBE {
+                                    *slot = NUMBER;
+                                }
+                            }
+                        }
+                        if writes == 0 {
+                            continue;
+                        }
+                        // A zero is no evidence of a number.
+                        let lane = scalar_lane(
+                            instruction,
+                            writes,
+                            &held.map(|state| if state == 0 { NO_LANE } else { FLOAT_LANE }),
+                        );
+                        let made = if lane == NO_LANE || lane == 0 {
+                            0
+                        } else if copy {
+                            (held.iter().enumerate())
+                                .filter(|(register, _)| reads & (1 << register) != 0)
+                                .map(|(_, &state)| state)
+                                .max()
+                                .unwrap_or(0)
+                        } else if reads == 0 && loads_scalar(instruction) {
+                            MAYBE
+                        } else {
+                            NUMBER
+                        };
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            if writes & (1 << register) != 0 {
+                                *slot = made;
+                            }
+                        }
+                    }
+                    Step::Call { kept, .. } => {
+                        if numbers(&held) != 0 {
+                            found.insert(instruction.address, numbers(&held));
+                        }
+                        let lost = abi.volatile() & !kept;
+                        for (register, slot) in held.iter_mut().enumerate() {
+                            if lost & (1 << register) != 0 {
+                                *slot = if register == 0 { MAYBE } else { 0 };
+                            }
+                        }
+                    }
+                    Step::Unknown => held = [0; 16],
+                }
+            }
+            // A jump out of the function is a call too.
+            if let Some(last) = block.instructions.last()
+                && block.successors.is_empty()
+                && numbers(&held) != 0
+            {
+                found.insert(last.address, numbers(&held));
+            }
+            for next in (block.successors.iter()).filter_map(|start| index.get(start).copied()) {
+                for (into, from) in held_in[next].iter_mut().zip(held) {
+                    if *into < from {
+                        *into = from;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    found
+}
+
+/// The mnemonic of an x86-64 instruction and the kind of its first operand.
+fn mnemonic_of(instruction: &InstructionIr) -> Option<(iced_x86::Mnemonic, iced_x86::OpKind)> {
+    use iced_x86::{Decoder, DecoderOptions};
+    let bytes = crate::ir::decode_hex(&instruction.bytes)?;
+    let decoded = Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE).decode();
+    Some((decoded.mnemonic(), decoded.op0_kind()))
+}
+
+/// Whether the instruction writes memory: it stores what it reads of a register.
+fn moves_to_memory(instruction: &InstructionIr) -> bool {
+    use iced_x86::Mnemonic::*;
+    mnemonic_of(instruction).is_some_and(|(mnemonic, first)| {
+        first == iced_x86::OpKind::Memory
+            && !matches!(mnemonic, Comiss | Ucomiss | Comisd | Ucomisd)
+    })
+}
+
+/// Whether the instruction is a scalar load: `movss`, `movsd`.
+fn loads_scalar(instruction: &InstructionIr) -> bool {
+    use iced_x86::Mnemonic::*;
+    mnemonic_of(instruction)
+        .is_some_and(|(mnemonic, _)| matches!(mnemonic, Movss | Movsd | Vmovss | Vmovsd))
+}
+
 /// List among `sites.returns` the returns that some path reaches with a
 /// value the function wrote to XMM0 before a direct call to one of `kept`,
 /// the callees known to leave XMM0 as it was: the register still holds

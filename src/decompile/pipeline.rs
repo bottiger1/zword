@@ -3042,6 +3042,87 @@ fn unknown_float_passthroughs(
     }
 }
 
+/// [`RecoveredCall::number_left`](calls::RecoveredCall): the calls of a
+/// function with no known prototype at which the register of the next
+/// floating-point argument holds one of `numbers`
+/// (`xmm_results::numbers_at_calls`) and the list does not show it. System V:
+/// the XMM register after those listed. Microsoft x64: that of the position
+/// after the list, or of one whose integer register was not written for the
+/// call alone, but for the first, which an object passes in RCX. Nothing is
+/// said where the call names the register already.
+fn numbers_left(
+    function: &hir::Function,
+    table: &mut CallTable,
+    callees: &dyn CalleeSource,
+    numbers: &BTreeMap<u64, u8>,
+) {
+    if numbers.is_empty() {
+        return;
+    }
+    let mut left = Vec::new();
+    let mut visit = |site: &hir::CallSite, call: &calls::RecoveredCall| {
+        let Some(mask) = (function.insns.get(call.instruction as usize))
+            .and_then(|insn| numbers.get(&insn.address))
+        else {
+            return;
+        };
+        let address = call.target.or(call.slot);
+        let unknown =
+            call.import.is_some() || address.is_none_or(|address| callees.unbound_import(address));
+        if !unknown || call.arity != Source::Heuristic || call.prototyped {
+            return;
+        }
+        let named = call
+            .rivals
+            .iter()
+            .fold(call.unshown_floats, |named, rival| {
+                let calls::ArgPlace::Register(var) = rival.place else {
+                    return named;
+                };
+                named
+                    | super::xmm_results::argument_register(&function.var_name(var))
+                        .map_or(0, |register| 1 << register)
+            });
+        let open = |index: usize| mask & !named & (1 << index) != 0;
+        let found = match call.convention {
+            Some(CallConvention::SysvAmd64) => {
+                let listed = call.args.iter().filter(|arg| arg.float.is_some()).count();
+                listed < 8 && open(listed)
+            }
+            Some(CallConvention::MicrosoftX64) => {
+                let past = call.args.len();
+                past < 4 && open(past)
+                    || (call.args.iter().enumerate().take(4).skip(1)).any(|(index, arg)| {
+                        open(index)
+                            && arg.float.is_none()
+                            && !calls::written_for_call(function, site, arg)
+                    })
+            }
+            _ => false,
+        };
+        if found {
+            left.push(call.instruction);
+        }
+    };
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &id in &block.body {
+            if let hir::Op::Call(site) = &function.value(id).op
+                && let Some(call) = table.of_value(id)
+            {
+                visit(site, call);
+            }
+        }
+        if let Terminator::TailCall { site, .. } = &block.term
+            && let Some(call) = table.of_block(index as hir::BlockId)
+        {
+            visit(site, call);
+        }
+    }
+    for call in &mut table.calls {
+        call.number_left = left.contains(&call.instruction);
+    }
+}
+
 /// Whether the function's own code reads `value`, what it received in an XMM
 /// register: not only calls and joins take it.
 fn reads_itself(function: &hir::Function, value: hir::ValueId) -> bool {
@@ -5927,6 +6008,10 @@ fn native_keeping(
                 );
                 let tables = super::xmm_results::table_registers(&ir);
                 unknown_float_passthroughs(&mut function, &mut table, callees, &entry_xmm, &tables);
+                if renders_xmm_values || sysv_float {
+                    let numbers = super::xmm_results::numbers_at_calls(&ir, float_abi);
+                    numbers_left(&function, &mut table, callees, &numbers);
+                }
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
                         super::names::resolve(

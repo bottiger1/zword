@@ -3145,6 +3145,12 @@ pub struct RecoveredCall {
     /// (`pipeline::unknown_float_passthroughs`): the text says so.
     #[serde(skip)]
     pub(crate) float_unshown: bool,
+    /// A call of a function with no known prototype at which the XMM register
+    /// of the next argument still holds a number of this function's that
+    /// other code of it reads too (`pipeline::numbers_left`): a temporary, or
+    /// an argument the list lacks. The text says so.
+    #[serde(skip)]
+    pub(crate) number_left: bool,
     /// A call of a function with no known prototype where the integer
     /// argument register right after those shown still holds what the
     /// function received, with nothing to say whether the callee reads it
@@ -9504,6 +9510,7 @@ fn describe(
         variadic: prototype.map(|prototype| prototype.variadic),
         prototyped: prototype.is_some() || declared_numbers.is_some(),
         float_unshown: false,
+        number_left: false,
         integer_unshown: false,
         undecided_positions: 0,
         table_or_number: false,
