@@ -27,6 +27,7 @@ mod globals;
 mod index_bounds;
 mod listed_name;
 mod matcher;
+mod one_sided;
 mod operands;
 mod own_name;
 mod places;
@@ -1849,7 +1850,7 @@ impl<'a> Context<'a> {
                 })
                 .collect()
         };
-        let rows: Vec<Value> = rows
+        let mut rows: Vec<Value> = rows
             .into_iter()
             .map(|(mut row, pairs)| {
                 row["examples"] = examples(&pairs);
@@ -1866,8 +1867,39 @@ impl<'a> Context<'a> {
                 row
             })
             .collect();
+        let one_sided = self.one_sided();
+        let counts = match &one_sided {
+            Some(found) => json!({
+                "pairs_read": found.read,
+                "pairs_that_differ": found.differ,
+                "moved": found.moved,
+                "inlined": found.by_callees,
+                "unexplained": found.unexplained,
+                "pairs_not_read": found.not_read,
+                "pairs_with_unproven_addresses": found.unproven,
+            }),
+            None => json!("not read: x86-64 ELF and PE images are"),
+        };
+        if let Some(mut found) = one_sided {
+            for row in &mut rows {
+                let key = |name: &str| row[name].as_str().unwrap_or_default();
+                let of_row = |kind: &str, delta: &str| key("kind") == kind && key("delta") == delta;
+                // What moved by the amount of a row is in that row.
+                found.moves.retain(|(kind, delta), _| !of_row(kind, delta));
+            }
+            let with_examples = |(mut row, pairs): (Value, Vec<u32>)| {
+                row["examples"] = examples(&pairs);
+                row
+            };
+            let open = found.open.into_iter().map(with_examples);
+            rows = open.chain(rows).collect();
+            rows.extend(found.as_far.into_iter().map(with_examples));
+            rows.extend(found.moves.into_values().map(with_examples));
+            rows.extend(found.inlined.into_iter().map(with_examples));
+        }
         let mut reply = self.page(rows, &[]);
         reply["status"] = json!("complete");
+        reply["one_sided"] = counts;
         reply["changed_pairs"] = json!(changed);
         reply["changed_part_pairs"] = json!(pairs.len() - changed);
         reply["operand_pairs"] = json!(operands);
@@ -1886,9 +1918,39 @@ impl<'a> Context<'a> {
             reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
         }
         reply["note"] = json!(
-            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. added_virtual_functions of a call_slot row names functions the new build's classes have in slots the old build's lack, whose addition moves slots by delta there; which class a call goes to is not proven. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
+            "The rows of kind one_sided name the slots of calls through a table (call_slots), the member offsets (member_offsets) and the offsets of members whose address is formed (addresses) that the old functions of a pair use and the new ones do not (old_only), and the other way round (new_only), read from the whole code of both with their parts, however many instructions they have. Registers, order and how often a number is used do not count, and neither do numbers from the frame or from the base of the image, and an offset is used where something wider covers it or its address is taken. Pairs with the same sets are one row. Those with nothing that would explain them come first, the ones with a slot before the others: a change of what is called or read is one of these, but so is code of another inlined function. as_far_as_moves_elsewhere (behind the rows of operands that moved): each number lies as far from one of the other build as others moved, but fewer than three pairs with the same instructions make this very move; read these rows too, a member added and a use of another member look the same. likely moved: each number lies delta from one of the other build, and at least three pairs with the same instructions make the same move, or the tables of a class do; such a pair has no row of its own where a row of that kind and delta stands below. likely inlined (at the end of the list): a function in callees is called, or its address taken, more often in one build and uses the numbers that only the other has, in itself or in what it calls. Both are likely and not proven. one_sided counts the changed pairs that were read for this, those whose sets differ and how many of them are moved, inlined and unexplained. An address is listed only where the value it is formed from is accessed through in the function or in one it is passed to, and never one in static data; pairs_with_unproven_addresses counts the pairs in which only one function adds some number to a value not known to be a pointer, or steps a pointer through a loop, listed or not. A number that both functions use is not listed, in whatever object each uses it; a slot called through the guard of a PE image reads as a member offset. The other rows: each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. added_virtual_functions of a call_slot row names functions the new build's classes have in slots the old build's lack, whose addition moves slots by delta there; which class a call goes to is not proven. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
         );
         Ok(reply)
+    }
+
+    /// The slots and member offsets that one function of a changed pair has
+    /// and the other has not; `None` where the builds cannot be read for it.
+    fn one_sided(&self) -> Option<one_sided::Found> {
+        if !matches!(self.isa, Isa::X86 { bits: 64 }) {
+            return None;
+        }
+        let pairs: Vec<(u32, &Pair)> = self
+            .diff
+            .changed
+            .iter()
+            .map(|at| (*at, &self.diff.pairs[*at as usize]))
+            .filter(|(_, pair)| !pair.part)
+            .collect();
+        let parts = self.diff.pairs.iter().filter(|pair| pair.part);
+        let parts: (HashSet<u32>, HashSet<u32>) = parts.map(|pair| (pair.old, pair.new)).unzip();
+        let windows = self.old_index.header.format == "pe";
+        let [old, new] = self.both()?;
+        let old = one_sided::Side::new(old, parts.0, windows);
+        let new = one_sided::Side::new(new, parts.1, windows);
+        let slots = self.slots().filter(|slots| !slots.is_empty());
+        let moved = |from, to| slots.is_some_and(|slots| slots.is_move(from, to));
+        Some(one_sided::found(
+            &pairs,
+            &|pair| self.keep_pair(pair),
+            &self.diff.pairs,
+            [&old, &new],
+            slots.is_some().then_some(&moved),
+        ))
     }
 
     /// The virtual functions added to classes of the new build; `None` for

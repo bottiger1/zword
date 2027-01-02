@@ -40,7 +40,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Member => "member_offset",
             Self::Slot => "call_slot",
@@ -73,17 +73,25 @@ pub(super) fn instructions(
     if end <= function.address {
         return None;
     }
-    let bytes = mapped_bytes(image, function.address, end);
-    let mut decoder = Decoder::with_ip(bits, &bytes, function.address, DecoderOptions::NONE);
-    let mut out = Vec::new();
+    let (out, valid) = decoded(image, function.address, end, bits);
+    valid.then_some(out)
+}
+
+/// The instructions from `start` to `end`, up to what does not decode, and
+/// whether there is no such place.
+pub(super) fn decoded(image: &Image, start: u64, end: u64, bits: u32) -> (Vec<Instruction>, bool) {
+    let end = end.min(start.saturating_add(MAX_FUNCTION_BYTES));
+    let bytes = mapped_bytes(image, start, end);
+    let mut decoder = Decoder::with_ip(bits, &bytes, start, DecoderOptions::NONE);
+    let mut out = Vec::with_capacity(bytes.len() / 4);
     while decoder.can_decode() {
         let instruction = decoder.decode();
         if instruction.is_invalid() {
-            return None;
+            return (out, false);
         }
         out.push(instruction);
     }
-    Some(out)
+    (out, true)
 }
 
 pub(super) fn is_stack(register: Register) -> bool {
