@@ -735,9 +735,14 @@ fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
                 branched,
                 split: matcher::split_names(index),
                 branches: true,
+                objects: image.data_objects(features::MAX_RELATIVE_RELOCATIONS),
             }
         }
-        _ => matcher::Tied::default(),
+        Ok((_, image)) => matcher::Tied {
+            objects: image.data_objects(features::MAX_RELATIVE_RELOCATIONS),
+            ..matcher::Tied::default()
+        },
+        Err(_) => matcher::Tied::default(),
     })
 }
 
@@ -2038,6 +2043,9 @@ impl<'a> Context<'a> {
         }
         if self.is_weak(pair) {
             row["weak_match"] = json!(true);
+        }
+        if pair.open {
+            row["pair_unproven"] = json!("twins");
         }
 
         if pair.basis == basis::STRUCTURE {

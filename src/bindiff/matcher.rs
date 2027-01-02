@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
@@ -17,6 +18,8 @@ use super::features::{
     entire_object, flag, indirect_slot, indirect_target, is_thread_local, near_object,
     sequence_hash,
 };
+
+mod twins;
 
 /// Lowest structural score a match needs.
 pub(crate) const MIN_SCORE: u32 = 450;
@@ -223,6 +226,10 @@ pub(crate) struct Pair {
     /// reaches read that way too): the pair is not proven the same, though
     /// its own code and parts are (`may_enter_changed_part`).
     pub enters_changed: bool,
+    /// For a changed pair: another function of the same instructions may as
+    /// well be the partner of one of the two (see [`twins`]), so a call to
+    /// the pair is not proven to go to the same function.
+    pub open: bool,
     /// The assumptions the pair is identical or the same code on, as the
     /// key qualifiers that carry them ([`ASSUMED`], [`TERMINATED`]); zero
     /// for none.
@@ -246,6 +253,7 @@ impl Pair {
             sources: 0,
             part: true,
             enters_changed: false,
+            open: false,
             assumes: 0,
         }
     }
@@ -392,6 +400,21 @@ struct Rebound<'a> {
     own: HashMap<u64, &'a str>,
 }
 
+/// What the instructions of each function of a build hash to (see
+/// [`code_hash`]), by ordinal.
+#[derive(Clone)]
+struct Codes {
+    hashes: Vec<u64>,
+    counts: HashMap<u64, u32>,
+}
+
+impl Codes {
+    /// Whether another function has the same instructions.
+    fn is_twin(&self, ordinal: u32) -> bool {
+        self.counts[&self.hashes[ordinal as usize]] > 1
+    }
+}
+
 /// What the references of one build name.
 #[derive(Clone)]
 pub(crate) struct Resolver<'a> {
@@ -445,6 +468,8 @@ pub(crate) struct Resolver<'a> {
     /// The addresses of the places whose pointers lead to indirect
     /// functions, through data to the end.
     leads_to_indirect: HashSet<u64>,
+    /// See [`Self::codes`].
+    codes: OnceCell<Codes>,
     /// How far data is compared.
     limits: Limits,
     /// Per pointer of `features`: what it names (see [`Self::named`]), once
@@ -467,8 +492,8 @@ pub(crate) struct Resolver<'a> {
     /// than one place (static data of one name in two units): such a name
     /// tells none of its places from another, so it keys none of them.
     shared_data_names: HashSet<u64>,
-    /// Where the objects data symbols size end, by address: read for the
-    /// pair view alone (see [`Self::read_object_ends`]).
+    /// Where the objects data symbols size end, by address: known in
+    /// the pair view and while pairs are made (see [`Tied::objects`]).
     object_ends: HashMap<u64, u64>,
     /// `None` but where [`bindings`] compares.
     rebound: Option<Rebound<'a>>,
@@ -1005,6 +1030,7 @@ impl<'a> Resolver<'a> {
             unread: Cell::new(limits.graphs),
             limited: Cell::new(false),
             limits,
+            codes: OnceCell::new(),
             named: vec![Cell::new(Named::UNKNOWN); features.pointers.len()],
             indirect_names,
             other_names,
@@ -1302,12 +1328,47 @@ impl<'a> Resolver<'a> {
             .then(|| data_place_key(name, target - address))
     }
 
+    /// The named objects that have one size in this build and in `other`:
+    /// where each starts and ends. An object no symbol sizes is none of them.
+    fn lasting_objects(&self, other: &Self) -> HashMap<u64, u64> {
+        let sizes: HashMap<u64, u64> = other
+            .data_names
+            .iter()
+            .filter_map(|(start, name, _)| Some((*name, other.object_ends.get(start)? - start)))
+            .collect();
+        self.data_names
+            .iter()
+            .filter(|(_, name, _)| !self.shared_data_names.contains(name))
+            .filter_map(|(start, name, _)| {
+                let end = *self.object_ends.get(start)?;
+                (sizes.get(name) == Some(&(end - start))).then_some((*start, end))
+            })
+            .collect()
+    }
+
+    /// Whether the name [`Self::data_name_key`] gives `target` says which
+    /// place it is: its own name, or that of an object it lies in that is
+    /// one of `lasting` (see [`Self::lasting_objects`]). Past an object the
+    /// name may be a neighbour's, and in one that grew or shrank another
+    /// member may lie where this one lay.
+    fn is_told_by_name(&self, target: u64, lasting: &HashMap<u64, u64>) -> bool {
+        let at = self.data_names.partition_point(|row| row.0 <= target);
+        at.checked_sub(1).is_some_and(|at| {
+            let start = self.data_names[at].0;
+            target == start || lasting.get(&start).is_some_and(|end| target < *end)
+        })
+    }
+
     /// Read where each sized data symbol's object ends, for
     /// [`Self::data_name_at`].
     pub fn read_object_ends(&mut self, image: &crate::image::Image) {
-        for (start, end) in image.data_objects(super::features::MAX_RELATIVE_RELOCATIONS) {
-            let known = self.object_ends.entry(start).or_insert(end);
-            *known = end.max(*known);
+        self.keep_object_ends(&image.data_objects(super::features::MAX_RELATIVE_RELOCATIONS));
+    }
+
+    fn keep_object_ends(&mut self, objects: &[(u64, u64)]) {
+        for (start, end) in objects {
+            let known = self.object_ends.entry(*start).or_insert(*end);
+            *known = (*end).max(*known);
         }
     }
 
@@ -1501,10 +1562,25 @@ impl<'a> Resolver<'a> {
     {
         Resolver {
             features,
+            codes: OnceCell::new(),
             named: vec![Cell::new(Named::UNKNOWN); features.pointers.len()],
             rebound: Some(rebound),
             ..self.clone()
         }
+    }
+
+    /// The instructions of the functions, as hashes.
+    fn codes(&self) -> &Codes {
+        self.codes.get_or_init(|| {
+            let mut counts: HashMap<u64, u32> = HashMap::new();
+            let hashes: Vec<u64> = (0..self.features.functions.len() as u32)
+                .map(|ordinal| code_hash(self.features, ordinal))
+                .collect();
+            for hash in &hashes {
+                *counts.entry(*hash).or_default() += 1;
+            }
+            Codes { hashes, counts }
+        })
     }
 
     /// The import slot a reference to an import goes through: the slot
@@ -1937,20 +2013,11 @@ fn twinned_pairs(
     if !pairs.iter().any(|pair| structural(pair.3)) {
         return HashSet::new();
     }
-    let counts = |features: &Features| {
-        let mut counts: HashMap<u64, u32> = HashMap::new();
-        for ordinal in 0..features.functions.len() as u32 {
-            *counts.entry(code_hash(features, ordinal)).or_default() += 1;
-        }
-        counts
-    };
-    let (old_counts, new_counts) = (counts(old.features), counts(new.features));
+    let (old_codes, new_codes) = (old.codes(), new.codes());
     pairs
         .iter()
         .filter(|(_, o, n, pair_basis)| {
-            structural(*pair_basis)
-                && (old_counts[&code_hash(old.features, *o)] > 1
-                    || new_counts[&code_hash(new.features, *n)] > 1)
+            structural(*pair_basis) && (old_codes.is_twin(*o) || new_codes.is_twin(*n))
         })
         .map(|(at, ..)| *at)
         .collect()
@@ -2489,6 +2556,10 @@ pub(crate) struct DeepKeys {
     /// defines with an object of its own, but proves nothing of what
     /// they hold, so a pair's changes are never keyed by it.
     placed: bool,
+    /// Where nothing is keyed by where it lies, neither by where the data
+    /// mapping puts it nor by its distance from a name: the objects in which
+    /// an offset counts all the same (see [`Resolver::lasting_objects`]).
+    unplaced: Option<Rc<HashMap<u64, u64>>>,
 }
 
 /// A place's address, how code reads it (see [`Reference::access`]) and
@@ -2509,6 +2580,14 @@ impl DeepKeys {
         }
     }
 
+    /// Keys of what there is to read alone (see `unplaced`).
+    fn unplaced(lasting: HashMap<u64, u64>) -> Self {
+        Self {
+            unplaced: Some(Rc::new(lasting)),
+            ..Self::default()
+        }
+    }
+
     /// The keys no limit takes anything from (see `is_near`).
     fn near(&self) -> &Self {
         if self.is_near {
@@ -2518,6 +2597,7 @@ impl DeepKeys {
             Box::new(Self {
                 is_near: true,
                 placed: self.placed,
+                unplaced: self.unplaced.clone(),
                 ..Self::default()
             })
         })
@@ -3001,7 +3081,16 @@ impl KeyContext<'_, '_> {
         if target == TLS_UNKNOWN {
             return PlaceHead::Key(9 | UNPROVEN, 0);
         }
-        let (tag, key, initial) = match self.resolver.place(target, access, self.use_names) {
+        let place = match self.resolver.place(target, access, self.use_names) {
+            PlaceKind::Named(_, initial)
+                if let Some(lasting) = &self.deep.unplaced
+                    && !self.resolver.is_told_by_name(target, lasting) =>
+            {
+                PlaceKind::Plain(initial)
+            }
+            place => place,
+        };
+        let (tag, key, initial) = match place {
             // Read-only bytes that may not be all the code reads (see
             // `Place::whole`): equal content is not proven to correspond.
             // Text, keyed as a string is (see `Place::text`).
@@ -3044,7 +3133,7 @@ impl KeyContext<'_, '_> {
                 // Choosing among rivals for a pair, it still may (see
                 // `DeepKeys::placed`).
                 // The old place and the new one the mapping puts it at.
-                let mapped = if level > 0 && !self.deep.placed {
+                let mapped = if self.deep.unplaced.is_some() || level > 0 && !self.deep.placed {
                     None
                 } else if self.is_old {
                     self.map.mapped(target).map(|new| (target, new))
@@ -3541,7 +3630,7 @@ pub(crate) enum Target<'a> {
 const PART_SUFFIXES: [&str; 2] = [".cold", ".part."];
 
 /// The functions of a build that its image's unwind tables and jumps tie
-/// together, by ordinal.
+/// together, by ordinal, and the data its symbols do.
 #[derive(Debug, Default)]
 pub(crate) struct Tied {
     /// (part, owner): a PE chained unwind record, or an x86-64 ELF cold
@@ -3559,6 +3648,8 @@ pub(crate) struct Tied {
     /// A jump into a function may enter code of the function that jumps:
     /// an x86-64 ELF image, whose proven tail calls the features mark.
     pub branches: bool,
+    /// Where the objects start and end whose size a symbol gives.
+    pub objects: Vec<(u64, u64)>,
 }
 
 /// Where the suffix starts that a compiler gives the name of a part it
@@ -4036,7 +4127,8 @@ impl<'a> Side<'a> {
         other_index: &FunctionIndex,
     ) -> Self {
         let count = features.functions.len();
-        let resolver = Resolver::new(features, index, other, other_index);
+        let mut resolver = Resolver::new(features, index, other, other_index);
+        resolver.keep_object_ends(&tied.objects);
         // A PE function with an exception directory row of its own that
         // is not chained has its own unwind record: it is never a part.
         let own_unwind: Vec<bool> = (0..count)
@@ -4711,6 +4803,7 @@ impl Matching<'_, '_> {
             sources,
             part: false,
             enters_changed: false,
+            open: false,
             assumes: 0,
         });
     }
@@ -5420,18 +5513,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     // mapping does not carry onto each other: the call graph chose one of
     // the twins, but what the code reads says otherwise. No tie is
     // guessed: the twins are left in a group.
-    let twins = |side: &Side<'_>| {
-        let mut counts: HashMap<u64, usize> = HashMap::new();
-        let hashes: Vec<u64> = (0..side.len() as u32)
-            .map(|ordinal| code_hash(side.features, ordinal))
-            .collect();
-        for hash in &hashes {
-            *counts.entry(*hash).or_default() += 1;
-        }
-        (hashes, counts)
-    };
-    let (old_hashes, old_counts) = twins(old);
-    let (new_hashes, new_counts) = twins(new);
+    let (old_codes, new_codes) = (old.resolver.codes(), new.resolver.codes());
     let map = DataMap::build(
         &old.resolver,
         &new.resolver,
@@ -5452,8 +5534,8 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         .filter(|pair| {
             let (o, n) = (pair.old as usize, pair.new as usize);
             pair.basis == basis::STRUCTURE
-                && old_hashes[o] == new_hashes[n]
-                && (old_counts[&old_hashes[o]] > 1 || new_counts[&new_hashes[n]] > 1)
+                && old_codes.hashes[o] == new_codes.hashes[n]
+                && (old_codes.is_twin(pair.old) || new_codes.is_twin(pair.new))
         })
         .filter(|pair| {
             let old_of = |ordinal: u32| matching.old_pair[ordinal as usize];
@@ -5523,7 +5605,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         let structural = &doubtful[..doubtful.len() - stub_count];
         for (o, _) in structural {
             for (_, n) in structural {
-                if old_hashes[*o as usize] == new_hashes[*n as usize] {
+                if old_codes.hashes[*o as usize] == new_codes.hashes[*n as usize] {
                     ties.push((*o, *n));
                 }
             }
@@ -5697,15 +5779,26 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         .collect();
     // A pair that rests on its callers' evidence proves none of their calls
     // unless its own code and data are proven: classify, mark the pairs
-    // that rest on callers and are only the same code, and classify again
-    // until no more are marked. Marking only turns identical into the same
-    // code, so the set only grows and the loop ends. After the first round
-    // only the pairs whose keys can reach a newly marked pair are
-    // classified again (see `referring_pairs`), unless the group keys
-    // moved.
+    // that rest on callers and are only the same code, and those that are
+    // changed where a twin may be the partner, and classify again until no
+    // more are marked. Marking only turns identical into the same code, so
+    // the set only grows and the loop ends. After the first round only the
+    // pairs whose keys can reach a newly marked pair are classified again
+    // (see `referring_pairs`), unless the group keys moved.
     let unclassified = pairs.clone();
     let mut classified = unclassified.clone();
-    let mut dependent_pairs = vec![false; pairs.len()];
+    let twins = twins::Twins::new(
+        [old, new],
+        [&matching.old_pair, &matching.new_pair],
+        &pairs,
+        use_names,
+    );
+    // Those of other instructions are changed: what is known of them before
+    // any round spares a round that classifies their callers again.
+    let mut open: Vec<bool> = (0..pairs.len())
+        .map(|at| twins.is_open_from_the_start(at, &pairs, &map))
+        .collect();
+    let mut dependent_pairs = open.clone();
     let mut queue: Option<Vec<usize>> = None;
     let mut previous_groups = None;
     let mut referrers = None;
@@ -5797,10 +5890,14 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 break;
             }
         }
+        for (at, open) in open.iter_mut().enumerate() {
+            *open = *open || twins.is_open(at, &pairs, &map);
+        }
         let marked: Vec<bool> = pairs
             .iter()
             .zip(&dependent_pairs)
-            .map(|(pair, marked)| *marked || rests_on_callers(pair))
+            .zip(&open)
+            .map(|((pair, marked), open)| *marked || *open || rests_on_callers(pair))
             .collect();
         if marked == dependent_pairs {
             break;
@@ -5833,6 +5930,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 &mut pairs,
             );
         }
+    }
+    for (pair, open) in pairs.iter_mut().zip(open) {
+        pair.open = open && !pair.identical && !pair.same_code;
     }
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
@@ -6212,17 +6312,20 @@ fn bindings(
 
 /// Whether a pair rests on its callers' evidence and is not proven by its
 /// own code and data: it is only the same code, and was made by structure
-/// or a table slot rather than by a name, an import or code unique to it.
+/// or a table slot rather than by a name, an import or code unique to it; or
+/// it is changed, and another function may as well be the partner of one of
+/// the two ([`Pair::open`]).
 /// A function pairing that rests on its callers' evidence never proves
 /// those callers' calls unchanged unless the pair's own code and data are
 /// proven: the callers' calls are what made it.
 pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
-    pair.same_code
-        && pair.sources & source::SLOT == 0
-        && !matches!(
-            pair.basis,
-            basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
-        )
+    pair.open
+        || pair.same_code
+            && pair.sources & source::SLOT == 0
+            && !matches!(
+                pair.basis,
+                basis::NAME | basis::IMPORT_THUNK | basis::EXACT_CODE
+            )
 }
 
 /// Two places of the two builds that the same pointers lead to, by their
