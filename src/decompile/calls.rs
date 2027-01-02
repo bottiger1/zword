@@ -683,6 +683,23 @@ pub trait CalleeSource {
         false
     }
 
+    /// The XMM registers of `convention` (System V or Microsoft x64) in which
+    /// the function of the image at `address` receives a `float` (bit N for
+    /// XMM N) or a `double` (bit `8 + N`), and nothing more
+    /// (`callee_reads::StoredReads::number_arguments`). A function of the
+    /// image, the address and the convention alone.
+    fn number_arguments(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
+    }
+
+    /// The registers XMM0 to XMM7 (bit N for XMM N) in which some direct
+    /// caller of the function at `address` leaves a `double`, as the order of
+    /// its code says (`CallerIndex::doubles_passed`). A function of the image
+    /// and the address alone.
+    fn doubles_passed(&self, _address: u64) -> u8 {
+        0
+    }
+
     /// Whether some direct caller of the function at `address` reads the XMM1
     /// it leaves (`CallerIndex::xmm1_read`). A function of the image and the
     /// address alone.
@@ -5813,7 +5830,79 @@ fn arguments(
             callees,
         ));
     }
+    if prototype.is_none() {
+        number_arguments(function, site, callees, &mut args);
+    }
     (args, source)
+}
+
+/// Gives each of `args` that is a whole XMM register the lane the callee's own
+/// code reads of it ([`CalleeSource::number_arguments`]): a number moved there
+/// whole, a result an earlier call left, a zero. Where that says nothing, a
+/// Microsoft x64 call takes the number this function received there and
+/// computes with or stores ([`received_number`]).
+fn number_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    args: &mut [RecoveredArg],
+) {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    let mut numbers = None;
+    for arg in args {
+        let ArgPlace::Register(var) = arg.place else {
+            continue;
+        };
+        if arg.float != Some(FloatLane::Register) {
+            continue;
+        }
+        let name = function.var_name(var);
+        let Some(index) = (name.strip_prefix("xmm")).and_then(|index| index.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let numbers = *numbers.get_or_insert_with(|| match site.target {
+            Target::Direct { address } => callees.number_arguments(address, convention),
+            _ => 0,
+        });
+        if index < 8 && numbers & (1 << index) != 0 {
+            arg.float = Some(FloatLane::Float);
+        } else if index < 8 && numbers & (1 << (8 + index)) != 0 {
+            arg.float = Some(FloatLane::Double);
+        } else if convention == CallConvention::MicrosoftX64
+            && let Some(lane) = received_number(function, arg.value)
+        {
+            arg.float = Some(lane);
+        }
+    }
+}
+
+/// The lane of `value`, on every path a number this function received in an
+/// XMM register (`Function::received_numbers`).
+fn received_number(function: &Function, value: ValueId) -> Option<FloatLane> {
+    let (mut seen, mut work) = (Vec::new(), vec![value]);
+    let mut width = None;
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return None;
+        }
+        seen.push(id);
+        if let Op::Phi { inputs, .. } = &function.value(id).op {
+            work.extend(inputs.iter().map(|&(_, input)| input));
+            continue;
+        }
+        let &(_, bits) = (function.received_numbers.iter()).find(|&&(number, _)| number == id)?;
+        if width.is_some_and(|width| width != bits) {
+            return None;
+        }
+        width = Some(bits);
+    }
+    FloatLane::of_bits(width?)
 }
 
 /// The registers the parameters of the library function `row` declares

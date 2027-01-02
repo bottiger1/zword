@@ -119,7 +119,7 @@ fn a_number_read_after_a_call_that_keeps_it_is_an_argument() {
         "gives_late",
         &[", /*xmm2*/ xmm1 /* rsi, rdx, rcx=v1? */) /* arguments"],
     );
-    Fixture::of("taken.dll").check("gives_late", &[", /*xmm3*/ xmm2) /* arguments"]);
+    Fixture::of("taken.dll").check("gives_late", &[", /*float*/ xmm2) /* arguments"]);
 }
 
 /// `prepare(self, i, table)` calls a chain of three functions before it
@@ -134,10 +134,10 @@ fn a_parameter_handed_on_after_a_chain_of_calls_is_an_argument() {
 #[test]
 fn a_number_an_avx_instruction_reads_is_an_argument() {
     for file in ["taken.dll", "taken_avx.dll"] {
-        Fixture::of(file).check("calls_above", &["(/*xmm0*/ xmm0, /*float*/ 1.0f "]);
+        Fixture::of(file).check("calls_above", &["(/*float*/ xmm0, /*float*/ 1.0f "]);
     }
     let text = Fixture::of("taken_gcc.so").text("calls_above", &[]);
-    assert!(text.contains("/*xmm0*/ xmm0, /*float*/ 1.0f "), "{text}");
+    assert!(text.contains("/*float*/ xmm0, /*float*/ 1.0f "), "{text}");
 }
 
 /// `many(p, n * 2, last)` reads `last` after more than 64 blocks.
@@ -288,7 +288,7 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     assert!(text.contains("(7, 1, 2, 3, 4, 5, rsi, "), "{text}");
     let text = kept.text("loaded", &[]);
     assert!(!text.contains("return note("), "{text}");
-    assert!(text.contains("\n    note(rdi, /*xmm0*/ xmm1);"), "{text}");
+    assert!(text.contains("\n    note(rdi, /*float*/ xmm1);"), "{text}");
     // RDX after a call holds nothing known: the list says there is more.
     let text = kept.text("passes_second", &[]);
     assert!(

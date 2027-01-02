@@ -110,6 +110,8 @@ const MAX_GUARD_ROWS: usize = 1 << 22;
 /// Call sites one answer checks: a function called from more places gets
 /// none.
 pub const MAX_CALL_SITES: usize = 64;
+/// Bytes of a function before a call that are read for what it passes.
+const MAX_BEFORE_CALL: usize = 64 << 10;
 /// Call sites [`CallerIndex::direct_reads`] follows.
 const MAX_READERS: usize = 1024;
 /// Jumps to the entry one answer lists.
@@ -370,6 +372,8 @@ pub struct CallerIndex {
     /// What the call sites and jumps of each function say on their own
     /// ([`Local`]), by entry, computed once.
     locals: std::sync::Mutex<HashMap<u64, Option<std::sync::Arc<Local>>>>,
+    /// What [`doubles_passed`](Self::doubles_passed) found, by entry.
+    doubles: std::sync::Mutex<HashMap<u64, u8>>,
     /// The code clears call-used registers before its returns
     /// ([`clears_call_used`](Self::clears_call_used)).
     clears_call_used: bool,
@@ -1684,6 +1688,130 @@ impl CallerIndex {
         })
     }
 
+    /// The registers XMM0 to XMM7 (bit N for XMM N) in which some direct
+    /// caller of `entry`, or a function that jumps there, leaves a `double`
+    /// ([`Self::held_before`]): one it computed or received, or one it loaded
+    /// where no such caller leaves a `float`, as MOVSD also loads a pair of
+    /// two floats, of which the callee takes the first. A sign and no proof.
+    /// At most [`MAX_CALL_SITES`] sites of each kind are looked at.
+    pub fn doubles_passed(&self, entry: u64) -> u8 {
+        let locked = || {
+            self.doubles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        if let Some(&known) = locked().get(&entry) {
+            return known;
+        }
+        let mut factory = InstructionInfoFactory::new();
+        let calls = (targeted(&self.calls, entry).iter())
+            .take(MAX_CALL_SITES)
+            .map(|&(_, next)| next - 5);
+        let jumps = (targeted(&self.jumps, entry).iter())
+            .filter(|&&(_, jump)| self.owner(jump).is_none_or(|owner| owner != entry))
+            .take(MAX_CALL_SITES)
+            .map(|&(_, jump)| jump);
+        let (mut doubles, mut loaded, mut singles) = (0u8, 0u8, 0u8);
+        for site in calls.chain(jumps) {
+            let held = self.held_before(site, &mut factory).unwrap_or_default();
+            for (index, held) in held.iter().take(8).enumerate() {
+                match held {
+                    Held::Double => doubles |= 1 << index,
+                    Held::Loaded => loaded |= 1 << index,
+                    Held::Single => singles |= 1 << index,
+                    Held::Unknown | Held::Other => {}
+                }
+            }
+        }
+        let found = doubles | loaded & !singles;
+        locked().insert(entry, found);
+        found
+    }
+
+    /// What the XMM registers hold at `site`, by the instructions of its
+    /// function that stand before it, in the order of their addresses, which is
+    /// not that of the paths. `None` where that code cannot be read.
+    fn held_before(&self, site: u64, factory: &mut InstructionInfoFactory) -> Option<[Held; 16]> {
+        use Mnemonic::*;
+        let (start, several) = self.code_start(site)?;
+        let length = usize::try_from(site - start).ok()?;
+        let bytes = (self.code_at(start)?.get(..length)).filter(|_| length <= MAX_BEFORE_CALL)?;
+        let mut held = [Held::Unknown; 16];
+        for instruction in Decoder::with_ip(64, bytes, start, DecoderOptions::NONE) {
+            if instruction.code() == Code::INVALID {
+                return None;
+            }
+            match instruction.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    held[..6].fill(Held::Other);
+                    continue;
+                }
+                FlowControl::Return | FlowControl::UnconditionalBranch if several => {
+                    held = [Held::Unknown; 16];
+                    continue;
+                }
+                _ => {}
+            }
+            let mnemonic = instruction.mnemonic();
+            let memory = instruction.op0_kind() == OpKind::Memory
+                || instruction.op1_kind() == OpKind::Memory;
+            // A value received that is read as a `double` is one.
+            let reads_double = match mnemonic {
+                Movsd => memory,
+                Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Comisd | Ucomisd
+                | Cvtsd2ss | Cvtsd2si | Cvttsd2si => true,
+                _ => false,
+            };
+            if reads_double {
+                for used in factory.info(&instruction).used_registers() {
+                    if let Some(index) = xmm_index(used.register())
+                        && !matches!(used.access(), OpAccess::Write | OpAccess::CondWrite)
+                        && held[index] == Held::Unknown
+                    {
+                        held[index] = Held::Double;
+                    }
+                }
+            }
+            if instruction.op0_kind() != OpKind::Register
+                || matches!(mnemonic, Comisd | Ucomisd | Comiss | Ucomiss)
+            {
+                continue;
+            }
+            let Some(index) = xmm_index(instruction.op0_register()) else {
+                continue;
+            };
+            held[index] = match mnemonic {
+                Movaps | Movapd if !memory => {
+                    xmm_index(instruction.op1_register()).map_or(Held::Other, |from| held[from])
+                }
+                Movsd if memory => Held::Loaded,
+                Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Cvtss2sd | Cvtsi2sd
+                | Cvtps2pd => Held::Double,
+                Movss if memory => Held::Single,
+                Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Cvtsd2ss | Cvtsi2ss
+                | Cvtpd2ps => Held::Single,
+                _ => Held::Other,
+            };
+        }
+        Some(held)
+    }
+
+    /// Where the code that holds `address` starts: its row of the unwind
+    /// table. For a function without one, behind the row before it or where the
+    /// segment starts (and `true`): others like it may come first.
+    fn code_start(&self, address: u64) -> Option<(u64, bool)> {
+        let before = self.rows.partition_point(|&(start, _, _)| start <= address);
+        let row = before.checked_sub(1).map(|at| self.rows[at]);
+        if let Some((start, end, _)) = row
+            && address < end
+        {
+            return Some((start, false));
+        }
+        let segment = self.code.partition_point(|(start, _)| *start <= address);
+        let segment = self.code[segment.checked_sub(1)?].0;
+        Some((row.map_or(segment, |(_, end, _)| end.max(segment)), true))
+    }
+
     /// Where the code at `entry` jumps at once, for a function that is only
     /// a jump; `entry` otherwise.
     pub fn jumped_to(&self, entry: u64) -> u64 {
@@ -2741,6 +2869,30 @@ pub struct Outcome {
     pub read: u8,
     /// How wide the reads of XMM0 take the number in it to be.
     width: Width,
+}
+
+/// The number of XMM register `register`.
+fn xmm_index(register: Register) -> Option<usize> {
+    register
+        .is_xmm()
+        .then(|| register.number())
+        .filter(|&at| at < 16)
+}
+
+/// What an XMM register holds ([`CallerIndex::held_before`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Held {
+    /// What the function received, or nothing.
+    #[default]
+    Unknown,
+    /// A `float` it loaded or computed.
+    Single,
+    /// The 8 bytes MOVSD loaded.
+    Loaded,
+    /// A `double` it computed, or received and read as one.
+    Double,
+    /// Something else.
+    Other,
 }
 
 /// The rows of a sorted `(target, site)` list whose target is `entry`.
@@ -3897,6 +4049,45 @@ fn cookie_checks(ir: &FunctionIr) -> HashSet<u64> {
         }
     }
     found
+}
+
+/// `ir` with the calls that check the stack cookie ([`cookie_checks`]) doing
+/// nothing, where the routine they call is one of `keeping`, those known to
+/// leave XMM0 as it was: what the function returns stands in its register
+/// before the check.
+pub(crate) fn without_cookie_checks<'a>(
+    ir: &'a FunctionIr,
+    keeping: &std::collections::BTreeSet<u64>,
+) -> std::borrow::Cow<'a, FunctionIr> {
+    use crate::ir::{ControlTarget, Effect};
+    let checks = cookie_checks(ir);
+    let keeps = |instruction: &crate::ir::InstructionIr| {
+        checks.contains(&instruction.address)
+            && (instruction.effects.iter()).any(|effect| match effect {
+                Effect::Call {
+                    target: ControlTarget::Direct { address },
+                }
+                | Effect::AbiCall {
+                    target: ControlTarget::Direct { address },
+                    ..
+                } => keeping.contains(address),
+                _ => false,
+            })
+    };
+    let mut ir = std::borrow::Cow::Borrowed(ir);
+    let found: Vec<(usize, usize)> = (ir.blocks.iter().enumerate())
+        .flat_map(|(block, held)| {
+            (held.instructions.iter().enumerate())
+                .filter(|(_, instruction)| keeps(instruction))
+                .map(move |(index, _)| (block, index))
+        })
+        .collect();
+    for (block, index) in found {
+        let check = &mut ir.to_mut().blocks[block].instructions[index];
+        check.effects.clear();
+        check.status = crate::ir::LiftStatus::Exact;
+    }
+    ir
 }
 
 /// Whether some return hands back a value an instruction wrote to RAX for

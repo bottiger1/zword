@@ -740,9 +740,9 @@ fn a_result_handed_to_the_next_call_is_an_argument() {
     for image in RUNNING {
         let text = exports::body(&exports::decompile(&store.0, image, "clamped", &[]));
         assert!(text.contains("\nfloat clamped("), "{image}\n{text}");
-        assert!(text.contains(" = __result_xmm0();"), "{image}\n{text}");
+        assert!(!text.contains("__result_xmm0()"), "{image}\n{text}");
         assert!(
-            text.contains("/*xmm0*/ v1, /*float*/ 1.0f"),
+            text.contains("/*float*/ v1, /*float*/ 1.0f"),
             "{image}\n{text}"
         );
     }
@@ -1308,5 +1308,138 @@ fn the_low_half_of_a_double_is_not_its_value() {
         let double = text("whole_double");
         assert!(double.contains("double *rcx"), "{double}");
         assert!(double.contains("rcx[1] = sub_"), "{double}");
+    }
+}
+
+/// The text of `function` by default and as `--readable` prints it.
+fn both_texts(store: &std::path::Path, image: &str, function: &str) -> [String; 2] {
+    [&[][..], &["--readable"]]
+        .map(|flags| exports::body(&exports::decompile(store, image, function, flags)))
+}
+
+/// A parameter that is only stored by MOVSS or MOVSD, or only handed to a
+/// function that reads it so, is that number; a constant and a result handed
+/// to such a function are too.
+#[test]
+fn a_number_only_passed_on_has_the_type_of_its_use() {
+    let store = fixtures::Scratch::new("float_results_passed");
+    let image = "passed_numbers/numbers.dll";
+    for (function, parameter) in [
+        ("set_width", "float xmm1) {"),
+        ("set_depth", "double xmm1) {"),
+        ("hand_on", "float xmm1) {"),
+        ("hand_on_twice", "float xmm1) {"),
+        ("hand_on_depth", "double xmm1) {"),
+        ("down", "float xmm2) {"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains(parameter), "{text}");
+            assert!(!text.contains("(uint32_t)xmm"), "{text}");
+            assert!(!text.contains("(uint64_t)xmm"), "{text}");
+        }
+    }
+    for text in both_texts(&store.0, image, "zeros") {
+        for call in ["/*float*/ 0.0f)", "/*double*/ 0.0)"] {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+        assert!(!text.contains("/*xmm1*/"), "{text}");
+    }
+    for text in both_texts(&store.0, image, "result_handed_on") {
+        assert!(!text.contains("uint128_t"), "{text}");
+        assert!(!text.contains("__result_xmm0"), "{text}");
+    }
+    // The readable text guesses that a call through a pointer returns it.
+    let [stated, readable] = both_texts(&store.0, image, "result_stored");
+    for text in [&stated, &readable] {
+        assert!(!text.contains("uint128_t"), "{text}");
+    }
+    assert!(stated.contains("__result_xmm0()"), "{stated}");
+    assert!(!readable.contains("__result_xmm0()"), "{readable}");
+    assert!(readable.contains(") /*~*/;"), "{readable}");
+    // Only the function itself is ever handed the number.
+    for text in both_texts(&store.0, image, "nothing_known") {
+        assert!(!text.contains("float"), "{text}");
+    }
+}
+
+/// MOVSS also stores the low half of a `double`: where a caller passes one, the
+/// parameter is no `float`.
+#[test]
+fn the_low_half_of_a_double_is_no_float_parameter() {
+    let store = fixtures::Scratch::new("float_results_low_half_passed");
+    let image = "passed_numbers/numbers.dll";
+    for text in both_texts(&store.0, image, "set_low_half") {
+        assert!(text.contains("uint128_t xmm1) {"), "{text}");
+        assert!(text.contains("= (uint32_t)xmm1;"), "{text}");
+    }
+    for function in ["hand_half_on", "hand_half_on_again"] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains("double xmm1) {"), "{text}");
+            assert!(!text.contains("/*float*/"), "{text}");
+            assert!(!text.contains("_mm_cvtss_f32"), "{text}");
+        }
+    }
+}
+
+/// System V passes a vector and a structure of two floats in the same
+/// registers: the whole register stays wherever it may be one of them.
+#[test]
+fn a_vector_passed_on_stays_whole() {
+    let store = fixtures::Scratch::new("float_results_passed_whole");
+    let image = "passed_numbers/numbers.so";
+    for text in both_texts(&store.0, image, "hand_on_depth") {
+        assert!(text.contains("double xmm0) {"), "{text}");
+    }
+    for text in both_texts(&store.0, image, "result_handed_on") {
+        assert!(!text.contains("uint128_t"), "{text}");
+    }
+    for function in [
+        "set_corner",
+        "hand_corner_on",
+        "set_sides",
+        "hand_sides_on",
+        "either_side",
+        "seen",
+        "seen_twice",
+        "nothing_known",
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains("uint128_t xmm0) {"), "{text}");
+        }
+    }
+    for (function, call) in [
+        ("hand_corner_on", "set_corner(rdi, /*xmm0*/ xmm0"),
+        ("no_corner", "set_corner(rdi, /*xmm0*/ 0"),
+        ("either_side", "set_sides(rdi, /*xmm0*/ xmm0"),
+        ("seen_twice", "seen(rdi, /*xmm0*/ xmm0"),
+    ] {
+        for text in both_texts(&store.0, image, function) {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+    }
+    for text in both_texts(&store.0, image, "both_halves") {
+        assert!(text.contains("*(uint128_t*)("), "{text}");
+        assert!(text.contains("seen(rdi, /*xmm0*/ xmm0)"), "{text}");
+    }
+}
+
+/// The check of the stack cookie stands between a result in XMM0 and the
+/// return, and hides none: two functions return a `float`, and five leave a
+/// number in XMM0 that is no result.
+#[test]
+fn a_cookie_check_hides_no_float_result() {
+    let store = fixtures::Scratch::new("float_results_cookie");
+    let image = "passed_numbers/cookie.dll";
+    for function in ["limit", "last_field"] {
+        for text in both_texts(&store.0, image, function) {
+            let header = format!("\nfloat {function}(");
+            assert!(text.contains(&header), "{text}");
+            assert!(!text.contains("return /*?*/"), "{text}");
+        }
+    }
+    for function in ["whole", "same", "sum", "loop", "looked_at"] {
+        for header in declared(&store.0, image, function) {
+            assert!(!one_number(&header), "{header}");
+        }
     }
 }

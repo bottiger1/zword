@@ -172,7 +172,8 @@ fn two_floats_are_not_one_number() {
 
 /// `(k & 8 ? body->spare_one : one)(body, k)`: a variable that holds either,
 /// or, where MSVC makes two calls of it, `(*one)(body, k)`. What the function
-/// is stated to return counts there as well.
+/// is stated to return counts there as well. Of `wide` and `call_long` MSVC
+/// stores the whole `double` before it loads the low half.
 #[test]
 fn a_named_callee_is_asked_wherever_the_text_names_it() {
     let names = [
@@ -181,15 +182,17 @@ fn a_named_callee_is_asked_wherever_the_text_names_it() {
         "chosen_double_4",
         "named_double_4",
     ];
-    for texts in texts("chosen", names) {
+    for (texts, msvc) in texts("chosen", names).into_iter().zip([true, false]) {
         let [floats @ .., half, other] = texts;
         for text in floats {
             assert!(!joined(&text).is_empty(), "{text}");
             assert!(!text.contains("__result_xmm0()"), "{text}");
         }
         for text in [half, other] {
-            assert_eq!(joined(&text), [""; 0], "{text}");
-            assert!(text.contains("__result_xmm0()"), "{text}");
+            for call in joined(&text) {
+                assert!(msvc && takes_all(&text, call), "{text}");
+            }
+            assert!(msvc || text.contains("__result_xmm0()"), "{text}");
             assert!(text.contains("wide"), "{text}");
         }
     }
@@ -213,15 +216,17 @@ fn a_library_function_returns_what_c_declares() {
 }
 
 /// `void *raw` is a name and says nothing of a result; `table[3]` has none, so
-/// that the call gives the number read after it is a guess the text marks.
+/// that the call gives the number read after it is a guess the text marks. So
+/// is the `double` that MSVC stores whole of what `raw` returns.
 #[test]
 fn only_an_address_without_a_name_is_guessed() {
-    for texts in texts("address", ["raw_double_4", "address_float_4"]) {
-        let [raw, address] = texts;
+    let found = texts("address", ["raw_double_4", "address_float_4"]);
+    for ([raw, address], msvc) in found.into_iter().zip([true, false]) {
         for call in joined(&raw) {
-            assert!(call.starts_with("double "), "{raw}");
+            assert!(msvc && takes_all(&raw, call), "{raw}");
+            assert!(call.ends_with(" /*~*/;"), "{raw}");
         }
-        assert!(raw.contains("__result_xmm0()"), "{raw}");
+        assert!(msvc || raw.contains("__result_xmm0()"), "{raw}");
         assert!(address.contains("/*~*/"), "{address}");
         assert!(!address.contains("__result_xmm0()"), "{address}");
     }

@@ -5582,6 +5582,20 @@ fn native_keeping(
                     .is_some_and(|bits| callees.xmm0_vector_read(function.entry, bits))
                     || negated
                         .is_some_and(|bits| callees.xmm0_vector_possible(function.entry, bits));
+                let receives_number = function.values.iter().any(|value| {
+                    matches!(value.op, super::hir::Op::LiveIn(var)
+                        if function.var_name(var).starts_with("xmm"))
+                });
+                if receives_number {
+                    function.doubles_passed = callees.doubles_passed(function.entry);
+                }
+                if receives_number && entry_convention == Some(CallConvention::MicrosoftX64) {
+                    function.received_numbers = super::callee_reads::received_numbers(
+                        &ir,
+                        &function,
+                        function.doubles_passed,
+                    );
+                }
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -5645,16 +5659,19 @@ fn native_keeping(
                         .filter_map(|&insn| function.insns.get(insn as usize))
                         .map(|insn| insn.address)
                         .collect();
+                    let unchecked = super::return_uses::without_cookie_checks(&ir, &xmm0_kept);
                     let second_held = sysv_float && super::xmm_results::second_held(&ir);
                     let settled = super::emit::float_result(
                         &function,
                         &table,
-                        super::xmm_results::written_for_return(&ir, float_abi, 0, &fixed),
+                        super::xmm_results::written_for_return(&unchecked, float_abi, 0, &fixed),
                         sysv_float
-                            && super::xmm_results::written_for_return(&ir, float_abi, 1, &fixed)
-                                .is_some(),
+                            && super::xmm_results::written_for_return(
+                                &unchecked, float_abi, 1, &fixed,
+                            )
+                            .is_some(),
                         second_held,
-                        super::xmm_results::rax_spent(&ir),
+                        super::xmm_results::rax_spent(&unchecked),
                     );
                     function.float_result =
                         (stated_float.map(super::emit::stated_result)).or(settled);

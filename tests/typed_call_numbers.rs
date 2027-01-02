@@ -61,10 +61,7 @@ fn line(text: &str, wanted: &str) -> usize {
 #[test]
 fn a_result_handed_to_a_parameter_is_a_number() {
     let [[dll], [so]] = texts("handed", ["handed_on"]);
-    line(
-        &dll,
-        "return whole(/*float*/ roll(1.0f, 2.0f)) * (uint32_t)scale;",
-    );
+    line(&dll, "return whole(roll(1.0f, 2.0f)) * (uint32_t)scale;");
     // What g++ leaves in the integer registers, the text does not know.
     line(&so, "float v1 = roll(?, /*float*/ 1.0f, /*float*/ 2.0f);");
     line(&so, "return whole(?, /*float*/ v1) * (uint32_t)scale;");
@@ -117,7 +114,7 @@ fn the_low_lane_of_a_vector_is_no_result() {
     for [text] in texts("lane", ["one_of_four"]) {
         assert!(!text.contains("= four("), "{text}");
         assert!(text.contains("four("), "{text}");
-        line(&text, "uint128_t v2 = __result_xmm0();");
-        line(&text, "*(uint32_t*)&body->size = v2;");
+        let value = "float v2 = _mm_cvtss_f32((__m128)__result_xmm0());";
+        assert_eq!(line(&text, "body->size = v2;"), line(&text, value) + 1);
     }
 }

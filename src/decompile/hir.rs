@@ -1386,6 +1386,14 @@ pub struct Function {
     /// prints as `float v = f(..)`.
     #[serde(skip)]
     pub scalar_results: Vec<(u64, u16)>,
+    /// The registers XMM0 to XMM7 in which some caller leaves a `double`
+    /// (`CalleeSource::doubles_passed`).
+    #[serde(skip)]
+    pub doubles_passed: u8,
+    /// The entry values of XMM0 to XMM3 that are one number under Microsoft
+    /// x64, with its width (`callee_reads::received_numbers`).
+    #[serde(skip)]
+    pub received_numbers: Vec<(ValueId, u16)>,
     /// The addresses of the calls whose result in RAX was left out, as they
     /// return a scalar in XMM0 (`call_results::forget_integer_results`).
     #[serde(skip)]

@@ -1068,7 +1068,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     assert_eq!(status, "complete", "{text}");
     assert!(
         text.contains(
-            "    uint128_t v1 = __result_xmm0();\n    float v2 = sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n    rcx[1] = v2;\n"
+            "    float v1 = sub_140001030(/*float*/ rcx[0], rcx + 2 /* 8 bytes */);\n    float v2 = sub_140001030(/*float*/ v1, rcx + 4 /* 0x10 bytes */);\n    rcx[1] = v2;\n"
         ),
         "{text}"
     );
@@ -1101,8 +1101,8 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&elf, "0x1350");
     assert_eq!(status, "complete", "{text}");
     for line in [
-        "    uint128_t v1 = __result_xmm0();\n    uint128_t v2 = __result_xmm1();\n",
-        "(?, /*xmm0*/ v1, /*xmm1*/ v2);\n",
+        "    float v1 = _mm_cvtss_f32((__m128)__result_xmm0());\n    float v2 = _mm_cvtss_f32((__m128)__result_xmm1());\n",
+        "(?, /*float*/ v1, /*float*/ v2);\n",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -1126,7 +1126,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&elf, "0x13a0");
     assert_eq!(status, "complete", "{text}");
     assert!(
-        text.contains("(?, /*float*/ v1, /*xmm1*/ xmm1);\n"),
+        text.contains("(?, /*float*/ v1, /*float*/ xmm1);\n"),
         "{text}"
     );
 }
@@ -1184,7 +1184,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x140001100",
         "complete",
         &[
-            "    double v1 = sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n",
+            "    double v1 = sub_1400010e0(/*double*/ xmm0, rsp - 0x2008);\n",
             "    return v1 + 1.0 /* 0x140002000 */;\n",
         ],
         &["__result_xmm0()"],
@@ -1194,7 +1194,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x140001130",
         "complete",
         &[
-            "    double v1 = sub_1400010c0(/*xmm0*/ xmm0);\n",
+            "    double v1 = sub_1400010c0(/*double*/ xmm0);\n",
             "    return v1 + 1.0 /* 0x140002000 */;\n",
         ],
         &["__result_xmm0()"],
@@ -1202,13 +1202,20 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
     // A callee that writes XMM0, one that writes it on one path and keeps
     // it on the other (it uses the register), one through a pointer, an
     // import.
-    for address in ["0x140001160", "0x1400011c0", "0x140001180", "0x1400011a0"] {
+    for (address, result) in [
+        ("0x140001160", "sub_140001090(/*double*/ xmm0)"),
+        ("0x1400011c0", "sub_1400010f0(rcx)"),
+        ("0x140001180", "_mm_cvtsd_f64((__m128d)__result_xmm0())"),
+        ("0x1400011a0", "GetTickCount()"),
+    ] {
         expect(
             &pe,
             address,
             "complete",
-            &["    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1400010c0(/*xmm0*/ v1);\n"],
-            &[],
+            &[&format!(
+                "    double v1 = {result};\n    double v2 = sub_1400010c0(/*double*/ v1);\n"
+            )],
+            &["uint128_t"],
         );
     }
     // A callee that calls another, neither using XMM0: the parameter, which
@@ -1219,7 +1226,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "partial",
         &[
             "// partial: xmm0 is read before the code sets it, and no recovered parameter carries it\n",
-            "sub_1400010c0(/*xmm0*/ xmm0);\n",
+            "sub_1400010c0(/*double*/ _mm_cvtsd_f64((__m128d)xmm0));\n",
         ],
         &["__result_xmm0()"],
     );
@@ -1228,17 +1235,22 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x1400013c0",
         "partial",
-        &["sub_1400010c0(/*xmm0*/ unknown_xmm0_1400013c4);\n"],
+        &["sub_1400010c0(/*double*/ _mm_cvtsd_f64((__m128d)unknown_xmm0_1400013c4));\n"],
         &["__result_xmm0()"],
     );
     // A callee that calls another and then writes XMM0, and one that
     // writes it with an instruction lifted in part.
-    for address in ["0x140001360", "0x140001390"] {
+    for (address, callee) in [
+        ("0x140001360", "sub_140001340"),
+        ("0x140001390", "sub_140001380"),
+    ] {
         expect(
             &pe,
             address,
             "complete",
-            &["    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1400010c0(/*xmm0*/ v1);\n"],
+            &[&format!(
+                "    double v1 = {callee}(rcx);\n    double v2 = sub_1400010c0(/*double*/ v1);\n"
+            )],
             &["unknown_xmm0"],
         );
     }
@@ -1247,7 +1259,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x140001200",
         "complete",
-        &["sub_1400011e0(rcx, /*xmm1*/ xmm1, (uint64_t)(int32_t)rcx * 3, "],
+        &["sub_1400011e0(rcx, /*double*/ xmm1, (uint64_t)(int32_t)rcx * 3, "],
         &["(rcx, rdx"],
     );
     // A value made in EAX and one in XMM0, both for the return.
@@ -1297,7 +1309,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x15c0",
         "complete",
         &[
-            "    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1490(?, /*xmm0*/ v1, /*xmm1*/ xmm1);\n",
+            "    double v1 = sub_1470(?, /*double*/ xmm0);\n    double v2 = sub_1490(?, /*double*/ v1, /*double*/ xmm1);\n",
         ],
         &["__result_xmm1"],
     );
@@ -1305,15 +1317,22 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &elf,
         "0x15e0",
         "complete",
-        &["sub_14b0(?, /*xmm0*/ xmm0);\n"],
+        &["sub_14b0(?, /*double*/ xmm0);\n"],
         &["v2 = __result_xmm0"],
     );
-    for address in ["0x1600", "0x1620", "0x1640", "0x1660"] {
+    for (address, result) in [
+        ("0x1600", "sub_1470(?, /*double*/ xmm0)"),
+        ("0x1620", "_mm_cvtsd_f64((__m128d)__result_xmm0())"),
+        ("0x1640", "ext(?)"),
+        ("0x1660", "sub_14d0(rdi, ?)"),
+    ] {
         expect(
             &elf,
             address,
             "complete",
-            &["    uint128_t v1 = __result_xmm0();\n    double v2 = sub_14b0(?, /*xmm0*/ v1);\n"],
+            &[&format!(
+                "    double v1 = {result};\n    double v2 = sub_14b0(?, /*double*/ v1);\n"
+            )],
             &[],
         );
     }
@@ -1339,13 +1358,13 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         ],
         &["// partial"],
     );
-    // A float join read as a double has no width; read as a float, it is
-    // a float.
+    // A float join read as a double: the callee says so; read as a float,
+    // it is a float.
     expect(
         &elf,
         "0x16c0",
         "complete",
-        &["    return /*?*/ sub_15a0(rdi, /*xmm0*/ v1);\n"],
+        &["    return /*?*/ sub_15a0(rdi, /*double*/ v1);\n"],
         &["/*float*/", "float sub_"],
     );
     expect(
@@ -1403,7 +1422,7 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
             function,
             "complete",
             &[&format!(
-                "    {dispatch};\n    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1600(?, /*xmm0*/ v1);\n"
+                "    double v1 = {dispatch};\n    double v2 = sub_1600(?, /*double*/ v1);\n"
             )],
             &[],
         );
@@ -1426,7 +1445,7 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &more,
         "k_store_next",
         "complete",
-        &["    sub_16d0(rdi);\n    double v1 = sub_1600(?, /*xmm0*/ xmm0);\n"],
+        &["    sub_16d0(rdi);\n    double v1 = sub_1600(?, /*double*/ xmm0);\n"],
         &[],
     );
     // XMM2 kept across get, which leaves it alone, and read by comb3;
@@ -1435,14 +1454,14 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &more,
         "k_three",
         "complete",
-        &["    double v2 = sub_1710(?, /*xmm0*/ v1, /*xmm1*/ xmm1, /*xmm2*/ xmm2);\n"],
+        &["    double v2 = sub_1710(?, /*double*/ v1, /*double*/ xmm1, /*double*/ xmm2);\n"],
         &[],
     );
     expect(
         &more,
         "k_two",
         "complete",
-        &["    double v2 = sub_1720(?, /*xmm0*/ v1, /*xmm1*/ xmm1);\n"],
+        &["    double v2 = sub_1720(?, /*double*/ v1, /*double*/ xmm1);\n"],
         &[],
     );
     // XMM0 restored by FXRSTOR at a return that returns the call's RAX:
@@ -1461,16 +1480,14 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &pads,
         "k_pad",
         "complete",
-        &[
-            "    sub_1520(rdi);\n    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1510(?, /*xmm0*/ v1);\n",
-        ],
+        &["    double v1 = sub_1520(rdi);\n    double v2 = sub_1510(?, /*double*/ v1);\n"],
         &[],
     );
     expect(
         &pads,
         "k_plain",
         "complete",
-        &["    sub_1500(rdi);\n    double v1 = sub_1510(?, /*xmm0*/ xmm0);\n"],
+        &["    sub_1500(rdi);\n    double v1 = sub_1510(?, /*double*/ xmm0);\n"],
         &[],
     );
     // An imported __chkstk keeps the parameter in XMM0. The frame it
@@ -1481,7 +1498,7 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &probe,
         "0x140001010",
         "partial",
-        &["    double v2 = sub_140001000(/*xmm0*/ xmm0, v1);\n"],
+        &["    double v2 = sub_140001000(/*double*/ xmm0, v1);\n"],
         &["v2 = __result_xmm0();\n    uint64_t v3"],
     );
 }
@@ -1523,7 +1540,7 @@ fn a_return_hands_on_what_its_callee_returns() {
             function,
             "complete",
             &[&format!(
-                "    {callee};\n    uint128_t v1 = __result_xmm0();\n    double v2 = sub_18b0(?, /*xmm0*/ v1);\n"
+                "    double v1 = {callee};\n    double v2 = sub_18b0(?, /*double*/ v1);\n"
             )],
         );
     }
@@ -1548,7 +1565,7 @@ fn a_return_hands_on_what_its_callee_returns() {
             function,
             "complete",
             &[&format!(
-                "    {callee}(rdi);\n    double v1 = sub_18b0(?, /*xmm0*/ xmm0);\n"
+                "    {callee}(rdi);\n    double v1 = sub_18b0(?, /*double*/ xmm0);\n"
             )],
         );
     }
@@ -1602,7 +1619,7 @@ fn a_return_hands_on_what_its_callee_returns() {
         &probe,
         "0x140001040",
         "partial",
-        &["sub_140001000(/*xmm0*/ xmm0, v1);\n"],
+        &["sub_140001000(/*double*/ xmm0, v1);\n"],
     );
 }
 
@@ -1780,7 +1797,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         "k_keep2",
         "partial",
         &[
-            "    double v2 = sub_1d90(?, /*xmm0*/ xmm0);\n",
+            "    double v2 = sub_1d90(?, /*double*/ xmm0);\n",
             "// partial: floating-point return value is not rendered (at 0x20db); any code that only computes it is left out\n",
         ],
         &["__result_xmm0();\n    *(uint32_t*)"],
@@ -2186,7 +2203,7 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
         expect(
             function,
             "complete",
-            &format!("    return /*?*/ sub_140001000(/*xmm0*/ xmm0, (uint32_t){callee}(?));\n"),
+            &format!("    return /*?*/ sub_140001000(/*double*/ xmm0, (uint32_t){callee}(?));\n"),
         );
     }
     for (function, callee) in [("0x1400010e0", "sub_140001080"), ("0x140001140", "Tick")] {
@@ -2194,7 +2211,7 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
             function,
             "complete",
             &format!(
-                "    uint32_t v1 = {callee}(?);\n    uint128_t v2 = __result_xmm0();\n    return /*?*/ sub_140001000(/*xmm0*/ v2, v1);\n"
+                "    uint32_t v1 = {callee}(?);\n    double v2 = _mm_cvtsd_f64((__m128d)__result_xmm0());\n    return /*?*/ sub_140001000(/*double*/ v2, v1);\n"
             ),
         );
     }
@@ -4390,8 +4407,16 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
 #[test]
 fn a_tail_call_in_a_function_returning_a_vector_returns_the_register() {
     for (file, address, call) in [
-        ("tail.so", "0x13d0", "sub_13c0(?, /*xmm0*/ xmm1);"),
-        ("tail.dll", "0x180001010", "sub_180001000(/*xmm0*/ xmm1);"),
+        (
+            "tail.so",
+            "0x13d0",
+            "sub_13c0(?, /*float*/ _mm_cvtss_f32(xmm1));",
+        ),
+        (
+            "tail.dll",
+            "0x180001010",
+            "sub_180001000(/*float*/ _mm_cvtss_f32(xmm1));",
+        ),
     ] {
         let bytes = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4812,7 +4837,7 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
         ),
         (
             "0x15e0",
-            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(double*)&g_280)",
+            "sub_15c0(?, /*double*/ xmm0, /*double*/ *(double*)&g_280)",
         ),
         ("0x1600", "return sub_14c0(rdi, /*float*/ *(float*)&g_28c)"),
     ] {
@@ -4842,7 +4867,7 @@ fn read_only_float_arguments_print_as_literals() {
         ("0x1800010f0", "/*double*/ 0.25 /* 0x180002010 */, ?)"),
         (
             "0x180001130",
-            "sub_180001110(/*xmm0*/ xmm0, /*double*/ 3.0 /* 0x180002018 */)",
+            "sub_180001110(/*double*/ xmm0, /*double*/ 3.0 /* 0x180002018 */)",
         ),
     ] {
         let found = text(address);
@@ -7277,24 +7302,35 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
         let cold = Cold::new(&format!("onecall-tail-args-{file}"), &bytes);
         let rows = sweep_export(&cold, "store", "rows.tsv", true);
         let elf = file.ends_with(".so");
+        // The callee says what it reads of XMM0, but not one called through
+        // the PLT, which another library may replace.
+        let [double, float] = if file == "targs_plt.so" {
+            ["/*xmm0*/"; 2]
+        } else {
+            ["/*double*/", "/*float*/"]
+        };
         // `return td(a, x);`: the double is handed on in XMM0.
         let text = complete_row(&rows, file, fpass);
         assert!(text.contains("auto fpass("), "{file}: {text}");
         let call = if elf {
-            "return td(rdi, /*xmm0*/ xmm0)"
+            format!("return td(rdi, {double} xmm0)")
         } else {
-            "return td(/*xmm0*/ xmm0, rdx)"
+            format!("return td({double} xmm0, rdx)")
         };
-        assert!(text.contains(call), "{file}: {text}");
+        assert!(text.contains(&call), "{file}: {text}");
         // The other arm returns a double: so does the tail call, in XMM0.
         let text = complete_row(&rows, file, fcond);
         assert!(text.contains("double fcond("), "{file}: {text}");
         let call = if elf {
-            "td(rdi, /*xmm0*/ xmm0); return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
+            format!(
+                "td(rdi, {double} xmm0); return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
+            )
         } else {
-            "td(/*xmm0*/ xmm0, rdx) /* arguments inferred */; return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
+            format!(
+                "td({double} xmm0, rdx) /* arguments inferred */; return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
+            )
         };
-        assert!(text.contains(call), "{file}: {text}");
+        assert!(text.contains(&call), "{file}: {text}");
         assert!(!text.contains("return td("), "{file}: {text}");
         let text = complete_row(&rows, file, fz);
         let pointer = if elf { "rdi" } else { "rcx" };
@@ -7338,7 +7374,7 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
             assert!(
                 text.lines()
                     .any(|line| line.contains(&format!("return {callee}("))
-                        && line.contains("/*xmm0*/ xmm0")),
+                        && line.contains(&format!("{float} xmm0"))),
                 "{file}: {text}"
             );
         }
@@ -7404,9 +7440,9 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
             )
         };
         let call = if elf {
-            "td(rdi, /*xmm0*/ xmm0); return; /* tail call */"
+            format!("td(rdi, {double} xmm0); return; /* tail call */")
         } else {
-            "td(/*xmm0*/ xmm0, rdx); return; /* tail call */"
+            format!("td({double} xmm0, rdx); return; /* tail call */")
         };
         assert!(
             text.contains(&format!(
@@ -7414,7 +7450,7 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
             )),
             "{file}: {text}"
         );
-        assert!(text.contains(call), "{file}: {text}");
+        assert!(text.contains(&call), "{file}: {text}");
         if elf {
             continue;
         }

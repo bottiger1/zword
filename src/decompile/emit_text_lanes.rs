@@ -788,12 +788,12 @@ impl Printer<'_> {
         .then_some(value.bits)
     }
 
-    /// The lane a direct callee returns in the XMM0 `id`: the scalar its own
-    /// code leaves there, of which no caller reads more
-    /// (`Function::scalar_results`), and which this function stores with
-    /// MOVSS or MOVSD. The width alone is no proof: the low lane of a
-    /// returned `__m128i` is as wide, and compilers store it with MOVD or
-    /// MOVQ. A `float` result stored at once shows no other sign of its type.
+    /// The lane of the XMM0 `id` a call left that this function stores with
+    /// MOVSS or MOVSD. The width alone is no proof: the low lane of a returned
+    /// `__m128i` is as wide, and compilers store it with MOVD or MOVQ. A
+    /// `float` result stored at once shows no other sign of its type. Where
+    /// the code of a direct callee leaves a number of the other width
+    /// (`Function::scalar_results`), a part of that number is stored.
     fn returned_lane(&self, id: ValueId, stored: &[(ValueId, u16)]) -> Option<u16> {
         let function = self.function;
         let Op::CallResult {
@@ -806,22 +806,23 @@ impl Printer<'_> {
         let Op::Call(site) = &function.value(call).op else {
             return None;
         };
-        let crate::decompile::hir::Target::Direct { address } = site.target else {
-            return None;
-        };
         let &(_, bits) = stored.iter().find(|&&(from, _)| from == id)?;
-        (function.var_name(register) == "xmm0"
-            && function.scalar_results.contains(&(address, bits)))
-        .then_some(bits)
+        let other = match site.target {
+            crate::decompile::hir::Target::Direct { address } => {
+                let mut left = (function.scalar_results.iter())
+                    .filter(|(callee, _)| *callee == address)
+                    .peekable();
+                left.peek().is_some() && !left.any(|&(_, lane)| lane == bits)
+            }
+            _ => false,
+        };
+        (function.var_name(register) == "xmm0" && !other).then_some(bits)
     }
 
     /// The registers whose low lane MOVSS or MOVSD stores, with its width, and
     /// those returned as the `float` or `double` the prototype states.
     fn scalar_stores(&self) -> Vec<(ValueId, u16)> {
         let function = self.function;
-        if function.scalar_results.is_empty() {
-            return Vec::new();
-        }
         let returned = crate::decompile::emit::stated_bits(function)
             .into_iter()
             .flat_map(|bits| {
@@ -833,35 +834,38 @@ impl Printer<'_> {
                     crate::decompile::emit::float_returned(function, values).map(|id| (id, bits))
                 })
             });
-        let called = |id: ValueId| {
-            matches!(function.value(id).op, Op::CallResult { .. }) && self.bits(id) == 128
-        };
-        function
-            .values
-            .iter()
-            .filter_map(|value| {
-                let Op::Store { v, .. } = value.op else {
-                    return None;
-                };
-                let Op::Extract { lo: 0, v: from } = function.value(v).op else {
-                    return None;
-                };
-                let mnemonic = match self.bits(v) {
-                    32 => iced_x86::Mnemonic::Movss,
-                    64 => iced_x86::Mnemonic::Movsd,
-                    _ => return None,
-                };
-                let instructions = called(from)
-                    .then(|| self.instructions(value.origin))
-                    .flatten()?;
-                (!instructions.is_empty()
-                    && instructions
-                        .iter()
-                        .all(|instruction| instruction.mnemonic() == mnemonic))
-                .then(|| (from, self.bits(v)))
-            })
+        (0..function.values.len() as ValueId)
+            .filter_map(|store| self.scalar_store(store))
+            .filter(|&(from, _)| matches!(function.value(from).op, Op::CallResult { .. }))
             .chain(returned)
             .collect()
+    }
+
+    /// The register whose low lane MOVSS or MOVSD stores at `store`, and the
+    /// width of the lane.
+    pub(super) fn scalar_store(&self, store: ValueId) -> Option<(ValueId, u16)> {
+        let value = self.function.value(store);
+        let Op::Store { v, .. } = value.op else {
+            return None;
+        };
+        let Op::Extract { lo: 0, v: from } = self.function.value(v).op else {
+            return None;
+        };
+        let bits = self.bits(v);
+        let mnemonic = match bits {
+            32 => iced_x86::Mnemonic::Movss,
+            64 => iced_x86::Mnemonic::Movsd,
+            _ => return None,
+        };
+        if self.bits(from) != 128 {
+            return None;
+        }
+        let instructions = self.instructions(value.origin)?;
+        (!instructions.is_empty()
+            && instructions
+                .iter()
+                .all(|instruction| instruction.mnemonic() == mnemonic))
+        .then_some((from, bits))
     }
 
     /// The lane types the reads of this printing call for, or `None` where
