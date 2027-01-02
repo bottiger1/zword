@@ -1228,10 +1228,7 @@ impl<'a> Session<'a> {
         let Ok(Ok((_, image))) = self.kept_image() else {
             return false;
         };
-        image
-            .register_saves(store)
-            .iter()
-            .any(|save| save.register == register && save.offset == offset && store < save.done)
+        image.saves_at(store, register, offset)
     }
 
     /// `facts` with what the image shows of the function's entry

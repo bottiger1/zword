@@ -1727,6 +1727,8 @@ pub(super) fn read_row_text<'a>(
         code.status = Some(status);
         code.frame = (code.stack.as_ref())
             .and_then(|stack| crate::decompile::owner_frame::OwnerFrame::read(&texts, stack));
+        code.slots = (code.stack.as_ref())
+            .and_then(|stack| crate::decompile::owner_slots::OwnerSlots::read(&texts, stack));
         std::sync::Arc::new(code)
     });
     Ok((details, texts, code))

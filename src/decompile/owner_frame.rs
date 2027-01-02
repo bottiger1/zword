@@ -70,25 +70,7 @@ impl OwnerFrame {
             let (low, _) = number(rest.strip_prefix(" bytes from rsp - ")?)?;
             (low == bytes).then(|| (structure.to_owned(), bytes))
         })?;
-        let mut made = Self {
-            layout: ObjectType {
-                spelled: format!("struct {structure}"),
-                bytes: size,
-                scalars: BTreeMap::new(),
-                shared: Vec::new(),
-                parts: Vec::new(),
-                settled: false,
-                variable: None,
-                sole: false,
-                bounded: false,
-                counted: false,
-                fixed: false,
-            },
-            structure,
-            members: Vec::new(),
-            arrays: BTreeMap::new(),
-            lowest: facts.lowest,
-        };
+        let mut made = Self::empty(&structure, size, facts);
         let definitions = definitions(&lines[..at]);
         let end = made.place(&definitions, &made.structure.clone(), 0, "", facts, 0)?;
         (end == size).then_some(made)
@@ -248,7 +230,15 @@ impl OwnerFrame {
                 let line = &code[occurrence.line];
                 let edits = (self.spelled(occurrence, start, line, facts))
                     .map(|edit| vec![edit])
-                    .or_else(|| self.indexed(occurrence, start, line))?;
+                    .or_else(|| {
+                        let member = |reach: i64| {
+                            let at = reach.checked_add(start)?;
+                            let (.., member) =
+                                self.members.iter().find(|(from, ..)| *from == at)?;
+                            Some(format!("(uint64_t)&{member}"))
+                        };
+                        Some(indexed(occurrence, line, member)?.1)
+                    })?;
                 let edit = |(span, text)| (occurrence.line, span, text);
                 Some(edits.into_iter().map(edit))
             })
@@ -275,37 +265,39 @@ impl OwnerFrame {
         Some(at + 1)
     }
 
-    /// The edits that count the address `rsp + v1 * 4 + 0x20` in `line` from
-    /// the member at `rsp + 0x20`: the constants go, as they are in its name.
-    /// None where no member starts there.
-    fn indexed(
-        &self,
-        occurrence: &Occurrence,
-        start: i64,
-        line: &str,
-    ) -> Option<Vec<(Range<usize>, String)>> {
-        let (offset, reach) = match occurrence.kind {
-            Kind::Address {
-                argument: false,
-                reach,
-                ..
-            } => (occurrence.offset, reach),
-            Kind::Register { reach } => (0, reach),
-            _ => return None,
-        };
-        let end = occurrence.span.end;
-        let terms = constant_terms(&line[end..]);
-        let sum: i64 = terms.iter().map(|(_, value)| value).sum();
-        if terms.is_empty() || offset + sum != reach {
-            return None;
+    /// The structure `name` of `definitions` as a type: None where the size
+    /// of a member is not known.
+    pub(super) fn layout(
+        definitions: &HashMap<&str, &[String]>,
+        name: &str,
+        facts: &StackFacts,
+    ) -> Option<ObjectType> {
+        let mut made = Self::empty(name, i64::MAX, facts);
+        made.layout.bytes = made.place(definitions, name, 0, "", facts, 1)?;
+        Some(made.layout)
+    }
+
+    /// The structure `name` of `bytes`, without its members.
+    fn empty(name: &str, bytes: i64, facts: &StackFacts) -> Self {
+        Self {
+            layout: ObjectType {
+                spelled: format!("struct {name}"),
+                bytes,
+                scalars: BTreeMap::new(),
+                shared: Vec::new(),
+                parts: Vec::new(),
+                settled: false,
+                variable: None,
+                sole: false,
+                bounded: false,
+                counted: false,
+                fixed: false,
+            },
+            structure: name.to_owned(),
+            members: Vec::new(),
+            arrays: BTreeMap::new(),
+            lowest: facts.lowest,
         }
-        let at = reach.checked_add(start)?;
-        let (.., member) = self.members.iter().find(|(from, ..)| *from == at)?;
-        let mut edits = vec![(occurrence.span.clone(), format!("(uint64_t)&{member}"))];
-        let gone =
-            |(span, _): (Range<usize>, i64)| (end + span.start..end + span.end, String::new());
-        edits.extend(terms.into_iter().map(gone));
-        Some(edits)
     }
 
     /// What stands in the place of `occurrence` in `line`; None where that
@@ -386,8 +378,41 @@ impl OwnerFrame {
     }
 }
 
+/// What to put in the place of which parts of a line.
+pub(super) type Edits = Vec<(Range<usize>, String)>;
+
+/// The edits that count the address `rsp + v1 * 4 + 0x20` in `line` from the
+/// variable at `rsp + 0x20`, whose address `variable` spells: the constants
+/// go, as they are in its name. With them that place, 0x20. None where no
+/// variable starts there.
+pub(super) fn indexed(
+    occurrence: &Occurrence,
+    line: &str,
+    variable: impl Fn(i64) -> Option<String>,
+) -> Option<(i64, Edits)> {
+    let (offset, reach) = match occurrence.kind {
+        Kind::Address {
+            argument: false,
+            reach,
+            ..
+        } => (occurrence.offset, reach),
+        Kind::Register { reach } => (0, reach),
+        _ => return None,
+    };
+    let end = occurrence.span.end;
+    let terms = constant_terms(&line[end..]);
+    let sum: i64 = terms.iter().map(|(_, value)| value).sum();
+    if terms.is_empty() || offset + sum != reach {
+        return None;
+    }
+    let mut edits = vec![(occurrence.span.clone(), variable(reach)?)];
+    let gone = |(span, _): (Range<usize>, i64)| (end + span.start..end + span.end, String::new());
+    edits.extend(terms.into_iter().map(gone));
+    Some((reach, edits))
+}
+
 /// The lines between the braces of each packed structure in `lines`.
-fn definitions(lines: &[String]) -> HashMap<&str, &[String]> {
+pub(super) fn definitions(lines: &[String]) -> HashMap<&str, &[String]> {
     let mut found = HashMap::new();
     for (at, line) in lines.iter().enumerate() {
         if let Some(name) = (line.strip_prefix("struct ")).and_then(|rest| rest.strip_suffix(" {"))
