@@ -25,6 +25,7 @@ use super::export::{RowSource, read_row_text};
 use super::view::{Presenter, ReadLayers};
 use crate::decompile::line_trace::Fate;
 use crate::decompile::owner_frame::OwnerFrame;
+use crate::decompile::owner_slots::{self, OwnerSlots};
 use crate::decompile::private_stores::FrameStore;
 use crate::decompile::return_uses::CallerIndex;
 use crate::decompile::stack_floor::StackFacts;
@@ -48,6 +49,12 @@ pub(super) struct ShownCode {
     /// The stack of the function, and the frame structure its text has.
     pub(super) stack: Option<StackFacts>,
     pub(super) frame: Option<OwnerFrame>,
+    /// The variables its text has in the frame and above the return address.
+    pub(super) slots: Option<OwnerSlots>,
+    /// The lines that may be saves of registers, and the instruction of each
+    /// that stores the register there; none where that is another one, or
+    /// where more such lines read the same.
+    saves: HashMap<String, Option<u64>>,
 }
 
 impl ShownCode {
@@ -101,6 +108,14 @@ impl ShownCode {
                         code.printed.insert(address);
                     }
                 }
+            }
+            if let Some((register, slot)) = owner_slots::register_store(text) {
+                let store = (line.source.as_ref())
+                    .filter(|source| owner_slots::stores(&source.bytes, register, slot.start))
+                    .map(|source| source.address);
+                (code.saves.entry(text.to_owned()))
+                    .and_modify(|known| *known = None)
+                    .or_insert(store);
             }
             code.unknown |= !any
                 && !text.starts_with("//")
@@ -241,11 +256,28 @@ impl Parts {
         })
     }
 
+    /// Whether each instruction of `cited` has an unwind row of `owner`. The
+    /// text of a part that ends in a jump to another function may go on with
+    /// that function's code, where the bytes are its own frame's.
+    fn all_in(&self, image: &Image, owner: u64, cited: &BTreeSet<u64>) -> bool {
+        let mut row = None;
+        cited.iter().all(|at| {
+            if !row.is_some_and(|(start, end)| (start..end).contains(at)) {
+                row = image.unwind_row_range(*at);
+            }
+            row.is_some_and(|(start, end)| {
+                (start..end).contains(at)
+                    && (start == owner || self.owners.get(&start) == Some(&owner))
+            })
+        })
+    }
+
     /// Names the bytes of its owner's frame in the text `lines` of the part at
     /// `address`, whose own text shows `code`, as the owner's text does
-    /// (`decompile::owner_frame`), for a part that keeps its text. `read` and
-    /// `callers` as for [`Self::printed_in`]. The place of the line this puts
-    /// in.
+    /// (`decompile::owner_frame`, `decompile::owner_slots`), and leaves out
+    /// the saves of registers the part's unwind rows tell of, for a part that
+    /// keeps its text. `read` and `callers` as for [`Self::printed_in`].
+    /// Whether the text changed.
     pub(super) fn name_frame(
         &self,
         image: &Image,
@@ -254,14 +286,39 @@ impl Parts {
         lines: &mut Vec<String>,
         read: impl FnOnce(u64) -> Option<Arc<ShownCode>>,
         callers: impl Fn() -> Option<Arc<CallerIndex>> + Clone,
-    ) -> Option<usize> {
-        let (owner, _) = self.frame_row(image, address, callers)?;
-        let depth = image.part_depth(address)?;
-        let shown = (self.shown.get(&owner)?)
-            .get_or_init(|| read(owner))
-            .as_ref()?;
-        let name = owner_name(lines).unwrap_or_else(|| format!("sub_{owner:x}"));
-        (shown.frame.as_ref()?).name_in(lines, depth, code.stack.as_ref()?, &name)
+    ) -> bool {
+        let Some((owner, _)) = self.frame_row(image, address, callers) else {
+            return false;
+        };
+        let Some(depth) = image.part_depth(address) else {
+            return false;
+        };
+        let saved = |line: &str, register: &str, offset: i64| {
+            let store = code.saves.get(line).copied().flatten();
+            store.is_some_and(|store| image.saves_at(store, register, offset - depth))
+        };
+        let mut changed = owner_slots::leave_out_saves(lines, &saved);
+        let shown =
+            (self.shown.get(&owner)).and_then(|slot| slot.get_or_init(|| read(owner)).clone());
+        if let (Some(shown), Some(stack)) = (shown, code.stack.as_ref()) {
+            let name = owner_name(lines).unwrap_or_else(|| format!("sub_{owner:x}"));
+            if let Some(frame) = &shown.frame {
+                changed |= frame.name_in(lines, depth, stack, &name).is_some();
+            }
+            if let Some(slots) = &shown.slots {
+                // The variables of the owner are none of another function's.
+                let bare;
+                let slots = match self.all_in(image, owner, &code.cited) {
+                    true => slots,
+                    false => {
+                        bare = slots.without_variables();
+                        &bare
+                    }
+                };
+                changed |= slots.name_in(lines, depth, stack, &name);
+            }
+        }
+        changed
     }
 }
 
@@ -322,11 +379,14 @@ pub fn stand_in(session: &Session<'_>, layers: ReadLayers, answer: &mut Value) -
             session.shown_lines.replace(None);
             true
         }
-        Some(Instead::Text(lines, at)) => {
-            answer["pseudocode"] = json!(lines.join("\n") + "\n");
+        Some(Instead::Text(lines)) => {
             if let Some(shown) = session.shown_lines.borrow_mut().as_mut() {
-                shown.insert(at, 1);
+                let before = answer["pseudocode"].as_str().unwrap_or_default();
+                let before: Vec<&str> = before.split_terminator('\n').collect();
+                let after: Vec<&str> = lines.iter().map(String::as_str).collect();
+                shown.rewritten(&before, &after);
             }
+            answer["pseudocode"] = json!(lines.join("\n") + "\n");
             false
         }
         None => false,
@@ -336,8 +396,8 @@ pub fn stand_in(session: &Session<'_>, layers: ReadLayers, answer: &mut Value) -
 /// What stands for the text of a part.
 enum Instead {
     Line(Place, String),
-    /// The text with the names of the owner's frame, and the line put in.
-    Text(Vec<String>, usize),
+    /// The text with the names of the owner's frame.
+    Text(Vec<String>),
 }
 
 /// How the part's own text is asked for.
@@ -395,8 +455,8 @@ fn found_in(session: &Session<'_>, layers: ReadLayers, answer: &Value) -> Option
     }
     let text = answer["pseudocode"].as_str()?;
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let at = parts.name_frame(image, address, &code, &mut lines, of_owner, callers)?;
-    Some(Instead::Text(lines, at))
+    (parts.name_frame(image, address, &code, &mut lines, of_owner, callers))
+        .then_some(Instead::Text(lines))
 }
 
 #[cfg(test)]
@@ -438,5 +498,25 @@ mod tests {
         assert!(!owner(Complete).holds(&other(&[0x10, 0x40]), row));
         assert!(owner(Complete).holds(&other(&[0x10]), row));
         assert!(!owner(Complete).holds(&other(&[]), row));
+    }
+
+    /// The rows of `tests/fixtures/owner_slots`: `home` and its part, then
+    /// `saves` and its part.
+    #[test]
+    fn code_is_all_of_a_function_only_in_its_rows() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/owner_slots/slots.dll"
+        );
+        let image = Image::open(std::path::Path::new(path)).unwrap();
+        let parts = Parts::of(&image);
+        let (home, saves) = (0x1_8000_1050, 0x1_8000_11a0);
+        let all_in =
+            |owner, cited: &[u64]| parts.all_in(&image, owner, &cited.iter().copied().collect());
+        assert!(all_in(home, &[0x1_8000_1053, 0x1_8000_106f, 0x1_8000_107c]));
+        assert!(all_in(saves, &[0x1_8000_11a3, 0x1_8000_11f4]));
+        // One instruction of another function's, and one without a row.
+        assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_11f4]));
+        assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_1010]));
     }
 }

@@ -6546,6 +6546,13 @@ impl Image {
         self.read_register_saves(address).unwrap_or_default()
     }
 
+    /// Whether the unwind table says that the instruction at `store` saves
+    /// `register` in the slot `offset` from the entry stack pointer.
+    pub(crate) fn saves_at(&self, store: u64, register: &str, offset: i64) -> bool {
+        (self.register_saves(store).iter())
+            .any(|save| save.register == register && save.offset == offset && store < save.done)
+    }
+
     fn read_register_saves(
         &self,
         address: u64,
