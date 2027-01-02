@@ -4894,7 +4894,18 @@ fn a_shift_is_found_whichever_encoding_its_operand_has_and_the_rest_is_counted()
     assert_eq!(row("member_offset", "0x10")["pairs"], 2, "{reply}");
     // 0x7fffffff to 0x80000000 is one more at 32 bits.
     assert_eq!(row("immediate", "0x1")["old_from"], "0x7fffffff", "{reply}");
-    assert_eq!(reply["total"], 3, "{reply}");
+    // Two pairs are too few to say that the member moved: they are listed for
+    // the offset that each has alone, too.
+    let (one_sided, shifts): (Vec<&Value>, Vec<&Value>) =
+        rows.iter().partition(|row| row["kind"] == "one_sided");
+    assert_eq!(shifts.len(), 3, "{reply}");
+    assert_eq!(one_sided.len(), 1, "{reply}");
+    assert_eq!(one_sided[0]["pairs"], 2, "{reply}");
+    assert_eq!(
+        one_sided[0]["new_only"],
+        json!({"member_offsets": ["0x88"]}),
+        "{reply}"
+    );
     // `a - b` to `b - a` changes only registers: read, in no row, counted.
     assert_eq!(reply["operand_pairs_read"], 8, "{reply}");
     assert_eq!(reply["operand_pairs_unexplained"], 1, "{reply}");
@@ -4962,6 +4973,113 @@ fn every_shift_is_listed_and_paged_and_immediates_read_at_their_width() {
     assert_eq!(sixteen["old_from"], "-0x8", "{sixteen}");
 }
 
+/// The names of the old functions of a row's examples.
+fn examples_of(row: &Value) -> Vec<&str> {
+    let examples = row["examples"].as_array();
+    examples
+        .unwrap_or_else(|| panic!("{row}"))
+        .iter()
+        .map(|example| example["old"]["name"].as_str().unwrap_or("-"))
+        .collect()
+}
+
+#[test]
+fn a_slot_or_member_only_one_function_uses_is_told_from_what_moved_and_was_inlined() {
+    let scratch = Scratch::new("bindiff-data-one-sided");
+    for (at, (old, new)) in [
+        ("one_sided_base.so", "one_sided_new.so"),
+        ("one_sided_s_base.so", "one_sided_s_new.so"),
+        ("one_sided_base.dll", "one_sided_new.dll"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = scratch.0.join(format!("store{at}"));
+        let (base, next) = (fixture(old), fixture(new));
+        let reply = zword(&store, &["diff", &base, &next, "--view", "shifts"]);
+        let rows = reply["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
+        let one_sided = |likely: Value| -> Vec<&Value> {
+            rows.iter()
+                .filter(|row| row["kind"] == "one_sided" && row["likely"] == likely)
+                .collect()
+        };
+        // v1 (slot 1) to v3 (slot 4 in the new build), c (0x18) to e (0x30
+        // there): no virtual function or member that was added moves these.
+        let open = one_sided(Value::Null);
+        let of = |name: &str| open.iter().find(|row| examples_of(row) == [name]);
+        let slot = of("other_slot").unwrap_or_else(|| panic!("{old}: {reply}"));
+        assert_eq!(slot["old_only"], json!({"call_slots": ["0x8"]}), "{slot}");
+        assert_eq!(slot["new_only"], json!({"call_slots": ["0x20"]}), "{slot}");
+        let member = of("other_member").unwrap_or_else(|| panic!("{old}: {reply}"));
+        let offsets = |offset: &str| json!({ "member_offsets": [offset] });
+        assert_eq!(member["old_only"], offsets("0x18"), "{member}");
+        assert_eq!(member["new_only"], offsets("0x30"), "{member}");
+        // v0 to the function added behind it is as far as the others moved.
+        // The tables of the class say that v0 stayed; where they name no
+        // class (built without type information) the move is listed as one
+        // that few pairs make.
+        if old.ends_with(".so") {
+            let slot = of("new_slot").unwrap_or_else(|| panic!("{old}: {reply}"));
+            assert_eq!(slot["old_only"], json!({"call_slots": ["0x0"]}), "{slot}");
+            assert_eq!(slot["new_only"], json!({"call_slots": ["0x8"]}), "{slot}");
+            assert_eq!(open.len(), 3, "{old}: {reply}");
+        } else {
+            let moved = rows
+                .iter()
+                .find(|row| row["kind"] == "call_slot" && row["delta"] == "0x8")
+                .unwrap_or_else(|| panic!("{old}: {reply}"));
+            let few = moved["moved_in_few_pairs"].to_string();
+            assert!(few.contains("0x0 to 0x8 in 0x"), "{moved}");
+            assert_eq!(open.len(), 2, "{old}: {reply}");
+        }
+        // The code of helper is in the one function that called it. It
+        // reads the three numbers behind 0x120 bytes.
+        let inlined = one_sided(json!("inlined"));
+        assert_eq!(inlined.len(), 1, "{old}: {reply}");
+        assert_eq!(examples_of(inlined[0]), ["inlines"], "{old}: {reply}");
+        assert_eq!(
+            inlined[0]["new_only"],
+            json!({"member_offsets": ["0x120", "0x124", "0x128"]}),
+            "{old}: {reply}"
+        );
+        assert!(inlined[0]["old_only"].is_null(), "{old}: {reply}");
+        assert_eq!(inlined[0]["callees"].as_array().map(Vec::len), Some(1));
+        // Other registers and another order are no difference, and what the
+        // added function and member moved is none to read.
+        // Nor is a slot whose function waits in the frame for its argument.
+        let named = |row: &&Value| {
+            let examples = examples_of(row);
+            examples.contains(&"registers") || examples.contains(&"kept")
+        };
+        assert!(!open.iter().chain(&inlined).any(named), "{old}: {reply}");
+        let counts = &reply["one_sided"];
+        assert_eq!(counts["unexplained"], open.len(), "{old}: {counts}");
+        assert_eq!(counts["inlined"], 1, "{old}: {counts}");
+        assert_eq!(counts["pairs_not_read"], 0, "{old}: {counts}");
+        // The row of one function is found by its name; what moved is known
+        // from the others, which the filter leaves out.
+        for (name, rows) in [("other_slot", 1), ("call_4", 0)] {
+            let by_name = [
+                "diff",
+                &base,
+                &next,
+                "--view",
+                "shifts",
+                "--name-contains",
+                name,
+            ];
+            let reply = zword(&store, &by_name);
+            let open = reply["rows"].as_array().map(|rows| {
+                let open = |row: &&Value| row["kind"] == "one_sided" && row["likely"].is_null();
+                rows.iter().filter(open).count()
+            });
+            assert_eq!(open, Some(rows), "{old} {name}: {reply}");
+        }
+    }
+}
+
 #[test]
 fn one_member_added_to_a_structure_is_one_shift_over_every_reader() {
     let scratch = Scratch::new("bindiff-data-shifts");
@@ -5027,7 +5145,11 @@ fn a_shift_inside_a_cold_part_is_the_same_shift_as_in_its_owners_code() {
     let store = scratch.0.join("store");
     let (base, field) = (fixture("coldshift_base.so"), fixture("coldshift_field.so"));
     let reply = zword(&store, &["diff", &base, &field, "--view", "shifts"]);
-    let top = &reply["rows"][0];
+    let rows = reply["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let top = rows.iter().find(|row| row["kind"] != "one_sided");
+    let top = top.unwrap_or_else(|| panic!("{reply}"));
     assert_eq!(top["kind"], "member_offset", "{reply}");
     assert_eq!(top["delta"], "0x8", "{reply}");
     assert_eq!(top["pairs"], 2, "{reply}");

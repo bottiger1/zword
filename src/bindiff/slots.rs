@@ -367,6 +367,14 @@ impl<'a> Slots<'a> {
         (!added.is_empty()).then(|| self.json(&added))
     }
 
+    /// Whether the tables of some class say that what was in the slot `from`
+    /// is in `to`.
+    pub fn is_move(&self, from: i64, to: i64) -> bool {
+        self.added
+            .iter()
+            .any(|added| added.moved.get(&from) == Some(&to))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.added.is_empty()
     }
