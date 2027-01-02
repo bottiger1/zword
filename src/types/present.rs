@@ -445,6 +445,9 @@ pub struct Applied {
     declares: bool,
     /// The header shows the prototype; the return type of it.
     prototype: (bool, bool),
+    /// The function returns nothing by the prototype or return type shown: its
+    /// `return`s have no value ([`Context::no_result`]).
+    hands_nothing: bool,
     /// How the whole function names globals and functions.
     naming: globals::Naming,
     /// The pointer types the variables of the text are declared with.
@@ -2126,6 +2129,7 @@ fn apply_under(
             counted: BTreeMap::new(),
             declares: false,
             prototype: (false, false),
+            hands_nothing: false,
             naming: globals::Naming::default(),
             declared: context.declared_pointers(),
             offered: travelled.solved.offered.clone(),
@@ -2363,10 +2367,9 @@ fn apply_under(
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.enum_return(line, returned.as_ref(), edits);
     }
-    if (header_done || return_shown)
-        && let Some((_, sig, _)) = &signature
-        && matches!(sig.ret, None | Some(Ty::Void))
-    {
+    let hands_nothing = (header_done || return_shown)
+        && (signature.as_ref()).is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)));
+    if hands_nothing && let Some((_, sig, _)) = &signature {
         let known = context.gives_nothing(sig);
         for (index, (line, edits)) in lines.iter().zip(&mut edits).enumerate() {
             let nothing = known
@@ -2770,6 +2773,7 @@ fn apply_under(
         counted: context.counts_declared.take().settled(lines),
         declares,
         prototype,
+        hands_nothing,
         naming,
         declared: context.declared_pointers(),
         offered: travelled.solved.offered.clone(),

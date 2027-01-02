@@ -2170,6 +2170,62 @@ fn a_parameter_const_in_one_place_only_is_named_and_typed() {
     }
 }
 
+/// `typed_left`: `hand_on` has three pointers and a number in RAX one after
+/// another. MSVC leaves no line for a variable of each: the text is then the one
+/// without them, whole and with every value.
+#[test]
+fn values_without_a_line_to_be_declared_in_stay_one_variable() {
+    let scratch = fixtures::Scratch::new("types-handed");
+    let [msvc, _] = both_images_as(&scratch.0, "left", true);
+    let text = msvc("hand_on");
+    for line in [
+        "uint64_t v1 = d->item;",
+        "if (((struct Item *)v1)->kind == 0) return;",
+        "v1 = d->van;",
+        "if (((struct Van *)v1)->seats == 0) return;",
+        "v1 = crate->serial;",
+    ] {
+        assert!(text.contains(line), "{line}:\n{text}");
+    }
+}
+
+/// `typed_left`: a function returning nothing has `RAX` as the last call or
+/// load left it, which the stored text returns. No caller reads it: a pointer
+/// that was in the register before is a variable of its type. Where the
+/// function returns the register, or a later line reads either value, it is
+/// one number.
+#[test]
+fn what_a_function_returning_nothing_leaves_in_rax_is_no_value_of_a_variable() {
+    let scratch = fixtures::Scratch::new("types-left");
+    let [msvc, _] = both_images_as(&scratch.0, "left", true);
+    let first = msvc("weigh_first");
+    assert!(first.contains("struct Parcel *v1 = first(n);"), "{first}");
+    assert!(first.contains("v1->weight = n;"), "{first}");
+    assert!(first.contains("wall_clock->now"), "{first}");
+    let decay = msvc("decay");
+    assert!(decay.contains("wall_clock->now"), "{decay}");
+    assert!(!decay.contains("(struct Clock *)"), "{decay}");
+    let third = msvc("restock");
+    assert!(third.contains("struct Parcel *v"), "{third}");
+    assert!(third.contains("->marks;"), "{third}");
+    assert!(third.contains("\n    count_up("), "{third}");
+    for (name, last) in [
+        ("weigh_and_tell", "return v1;"),
+        ("mark_or_count", "v1 >> 3"),
+    ] {
+        let text = msvc(name);
+        assert!(text.contains("uint64_t v1 = "), "{name}:\n{text}");
+        assert!(text.contains(last), "{name}:\n{text}");
+    }
+    // A number in XMM0 the text does not show is missing, not left out.
+    for (name, returns) in [("weigh_on", "float"), ("limit_on", "double")] {
+        let text = msvc(name);
+        assert!(text.contains(&format!("{returns} ")), "{name}:\n{text}");
+        assert_eq!(text.matches("return /*?*/;").count(), 3, "{name}:\n{text}");
+        assert!(!text.contains("return;"), "{name}:\n{text}");
+    }
+}
+
 /// `typed_kept`: memory a function returns as `void *` is what the member it
 /// is stored to says, also where two calls give the one variable. A `void *`
 /// member, one of a union, a value that is a number too and a store on one
