@@ -49,7 +49,7 @@ use crate::{
 
 use super::abi::{AbiId, AssignStatus, Place};
 use super::address_constants::{AddressModel, ELF_HEADER, Header};
-use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
+use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype, UnsetArguments};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
 
@@ -2610,6 +2610,22 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()
             .map_or(0, |reads| reads.left_alone(address, convention, import))
+    }
+
+    fn unset_arguments(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> UnsetArguments {
+        let import = |address: u64| self.import_kind(address, &keeps_registers);
+        if import(address).is_some() {
+            return UnsetArguments::default();
+        }
+        self.reads
+            .as_ref()
+            .map_or(UnsetArguments::default(), |reads| {
+                reads.unset_arguments(address, convention, import)
+            })
     }
 
     fn argument_uses(

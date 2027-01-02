@@ -4279,6 +4279,9 @@ fn is_zero(value: &u8) -> bool {
     *value == 0
 }
 
+#[path = "unset_arguments.rs"]
+pub(super) mod unset_arguments;
+
 #[cfg(test)]
 #[path = "return_uses_tests.rs"]
 mod tests;
