@@ -1775,7 +1775,9 @@ fn a_name_given_to_a_slot_function_names_the_virtual_call() {
     );
     // Still the indirect call the code makes: a Puppy's may be another.
     assert!(
-        line(&[]).ends_with("(**(uint64_t*)(d->vt + 0x10))(?);  // virtual: dog_sound"),
+        line(&[]).ends_with(
+            "(**(uint64_t*)(d->vt + 0x10))(/*?*/ d, ?) /* arguments inferred */;  // virtual: dog_sound"
+        ),
         "{}",
         line(&[])
     );
