@@ -2170,6 +2170,133 @@ fn a_parameter_const_in_one_place_only_is_named_and_typed() {
     }
 }
 
+/// `typed_local`: the function fills its `struct Search s;` by a call and
+/// reads pointers from it. The debug information says where `s` is in the
+/// frame, so a variable that gets `s.parcel` is a `struct Parcel *`. A member
+/// of a union and a number say no type.
+#[test]
+fn a_pointer_read_from_a_variable_in_the_frame_has_its_type() {
+    let scratch = fixtures::Scratch::new("types-local");
+    let [msvc, gcc] = both_images_as(&scratch.0, "local", true);
+    for text in [&msvc, &gcc] {
+        for (name, kind, members) in [
+            ("weigh_found", " = s.parcel;", ["->weight", "->marks"]),
+            ("weigh_all", " = s.parcel;", ["->weight", "->next"]),
+            ("read_plate", " = s.van;", ["->seats", "->plate"]),
+        ] {
+            let text = text(name);
+            let of = if name == "read_plate" {
+                "struct Van *"
+            } else {
+                "struct Parcel *"
+            };
+            let gets = text.lines().find(|line| line.ends_with(kind));
+            assert!(
+                gets.is_some_and(|line| line.trim_start().starts_with(of)),
+                "{name}:\n{text}"
+            );
+            for member in members {
+                assert!(text.contains(member), "{name} {member}:\n{text}");
+            }
+            assert!(!text.contains("field_"), "{name}:\n{text}");
+        }
+        for name in ["weigh_either", "stamp_of"] {
+            let text = text(name);
+            for of in ["struct Parcel *", "struct Van *"] {
+                assert!(!text.contains(of), "{name}:\n{text}");
+            }
+        }
+    }
+}
+
+/// `typed_local`: an object without a name (`Hire(i).get()`) lies in the place of
+/// the variable `s`, after its use in the same round of a loop (MSVC) or before
+/// it (g++), and no debug information tells. What is read from there is no
+/// `struct Parcel *`, whose members would be `->weight` and `->marks`: the source
+/// has each of them as often as it says here. `hire` is given the object as
+/// what it is, and the other is filled by stores and given to a `const void *`.
+#[test]
+fn an_object_in_the_place_of_a_variable_has_not_the_type_of_its_members() {
+    let scratch = fixtures::Scratch::new("types-place");
+    let [msvc, gcc] = both_images_as(&scratch.0, "local", true);
+    let mut wrong = Vec::new();
+    for (image, text) in [("msvc", &msvc), ("g++", &gcc)] {
+        for (name, weights, marks) in [
+            ("weigh_then_hire", 1, 0),
+            ("weigh_then_lend", 1, 0),
+            ("weigh_after_hire", 1, 1),
+            ("weigh_after_lend", 1, 1),
+            ("weigh_either_way", 0, 0),
+        ] {
+            let text = text(name);
+            if text.matches("->weight").count() > weights || text.matches("->marks").count() > marks
+            {
+                wrong.push(format!("{image} {name}:\n{text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Behind `find` it is the variable again (MSVC's text has no type for bytes
+    // both callees are given).
+    let text = gcc("weigh_after_hire");
+    let found = text.split_once("find(").map(|(_, rest)| rest);
+    assert!(
+        found.is_some_and(|rest| rest.contains("struct Parcel *v")
+            && rest.contains("->weight")
+            && rest.contains("->marks")),
+        "{text}"
+    );
+}
+
+/// `typed_local`: `hand_on` has three pointers and a number in RAX one after
+/// another. MSVC leaves no line for a variable of each: the text is then the one
+/// without them, whole and with every value.
+#[test]
+fn values_without_a_line_to_be_declared_in_stay_one_variable() {
+    let scratch = fixtures::Scratch::new("types-handed");
+    let [msvc, _] = both_images_as(&scratch.0, "local", true);
+    let text = msvc("hand_on");
+    for line in [
+        "uint64_t v1 = d->item;",
+        "if (((struct Item *)v1)->kind == 0) return;",
+        "v1 = d->van;",
+        "if (((struct Van *)v1)->seats == 0) return;",
+        "v1 = crate->serial;",
+    ] {
+        assert!(text.contains(line), "{line}:\n{text}");
+    }
+}
+
+/// `typed_local`: a function returning nothing has `RAX` as the last call or
+/// load left it, which the stored text returns. No caller reads it: a pointer
+/// that was in the register before is a variable of its type. Where the
+/// function returns the register, or a later line reads either value, it is
+/// one number.
+#[test]
+fn what_a_function_returning_nothing_leaves_in_rax_is_no_value_of_a_variable() {
+    let scratch = fixtures::Scratch::new("types-left");
+    let [msvc, _] = both_images_as(&scratch.0, "local", true);
+    let first = msvc("weigh_first");
+    assert!(first.contains("struct Parcel *v1 = first(n);"), "{first}");
+    assert!(first.contains("v1->weight = n;"), "{first}");
+    assert!(first.contains("wall_clock->now"), "{first}");
+    let decay = msvc("decay");
+    assert!(decay.contains("wall_clock->now"), "{decay}");
+    assert!(!decay.contains("(struct Clock *)"), "{decay}");
+    let third = msvc("restock");
+    assert!(third.contains("struct Parcel *v"), "{third}");
+    assert!(third.contains("->marks;"), "{third}");
+    assert!(third.contains("\n    count_up("), "{third}");
+    for (name, last) in [
+        ("weigh_and_tell", "return v1;"),
+        ("mark_or_count", "v1 >> 3"),
+    ] {
+        let text = msvc(name);
+        assert!(text.contains("uint64_t v1 = "), "{name}:\n{text}");
+        assert!(text.contains(last), "{name}:\n{text}");
+    }
+}
+
 /// `typed_kept`: memory a function returns as `void *` is what the member it
 /// is stored to says, also where two calls give the one variable. A `void *`
 /// member, one of a union, a value that is a number too and a store on one

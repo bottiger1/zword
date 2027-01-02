@@ -1934,6 +1934,26 @@ fn apply_under(
             _ => None,
         })
         .collect();
+    if let Some(neighbours) = neighbours {
+        for line in lines.iter().chain(function) {
+            for token in &line.tokens {
+                if let (
+                    TokenKind::Function | TokenKind::Import,
+                    Some(EntityRef::Address { address }),
+                ) = (token.kind, token.entity)
+                    && !context.bound_callees.contains_key(&address)
+                    && flow::Stated::signature(&context, address).is_none()
+                    && let Some(definition) = neighbours.bound(address)
+                    && line
+                        .text
+                        .get(token.start as usize..token.start as usize + usize::from(token.len))
+                        .is_some_and(|symbol| context.names_definition(symbol, definition))
+                {
+                    context.bound_callees.insert(address, definition);
+                }
+            }
+        }
+    }
     // Nothing travels from a set that types no function, variable or
     // global.
     let sources = [store::SIGNATURE, store::VARIABLE, store::GLOBAL]
@@ -2026,26 +2046,6 @@ fn apply_under(
             .collect();
     }
     context.type_parked();
-    if let Some(neighbours) = neighbours {
-        for line in lines {
-            for token in &line.tokens {
-                if let (
-                    TokenKind::Function | TokenKind::Import,
-                    Some(EntityRef::Address { address }),
-                ) = (token.kind, token.entity)
-                    && !context.bound_callees.contains_key(&address)
-                    && flow::Stated::signature(&context, address).is_none()
-                    && let Some(definition) = neighbours.bound(address)
-                    && line
-                        .text
-                        .get(token.start as usize..token.start as usize + usize::from(token.len))
-                        .is_some_and(|symbol| context.names_definition(symbol, definition))
-                {
-                    context.bound_callees.insert(address, definition);
-                }
-            }
-        }
-    }
     for (at, line) in lines.iter().enumerate() {
         if line.text.ends_with(") {")
             || line.text.starts_with("//")
@@ -12748,6 +12748,40 @@ impl flow::Stated for Context<'_> {
     fn several_global(&self, address: u64) -> bool {
         self.typed_global(address)
             .is_some_and(|(start, ty)| self.several_pointers(&ty, address - start))
+    }
+
+    fn local(&mut self, entry: u64, word: i64) -> Option<(Ty, String)> {
+        self.local_at(entry, word)
+    }
+
+    fn local_given(
+        &mut self,
+        entry: u64,
+        word: i64,
+        at: i64,
+        taken: Option<&Ty>,
+    ) -> super::frame_writers::Says {
+        self.local_after(entry, word, at, taken)
+    }
+
+    fn stated_argument(&self, callee: u64, index: usize) -> Option<Ty> {
+        // Of functions folded into one the debug information has one prototype.
+        (!self.folded(callee))
+            .then(|| self.argument_of(&self.callee_signature(callee)?, index))
+            .flatten()
+    }
+
+    fn virtual_argument(&self, pointer: &Ty, offset: i64, index: usize) -> Option<Ty> {
+        let mut signature = self.virtual_function(pointer, offset)?;
+        // A PDB has no name for the object.
+        if let Some((name, _)) = signature.params.first_mut() {
+            *name = "this".to_owned();
+        }
+        self.argument_of(&signature, index)
+    }
+
+    fn local_table(&self, word: i64) -> Option<i64> {
+        Context::local_table(self, word)
     }
 
     fn to_function(&self, ty: &Ty) -> bool {

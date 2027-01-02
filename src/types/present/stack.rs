@@ -8,6 +8,7 @@
 use super::*;
 use crate::decompile::stack_arguments::{Kind, Received};
 use crate::decompile::stack_types::{ObjectType, Pointee, Scalar, Taken};
+use crate::types::frame_writers::Says;
 use std::collections::BTreeMap;
 
 /// The largest object typed, in bytes, and the most members of one.
@@ -153,6 +154,160 @@ impl Context<'_> {
             out.insert(offset, received);
         }
         out
+    }
+
+    /// The type and name of the 8 bytes at `word` from the stack pointer at the
+    /// entry of the function at `entry`, where the one variable the debug
+    /// information places in any of them is there, or a member of it that is
+    /// no union's.
+    pub(super) fn local_at(&mut self, entry: u64, word: i64) -> Option<(Ty, String)> {
+        if entry != self.entry {
+            return None;
+        }
+        let end = word.checked_add(8)?;
+        let mut holding = self.slots.iter().filter(|&(&start, var)| {
+            start < end
+                && (self.size_of(&var.ty))
+                    .and_then(|size| start.checked_add_unsigned(size))
+                    .is_none_or(|past| word < past)
+        });
+        let (&start, var) = holding.next()?;
+        if holding.next().is_some() || self.shared_slots.contains(&start) {
+            return None;
+        }
+        let ty = var.ty.clone();
+        let name = var.name.clone().unwrap_or_default();
+        let at = u64::try_from(word - start).ok()?;
+        let pointer = Ty::Pointer {
+            to: Box::new(ty.clone()),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        if at.checked_add(8)? > self.size_of(&ty)?
+            || flow::Stated::shared(self, &pointer, word - start, 8)
+        {
+            return None;
+        }
+        let (ty, member) = self.member_type(&ty, word - start, 8)?;
+        // The text reads the elements of a table of pointers as addresses: a
+        // variable of its type would have a conversion at each of them.
+        if let Ty::Pointer { to, .. } = self.strip(&ty)
+            && matches!(self.strip(&to), Ty::Pointer { .. })
+        {
+            return None;
+        }
+        Some(
+            if at == 0 && matches!(self.strip(&ty), Ty::Pointer { .. }) && member == "[0]" {
+                (ty, name)
+            } else {
+                (ty, format!("{name}.{member}"))
+            },
+        )
+    }
+
+    /// What a callee does to the word [`Context::local_at`] tells the type of
+    /// that takes the address at `at` as a pointer of type `taken`. It fills an
+    /// object that has the word with what the object has there. One that ends
+    /// before the word, or starts behind it, it fills alone; but in the bytes
+    /// of the variable itself that has to be a part of the variable.
+    pub(super) fn local_after(
+        &mut self,
+        entry: u64,
+        word: i64,
+        at: i64,
+        taken: Option<&Ty>,
+    ) -> Says {
+        let (Some((ty, _)), Some((&start, var))) = (
+            self.local_at(entry, word),
+            self.slots.range(..=word).next_back(),
+        ) else {
+            return Says::Other;
+        };
+        let whole = var.ty.clone();
+        let end = (self.size_of(&whole)).and_then(|size| start.checked_add_unsigned(size));
+        if end.is_none_or(|end| at >= end) {
+            return Says::Nothing;
+        }
+        let Some(Ty::Pointer { to, reference, .. }) = taken.map(|taken| self.strip(taken)) else {
+            return Says::Other;
+        };
+        let to = self.strip(&to);
+        let Some(size) = self.size_of(&to).filter(|&size| size > 0) else {
+            return Says::Other;
+        };
+        let pointer_size = self.abi.pointer_size;
+        let pointer = |to: &Ty| Ty::Pointer {
+            to: Box::new(to.clone()),
+            size: pointer_size,
+            reference: false,
+        };
+        if at <= word && at.saturating_add_unsigned(size) > word {
+            let there = (!flow::Stated::shared(self, &pointer(&to), word - at, 8))
+                .then(|| self.member_type(&to, word - at, 8))
+                .flatten();
+            return match there {
+                Some((there, _)) if flow::Stated::same(self, &there, &ty) => {
+                    Says::Leaves { null: false }
+                }
+                _ => Says::Other,
+            };
+        }
+        let alone = if at < start {
+            // Of a pointer to a number nothing says how many there are.
+            reference || self.aggregate(&to).is_some()
+        } else {
+            at == start && flow::Stated::begins(self, &pointer(&whole), &pointer(&to))
+                || (self.member_type(&whole, at - start, size)).is_some_and(|(part, _)| {
+                    self.canonical(&self.strip(&part), 0) == self.canonical(&to, 0)
+                })
+        };
+        if !alone {
+            Says::Other
+        } else if at != start && flow::Stated::has_virtual(self, &pointer(&to), 0) {
+            Says::Alone
+        } else {
+            Says::Nothing
+        }
+    }
+
+    /// Whether the variable with the word [`Context::local_at`] tells the type
+    /// of begins with the address of its class's table, and where it begins:
+    /// what is stored there makes an object anew.
+    pub(super) fn local_table(&self, word: i64) -> Option<i64> {
+        let (&start, var) = self.slots.range(..=word).next_back()?;
+        let pointer = Ty::Pointer {
+            to: Box::new(var.ty.clone()),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        (start < word && flow::Stated::has_virtual(self, &pointer, 0)).then_some(start)
+    }
+
+    /// The pointer `signature` says that argument `index` of the text is: a
+    /// parameter, or the place of a result returned in memory.
+    pub(super) fn argument_of(&self, signature: &Signature, index: usize) -> Option<Ty> {
+        let pointer = |to: Ty| Ty::Pointer {
+            to: Box::new(to),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        if self.hidden_return(signature).ok()? == Some(index) {
+            return signature.ret.clone().map(pointer);
+        }
+        let at = (0..signature.params.len())
+            .find(|&at| self.printed_position(signature, at) == Some(index))?;
+        let ty = signature.params[at].1.clone();
+        match self.strip(&ty) {
+            Ty::Pointer { .. } => Some(ty),
+            // Microsoft x64 passes the address of a copy.
+            Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                ..
+            } if self.abi.name == "win64" && !matches!(self.size_of(&ty), Some(1 | 2 | 4 | 8)) => {
+                Some(pointer(ty))
+            }
+            _ => None,
+        }
     }
 
     /// The types of the stack objects whose addresses the calls of the

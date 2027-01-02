@@ -27,7 +27,7 @@ const MAX_STEPS: usize = 1 << 20;
 
 /// What a line does with the frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Seen {
+pub(super) enum Seen {
     /// Reads `bytes` at an offset from the stack pointer at entry.
     Read { at: i64, bytes: i64 },
     /// Writes them, as the whole statement.
@@ -46,7 +46,7 @@ fn word(c: char) -> bool {
 
 /// The places `code` names the stack pointer, each with the bytes of the
 /// whole expression where it is an access.
-fn seen(code: &str) -> Vec<(std::ops::Range<usize>, Seen)> {
+pub(super) fn seen(code: &str) -> Vec<(std::ops::Range<usize>, Seen)> {
     let mut found = Vec::new();
     for (at, name) in code.match_indices("rsp") {
         let end = at + name.len();

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::super::frame_writers::Says;
 use super::{
     Body, Kept, Life, MAX_DEPTH, Mode, Propagator, Returned, Sink, Stated, Text, World, Write, life,
 };
@@ -185,6 +186,8 @@ struct Types {
     puppy_slots: Vec<i64>,
     /// A constructor returns its object.
     returns_this: bool,
+    /// What the variables in the frame are, by their offsets.
+    frame: HashMap<i64, Ty>,
 }
 
 impl Types {
@@ -310,6 +313,32 @@ impl Stated for Types {
 
     fn global(&self, address: u64) -> Option<Ty> {
         self.globals.get(&address).cloned()
+    }
+
+    fn local(&mut self, _: u64, word: i64) -> Option<(Ty, String)> {
+        let ty = self.frame.get(&word)?.clone();
+        Some((ty, "spot".into()))
+    }
+
+    /// A `Spot` has the word 8 bytes behind its start. A `Puppy` below it ends
+    /// before it, and a class derived from it may not.
+    fn local_given(&mut self, _: u64, word: i64, at: i64, taken: Option<&Ty>) -> Says {
+        match taken {
+            Some(taken) if at + 8 == word && *taken == named("Spot") => {
+                Says::Leaves { null: false }
+            }
+            Some(taken) if at + 8 < word && *taken == named("Puppy") => Says::Alone,
+            _ => Says::Other,
+        }
+    }
+
+    /// A `Spot` begins with a table where a `Puppy` has one.
+    fn local_table(&self, word: i64) -> Option<i64> {
+        (!self.puppy_slots.is_empty()).then_some(word - 8)
+    }
+
+    fn stated_argument(&self, callee: u64, index: usize) -> Option<Ty> {
+        Some(self.signatures.get(&callee)?.params.get(index)?.1.clone())
     }
 }
 
@@ -1191,6 +1220,134 @@ fn a_pointer_kept_in_the_frame_has_its_type_when_read_back() {
     assert_eq!(found("0"), dogs);
     assert_eq!(found("rsi"), Vec::new());
     assert_eq!(found("rsi + 1"), Vec::new());
+}
+
+/// A `Dog *` in a variable in the frame types what is read from it where, on
+/// every way, the last that may have written there is given the variable
+/// (`sub_700`) or stores a `Dog *`: not before that, and not behind a callee
+/// that takes another object there or is not known to take one (`sub_800`). What
+/// else the function says of the value goes before it.
+#[test]
+fn a_variable_in_the_frame_types_what_is_read_where_it_was_last_written() {
+    let found = |spot: Option<Ty>, lines: &[&str]| {
+        let signed = [named("Cat"), named("Dog"), int()];
+        let mut types = takers().sign(0x1000, None, &signed);
+        types = types.sign(0x700, None, &[named("Spot")]);
+        types.frame.extend(spot.map(|ty| (-0x20, ty)));
+        let mut text = vec!["void sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {"];
+        text.extend(lines);
+        text.push("}");
+        solved_lines(Graph::default(), &mut types, &text)
+    };
+    let dog = || Some(named("Dog"));
+    let v1 = |ty| vec![("v1".to_owned(), named(ty))];
+    let read = "    uint64_t v1 = *(uint64_t*)(rsp - 0x20);";
+    let used = "    *(uint32_t*)(v1 + 8) = 1;";
+    let fills = "    sub_700(rsp - 0x28);";
+    let other = "    sub_800(rsp - 0x28);";
+    assert_eq!(found(None, &[fills, read, used]), []);
+    assert_eq!(found(dog(), &[fills, read, used]), v1("Dog"));
+    assert_eq!(found(dog(), &[read, fills, used]), []);
+    assert_eq!(found(dog(), &[fills, other, read, used]), []);
+    assert_eq!(found(dog(), &[other, fills, read, used]), v1("Dog"));
+    // Each way has to have one.
+    let way = |line| ["    if (rdx != 0) {", line, "    }"];
+    let [open, inner, close] = way("        sub_700(rsp - 0x28);");
+    assert_eq!(found(dog(), &[open, inner, close, read, used]), []);
+    assert_eq!(
+        found(dog(), &[fills, open, inner, close, read, used]),
+        v1("Dog")
+    );
+    let [open, inner, close] = way("        sub_800(rsp - 0x28);");
+    assert_eq!(found(dog(), &[fills, open, inner, close, read, used]), []);
+    let maybe = "    uint64_t v2 = rdx != 0 && sub_700(rsp - 0x28);";
+    assert_eq!(found(dog(), &[maybe, read, used]), []);
+    // A marked argument is one where the prototype has it.
+    let marked = "    sub_700(/*?*/ rsp - 0x28);";
+    assert_eq!(found(dog(), &[marked, read, used]), v1("Dog"));
+    // Stores: of a value that is one, of null, and of anything else.
+    let dogs = "    *(uint64_t*)(rsp - 0x20) = rsi;";
+    let cats = "    *(uint64_t*)(rsp - 0x20) = rdi;";
+    let null = "    *(uint64_t*)(rsp - 0x20) = 0;";
+    let number = "    *(uint64_t*)(rsp - 0x20) = rdx;";
+    let part = "    *(uint32_t*)(rsp - 0x1c) = 1;";
+    assert_eq!(found(dog(), &[fills, dogs, read, used]), v1("Dog"));
+    assert_eq!(found(dog(), &[fills, cats, read, used]), []);
+    assert_eq!(found(dog(), &[fills, number, read, used]), []);
+    assert_eq!(found(dog(), &[fills, part, read, used]), []);
+    assert_eq!(found(dog(), &[fills, null, read, used]), []);
+    let [open, inner, close] = way("        *(uint64_t*)(rsp - 0x20) = 0;");
+    assert_eq!(
+        found(dog(), &[fills, open, inner, close, read, used]),
+        v1("Dog")
+    );
+    // An address that is kept, and one that is not a constant.
+    let kept = "    *(uint64_t*)(rdx + 8) = rsp - 0x28;";
+    assert_eq!(found(dog(), &[kept, fills, read, used]), []);
+    let computed = "    *(uint64_t*)(rsp + rdx * 8 - 0x80) = 0;";
+    assert_eq!(found(dog(), &[computed, fills, read, used]), []);
+    // The source converted it.
+    assert_eq!(
+        found(dog(), &[fills, read, "    sub_100(v1);", used]),
+        v1("Dog")
+    );
+    assert_eq!(
+        found(None, &[fills, read, "    sub_200(v1);", used]),
+        v1("Cat")
+    );
+    assert_eq!(
+        found(dog(), &[fills, read, "    sub_200(v1);", used]),
+        v1("Cat")
+    );
+}
+
+/// What is written there otherwise: bytes set to zero, the table of a class at
+/// the start of the variable (another object is made there), and an object below
+/// it taken as a class with virtual functions. Those may write past that class,
+/// so each object made there has to be known by its constructor (`sub_600`) or
+/// the table stored in it.
+#[test]
+fn a_word_in_the_frame_may_be_written_by_what_lies_in_or_below_its_variable() {
+    let found = |tabled: bool, lines: &[&str]| {
+        let signed = [named("Cat"), named("Dog"), int()];
+        let mut types = takers().sign(0x1000, None, &signed);
+        types = types.sign(0x700, None, &[named("Spot")]);
+        types = types.sign(0x600, None, &[named("Puppy")]);
+        types = types.sign(0x900, None, &[named("Puppy")]);
+        types.frame.insert(-0x20, named("Dog"));
+        types.puppy_slots.extend(tabled.then_some(0));
+        let mut text = vec!["void sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {"];
+        text.push("    sub_700(rsp - 0x28);");
+        text.extend(lines);
+        text.push("    uint64_t v1 = *(uint64_t*)(rsp - 0x20);");
+        text.push("    *(uint32_t*)(v1 + 8) = 1;");
+        text.push("}");
+        let graph = Graph {
+            tables: HashMap::from([(0x7000, "Puppy"), (0x7100, "Cat")]),
+            ..Graph::default()
+        };
+        !solved_lines(graph, &mut types, &text).is_empty()
+    };
+    assert!(found(false, &[]));
+    assert!(!found(false, &["    memset(rsp - 0x30, 0, 0x20);"]));
+    assert!(found(false, &["    memset(rsp - 0x40, 0, 0x20);"]));
+    assert!(found(false, &["    memset(rsp - 0x18, 0, 0x20);"]));
+    assert!(!found(false, &["    memset(rsp - 0x40, 0, rdx);"]));
+    let table = "    *(uint64_t*)(rsp - 0x28) = 0x7000;";
+    assert!(found(false, &[table]));
+    assert!(!found(true, &[table]));
+
+    let takes = "    sub_900(rsp - 0x40);";
+    let makes = "    sub_600(rsp - 0x40);";
+    let puppy = "    *(uint64_t*)(rsp - 0x40) = (uint64_t)&g_7000;";
+    let cat = "    *(uint64_t*)(rsp - 0x40) = (uint64_t)&g_7100;";
+    let other = "    *(uint64_t*)(rsp - 0x40) = rdx;";
+    assert!(!found(false, &[takes]));
+    assert!(found(false, &[makes, takes]));
+    assert!(found(false, &[puppy, takes]));
+    assert!(!found(false, &[cat, takes]));
+    assert!(!found(false, &[makes, cat, takes]));
+    assert!(!found(false, &[makes, other, takes]));
 }
 
 /// The variable, the line and the type that holds there.

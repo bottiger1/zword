@@ -76,6 +76,7 @@ use std::sync::Arc;
 
 use super::{
     decides::Flows,
+    frame_writers::{Says, Touch, Touches},
     kept_words, linear,
     model::Ty,
     operand,
@@ -168,8 +169,13 @@ pub(crate) enum Write {
     /// `v += 24;`: changed in place by so much.
     Step(i64),
     /// `v = *(uint64_t*)(rsp - 0x80);`: what one of these of
-    /// [`Body::frame_writes`] wrote there.
-    Frame(Vec<usize>),
+    /// [`Body::frame_writes`] wrote there, where that is known (else none),
+    /// the line, and the word's offset from the stack pointer at entry.
+    Frame {
+        writers: Vec<usize>,
+        line: usize,
+        word: i64,
+    },
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -380,6 +386,11 @@ pub(crate) struct Body {
     pub structs: LocalStructs,
     /// What the text writes to words of the frame, by line.
     pub frame_writes: Vec<(usize, Write)>,
+    /// What the lines do to what is in the frame, where that is read.
+    frame_touches: Option<Touches>,
+    /// The arguments of the calls by the line: where each is in it, the call
+    /// and its place in the list.
+    given: BTreeMap<usize, Vec<super::frame_writers::Given>>,
     /// The writes of variables that read a word of the frame, each with its
     /// line and the word.
     words_read: Vec<(String, usize, (usize, i64))>,
@@ -843,8 +854,17 @@ impl Body {
             body.line(line, pointer_bytes);
         }
         if !lines.iter().any(|line| kept_words::shared(&line.text)) {
+            if let Some(order) = &body.order
+                && !body.words_read.is_empty()
+            {
+                let writes = (body.frame_writes.iter().enumerate())
+                    .map(|(at, &(line, _))| (line, at))
+                    .collect();
+                body.frame_touches = Touches::read(&codes, order, &body.given, &writes);
+            }
             body.find_kept(&codes);
         }
+        body.given = BTreeMap::new();
         body.ranges = Ranges::default();
         body.flows = Flows::default();
         body
@@ -870,7 +890,12 @@ impl Body {
                 && let Some(kept) = lines.iter().map(|line| at.get(line).copied()).collect()
                 && let Some(var) = self.vars.get_mut(&name)
             {
-                var.writes[write] = Write::Frame(kept);
+                let (line, word) = read;
+                var.writes[write] = Write::Frame {
+                    writers: kept,
+                    line,
+                    word,
+                };
                 var.below |= above;
             }
         }
@@ -884,7 +909,10 @@ impl Body {
 
     /// The variables that get what is kept in the frame, by whatever way.
     fn kept(&self) -> std::collections::BTreeSet<String> {
-        self.made_from(|var| (var.writes.iter()).any(|write| matches!(write, Write::Frame(_))))
+        self.made_from(|var| {
+            (var.writes.iter())
+                .any(|write| matches!(write, Write::Frame { writers, .. } if !writers.is_empty()))
+        })
     }
 
     /// The variables `first` says and those that get their value by way of
@@ -908,8 +936,8 @@ impl Body {
                 .filter(|(name, var)| {
                     !below.contains(*name)
                         && var.writes.iter().any(|write| match write {
-                            Write::Frame(writes) => {
-                                (writes.iter()).any(|&at| from(&self.frame_writes[at].1, &below))
+                            Write::Frame { writers, .. } => {
+                                (writers.iter()).any(|&at| from(&self.frame_writes[at].1, &below))
                             }
                             write => from(write, &below),
                         })
@@ -1076,6 +1104,9 @@ impl Body {
                 doubtful |= unsure || &text[range.clone()] == "?";
                 let range = line.uncast(range, pointer_bytes);
                 globals.push(line.address(&range).filter(|_| !unsure));
+                let index = args.len();
+                let arguments = self.given.entry(self.line).or_default();
+                arguments.push((range.clone(), self.calls.len(), index));
                 let lone = line.lone(&range).filter(|&found| line.variable(found));
                 if let Some(found) = lone {
                     events.insert(found, Event::Passed);
@@ -1204,6 +1235,14 @@ impl Body {
                 last.insert(index);
             }
             let word = assigned.filter(|_| write == Write::Value);
+            let write = match word {
+                Some(word) => Write::Frame {
+                    writers: Vec::new(),
+                    line: self.line,
+                    word,
+                },
+                None => write,
+            };
             let var = self.var(&name);
             let at = var.writes.len();
             events.insert(index, Event::Write(at));
@@ -2063,6 +2102,33 @@ pub(crate) trait Facts {
     fn several_global(&self, _address: u64) -> bool {
         false
     }
+    /// What the set states the 8 bytes at `word` from the stack pointer at
+    /// entry to be, and its name: a local variable the debug information
+    /// places there, or a member of one.
+    fn local(&mut self, _word: i64) -> Option<(Ty, String)> {
+        None
+    }
+    /// What a callee does to the word of [`Facts::local`] that takes the
+    /// address at `at` from the stack pointer at entry as a pointer of type
+    /// `taken`, None where that is not known.
+    fn local_given(&mut self, _word: i64, _at: i64, _taken: Option<&Ty>) -> Says {
+        Says::Other
+    }
+    /// The pointer the set states argument `index` of a call of `callee` to
+    /// be, in the order the text has them.
+    fn stated_argument(&self, _callee: u64, _index: usize) -> Option<Ty> {
+        None
+    }
+    /// The same of a call of the virtual function at `offset` in the table of
+    /// what `pointer` points to.
+    fn virtual_argument(&self, _pointer: &Ty, _offset: i64, _index: usize) -> Option<Ty> {
+        None
+    }
+    /// Where the variable with the word of [`Facts::local`] begins, if that is
+    /// with the address of its class's table.
+    fn local_table(&self, _word: i64) -> Option<i64> {
+        None
+    }
     /// Whether the member `name` of type `ty` is a pointer to a function of a
     /// known prototype.
     fn function_pointer(&self, _ty: &Ty, _name: &str) -> bool {
@@ -2168,6 +2234,8 @@ struct Solver<'b, 'f> {
     /// The variables that hold pointers to numbers, while those are looked
     /// for ([`Solved::numbers`]).
     numbers: Option<BTreeMap<String, Fact>>,
+    /// The steps searches of the frame may still take.
+    steps: usize,
 }
 
 /// The types found so far: of whole variables, and of the lines a stronger
@@ -2738,26 +2806,195 @@ impl Solver<'_, '_> {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
-            Write::Frame(writers) => {
-                let mut one: Option<Fact> = None;
-                for &writer in writers {
-                    let (line, write) = &self.body.frame_writes[writer];
-                    match (self.evaluate(write, found, *line), &one) {
-                        (Evaluated::Null, _) => {}
-                        (Evaluated::Typed(fact), None) => one = Some(fact),
-                        (Evaluated::Typed(fact), Some(one))
-                            if self.facts.same(&fact.ty, &one.ty) => {}
-                        _ => return Evaluated::Unknown,
-                    }
+            Write::Frame {
+                writers,
+                line,
+                word,
+            } => match self.kept(writers, found) {
+                Evaluated::Unknown => {
+                    (self.local(*word, *line, found)).map_or(Evaluated::Unknown, Evaluated::Typed)
                 }
-                one.map_or(Evaluated::Null, |fact| {
-                    Evaluated::Typed(fact.then("kept in the frame".to_owned()))
-                })
-            }
+                kept => kept,
+            },
             Write::Null => Evaluated::Null,
             Write::Value | Write::Literal => Evaluated::Unknown,
             Write::Times(_) => Evaluated::Unknown,
             Write::Step(_) | Write::Modified => Evaluated::Modified,
+        }
+    }
+
+    /// What the lines `writers` keep in a word of the frame, where all keep
+    /// the same.
+    fn kept(&mut self, writers: &[usize], found: &Found) -> Evaluated {
+        if writers.is_empty() {
+            return Evaluated::Unknown;
+        }
+        let mut one: Option<Fact> = None;
+        for &writer in writers {
+            let (line, write) = &self.body.frame_writes[writer];
+            match (self.evaluate(write, found, *line), &one) {
+                (Evaluated::Null, _) => {}
+                (Evaluated::Typed(fact), None) => one = Some(fact),
+                (Evaluated::Typed(fact), Some(one)) if self.facts.same(&fact.ty, &one.ty) => {}
+                _ => return Evaluated::Unknown,
+            }
+        }
+        one.map_or(Evaluated::Null, |fact| {
+            Evaluated::Typed(fact.then("kept in the frame".to_owned()))
+        })
+    }
+
+    /// Takes back what the set states of the frame ([`Solver::local`]) where
+    /// anything else known of the variable is of another type: the source
+    /// converted the pointer, so it says nothing of the variable.
+    fn frame_last(
+        &mut self,
+        var: &Evidence,
+        found: &Found,
+        start: Option<&Evaluated>,
+        writes: &mut [Evaluated],
+        sinks: &[Option<Fact>],
+    ) {
+        let mut stated = vec![false; writes.len()];
+        for (at, write) in var.writes.iter().enumerate() {
+            if let Write::Frame { writers, .. } = write {
+                stated[at] = matches!(writes[at], Evaluated::Typed(_))
+                    && matches!(self.kept(writers, found), Evaluated::Unknown);
+            }
+        }
+        if !stated.contains(&true) {
+            return;
+        }
+        let typed = |value: &Evaluated| match value {
+            Evaluated::Typed(fact) => Some(fact.ty.clone()),
+            _ => None,
+        };
+        let mut others: Vec<Ty> = start.and_then(typed).into_iter().collect();
+        others.extend(
+            (writes.iter().zip(&stated))
+                .filter_map(|(write, stated)| (!stated).then(|| typed(write)).flatten()),
+        );
+        others.extend(sinks.iter().flatten().map(|fact| fact.ty.clone()));
+        for (write, stated) in writes.iter_mut().zip(stated) {
+            let against = |ty: Ty| {
+                (others.iter()).any(|other| !self.is_a(other, &ty) && !self.is_a(&ty, other))
+            };
+            if stated && typed(write).is_some_and(against) {
+                *write = Evaluated::Unknown;
+            }
+        }
+    }
+
+    /// The pointer the set states a word of the frame to be that `at` reads: a
+    /// local variable the debug information places there, or a member of one,
+    /// where nothing else can be there ([`super::frame_writers`]).
+    fn local(&mut self, word: i64, at: usize, found: &Found) -> Option<Fact> {
+        let (ty, name) = self.facts.local(word)?;
+        if !self.loaded(&ty, &name) {
+            return None;
+        }
+        let body = self.body;
+        let touches = body.frame_touches.as_ref()?;
+        // From where the address is kept, it may be written through anywhere.
+        let held = touches.all().any(|(_, touch)| {
+            matches!(touch, Touch::Held(at)
+                if self.facts.local_given(word, at, None) != Says::Nothing)
+        });
+        if held {
+            return None;
+        }
+        // An object is made anew where the table of its class is stored.
+        let table = self.facts.local_table(word);
+        let mut left = std::mem::take(&mut self.steps);
+        let there = touches.before(at, &mut left, |line, touch| match touch {
+            Touch::Given { at, call, index } => {
+                let taken = self.given(call, index, found, line);
+                match self.facts.local_given(word, at, taken.as_ref()) {
+                    Says::Alone if self.ends_before(touches, at, word) => Says::Nothing,
+                    says => says,
+                }
+            }
+            Touch::Held(_) => Says::Nothing,
+            Touch::Kept { at, .. } | Touch::Written { at, .. } if Some(at) == table => Says::Other,
+            Touch::Kept { at, .. } | Touch::Zero { at, .. } | Touch::Written { at, .. }
+                if at >= word + 8 =>
+            {
+                Says::Nothing
+            }
+            Touch::Kept { at, .. } if at + 8 <= word => Says::Nothing,
+            Touch::Zero { at, bytes } | Touch::Written { at, bytes }
+                if at.saturating_add(bytes) <= word =>
+            {
+                Says::Nothing
+            }
+            Touch::Kept { at, write } if at == word => {
+                let (line, write) = &self.body.frame_writes[write];
+                match self.evaluate(write, found, *line) {
+                    Evaluated::Null => Says::Leaves { null: true },
+                    Evaluated::Typed(fact) if self.facts.same(&fact.ty, &ty) => {
+                        Says::Leaves { null: false }
+                    }
+                    _ => Says::Other,
+                }
+            }
+            Touch::Zero { at, bytes } if at <= word && at.saturating_add(bytes) >= word + 8 => {
+                Says::Leaves { null: true }
+            }
+            _ => Says::Other,
+        });
+        self.steps = left;
+        there.then(|| Fact {
+            ty,
+            chain: vec![format!("{name} in the frame as the set types it")],
+        })
+    }
+
+    /// Whether the objects made at `at` of the frame are known, each by its
+    /// constructor or the table of its class, and end before `word`.
+    fn ends_before(&mut self, touches: &Touches, at: i64, word: i64) -> bool {
+        let body = self.body;
+        let mut made = false;
+        for (_, touch) in touches.all() {
+            let class = match touch {
+                Touch::Given {
+                    at: to,
+                    call,
+                    index: 0,
+                } if to == at => match body.calls[call].callee {
+                    Callee::At(callee) if self.facts.life(callee) == Some(Life::Begins) => {
+                        self.facts.stated_argument(callee, 0)
+                    }
+                    _ => continue,
+                },
+                Touch::Kept { at: to, write } if to == at => match body.frame_writes[write].1 {
+                    Write::Global { at, address: true } => self.facts.object_of(at),
+                    _ => None,
+                },
+                Touch::Zero { at: to, .. } | Touch::Written { at: to, .. } if to == at => None,
+                _ => continue,
+            };
+            let says = self.facts.local_given(word, at, class.as_ref());
+            if class.is_none() || !matches!(says, Says::Nothing | Says::Alone) {
+                return false;
+            }
+            made = true;
+        }
+        made
+    }
+
+    /// The pointer the prototype of the call has for argument `index`.
+    fn given(&mut self, call: usize, index: usize, found: &Found, line: usize) -> Option<Ty> {
+        let site = &self.body.calls[call];
+        match &site.callee {
+            Callee::At(callee) => self.facts.stated_argument(*callee, index),
+            Callee::Slot { table, offset } => {
+                let object = self.body.object(table)?;
+                let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
+                    return None;
+                };
+                self.facts.virtual_argument(&object.ty, *offset, index)
+            }
+            Callee::Pointer(_) => Some(self.argument(call, index, found, line)?.ty),
         }
     }
 
@@ -2951,16 +3188,17 @@ impl Solver<'_, '_> {
             Evaluated::Null => true,
             Evaluated::Unknown => {
                 known.trusting
-                    && matches!(
-                        write,
+                    && match write {
                         Some(
                             Write::Copy(_)
-                                | Write::Load { .. }
-                                | Write::Through { .. }
-                                | Write::Scaled { .. }
-                                | Write::Frame(_)
-                        )
-                    )
+                            | Write::Load { .. }
+                            | Write::Through { .. }
+                            | Write::Scaled { .. },
+                        ) => true,
+                        // Without a writer nothing found later types it.
+                        Some(Write::Frame { writers, .. }) => !writers.is_empty(),
+                        _ => false,
+                    }
             }
             Evaluated::Modified => false,
         }
@@ -3763,6 +4001,9 @@ impl Solver<'_, '_> {
                 || (self.facts.inside_global(*at, None)).is_none(),
                 |ty| self.facts.untyped_pointer(&ty),
             ),
+            Write::Frame { writers, word, .. } if writers.is_empty() => {
+                (self.facts.local(*word)).is_none_or(|(ty, _)| self.facts.untyped_pointer(&ty))
+            }
             _ => false,
         }
     }
@@ -3819,7 +4060,7 @@ impl Solver<'_, '_> {
                     *line = place.line;
                 }
             }
-            let writes: Vec<Evaluated> = var
+            let mut writes: Vec<Evaluated> = var
                 .writes
                 .iter()
                 .zip(&lines.0)
@@ -3837,6 +4078,7 @@ impl Solver<'_, '_> {
                 .zip(&lines.1)
                 .map(|(sink, &line)| self.taken(name, sink, found, line))
                 .collect();
+            self.frame_last(var, found, start.as_ref(), &mut writes, &sinks);
             let alone = self.alone(name, var, found, &writes, &sinks);
             let mut lone = false;
             let asks = var
@@ -4157,6 +4399,7 @@ fn solve_with(
         below: body.below(),
         lone: std::collections::BTreeSet::new(),
         numbers: None,
+        steps: super::frame_writers::MAX_STEPS,
     };
     // Grow from nothing, trusting writes not yet typed; then drop every
     // type a write of its variable does not give, until none is dropped.
@@ -4602,6 +4845,28 @@ pub(crate) trait Stated {
     /// See [`Facts::several_global`].
     fn several_global(&self, _address: u64) -> bool {
         false
+    }
+    /// See [`Facts::local`]; of the function at `entry`.
+    fn local(&mut self, _entry: u64, _word: i64) -> Option<(Ty, String)> {
+        None
+    }
+    /// See [`Facts::local_given`].
+    fn local_given(&mut self, _entry: u64, _word: i64, _at: i64, _taken: Option<&Ty>) -> Says {
+        Says::Other
+    }
+    /// See [`Facts::stated_argument`].
+    fn stated_argument(&self, _callee: u64, _index: usize) -> Option<Ty> {
+        None
+    }
+    /// The same of a call of the virtual function at `offset` in the table of
+    /// what `pointer` points to.
+    fn virtual_argument(&self, _pointer: &Ty, _offset: i64, _index: usize) -> Option<Ty> {
+        None
+    }
+    /// Where the variable with the word of [`Facts::local`] begins, if that is
+    /// with the address of its class's table.
+    fn local_table(&self, _word: i64) -> Option<i64> {
+        None
     }
     /// See [`Facts::to_function`].
     fn to_function(&self, _ty: &Ty) -> bool {
@@ -5090,6 +5355,26 @@ impl Facts for Function<'_, '_> {
 
     fn several_global(&self, address: u64) -> bool {
         self.propagator.stated.several_global(address)
+    }
+
+    fn local(&mut self, word: i64) -> Option<(Ty, String)> {
+        self.propagator.stated.local(self.entry, word)
+    }
+
+    fn local_given(&mut self, word: i64, at: i64, taken: Option<&Ty>) -> Says {
+        (self.propagator.stated).local_given(self.entry, word, at, taken)
+    }
+
+    fn stated_argument(&self, callee: u64, index: usize) -> Option<Ty> {
+        self.propagator.stated.stated_argument(callee, index)
+    }
+
+    fn virtual_argument(&self, pointer: &Ty, offset: i64, index: usize) -> Option<Ty> {
+        (self.propagator.stated).virtual_argument(pointer, offset, index)
+    }
+
+    fn local_table(&self, word: i64) -> Option<i64> {
+        self.propagator.stated.local_table(word)
     }
 
     fn to_function(&self, ty: &Ty) -> bool {
