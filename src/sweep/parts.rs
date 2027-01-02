@@ -43,6 +43,8 @@ pub(super) struct ShownCode {
     printed: BTreeSet<u64>,
     /// Those of a line whose content it may have.
     cited: BTreeSet<u64>,
+    /// Every instruction the stored text was made of.
+    made_of: Vec<u64>,
     /// A line whose instructions are not all known: an origin cut to its
     /// size bound, or a call that names none.
     unknown: bool,
@@ -82,7 +84,11 @@ impl ShownCode {
         )
         .ok()??;
         let cut: BTreeSet<u32> = provenance.truncated_origins.iter().copied().collect();
-        let mut code = Self::default();
+        let made_of = provenance.instructions.iter().map(|&(address, ..)| address);
+        let mut code = Self {
+            made_of: made_of.collect(),
+            ..Self::default()
+        };
         for ((text, place), &fate) in texts.iter().zip(places).zip(fates) {
             let Some(line) = place.and_then(|at| lines.get(at)) else {
                 continue;
@@ -256,12 +262,12 @@ impl Parts {
         })
     }
 
-    /// Whether each instruction of `cited` has an unwind row of `owner`. The
-    /// text of a part that ends in a jump to another function may go on with
-    /// that function's code, where the bytes are its own frame's.
-    fn all_in(&self, image: &Image, owner: u64, cited: &BTreeSet<u64>) -> bool {
+    /// Whether each of `instructions` has an unwind row of `owner`. The text
+    /// of a part that ends in a jump to another function may go on with that
+    /// function's code, where the bytes are its own frame's.
+    fn all_in(&self, image: &Image, owner: u64, instructions: &[u64]) -> bool {
         let mut row = None;
-        cited.iter().all(|at| {
+        instructions.iter().all(|at| {
             if !row.is_some_and(|(start, end)| (start..end).contains(at)) {
                 row = image.unwind_row_range(*at);
             }
@@ -302,13 +308,14 @@ impl Parts {
             (self.shown.get(&owner)).and_then(|slot| slot.get_or_init(|| read(owner)).clone());
         if let (Some(shown), Some(stack)) = (shown, code.stack.as_ref()) {
             let name = owner_name(lines).unwrap_or_else(|| format!("sub_{owner:x}"));
-            if let Some(frame) = &shown.frame {
+            // The variables of the owner are none of another function's.
+            let own = self.all_in(image, owner, &code.made_of);
+            if let Some(frame) = shown.frame.as_ref().filter(|_| own) {
                 changed |= frame.name_in(lines, depth, stack, &name).is_some();
             }
             if let Some(slots) = &shown.slots {
-                // The variables of the owner are none of another function's.
                 let bare;
-                let slots = match self.all_in(image, owner, &code.cited) {
+                let slots = match own {
                     true => slots,
                     false => {
                         bare = slots.without_variables();
@@ -511,12 +518,77 @@ mod tests {
         let image = Image::open(std::path::Path::new(path)).unwrap();
         let parts = Parts::of(&image);
         let (home, saves) = (0x1_8000_1050, 0x1_8000_11a0);
-        let all_in =
-            |owner, cited: &[u64]| parts.all_in(&image, owner, &cited.iter().copied().collect());
+        let all_in = |owner, instructions: &[u64]| parts.all_in(&image, owner, instructions);
         assert!(all_in(home, &[0x1_8000_1053, 0x1_8000_106f, 0x1_8000_107c]));
         assert!(all_in(saves, &[0x1_8000_11a3, 0x1_8000_11f4]));
         // One instruction of another function's, and one without a row.
         assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_11f4]));
         assert!(!all_in(home, &[0x1_8000_106f, 0x1_8000_1010]));
+    }
+
+    /// The part of `home` runs 0x48 bytes below where that is entered, so its
+    /// `rsp + 8` is the `f_0` of a structure that fills the frame. Where the
+    /// text is made of an instruction of `saves` too, the bytes may be those
+    /// of a call from there, and `home` has no name for them.
+    #[test]
+    fn code_of_another_function_has_no_member_of_the_owners_frame() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/owner_slots/slots.dll"
+        );
+        let image = Image::open(std::path::Path::new(path)).unwrap();
+        let parts = Parts::of(&image);
+        let callers = CallerIndex::build(&image).map(Arc::new);
+        let (home, part, saves) = (0x1_8000_1050, 0x1_8000_106f, 0x1_8000_11f4);
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let stack = |lowest| StackFacts {
+            lowest,
+            microsoft: true,
+            ..StackFacts::default()
+        };
+        let owner = lines(
+            "struct obj_40 {\n\
+             \x20   uint32_t f_0;\n\
+             \x20   uint8_t pad_4[0x3c];\n\
+             } __attribute__((packed));\n\
+             struct frame_home {\n\
+             \x20   uint8_t pad_0[8];\n\
+             \x20   struct obj_40 obj_40;\n\
+             } __attribute__((packed));\n\
+             void home() {\n\
+             \x20   struct frame_home frame __attribute__((aligned(16))) /*~*/; /*~ 0x48 bytes from rsp - 0x48 */\n\
+             \x20   uint32_t home_10[2];\n\
+             \x20   g(&frame.obj_40, home_10);\n\
+             }",
+        );
+        let shown = Arc::new(ShownCode {
+            frame: OwnerFrame::read(&owner, &stack(-0x48)),
+            slots: OwnerSlots::read(&owner, &stack(-0x48)),
+            ..ShownCode::default()
+        });
+        assert!(shown.frame.is_some());
+        let body = "    *(uint32_t*)(rsp + 8) = 1;";
+        let named = |made_of: &[u64], body: &str| {
+            let text = "// part of home: chained unwind record (observed)\nvoid sub_106f() {";
+            let mut text = lines(&format!("{text}\n{body}\n}}"));
+            let code = ShownCode {
+                stack: Some(stack(0)),
+                made_of: made_of.to_vec(),
+                ..ShownCode::default()
+            };
+            let read = |_| Some(shown.clone());
+            let callers = || callers.clone();
+            parts.name_frame(&image, part, &code, &mut text, read, callers);
+            text[2..text.len() - 1].join("\n")
+        };
+        let own = named(&[part, home], body);
+        assert!(own.ends_with("\n    frame.obj_40.f_0 = 1;"), "{own}");
+        assert_eq!(named(&[part, saves], body), body);
+        // Nor is the array of `home` one there.
+        let body = "    *(uint32_t*)(rsp + 0x58) = *(uint32_t*)(rsp + 0x58) + 1;";
+        let own = named(&[part, home], body);
+        assert!(own.ends_with("    home_10[0] = home_10[0] + 1;"), "{own}");
+        let other = named(&[part, saves], body);
+        assert!(other.ends_with("    home_10 = home_10 + 1;"), "{other}");
     }
 }
