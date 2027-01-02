@@ -597,6 +597,9 @@ pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]
 /// that gives a variable the text declares as an integer the member of an
 /// integer type, by itself: an enumeration, a `bool`, a type by another name
 /// and a `volatile` member keep it.
+///
+/// A pointer member converted to an address and back to its own type,
+/// `v1 = (struct item *)(uint64_t)frame.buf.last;`, is that member.
 pub(super) fn bare_loads(lines: &mut [String], objects: &[(String, ObjectType)]) {
     let bits = |ty: &str| {
         crate::types::signs::int(ty)
@@ -620,6 +623,17 @@ pub(super) fn bare_loads(lines: &mut [String], objects: &[(String, ObjectType)])
         else {
             continue;
         };
+        if let Some((casts, place)) = value.rsplit_once(')')
+            && let Some((to, by)) = casts.rsplit_once(")(")
+            && (matches!(by, "uint64_t" | "int64_t") || by.ends_with('*'))
+            && let Some(scalar) = member(place)
+            && scalar.bytes == 8
+            && scalar.spelled.ends_with('*')
+            && super::declared_types::plain(&scalar.spelled) == super::declared_types::plain(to)
+        {
+            lines[index] = format!("{target} = {place};");
+            continue;
+        }
         let Some((cast, place)) = value.split_once(')') else {
             continue;
         };

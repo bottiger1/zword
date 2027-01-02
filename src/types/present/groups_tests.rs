@@ -752,3 +752,80 @@ fn a_text_nothing_reads_does_not_keep_a_variable_whole() {
     assert!(text.contains("pick(c->next->state);"), "{text}");
     assert_eq!(text.replace("(uint64_t)\"text\"", "0x1234"), number);
 }
+
+/// `body` as that of `void f(struct conn *c, int n)`.
+fn handing_nothing(body: &[&str]) -> String {
+    let mut texts = vec!["uint64_t sub_2000(uint64_t rcx, uint32_t rdx) {"];
+    texts.extend(body);
+    texts.push("}");
+    let prototypes = [
+        ("0x2000", "void f(struct conn *c, int n)"),
+        ("0x3000", "struct inner *pick(int n)"),
+    ];
+    let world = Some(&Readable as &dyn flow::World);
+    flagged_texts(Abi::WIN64, &prototypes, &[], 0x2000, &[], &texts, world)[1..].join("\n")
+}
+
+/// What the last call leaves is returned by the stored text only.
+#[test]
+fn a_function_returning_nothing_reads_nothing_at_its_end() {
+    let text = handing_nothing(&[
+        "    uint64_t v1 = sub_3000(rdx);",
+        "    if (v1 == 0) return v1;",
+        "    sub_9001(*(uint16_t*)v1);",
+        "    if (rdx > 3) {",
+        "        v1 = sub_9000(rdx);",
+        "    }",
+        "    return v1;",
+    ]);
+    assert!(text.contains("struct inner *v1 = pick("), "{text}");
+    assert!(text.contains("sub_9001((uint16_t)v1->a);"), "{text}");
+    assert!(!text.contains("return v1"), "{text}");
+}
+
+/// The two results of `pick` are one variable, and no line can declare it
+/// but for both branches: the pointer in front of them gets its own anyway.
+#[test]
+fn what_cannot_be_declared_apart_keeps_no_other_value_from_it() {
+    let text = handing_nothing(&[
+        "    uint64_t v1 = sub_9000(rdx);",
+        "    if (v1 == 5) return v1;",
+        "    v1 = *(uint64_t*)(rcx + 8);",
+        "    if (*(uint32_t*)(v1 + 4) == 0) return v1;",
+        "    sub_9001(*(uint32_t*)(v1 + 4));",
+        "    if (rdx == 1) {",
+        "        v1 = sub_3000(1);",
+        "    } else {",
+        "        v1 = sub_3000(2);",
+        "    }",
+        "    sub_9001(*(uint16_t*)v1);",
+        "    if (rdx == 3) v1 = sub_9000(7);",
+        "    return v1;",
+    ]);
+    assert!(text.contains("uint64_t v1 = "), "{text}");
+    let gets = text.lines().find(|line| line.ends_with("= c->next;"));
+    assert!(
+        gets.is_some_and(|line| line.trim_start().starts_with("struct conn *v")),
+        "{text}"
+    );
+}
+
+/// The pointer the first `return` has gets another name. The `return` then
+/// reads nothing under the old one, which holds a count times 2 by then: the
+/// store behind it is one into an element.
+#[test]
+fn a_return_shown_without_its_value_reads_no_other_of_the_variable() {
+    let text = handing_nothing(&[
+        "    uint64_t v1, v2;",
+        "    v1 = *(uint64_t*)(rcx + 8);",
+        "    if (*(uint32_t*)(v1 + 4) == 0) return v1;",
+        "    sub_9001(*(uint32_t*)(v1 + 4));",
+        "    v2 = rdx & 3;",
+        "    if (rdx > 8) v2 = 2;",
+        "    v1 = v2 << 1;",
+        "    *(uint16_t*)(rcx + 18 + v1) = 3;",
+        "    return v1;",
+    ]);
+    assert!(text.contains("c->in.b[v2] = 3;"), "{text}");
+    assert!(text.contains(" = c->next;"), "{text}");
+}
