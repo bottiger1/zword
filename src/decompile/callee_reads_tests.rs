@@ -771,6 +771,29 @@ fn a_jump_through_a_pointer_may_load_every_stack_argument_not_stored() {
 }
 
 #[test]
+fn a_jump_to_a_variadic_function_is_followed() {
+    let bodies = std::collections::BTreeMap::from([
+        (
+            0x10,
+            BodyReads {
+                stack_forwarded: vec![0x20, 0x10],
+                ..BodyReads::default()
+            },
+        ),
+        (
+            0x20,
+            BodyReads {
+                variadic_saves: 0b1110,
+                ..BodyReads::default()
+            },
+        ),
+    ]);
+    let variadic = |entry| resolve_variadic(entry, |address| bodies.get(&address).cloned());
+    assert!(variadic(0x10) && variadic(0x20));
+    assert!(!variadic(0x30));
+}
+
+#[test]
 fn stack_slots_loaded_past_their_low_32_bits_are_wide() {
     use crate::decompile::ssa_build::tests::memory;
     let load32 = |displacement: i64| Value::Read {
