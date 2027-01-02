@@ -4995,6 +4995,7 @@ mod callee_log {
             fn xmm0_vector_read(address: u64, lane_bits: u16) -> bool;
             fn xmm0_vector_possible(address: u64, lane_bits: u16) -> bool;
             fn xmm1_read(address: u64) -> bool;
+            fn number_arguments(address: u64, convention: CallConvention) -> u32;
             fn string_at(address: u64) -> Option<(String, bool)>;
             fn data_name(address: u64) -> Option<String>;
             fn function_start(address: u64) -> Option<(String, bool)>;
@@ -5052,6 +5053,10 @@ mod callee_log {
         /// As `xmm0_vector_read`, for a negated scalar's.
         fn xmm0_vector_possible(&self, address: u64, lane_bits: u16) -> bool {
             self.inner.xmm0_vector_possible(address, lane_bits)
+        }
+
+        fn number_arguments(&self, address: u64, convention: CallConvention) -> u32 {
+            self.inner.number_arguments(address, convention)
         }
 
         fn xmm1_read(&self, address: u64) -> bool {

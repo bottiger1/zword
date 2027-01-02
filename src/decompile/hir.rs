@@ -1386,6 +1386,10 @@ pub struct Function {
     /// prints as `float v = f(..)`.
     #[serde(skip)]
     pub scalar_results: Vec<(u64, u16)>,
+    /// The entry values of the XMM argument registers that are one number,
+    /// with its width (`CalleeSource::number_arguments` of this function).
+    #[serde(skip)]
+    pub received_numbers: Vec<(ValueId, u16)>,
     /// The addresses of the calls whose result in RAX was left out, as they
     /// return a scalar in XMM0 (`call_results::forget_integer_results`).
     #[serde(skip)]

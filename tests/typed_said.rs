@@ -135,7 +135,7 @@ fn a_zero_passed_as_a_number_is_one() {
     let library = library("zeros");
     let text = library.text("zeros", true);
     for call in [
-        "mix(0, /*float*/ 0.0f, /*double*/ 0.0, /*float*/ -0.0f, /*float*/ 0.0f)",
+        "mix(0, 0.0f, 0.0, -0.0f, 0.0f)",
         "first(/*float*/ 0.0f, 0, /*double*/ 0.0)",
         "bits(0, 0)",
         "grow(item, 0, /*float*/ 0.0f, /*double*/ 0.0)",
@@ -143,7 +143,12 @@ fn a_zero_passed_as_a_number_is_one() {
         assert!(text.contains(call), "{call}:\n{text}");
     }
     let text = library.text("zeros", false);
-    assert!(text.contains("mix(0, /*xmm1*/ 0, /*xmm2*/ 0,"), "{text}");
+    // By default only where the callee's own code says what it reads.
+    assert!(text.contains("mix(0, 0.0f, 0.0, -0.0f"), "{text}");
+    assert!(
+        text.contains("grow(item, 0, /*xmm2*/ 0, /*xmm3*/ 0)"),
+        "{text}"
+    );
 }
 
 /// The program goes on behind the `catch` with 3.0f or -1.0 in the

@@ -993,6 +993,19 @@ impl Printer<'_> {
         self.vectors.scalar_params.get(&var).copied()
     }
 
+    /// The parameters declared `float` or `double` of which this printing reads
+    /// more than that number, as a variable it stored them in that is no number
+    /// any more does.
+    pub(super) fn whole_scalar_params(&self) -> Vec<VarId> {
+        (self.vectors.scalar_params.iter())
+            .filter(|&(var, &bits)| {
+                (self.reads.params.get(var))
+                    .is_some_and(|reads| *reads != Reads::None && *reads != Reads::Lane(bits))
+            })
+            .map(|(&var, _)| var)
+            .collect()
+    }
+
     /// The entry value and the bits of a parameter declared `float` or
     /// `double` ([`Self::scalar_param`]) whose low lane `id` reads: the
     /// parameter is that number, which C converts by its value where an
@@ -1096,9 +1109,10 @@ impl Printer<'_> {
         }
         // A register parameter read only for its low lane, by an operation
         // on numbers of that width or as an argument declared one, is the
-        // `float` or `double` the convention passes there, as compilers
-        // declare it. One that is only copied may be anything of an SSE
-        // class (a struct of two floats).
+        // `float` or `double` the convention passes there, as compilers declare
+        // it, and so is one that the functions it comes from and goes to show
+        // to be (`Function::received_numbers`). One that is only copied
+        // otherwise may be anything of an SSE class (a struct of two floats).
         for (&var, reads) in &self.reads.params {
             let Reads::Lane(bits) = *reads else {
                 continue;
@@ -1113,6 +1127,7 @@ impl Printer<'_> {
                             .is_none_or(|domain| Domain::of_float(bits) == Some(domain))
                         && (computed_with(self.function, id, bits)
                             || self.kept_in_lane(id, bits)
+                            || self.function.received_numbers.contains(&(id, bits))
                             || self.declared_number(id, bits))
                 })
             {

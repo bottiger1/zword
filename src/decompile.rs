@@ -146,6 +146,7 @@ pub(crate) mod pad_slots;
 mod parked_values;
 #[cfg(test)]
 mod partial_causes_tests;
+mod passed_numbers;
 pub(crate) mod pe_catch;
 pub mod pipeline;
 mod plain_numbers;

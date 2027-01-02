@@ -2713,6 +2713,17 @@ impl CalleeSource for CalleeNames {
                 .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
     }
 
+    /// As for `argument_reads`: an import's own code is not known.
+    fn number_arguments(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
+        let import = |address: u64| {
+            self.import_kind(address, &super::callee_reads::is_stack_probe)
+                .is_some()
+        };
+        (self.reads.as_ref()).map_or(0, |reads| {
+            reads.number_arguments(address, convention, &import)
+        })
+    }
+
     fn xmm1_read(&self, address: u64) -> bool {
         (self.reads.as_ref()).is_some_and(|reads| reads.xmm1_read(address))
     }

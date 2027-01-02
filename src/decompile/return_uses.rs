@@ -110,6 +110,9 @@ const MAX_GUARD_ROWS: usize = 1 << 22;
 /// Call sites one answer checks: a function called from more places gets
 /// none.
 pub const MAX_CALL_SITES: usize = 64;
+/// Bytes of a function before a jump that are read for where its instructions
+/// start.
+const MAX_BEFORE_SITE: usize = 64 << 10;
 /// Call sites [`CallerIndex::direct_reads`] follows.
 const MAX_READERS: usize = 1024;
 /// Jumps to the entry one answer lists.
@@ -1248,7 +1251,7 @@ impl CallerIndex {
 
     /// The function whose row holds `address`: `None` outside every row
     /// or in a row whose function is not known.
-    fn owner(&self, address: u64) -> Option<u64> {
+    pub(super) fn owner(&self, address: u64) -> Option<u64> {
         let at = self.rows.partition_point(|&(start, _, _)| start <= address);
         let &(_, end, owner) = self.rows.get(at.checked_sub(1)?)?;
         (address < end).then_some(owner).flatten()
@@ -1682,6 +1685,44 @@ impl CallerIndex {
             let walked = self.walk(next, XMM1, Mode::Readers, 0, &mut factory, &mut callees);
             walked.is_some_and(|outcome| outcome.read & XMM1 != 0)
         })
+    }
+
+    /// Whether an instruction starts at `address`, by the code read in order
+    /// from where its function starts ([`Self::code_start`]): a direct jump is
+    /// also looked for inside other instructions. `None` where that code cannot
+    /// be read.
+    pub fn instruction_starts(&self, address: u64) -> Option<bool> {
+        let start = self.code_start(address)?;
+        let length = usize::try_from(address - start).ok()?;
+        let bytes = self.code_at(start)?;
+        let bytes = bytes
+            .get(..length.saturating_add(16).min(bytes.len()))
+            .filter(|_| length <= MAX_BEFORE_SITE)?;
+        for instruction in Decoder::with_ip(64, bytes, start, DecoderOptions::NONE) {
+            if instruction.ip() >= address {
+                return Some(instruction.ip() == address);
+            }
+            if instruction.code() == Code::INVALID {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Where the code that holds `address` starts: its row of the unwind
+    /// table. For a function without one, behind the row before it or where the
+    /// segment starts: others like it may come first.
+    fn code_start(&self, address: u64) -> Option<u64> {
+        let before = self.rows.partition_point(|&(start, _, _)| start <= address);
+        let row = before.checked_sub(1).map(|at| self.rows[at]);
+        if let Some((start, end, _)) = row
+            && address < end
+        {
+            return Some(start);
+        }
+        let segment = self.code.partition_point(|(start, _)| *start <= address);
+        let segment = self.code[segment.checked_sub(1)?].0;
+        Some(row.map_or(segment, |(_, end, _)| end.max(segment)))
     }
 
     /// Where the code at `entry` jumps at once, for a function that is only
@@ -3897,6 +3938,45 @@ fn cookie_checks(ir: &FunctionIr) -> HashSet<u64> {
         }
     }
     found
+}
+
+/// `ir` with the calls that check the stack cookie ([`cookie_checks`]) doing
+/// nothing, where the routine they call is one of `keeping`, those known to
+/// leave XMM0 as it was: what the function returns stands in its register
+/// before the check.
+pub(crate) fn without_cookie_checks<'a>(
+    ir: &'a FunctionIr,
+    keeping: &std::collections::BTreeSet<u64>,
+) -> std::borrow::Cow<'a, FunctionIr> {
+    use crate::ir::{ControlTarget, Effect};
+    let checks = cookie_checks(ir);
+    let keeps = |instruction: &crate::ir::InstructionIr| {
+        checks.contains(&instruction.address)
+            && (instruction.effects.iter()).any(|effect| match effect {
+                Effect::Call {
+                    target: ControlTarget::Direct { address },
+                }
+                | Effect::AbiCall {
+                    target: ControlTarget::Direct { address },
+                    ..
+                } => keeping.contains(address),
+                _ => false,
+            })
+    };
+    let mut ir = std::borrow::Cow::Borrowed(ir);
+    let found: Vec<(usize, usize)> = (ir.blocks.iter().enumerate())
+        .flat_map(|(block, held)| {
+            (held.instructions.iter().enumerate())
+                .filter(|(_, instruction)| keeps(instruction))
+                .map(move |(index, _)| (block, index))
+        })
+        .collect();
+    for (block, index) in found {
+        let check = &mut ir.to_mut().blocks[block].instructions[index];
+        check.effects.clear();
+        check.status = crate::ir::LiftStatus::Exact;
+    }
+    ir
 }
 
 /// Whether some return hands back a value an instruction wrote to RAX for

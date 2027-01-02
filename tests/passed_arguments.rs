@@ -169,8 +169,10 @@ fn a_number_a_callee_hands_on_is_an_argument() {
     for (file, argument) in [
         // RSI holds what the caller left; the callee does not read it.
         ("passed_gcc.so", "hands_on(rdi, /*xmm0*/ xmm0)"),
-        ("passed.dll", "/*xmm1*/ xmm1 /* r8, r9=rcx? */) "),
-        ("passed_o1.dll", "/*xmm1*/ xmm1 /* r8, r9=rcx? */) "),
+        // `level = d * 0.5;` reads it as a `double`, and no register of this
+        // convention passes more.
+        ("passed.dll", "/*double*/ xmm1 /* r8, r9=rcx? */) "),
+        ("passed_o1.dll", "/*double*/ xmm1 /* r8, r9=rcx? */) "),
     ] {
         let fixture = Fixture::of("passed_arguments", file);
         fixture.check("read_and_passed", &[argument], &[argument]);
@@ -360,7 +362,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers_o0.so",
             "scaled",
-            &["ldexpf(/*float*/ _mm_cvtss_f32((__m128)xmm0), (uint64_t)rdi)"],
+            &["ldexpf(/*float*/ xmm0, (uint64_t)rdi)"],
         ),
         (
             "numbers.dll",
@@ -426,7 +428,7 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
     let list = ["doubled(v1, /*float*/ ", " /* rsi, rdx=v1? */)"];
     Fixture::of("passed_arguments", "numbers_o0.so").check("doubled_size", &list, &list);
     // The MSVC callee's own code settles both positions.
-    let settled = "(/*xmm0*/ v1, rdx)";
+    let settled = "(/*float*/ v1, rdx)";
     Fixture::of("passed_arguments", "numbers_od.dll").check("doubled_size", &[settled], &[settled]);
 }
 
@@ -782,7 +784,8 @@ fn a_direct_call_passes_on_what_the_function_received() {
         for (function, call) in [
             ("add_on", "add(t, by)"),
             ("add_past", "add(t, by)"),
-            ("scale_on", "scale(t, /*xmm1*/ by)"),
+            // `scale` reads a `double` there, as its prototype says.
+            ("scale_on", "scale(t, by)"),
             ("tell", "told(/*?*/ t, /*?*/ by)"),
             ("tell_next", "told(t->next, /*?*/ by)"),
             ("tell_less", "told(t, by - 1)"),

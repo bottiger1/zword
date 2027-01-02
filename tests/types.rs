@@ -2475,7 +2475,6 @@ fn a_reference_of_another_kind_is_cast() {
             ("number", " &r", "*(float*)&r;"),
             ("number_twice", " &r", "float v1 = *(float*)&r;"),
             ("number_below", " &r", "> *(float*)&r"),
-            ("put_number", " &r", "    r = __float_bits(v);"),
             ("put_number_half", " &r", "    *(float*)&r = v"),
             ("add_number", " &r", "v + *(float*)&r;"),
             ("wide_bits", "double &r", "*(uint64_t*)&r / 7"),
@@ -2490,6 +2489,10 @@ fn a_reference_of_another_kind_is_cast() {
             assert!(first.contains(header), "{name}:\n{text}");
         }
     }
+    // Both store by MOVSS. Without types the System V function may also return
+    // the XMM0 it received, which is then read whole.
+    assert!(msvc("put_number").contains("    *(float*)&r = v;"));
+    assert!(gcc("put_number").contains("    r = __float_bits(v);"));
     assert!(msvc("same_bits").contains("uint32_t v1 = r;"));
     assert!(gcc("same_bits").contains("r / 7"));
 }

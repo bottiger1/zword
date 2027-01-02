@@ -683,6 +683,16 @@ pub trait CalleeSource {
         false
     }
 
+    /// The XMM registers of `convention` (System V or Microsoft x64) in which
+    /// the function of the image at `address` receives a `float` (bit N for
+    /// XMM N) or a `double` (bit `8 + N`), and nothing more, or computes with a
+    /// `float` that not every call is known to leave (bit `16 + N`;
+    /// `callee_reads::StoredReads::number_arguments`). A function of the
+    /// image, the address and the convention alone.
+    fn number_arguments(&self, _address: u64, _convention: CallConvention) -> u32 {
+        0
+    }
+
     /// Whether some direct caller of the function at `address` reads the XMM1
     /// it leaves (`CallerIndex::xmm1_read`). A function of the image and the
     /// address alone.
@@ -5813,7 +5823,156 @@ fn arguments(
             callees,
         ));
     }
+    if prototype.is_none() {
+        number_arguments(function, site, callees, &mut args);
+    }
     (args, source)
+}
+
+/// Gives each of `args` that is a whole XMM register the lane of the number it
+/// is: the one the callee's own code receives there
+/// ([`CalleeSource::number_arguments`]), for a result an earlier call left, a
+/// zero or a number this function received; and that number of this function's
+/// ([`received_number`]), where the callee says nothing. What this function
+/// received and is not known to be a number stays whole.
+fn number_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    args: &mut [RecoveredArg],
+) {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    let mut numbers = None;
+    for arg in args {
+        let ArgPlace::Register(var) = arg.place else {
+            continue;
+        };
+        if arg.float != Some(FloatLane::Register) {
+            continue;
+        }
+        let name = function.var_name(var);
+        let Some(index) = (name.strip_prefix("xmm"))
+            .and_then(|index| index.parse::<u32>().ok())
+            .filter(|&index| index < 8)
+        else {
+            continue;
+        };
+        let Some(received) = received_number(function, arg.value) else {
+            continue;
+        };
+        let numbers = *numbers.get_or_insert_with(|| match site.target {
+            Target::Direct { address } => callees.number_arguments(address, convention),
+            _ => 0,
+        });
+        let taken = match (numbers >> index & 1, numbers >> (8 + index) & 1) {
+            (1, _) => Some(FloatLane::Float),
+            (_, 1) => Some(FloatLane::Double),
+            _ if numbers >> (16 + index) & 1 != 0
+                && left_single(function, arg.value, convention, callees) =>
+            {
+                Some(FloatLane::Float)
+            }
+            _ => None,
+        };
+        arg.float = match (received, taken) {
+            (Received::Number(lane), taken) if taken.is_none_or(|taken| taken == lane) => {
+                Some(lane)
+            }
+            (Received::Nothing, Some(lane)) => Some(lane),
+            _ => continue,
+        };
+    }
+}
+
+/// Whether `value` is a `float` on every path, with nothing said of where it
+/// goes: what a direct callee's own code leaves as one in XMM0, or a constant
+/// of which the low 32 bits alone are set. No `double` but a denormal one has
+/// its low half alone set.
+fn left_single(
+    function: &Function,
+    value: ValueId,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let (mut seen, mut work) = (Vec::new(), vec![value]);
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return false;
+        }
+        seen.push(id);
+        match function.value(id).op {
+            Op::Phi { ref inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Const(bits) if u128::from(bits) >> 32 == 0 => {}
+            Op::CallResult {
+                call,
+                loc: RetLoc::Live(register),
+            } => {
+                let Op::Call(ref site) = function.value(call).op else {
+                    return false;
+                };
+                let Target::Direct { address } = site.target else {
+                    return false;
+                };
+                let single = function.var_name(register) == "xmm0"
+                    && (callees.float_results(address, convention))
+                        .is_some_and(|left| left.written & 1 != 0 && left.lane == Some(32));
+                if !single {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What [`received_number`] finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Received {
+    /// One number the function received on every path.
+    Number(FloatLane),
+    /// Results of calls and constants, on some path at least.
+    Nothing,
+}
+
+/// What of `value`, the same on every path or not, this function received in
+/// an XMM register: numbers of one width (`Function::received_numbers`) or
+/// nothing. `None` where it received a value not known to be a number, and
+/// where `value` may come from anything but the entry, a call or a constant.
+fn received_number(function: &Function, value: ValueId) -> Option<Received> {
+    let (mut seen, mut work) = (Vec::new(), vec![value]);
+    let (mut width, mut other) = (None, false);
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return None;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Const(_) | Op::CallResult { .. } => other = true,
+            Op::LiveIn(_) => {
+                let &(_, bits) =
+                    (function.received_numbers.iter()).find(|&&(number, _)| number == id)?;
+                if width.is_some_and(|width| width != bits) {
+                    return None;
+                }
+                width = Some(bits);
+            }
+            _ => return None,
+        }
+    }
+    match width {
+        Some(bits) if !other => FloatLane::of_bits(bits).map(Received::Number),
+        _ => Some(Received::Nothing),
+    }
 }
 
 /// The registers the parameters of the library function `row` declares
