@@ -596,7 +596,7 @@ fn a_call_through_a_pointer_says_that_a_stored_value_may_be_its_argument() {
         for (function, note) in [
             ("hand_all", "(v1 /* 2nd to 5th argument? */)"),
             ("hand_const", "(v1 /* 2nd to 5th argument? */)"),
-            ("hand_more", "(? /* 1st to 6th argument? */)"),
+            ("hand_more", "(/*?*/ rcx, ? /* 2nd to 6th argument? */)"),
             ("jump_on", "2nd to 5th argument? */"),
         ] {
             let text = fixture.text(function, &["--readable"]);

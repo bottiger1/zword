@@ -2769,6 +2769,7 @@ fn unknown_float_passthroughs(
         };
         if call.arity != Source::Heuristic
             || call.args.is_empty()
+            || call.object_only
             || call.prototyped
             || !(unknown || handed != 0)
         {
