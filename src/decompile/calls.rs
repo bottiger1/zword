@@ -2109,6 +2109,48 @@ fn target_through(function: &Function, site: &CallSite, object: ValueId) -> bool
         .is_some_and(|table| table == object || base(table) == base(object))
 }
 
+/// The object whose table a call finds its target in, where the first
+/// argument register still holds it as this function received it and the call
+/// shows no integer argument: what a virtual call passes as `this`. A
+/// function pointer in a table of a C structure is called in the same way
+/// whether it takes the structure or nothing, so the argument is a possible
+/// one ([`Confidence::Low`]), and the list stays open behind it.
+fn received_object(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    arity: Source,
+) -> Option<RecoveredArg> {
+    let convention = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        )
+    })?;
+    if arity != Source::Heuristic || args.iter().any(|arg| arg.float.is_none()) {
+        return None;
+    }
+    // Microsoft x64: a number in XMM0 is the first argument.
+    let first_number = register(function, "xmm0");
+    if convention == CallConvention::MicrosoftX64
+        && (args.iter())
+            .any(|arg| matches!(arg.place, ArgPlace::Register(var) if Some(var) == first_number))
+    {
+        return None;
+    }
+    let first = argument_registers(convention).first()?;
+    let var = register(function, first)?;
+    let arg = (site.args.iter()).find(|arg| arg.loc == ArgLoc::Register(var))?;
+    (held(function, arg) == Held::Entry && target_through(function, site, arg.value)).then_some(
+        RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: Confidence::Low,
+            float: None,
+        },
+    )
+}
+
 /// Whether the text of `value` is `source` or its bits.
 fn made_from(function: &Function, value: ValueId, source: ValueId) -> bool {
     let bits = |mut id: ValueId| {
@@ -3210,6 +3252,10 @@ pub struct RecoveredCall {
     /// A call shown without arguments whose callee is known to take none.
     #[serde(skip)]
     pub(crate) takes_nothing: bool,
+    /// The one argument shown is [`received_object`]: nothing else of what
+    /// the callee takes is known.
+    #[serde(skip)]
+    pub(crate) object_only: bool,
     /// How many of the last integer (System V: before the numbers) and of
     /// the last floating-point arguments are only possible: nothing but
     /// what the register still holds speaks for them ([`only_possible`]).
@@ -9555,6 +9601,13 @@ fn describe(
     };
     args.splice(integers..integers, kept.integers);
     args.extend(kept.numbers);
+    let object = (explicit_call_arguments && !hide_arguments && !placed)
+        .then(|| received_object(function, site, &args, arity))
+        .flatten();
+    let received = object.is_some();
+    args.splice(0..0, object);
+    let object_only = received && args.len() == 1;
+    let incomplete_arguments = incomplete_arguments || received;
     let maybe_more = if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {
         maybe_more(&args, on_stack)
     } else {
@@ -9627,6 +9680,7 @@ fn describe(
         possible,
         kept: waiting,
         takes_nothing,
+        object_only,
         handed_on,
         show_objc_receiver,
         result: None,
