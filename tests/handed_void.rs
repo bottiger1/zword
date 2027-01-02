@@ -151,15 +151,19 @@ fn in_a_table(address: u64) -> String {
 /// The program hands `_initterm` a table of its own. What only the runtime
 /// calls is `void (*)(void)`. A table the image exports is called through by
 /// other modules too, which the image does not show: `shared_a` and
-/// `shared_b` return a pointer.
+/// `shared_b` return a pointer. So do `walked_a` and `walked_b`, whose table
+/// `walk` reads by its offset from the image's start, and `part_a` and
+/// `part_b`, whose table is a member of a structure `use_part` has the
+/// address of.
 #[test]
-fn an_exported_table_of_initializers_has_other_callers() {
+fn a_table_of_initializers_used_otherwise_proves_nothing() {
     // quiet_a, quiet_b.
     for address in [0x1_8000_1020, 0x1_8000_1030] {
         assert_eq!(in_a_table(address), "void ", "{address:#x}");
     }
-    // shared_a, shared_b: at most a guess.
-    for address in [0x1_8000_1000, 0x1_8000_1010] {
+    // shared_a and the others: at most a guess.
+    for address in [0x1000, 0x1010, 0x1050, 0x1060, 0x1070, 0x1080] {
+        let address = 0x1_8000_0000 + address;
         assert_ne!(in_a_table(address), "void ", "{address:#x}");
     }
 }

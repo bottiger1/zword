@@ -48,10 +48,11 @@
 //!   The runtime calls each with no argument; the function's type is the
 //!   one those routines declare for it, `_PVFV` (`void (*)(void)`) for
 //!   `_initterm` and the `atexit` family, `_PIFV` or `_onexit_t` (`int
-//!   (*)(void)`) for the others. A table only that call refers to (no
-//!   other instruction's operand, no absolute address in the data and no
-//!   address the image exports points into it) takes no address with its entries, and such a `lea`
-//!   takes none either. A function the runtime alone reaches this way,
+//!   (*)(void)`) for the others. A table that starts with a zero, as the
+//!   runtime's own do, and that only that call refers to (no other
+//!   instruction's operand, no absolute address in the data and no
+//!   address the image exports points into it) takes no address with its
+//!   entries, and such a `lea` takes none either. A function the runtime alone reaches this way,
 //!   with no other reference the scan sees, is answered as `registered`:
 //!   its return type is proven by the type it is registered as. One that
 //!   is also called is answered from its call sites when the runtime
@@ -831,8 +832,13 @@ struct Registrations {
 ///   a table `[first, last)` of eight-byte words in the image's data, or a
 ///   function in the code.
 ///
-/// A table is kept only when nothing but those `lea`s refers into it: no
-/// RIP-relative operand of any decoded instruction, no data word that holds
+/// A table is kept only when its first word is zero, as that of each table
+/// the C runtime's start-up code hands on is (`__xc_a`, `__xi_a`): one that
+/// starts with a function is the program's own, and may be a part of an
+/// object other code has the address of. And only when nothing but those
+/// `lea`s refers into it: no RIP-relative operand of any decoded instruction,
+/// no displacement from the image's start (`call [base+index*8+rva]`, where
+/// `base` holds `__ImageBase`; any base or index counts), no data word that holds
 /// an absolute address and no address the image exports (`exports`; `None`
 /// where they are not all known, and then no table is kept) points into
 /// `[first, last)`. Any other 32-bit word that equals an image-relative
@@ -842,10 +848,16 @@ struct Registrations {
 /// toolchain writes such addresses in, the export table is the one that
 /// names the program's own objects. Its words that hold an address in the
 /// code are the runtime's calls.
+///
+/// Two uses of a program's own table that starts with a null entry are not
+/// seen: through the address of an object the table is a member of, and by an
+/// offset in front of the table (`table[i - 1]()`). Its functions have the type
+/// then, whatever they return.
 fn registrations(
     code: &[(u64, Vec<u8>)],
     data: &[(u64, Vec<u8>)],
     rows: &[(u64, u64, Option<u64>)],
+    image_base: u64,
     exports: Option<&[u64]>,
     registrars: &Registrars,
 ) -> Registrations {
@@ -859,7 +871,8 @@ fn registrations(
         .collect();
     cuts.sort_unstable();
     cuts.dedup();
-    // Every RIP-relative operand: (address, instruction).
+    // Every RIP-relative operand, and the place in the image a displacement
+    // from its start gives: (address, instruction).
     let mut operands: Vec<(u64, u64)> = Vec::new();
     // (first, last, routine, type, the two leas).
     let mut tables: Vec<(u64, u64, &'static str, RegisteredAs, [u64; 2])> = Vec::new();
@@ -892,6 +905,12 @@ fn registrations(
                 }
                 if instruction.is_ip_rel_memory_operand() {
                     operands.push((instruction.ip_rel_memory_address(), instruction.ip()));
+                } else if instruction.op_kinds().any(|kind| kind == OpKind::Memory)
+                    && let displacement = instruction.memory_displacement64()
+                    && (0x1000..1 << 31).contains(&displacement)
+                {
+                    let address = image_base.wrapping_add(displacement);
+                    operands.push((address, instruction.ip()));
                 }
                 match instruction.flow_control() {
                     FlowControl::Next => {
@@ -1020,6 +1039,9 @@ fn registrations(
         else {
             continue;
         };
+        if values.first().is_none_or(|&(_, value)| value != 0) {
+            continue;
+        }
         for (slot, value) in values {
             if value != 0 && executable(value) {
                 found.registered.push((value, slot, name, returns));
@@ -1161,10 +1183,11 @@ impl CallerIndex {
         let rows = image.x64_function_rows();
         // The C runtime's tables and registration arguments.
         let found = match &pe {
-            Some(_) if !registrars.is_empty() => registrations(
+            Some(pe) if !registrars.is_empty() => registrations(
                 &code,
                 &data,
                 rows.as_deref().unwrap_or_default(),
+                pe.image_base,
                 image.pe_all_export_addresses().as_deref(),
                 registrars,
             ),
