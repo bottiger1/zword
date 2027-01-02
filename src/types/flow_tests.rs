@@ -1926,6 +1926,36 @@ fn a_call_whose_result_decides_says_nothing_of_the_ways_after_it() {
         ]);
         assert_eq!(placed(&mut takers(), &text), (vec![], vec![]), "{lines:?}");
     }
+    // A `float` is no answer to what the object is; it is one of another call
+    // on the line, and what the call writes to may still be one.
+    let measured = |call: &str| {
+        placed(
+            &mut takers(),
+            &[
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    uint32_t v2;",
+                call,
+                "    if (v1 > 3.0f || v2 == 1) return 0;",
+                "    *(uint32_t*)(rdi + 0xc) = 2;",
+                "    return 1;",
+                "}",
+            ],
+        )
+    };
+    for (call, typed) in [
+        ("    float v1 = sub_100(rdi);", true),
+        ("    double v1 = sub_100(rdi);", true),
+        ("    uint64_t v1 = sub_100(rdi);", false),
+        ("    float v1 = sub_900((uint32_t)sub_100(rdi));", false),
+        ("    float v1 = sub_100(rdi, &v2);", false),
+    ] {
+        let (_, whole) = measured(call);
+        assert_eq!(
+            whole.contains(&("rdi".into(), named("Dog"))),
+            typed,
+            "{call}"
+        );
+    }
     // Nothing asks for the result.
     let (_, whole) = placed(
         &mut takers(),

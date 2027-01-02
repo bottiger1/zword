@@ -351,7 +351,8 @@ pub(crate) struct Call {
     /// the name the text has.
     pub life: Option<Life>,
     /// Its result, or what it writes to, decides how the run goes on
-    /// ([`super::decides`]): it may ask what an argument is.
+    /// ([`super::decides`]): it may ask what an argument is. Not a result
+    /// that a `float` or `double` variable takes.
     pub decides: bool,
     /// The call instructions the line cites, when the line holds no other
     /// call.
@@ -1095,6 +1096,14 @@ impl Body {
             let rest = code.as_deref().unwrap_or(text).get(close + 1..);
             let alone = rest.is_some_and(|rest| rest.trim_start().starts_with(';'))
                 && statement_start(text[..range.start].trim_end());
+            // `float v1 = weight((Dog *)a);`: a number is measured of an object
+            // and does not say what the object is.
+            let number = text[..range.start]
+                .trim_end()
+                .strip_suffix('=')
+                .and_then(|target| target.split_whitespace().next_back())
+                .and_then(|target| self.decls.get(target))
+                .is_some_and(|decl| decl.number.is_some());
             calls.push((range.start, close, self.calls.len()));
             self.calls.push(Call {
                 callee,
@@ -1105,9 +1114,11 @@ impl Body {
                 open,
                 line: self.line,
                 life: life(&text[range.clone()]),
-                decides: self
-                    .flows
-                    .decides(self.line, &text[range.end + 1..close], alone),
+                decides: self.flows.decides(
+                    self.line,
+                    &text[range.end + 1..close],
+                    alone || number,
+                ),
                 sites: Vec::new(),
                 kept: if statement {
                     Kept::Discarded
