@@ -806,8 +806,8 @@ fn a_number_made_for_something_else_is_no_sure_argument() {
         assert!(sure <= 1, "{line}");
     }
     for (function, number) in [
-        ("told", "(?, /*float*/ 1.0f"),
-        ("told_first", "(?, /*float*/ "),
+        ("told", "(/*?*/ rdi, ?, /*float*/ 1.0f"),
+        ("told_first", "(/*?*/ rdi, ?, /*float*/ "),
     ] {
         let line = call(function, "(**(uint64_t*)(*");
         assert!(line.contains(number), "{line}");

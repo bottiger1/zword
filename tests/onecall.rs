@@ -9015,14 +9015,16 @@ fn sweep_export_rows_show_what_decompile_shows() {
     assert!(
         use_shape.contains("uint32_t use_shape(Shape const* rdi) {\n")
             && use_shape.contains(
-                "uint32_t v1 = (**(uint64_t*)(*(uint64_t*)rdi + 0x10))(?);  // virtual: \
-                 Shape::slot_2, overridden in"
+                "uint32_t v1 = (**(uint64_t*)(*(uint64_t*)rdi + 0x10))(/*?*/ rdi, ?);  // \
+                 virtual: Shape::slot_2, overridden in"
             ),
         "{use_shape}"
     );
     let raw = text(&stored, "0x31c0");
     assert!(
-        raw.contains("uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(?);"),
+        raw.contains(
+            "uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(/*?*/ rdi, ?) /* arguments inferred */;"
+        ),
         "{raw}"
     );
     // Display only: every row pins the same stored artifact and counts its
@@ -11825,10 +11827,10 @@ fn a_parameter_class_comes_from_callers_with_one_object_each() {
         // call may run, never as an overrider; Puppy's `weight` differs
         // from Dog's, the table it inherits, and is listed too.
         assert!(
-            shown.contains(
-                "(?);  // virtual: Animal::slot_0, entries of Dog, Cat (whether each overrides \
-                 Animal's is not known)\n"
-            ),
+            shown.contains(&format!(
+                "(/*?*/ {register}, ?) /* arguments inferred */;  // virtual: Animal::slot_0, entries of Dog, Cat (whether \
+                 each overrides Animal's is not known)\n"
+            )),
             "{file}: {shown}"
         );
         assert!(
