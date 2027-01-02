@@ -61,6 +61,7 @@ use super::left_over::{Handed, Nothing};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::register_flow::{Late, LateUses, Registers, Writes};
+use super::return_uses::unset_arguments::{Called, UnsetArguments};
 use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -4467,6 +4468,8 @@ pub struct StoredReads {
     nothing: Mutex<HashMap<u64, Nothing>>,
     /// What functions hand on in RAX ([`super::left_over::handed`]), by entry.
     handed: Mutex<HashMap<u64, Option<Arc<Handed>>>>,
+    /// The answers of [`Self::unset_arguments`].
+    unset: Mutex<HashMap<u64, UnsetArguments>>,
     /// The chained parts each owner's graph reaches, by owner entry
     /// ([`Self::part_owner`]); `None` when the owner has no graph.
     covered_parts: Mutex<HashMap<u64, Option<Arc<Vec<u64>>>>>,
@@ -4496,6 +4499,7 @@ impl StoredReads {
             direct_reads: Mutex::new(HashMap::new()),
             nothing: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
+            unset: Mutex::new(HashMap::new()),
             covered_parts: Mutex::new(HashMap::new()),
         }
     }
@@ -4637,6 +4641,48 @@ impl StoredReads {
     pub fn xmm1_read(&self, entry: u64) -> bool {
         self.caller_index()
             .is_some_and(|index| index.xmm1_read(entry))
+    }
+
+    /// The argument registers some direct call of the Microsoft x64 function
+    /// at `entry` leaves unset
+    /// ([`unset_arguments`](super::return_uses::unset_arguments)). None for a
+    /// function that takes variable arguments, whose calls do not pass the same.
+    pub fn unset_arguments(&self, entry: u64) -> UnsetArguments {
+        const WIN64: CallConvention = CallConvention::MicrosoftX64;
+        let known = || self.unset.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(&known) = known().get(&entry) {
+            return known;
+        }
+        let (Some(index), Some(image)) = (self.caller_index(), self.image()) else {
+            return UnsetArguments::default();
+        };
+        let found = if resolve_variadic(entry, |address| self.body(address, WIN64)) {
+            UnsetArguments::default()
+        } else {
+            let mut asked: HashMap<Called, Registers> = HashMap::new();
+            index.unset_at_a_call(entry, &mut |called| {
+                *asked.entry(called).or_insert_with(|| {
+                    let lost = match called {
+                        Called::Pointer => argument_losses::ALL,
+                        Called::Function(at) | Called::Slot(at) => {
+                            argument_losses::over_call_where(image, at, WIN64, &|at| {
+                                index.jumps_away(at)
+                            })
+                        }
+                    };
+                    if lost == argument_losses::ALL {
+                        super::register_flow::volatile(WIN64)
+                    } else {
+                        lost_arguments(lost, WIN64)
+                    }
+                })
+            })
+        };
+        let mut known = known();
+        if known.len() < MAX_CACHED {
+            known.insert(entry, found);
+        }
+        found
     }
 
     /// Whether some caller of `entry` the image shows is not proven to use
@@ -5229,12 +5275,7 @@ impl StoredReads {
         let lost = self.image().map_or(0, |image| {
             argument_losses::over_call(image, entry, convention)
         });
-        let lost = argument_registers(convention)
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| lost & (1 << index) != 0)
-            .filter_map(|(_, name)| super::register_flow::number(name))
-            .fold(0, |all, number| all | 1 << number);
+        let lost = lost_arguments(lost, convention);
         lost | super::register_flow::written(
             entry,
             convention,
@@ -6353,6 +6394,41 @@ pub fn resolve_unknown_exit(entry: u64, mut body: impl FnMut(u64) -> Option<Body
         found
     }
     visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// The argument registers in `lost` ([`argument_losses::over_call`]), as
+/// `register_flow` numbers them.
+fn lost_arguments(lost: u32, convention: CallConvention) -> Registers {
+    argument_registers(convention)
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| lost & (1 << index) != 0)
+        .filter_map(|(_, name)| super::register_flow::number(name))
+        .fold(0, |all, number| all | 1 << number)
+}
+
+/// Whether the function at `entry`, or one it jumps to in tail position,
+/// takes variable arguments ([`BodyReads::variadic_saves`]): what its calls
+/// pass differs. `true` where one is not read, and past the bounds of
+/// [`resolve_unknown_exit`].
+fn resolve_variadic(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>) -> bool {
+    let mut seen = vec![entry];
+    let mut next = 0;
+    while let Some(&address) = seen.get(next) {
+        next += 1;
+        let Some(reads) = body(address) else {
+            return true;
+        };
+        if reads.variadic_saves != 0 || seen.len() > MAX_BODIES {
+            return true;
+        }
+        for &destination in reads.stack_forwarded.iter() {
+            if !seen.contains(&destination) {
+                seen.push(destination);
+            }
+        }
+    }
+    false
 }
 
 /// The argument registers the function at `entry` hands on, still

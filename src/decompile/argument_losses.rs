@@ -84,6 +84,17 @@ pub(crate) struct OwnLosses {
 /// over a call of `address`, a function of `image` or a fixed slot: a lower
 /// bound. The answer depends on the image alone.
 pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention) -> u32 {
+    over_call_where(image, address, convention, &|_| false)
+}
+
+/// As [`over_call`], where `jumps_away` tells for certain of a function that it
+/// jumps to another one through a pointer.
+pub(crate) fn over_call_where(
+    image: &Image,
+    address: u64,
+    convention: CallConvention,
+    jumps_away: &dyn Fn(u64) -> bool,
+) -> u32 {
     let mut lost = 0u32;
     let mut seen: HashMap<u64, u32> = HashMap::new();
     let mut work = std::collections::VecDeque::from([(address, ALL)]);
@@ -102,7 +113,7 @@ pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention)
         } else {
             let own = own_losses(image, at, convention);
             let counted = counted & !own.restored;
-            lost |= own.lost & counted;
+            lost |= if jumps_away(at) { ALL } else { own.lost } & counted;
             work.extend(own.calls.iter().map(|&callee| (callee, counted)));
         }
         if lost == ALL {
