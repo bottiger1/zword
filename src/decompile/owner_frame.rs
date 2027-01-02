@@ -187,13 +187,15 @@ impl OwnerFrame {
     /// function's name. The place of the line this puts in, or None where the
     /// text stays: where it names no byte the structure has, writes the stack
     /// pointer, has another `frame`, or where the function's own code does not
-    /// say `depth` too.
+    /// say `depth` too. A line that is not the function's `own` code keeps
+    /// its addresses.
     pub(crate) fn name_in(
         &self,
         lines: &mut Vec<String>,
         depth: i64,
         facts: &StackFacts,
         owner: &str,
+        own: &dyn Fn(&str) -> bool,
     ) -> Option<usize> {
         let at = declaration(lines)?;
         let body = routine(lines, at);
@@ -225,7 +227,9 @@ impl OwnerFrame {
         }
         // From the stack pointer of the part to the start of the structure.
         let start = self.layout.bytes - depth;
+        let own: Vec<bool> = lines.iter().map(|line| own(line)).collect();
         let mut edits: Vec<(usize, Range<usize>, String)> = (found.iter())
+            .filter(|occurrence| own[occurrence.line])
             .filter_map(|occurrence| {
                 let line = &code[occurrence.line];
                 let edits = (self.spelled(occurrence, start, line, facts))
