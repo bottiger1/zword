@@ -179,11 +179,13 @@ pub struct UnreadResult {
 pub enum DirectReads {
     /// The image holds no direct call.
     NoCall,
-    /// There is one, and none reads it.
+    /// There is one, and each loses what RAX holds.
     Unread,
+    /// None reads it, and one returns with RAX as the function left it.
+    HandedOn,
     /// The code after one of them could not be followed.
     Unknown,
-    /// One reads it.
+    /// One reads it, or passes XMM0 on as an argument.
     Read,
 }
 
@@ -192,6 +194,11 @@ impl DirectReads {
     #[must_use]
     pub fn with(self, other: Self) -> Self {
         self.max(other)
+    }
+
+    /// Whether there is a call, and none reads it.
+    pub fn none_reads(self) -> bool {
+        matches!(self, Self::Unread | Self::HandedOn)
     }
 }
 
@@ -1635,10 +1642,11 @@ impl CallerIndex {
     /// What the direct calls of `entry` in the image do with what the
     /// function leaves in RAX or XMM0, however else it may be reached: an
     /// exported function, or one whose address is taken, has other callers
-    /// too, but a result one of them reads is a result. A caller that
-    /// returns with them as the call left them reads nothing here. A call of a
-    /// jump to the entry (the thunks of an incremental link) is a call of
-    /// the entry.
+    /// too, but a result one of them reads is a result, and so is a number
+    /// in XMM0 the next function called reads (`g(f(x))`). A caller that
+    /// returns with them as the call left them reads nothing here
+    /// ([`DirectReads::HandedOn`]). A call of a jump to the entry (the thunks
+    /// of an incremental link) is a call of the entry.
     pub fn direct_reads(&self, entry: u64) -> DirectReads {
         let through = (targeted(&self.jumps, entry).iter())
             .take(MAX_JUMPS)
@@ -1663,7 +1671,10 @@ impl CallerIndex {
                     &mut factory,
                     &mut callees,
                 ) {
-                    Some(outcome) if outcome.read != 0 => return DirectReads::Read,
+                    Some(outcome) if outcome.read != 0 || outcome.passed => {
+                        return DirectReads::Read;
+                    }
+                    Some(outcome) if !outcome.returns.is_empty() => DirectReads::HandedOn,
                     Some(_) => DirectReads::Unread,
                     None => DirectReads::Unknown,
                 },
@@ -3424,6 +3435,12 @@ pub(crate) fn writes_dedicated_result(ir: &FunctionIr) -> bool {
     dedicated_write(ir, Register::RAX, false)
 }
 
+/// As [`writes_dedicated_result`], with every instruction that names RAX as
+/// its destination: also a result reloaded from the frame for the return.
+pub(crate) fn writes_any_result(ir: &FunctionIr) -> bool {
+    dedicated_write(ir, Register::RAX, true)
+}
+
 /// Under System V, the two registers a result may span where a register
 /// cleared for hardening before a return is the second of them
 /// ([`hardening_zeroes`]): the clear proves nothing, and the same code is
@@ -3910,7 +3927,11 @@ pub(crate) fn writes_result_before_the_check(graph: &crate::analysis::FunctionGr
     {
         return false;
     }
-    let ir = &crate::ir::lift_function(graph);
+    writes_before_the_check(&crate::ir::lift_function(graph))
+}
+
+/// As [`writes_result_before_the_check`], of the lifted function.
+pub(crate) fn writes_before_the_check(ir: &FunctionIr) -> bool {
     let kept = cookie_checks(ir);
     !kept.is_empty() && dedicated_write_with(ir, Register::RAX, false, true, &HashSet::new(), &kept)
 }
@@ -3921,7 +3942,7 @@ pub(crate) fn writes_result_before_the_check(graph: &crate::analysis::FunctionGr
 /// `void (*)(void)` (a cast in a startup table) keeps the result its code
 /// computes.
 pub(crate) fn writes_result_for_return(ir: &FunctionIr) -> bool {
-    dedicated_write(ir, Register::RAX, true) || dedicated_write(ir, Register::ZMM0, true)
+    writes_any_result(ir) || dedicated_write(ir, Register::ZMM0, true)
 }
 
 /// Whether some return hands back a value an instruction wrote to `target`
@@ -4229,6 +4250,24 @@ fn dedicated_write_with(
         }
     }
     false
+}
+
+/// Whether an instruction of the function other than a call writes RAX or a
+/// part of it, or does not decode.
+pub(crate) fn writes_rax(ir: &FunctionIr) -> bool {
+    let mut factory = InstructionInfoFactory::new();
+    (ir.blocks.iter().flat_map(|block| &block.instructions)).any(|source| {
+        let Some(instruction) = decoded(source) else {
+            return true;
+        };
+        !matches!(
+            instruction.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) && (factory.info(&instruction).used_registers().iter()).any(|used| {
+            used.register().full_register() == Register::RAX
+                && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+        })
+    })
 }
 
 /// Whether an instruction of the function writes XMM0 (or YMM0, ZMM0) or

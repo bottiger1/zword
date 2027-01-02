@@ -1301,15 +1301,14 @@ pub(crate) fn classify(
     // guess `void`. No such guess where the text holds RAX over calls that
     // return in XMM0: a compiler does that with a result too. None either
     // where a caller reads RDX.
-    let evidence = if microsoft
-        && status == ReturnTypeStatus::Unknown
+    let evidence = if status == ReturnTypeStatus::Unknown
         && shown
         && !shows_float
         && !unrendered
         && !function.joined_scalars
         && !function.rax_kept
         && !reads.is_some_and(|reads| reads.rdx_alone())
-        && super::left_over::rax_left_over(function, ir, table, callees)
+        && super::left_over::rax_left_over(function, ir, table, callees, microsoft)
     {
         format!("{evidence}; {}", super::left_over::EVIDENCE)
     } else {

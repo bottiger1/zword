@@ -2694,6 +2694,12 @@ impl CalleeSource for CalleeNames {
         })
     }
 
+    fn returns_nothing(&self, address: u64) -> super::left_over::Nothing {
+        (self.reads.as_ref()).map_or(super::left_over::Nothing::Unknown, |reads| {
+            reads.returns_nothing(address)
+        })
+    }
+
     fn never_resumed(&self, entry: u64, code: &[(u64, u64)]) -> bool {
         (self.reads.as_ref()).is_some_and(|reads| reads.never_resumed(entry, code))
     }

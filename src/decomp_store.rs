@@ -4992,6 +4992,7 @@ mod callee_log {
 
         answered! { image:
             fn direct_reads(address: u64) -> crate::decompile::return_uses::DirectReads;
+            fn returns_nothing(address: u64) -> crate::decompile::left_over::Nothing;
             fn xmm0_vector_read(address: u64, lane_bits: u16) -> bool;
             fn xmm0_vector_possible(address: u64, lane_bits: u16) -> bool;
             fn xmm1_read(address: u64) -> bool;
@@ -5062,6 +5063,11 @@ mod callee_log {
         /// type says, for the readable view's guess.
         fn direct_reads(&self, address: u64) -> crate::decompile::return_uses::DirectReads {
             self.inner.direct_reads(address)
+        }
+
+        /// Not recorded, as `direct_reads`, for the same guess.
+        fn returns_nothing(&self, address: u64) -> crate::decompile::left_over::Nothing {
+            self.inner.returns_nothing(address)
         }
 
         /// Not recorded. It decides the text of a constant's token.

@@ -1,5 +1,5 @@
-//! Whether RAX at a Microsoft x64 function's returns looks left over from
-//! other work, not set as a result (docs/pseudocode-semantics.md "Return
+//! Whether RAX at an x86-64 function's returns looks left over from other
+//! work, not set as a result (docs/pseudocode-semantics.md "Return
 //! types").
 //!
 //! An optimizing compiler writes a result to RAX for the return. Where no
@@ -19,12 +19,21 @@
 //! picked only on more evidence ([`Exits::left_over`]). Whatever the code of
 //! the function says, a call in the image that reads RAX says that it
 //! returns a value (`CalleeSource::direct_reads`).
+//!
+//! The evidence most such functions have is the function they end in: `f();`
+//! where `f` returns nothing ([`returns_nothing`]). Under System V that is
+//! evidence too, and so are calls of the function that do not read what the
+//! last call left. Of the functions these two add, by the debug information
+//! of two images and of four C and C++ libraries built by MSVC and by GCC, 2
+//! of 1,600 return a value or a float under Microsoft x64 and 4 of 1,100 under
+//! System V.
 
 use super::calls::{CallTable, CalleeSource, RecoveredCall, entry_stack_offset};
 use super::hir::{BlockId, Function, Op, Pred, RetLoc, Terminator, ValueId, VarId};
 use super::return_uses::DirectReads;
 use crate::ir::{BinaryOp, FunctionIr};
 use crate::ssa::Variable;
+use std::sync::Arc;
 
 /// What the evidence of an unknown return type adds.
 pub(crate) const EVIDENCE: &str = "RAX looks left over from other work";
@@ -73,6 +82,8 @@ struct Exits {
     /// Something reads what a join on the way to a return holds: `if (a) r =
     /// f(); else r = g(); if (r != 0) return r;`.
     join_read: bool,
+    /// Some exit leaves a value only the return reads ([`Leaf::MayBeResult`]).
+    may_be_result: bool,
 }
 
 impl Exits {
@@ -91,6 +102,9 @@ impl Exits {
     /// leaves. Among the functions this adds whose debug information gives
     /// a type, 1 in 100 returns a value, in C libraries as in C++ code.
     fn left_over(&self, known: bool, unread: bool, all_unread: impl FnOnce() -> bool) -> bool {
+        if self.may_be_result {
+            return false;
+        }
         if !self.last_call {
             return self.left_over || self.zero_or_one && unread;
         }
@@ -102,42 +116,66 @@ impl Exits {
     }
 }
 
-/// Whether every value RAX may hold at a return of `function` is a leftover
-/// of other work and at least one is known to be, or what the last call left
-/// with more evidence ([`Exits::left_over`]), and no call reads the result.
-/// False past the limits.
-pub(crate) fn rax_left_over(
-    function: &Function,
-    ir: &FunctionIr,
-    table: &CallTable,
-    callees: &dyn CalleeSource,
-) -> bool {
-    let sp = function
-        .vars
-        .iter()
-        .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
-        .and_then(|at| VarId::try_from(at).ok());
-    let read = read_values(function);
-    let mut exits = Exits {
-        only_jumps: true,
-        ..Exits::default()
+/// Where the exits of a function go, and what [`Exits`] makes of them.
+#[derive(Debug, Default)]
+struct Ends {
+    exits: Exits,
+    /// Some path returns with what RAX held at the entry.
+    entry: bool,
+    /// The function each jump out of the code goes to, where that is one of
+    /// the image.
+    jumped: Vec<Option<u64>>,
+    /// The function each last call goes to, whose result is returned and read
+    /// by nothing else.
+    called: Vec<Option<u64>>,
+    /// Some of those is known to return a float or double.
+    float: bool,
+}
+
+/// What the exits of `function` leave in RAX. `tail_jumps`: the jumps out of
+/// its code that are not calls yet, by address. `None` past the limits or
+/// where an exit is not known.
+fn ends(function: &Function, table: &CallTable, tail_jumps: &[u64]) -> Option<Ends> {
+    let register = |root: &str| {
+        (function.vars.iter())
+            .position(
+                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+            )
+            .and_then(|at| VarId::try_from(at).ok())
     };
-    let mut jumped: Vec<Option<u64>> = Vec::new();
-    let mut float = false;
+    let (sp, rax) = (register("rsp"), register("rax"));
+    let read = read_values(function);
+    let mut found = Ends::default();
+    found.exits.only_jumps = true;
+    let exits = &mut found.exits;
+    // The values some exit leaves in RAX.
+    let mut left: Vec<ValueId> = Vec::new();
     for (at, block) in function.blocks.iter().enumerate() {
-        let at = at as BlockId;
         let values = match &block.term {
             Terminator::Return { values, .. } => values,
             Terminator::TailCall { .. } => {
                 exits.last_call = true;
-                let call = table.of_block(at);
-                float |= call.is_some_and(returns_float);
-                jumped.push(call.and_then(known_target));
+                let call = table.of_block(at as BlockId);
+                found.float |= call.is_some_and(returns_float);
+                found.jumped.push(call.and_then(known_target));
                 continue;
             }
-            Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. } => return false,
+            Terminator::Unrecovered {
+                target: Some(target),
+                targets,
+                ..
+            } if targets.is_empty()
+                && super::calls::exit_insn(function, at, tail_jumps)
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
+            {
+                exits.last_call = true;
+                found.jumped.push(Some(*target));
+                continue;
+            }
+            Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. } => return None,
             _ => continue,
         };
+        let at = at as BlockId;
         exits.only_jumps = false;
         for &(loc, value) in values {
             if !matches!(loc, RetLoc::Integer(_)) {
@@ -152,10 +190,11 @@ pub(crate) fn rax_left_over(
                     continue;
                 }
                 if seen.len() >= MAX_FOLLOWED {
-                    return false;
+                    return None;
                 }
                 seen.push(id);
-                if let Op::Phi { inputs, .. } = &function.value(id).op {
+                let op = &function.value(id).op;
+                if let Op::Phi { inputs, .. } = op {
                     let join = (function.blocks.iter())
                         .position(|block| block.phis.contains(&id))
                         .and_then(|join| BlockId::try_from(join).ok());
@@ -163,11 +202,10 @@ pub(crate) fn rax_left_over(
                     work.extend(inputs.iter().map(|&(from, input)| (input, from, join)));
                     continue;
                 }
+                left.push(id);
+                found.entry |= matches!(op, Op::LiveIn(var) if Some(*var) == rax);
                 let leaf = leaf(function, table, id, read[id as usize], sp);
-                if leaf == Leaf::MayBeResult {
-                    return false;
-                }
-                let op = &function.value(id).op;
+                exits.may_be_result |= leaf == Leaf::MayBeResult;
                 let tested = tested(function, id, from, to);
                 let small = matches!(op, Op::Const(number) if matches!(number.get(), 0 | 1));
                 exits.left_over |= leaf == Leaf::LeftOver && !small;
@@ -176,7 +214,9 @@ pub(crate) fn rax_left_over(
                     leaf == Leaf::LeftOver && tested.is_none() && !matches!(op, Op::Const(_));
                 if let (Leaf::LastCall, Op::CallResult { call, .. }) = (leaf, op) {
                     exits.last_call = true;
-                    float |= table.of_value(*call).is_some_and(returns_float);
+                    let made = table.of_value(*call);
+                    found.float |= made.is_some_and(returns_float);
+                    found.called.push(made.and_then(known_target));
                     exits.dropped |= dropped(function, table, *call);
                 }
                 exits.tested_result |= tested == Some(Tested::Otherwise)
@@ -186,19 +226,218 @@ pub(crate) fn rax_left_over(
             }
         }
     }
-    let calls = callees.direct_reads(function.entry);
-    let all_unread = || {
-        jumped.iter().all(|target| {
-            target.is_some_and(|target| callees.direct_reads(target) == DirectReads::Unread)
+    exits.may_be_result |= made_once(function, &left);
+    Some(found)
+}
+
+/// Whether one of the values `left` is loaded from where the function stores
+/// another: `if (p->x) return p->x; return p->x = make(p);`. A function that
+/// returns nothing and makes `p->x` once is the same code.
+fn made_once(function: &Function, left: &[ValueId]) -> bool {
+    let loaded: Vec<_> = (left.iter())
+        .filter_map(|&id| match function.value(id).op {
+            Op::Load { addr, .. } => Some(place(function, addr)),
+            _ => None,
         })
+        .collect();
+    !loaded.is_empty()
+        && (function.blocks.iter().flat_map(|block| &block.body)).any(|&id| {
+            matches!(function.value(id).op, Op::Store { addr, v, .. }
+                if left.contains(&v) && loaded.contains(&place(function, addr)))
+        })
+}
+
+/// Whether the exits of `function` leave in RAX nothing but what other work
+/// left ([`Exits::left_over`], under Microsoft x64), what the last call left
+/// where calls of the function exist and none reads it (under System V), or
+/// what a function that returns nothing did ([`CalleeSource::returns_nothing`]),
+/// and no call is known to read the result. False past the limits.
+pub(crate) fn rax_left_over(
+    function: &Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+    microsoft: bool,
+) -> bool {
+    let Some(found) = ends(function, table, &[]) else {
+        return false;
     };
-    calls != DirectReads::Read
-        && exits.left_over(
-            !float && calls != DirectReads::Unknown,
-            calls == DirectReads::Unread,
-            all_unread,
-        )
+    let calls = callees.direct_reads(function.entry);
+    if calls == DirectReads::Read {
+        return false;
+    }
+    let of_nothing = || {
+        let says = |target: &Option<u64>, untouched: bool| {
+            target.is_some_and(|target| match callees.returns_nothing(target) {
+                Nothing::Returned => true,
+                Nothing::Untouched => untouched,
+                Nothing::Value | Nothing::Unknown => false,
+            })
+        };
+        found.jumped.iter().any(|target| says(target, true))
+            || found.called.iter().any(|target| says(target, false))
+    };
+    let all_unread = || {
+        (found.jumped.iter())
+            .all(|target| target.is_some_and(|target| callees.direct_reads(target).none_reads()))
+    };
+    let exits = &found.exits;
+    let known = calls != DirectReads::Unknown;
+    let says = if microsoft {
+        exits.left_over(known && !found.float, calls.none_reads(), all_unread)
+    } else {
+        // What a last call left and each call of the function loses, unless
+        // the function called is known to return a value.
+        !found.float
+            && calls == DirectReads::Unread
+            && !exits.may_be_result
+            && !exits.tested_result
+            && !(found.jumped.iter().chain(&found.called))
+                .flatten()
+                .any(|&target| callees.returns_nothing(target) == Nothing::Value)
+    };
+    (says || !found.float && !exits.tested_result && of_nothing())
         && !super::return_uses::writes_dedicated_result(ir)
+}
+
+/// What the code of a function says of a result in RAX
+/// ([`CalleeSource::returns_nothing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nothing {
+    /// It most likely returns none: some path returns with what RAX held when
+    /// the function was called, or with what such a function left there, or
+    /// RAX looks left over ([`Exits::left_over`]).
+    Returned,
+    /// As `Returned`, but no instruction of the function writes RAX. GCC
+    /// (`-fipa-ra`) keeps a value of its own in RAX over a call of such a
+    /// function: what RAX holds after the call may be a result.
+    Untouched,
+    /// It returns a value: an instruction of it writes RAX for the return
+    /// alone, or a call of it reads the result.
+    Value,
+    /// That is not known.
+    Unknown,
+}
+
+/// What a function hands on in RAX, as far as the code of its callers asks.
+#[derive(Debug)]
+pub(crate) struct Handed {
+    ends: Ends,
+    /// An instruction of the function writes RAX for the return alone.
+    sets: bool,
+    /// An instruction of the function writes RAX.
+    writes: bool,
+    convention: crate::ir::CallConvention,
+}
+
+/// [`Handed`] of the function `graph`: `None` where an exit is not known.
+pub(crate) fn handed(graph: &crate::analysis::FunctionGraph) -> Option<Handed> {
+    let ir = crate::ir::lift_function(graph);
+    let (mut function, convention) = super::pipeline::values_of(graph)?;
+    super::calls::keep_checked_results(&mut function);
+    let table = super::calls::recover(&function, &super::calls::NoCallees);
+    let tail_jumps = super::pipeline::GraphSideInfo::tail_jumps_of(graph);
+    Some(Handed {
+        ends: ends(&function, &table, &tail_jumps)?,
+        sets: super::return_uses::writes_any_result(&ir)
+            || super::return_uses::writes_before_the_check(&ir),
+        writes: super::return_uses::writes_rax(&ir),
+        convention: convention?,
+    })
+}
+
+/// How many functions, one handing on what the next leaves, are followed.
+const MAX_DEPTH: usize = 8;
+/// How many functions one answer looks at.
+const MAX_LOOKED_AT: usize = 64;
+
+/// What [`returns_nothing`] asks of the image.
+struct Facts<'a> {
+    handed: &'a dyn Fn(u64) -> Option<Arc<Handed>>,
+    unread: &'a dyn Fn(u64) -> bool,
+    reads: &'a dyn Fn(u64) -> DirectReads,
+    float: &'a dyn Fn(u64, crate::ir::CallConvention) -> bool,
+    seen: Vec<u64>,
+}
+
+/// Whether the function at `entry` returns nothing. `handed` gives what each
+/// function hands on, `unread` whether all callers of one are known and none
+/// reads its result, `reads` what the known direct calls of one do with it,
+/// `float` whether one leaves a float or double in XMM0 where it returns.
+pub(crate) fn returns_nothing(
+    entry: u64,
+    handed: &dyn Fn(u64) -> Option<Arc<Handed>>,
+    unread: &dyn Fn(u64) -> bool,
+    reads: &dyn Fn(u64) -> DirectReads,
+    float: &dyn Fn(u64, crate::ir::CallConvention) -> bool,
+) -> Nothing {
+    let mut facts = Facts {
+        handed,
+        unread,
+        reads,
+        float,
+        seen: Vec::new(),
+    };
+    facts.visit(entry, 0)
+}
+
+impl Facts<'_> {
+    fn visit(&mut self, entry: u64, depth: usize) -> Nothing {
+        if depth > MAX_DEPTH || self.seen.len() >= MAX_LOOKED_AT || self.seen.contains(&entry) {
+            return Nothing::Unknown;
+        }
+        self.seen.push(entry);
+        let Some(found) = (self.handed)(entry) else {
+            return Nothing::Unknown;
+        };
+        let calls = (self.reads)(entry);
+        if calls == DirectReads::Read || found.sets {
+            return Nothing::Value;
+        }
+        let (ends, writes) = (&found.ends, found.writes);
+        let leaves = |writes: bool| {
+            if writes {
+                Nothing::Returned
+            } else {
+                Nothing::Untouched
+            }
+        };
+        // Its result may be the number in XMM0: RAX says nothing then.
+        if (self.float)(entry, found.convention) {
+            return Nothing::Unknown;
+        }
+        if ends.entry {
+            return leaves(writes);
+        }
+        if found.convention == crate::ir::CallConvention::MicrosoftX64
+            && ends
+                .exits
+                .left_over(calls != DirectReads::Unknown, calls.none_reads(), || false)
+        {
+            return Nothing::Returned;
+        }
+        if ends.exits.tested_result {
+            return Nothing::Unknown;
+        }
+        let mut value = false;
+        for next in ends.called.iter().flatten() {
+            match self.visit(*next, depth + 1) {
+                Nothing::Returned => return Nothing::Returned,
+                left => value |= left == Nothing::Value,
+            }
+        }
+        for next in ends.jumped.iter().flatten() {
+            match self.visit(*next, depth + 1) {
+                Nothing::Returned => return Nothing::Returned,
+                Nothing::Untouched => return leaves(writes || !ends.called.is_empty()),
+                left => value |= left == Nothing::Value,
+            }
+        }
+        if !value && (self.unread)(entry) {
+            return Nothing::Returned;
+        }
+        Nothing::Unknown
+    }
 }
 
 /// Whether `call` is known to leave a float or double in XMM0.
@@ -326,22 +565,33 @@ fn leaf(
     }
 }
 
+/// The address `id` as a value and a constant added to it.
+fn place(function: &Function, id: ValueId) -> (Option<ValueId>, u128) {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(number) => Some(number.get()),
+        _ => None,
+    };
+    match function.value(id).op {
+        Op::Const(number) => (None, number.get()),
+        Op::Bin(BinaryOp::Add, base, offset) => match constant(offset) {
+            Some(offset) => (Some(base), offset),
+            None => (Some(id), 0),
+        },
+        _ => (Some(id), 0),
+    }
+}
+
 /// Whether the function stores a value computed from `loaded` where it
 /// loaded it from.
 fn old_value(function: &Function, loaded: ValueId, address: ValueId) -> bool {
-    let place = |id: ValueId| match function.value(id).op {
-        Op::Bin(BinaryOp::Add, base, offset) => match function.value(offset).op {
-            Op::Const(offset) => (base, offset.get()),
-            _ => (id, 0),
-        },
-        _ => (id, 0),
-    };
     let stores = function
         .blocks
         .iter()
         .flat_map(|block| &block.body)
         .filter_map(|&id| match function.value(id).op {
-            Op::Store { addr, v, .. } if place(addr) == place(address) => Some(v),
+            Op::Store { addr, v, .. } if place(function, addr) == place(function, address) => {
+                Some(v)
+            }
             _ => None,
         });
     let mut work: Vec<ValueId> = stores.collect();

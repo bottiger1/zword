@@ -1189,7 +1189,7 @@ fn a_direct_call_that_reads_the_result_is_found_beside_other_ways_in() {
         (&[0xc3], &[0x31, 0xc0, 0xc3], &[0x89, 0xc1, 0xc3]);
     // xor eax, eax; ret, and ret: overwritten, or handed on.
     assert_eq!(reads(zero, &[], CALLEE), DirectReads::Unread);
-    assert_eq!(reads(ret, &[], CALLEE), DirectReads::Unread);
+    assert_eq!(reads(ret, &[], CALLEE), DirectReads::HandedOn);
     // mov ecx, eax; cvttss2si eax, xmm0.
     assert_eq!(reads(copy, &[], CALLEE), DirectReads::Read);
     assert_eq!(
@@ -1256,6 +1256,10 @@ fn a_number_the_next_callee_reads_is_passed_on() {
         let next = 0x1005 + set.len() as u64;
         let after = [set, &call(next, 0x1180), &[0x31, 0xc0, 0xc3]].concat();
         let answer = answer(&after, &[(0x180, callee)]).expect("an answer");
+        let code = code(0x1000, &after, &[(0x180, callee)]);
+        let reads = CallerIndex::scan(code, &[], None, 0).direct_reads(0x1000 + CALLEE);
+        let taken = reads == DirectReads::Read;
+        assert_eq!(taken, !answer.float_passed.is_empty());
         (answer.float_passed, answer.float_width.bits())
     };
     // movss/movsd [rcx], xmm0; xor eax, eax; ret.

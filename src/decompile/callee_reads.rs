@@ -57,6 +57,7 @@ use super::calls::{
     stack_pointer,
 };
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
+use super::left_over::{Handed, Nothing};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::register_flow::{Late, LateUses, Registers, Writes};
@@ -4462,6 +4463,10 @@ pub struct StoredReads {
     unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
     /// The answers of [`Self::direct_reads`], by entry.
     direct_reads: Mutex<HashMap<u64, DirectReads>>,
+    /// The answers of [`Self::returns_nothing`], by entry.
+    nothing: Mutex<HashMap<u64, Nothing>>,
+    /// What functions hand on in RAX ([`super::left_over::handed`]), by entry.
+    handed: Mutex<HashMap<u64, Option<Arc<Handed>>>>,
     /// The chained parts each owner's graph reaches, by owner entry
     /// ([`Self::part_owner`]); `None` when the owner has no graph.
     covered_parts: Mutex<HashMap<u64, Option<Arc<Vec<u64>>>>>,
@@ -4489,6 +4494,8 @@ impl StoredReads {
             registrars: Default::default(),
             unread: Mutex::new(HashMap::new()),
             direct_reads: Mutex::new(HashMap::new()),
+            nothing: Mutex::new(HashMap::new()),
+            handed: Mutex::new(HashMap::new()),
             covered_parts: Mutex::new(HashMap::new()),
         }
     }
@@ -4701,6 +4708,72 @@ impl StoredReads {
             .unwrap_or_else(|error| error.into_inner());
         if known.len() < MAX_CACHED {
             known.insert(entry, found);
+        }
+        found
+    }
+
+    /// Whether the function at `entry` returns nothing, from its code, that
+    /// of the functions whose results it hands on and what their callers do
+    /// ([`super::left_over::returns_nothing`]).
+    pub fn returns_nothing(&self, entry: u64) -> Nothing {
+        if let Some(known) = self
+            .nothing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return *known;
+        }
+        let Some(image) = self.image() else {
+            return Nothing::Unknown;
+        };
+        let found = super::left_over::returns_nothing(
+            entry,
+            &|at| self.handed(image, at),
+            &|at| (self.unread_result(at)).is_some_and(|found| found.unread()),
+            &|at| self.direct_reads(at),
+            &|at, convention| {
+                (self.body(at, convention).and_then(|body| body.results))
+                    .is_some_and(|[xmm0, _]| xmm0.lane.or(xmm0.some_lane).is_some())
+            },
+        );
+        if image.capture_failure().is_some() || super::cancel::requested() {
+            return Nothing::Unknown;
+        }
+        let mut known = self
+            .nothing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if known.len() < MAX_CACHED {
+            known.insert(entry, found);
+        }
+        found
+    }
+
+    /// What the function at `entry` hands on, its code read once.
+    fn handed(&self, image: &Image, entry: u64) -> Option<Arc<Handed>> {
+        if let Some(known) = self
+            .handed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return known.clone();
+        }
+        let found = crate::analysis::analyze_function(image, entry, LIMITS)
+            .ok()
+            .filter(holds_all_code)
+            .and_then(|graph| super::left_over::handed(&graph))
+            .map(Arc::new);
+        if image.capture_failure().is_some() || super::cancel::requested() {
+            return None;
+        }
+        let mut known = self
+            .handed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if known.len() < MAX_CACHED {
+            known.insert(entry, found.clone());
         }
         found
     }

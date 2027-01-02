@@ -1,0 +1,13 @@
+# handed_void
+
+`handed.cpp` built by `build.sh`: `handed.dll` by MSVC 14.50 (cl.exe, x64, `/O2`) under Wine with
+msvc-wine, without the C runtime and without a PDB, and `handed.so` by g++ 14 (`-O2`), stripped.
+Synthetic names only; neither is ever run. SHA-256:
+
+| File | SHA-256 |
+|---|---|
+| `handed.dll` | `8cbfb2240a47f42e13f267e9307be59d87c88b2847a3937e956b58582332b09a` |
+| `handed.so` | `153b644a1732e1fd5e93c701bda620794759f0f285ccc1ba1af7173619277dd2` |
+
+Functions that end in a call of a function that returns nothing, and value functions of nearly the
+same code. Read by `tests/handed_void.rs`.

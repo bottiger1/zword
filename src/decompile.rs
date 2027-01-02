@@ -109,7 +109,7 @@ mod jump_tests;
 mod known_flags;
 #[cfg(test)]
 mod layout_tests;
-mod left_over;
+pub mod left_over;
 pub mod library_types;
 pub mod limits;
 pub(crate) mod line_trace;

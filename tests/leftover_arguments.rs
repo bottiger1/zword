@@ -100,7 +100,11 @@ fn a_register_the_callee_does_not_use_is_named_and_kept() {
     msvc.check(
         "passes_ignored_twice",
         &["(rdx, rcx, v1)", "return sub_1800012e0(rcx, rdx, 0x4e)"],
-        &["(rdx, rcx, v1)", "return sub_1800012e0(rcx, rdx, 0x4e)"],
+        // `ignores` returns nothing, and neither does what ends in it.
+        &[
+            "(rdx, rcx, v1)",
+            "    sub_1800012e0(rcx, rdx, 0x4e); /* tail",
+        ],
     );
     // `sum(3, a, b, *p)`, variadic: the callee stores all four registers.
     msvc.check(

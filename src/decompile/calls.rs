@@ -665,6 +665,13 @@ pub trait CalleeSource {
         super::return_uses::DirectReads::Unknown
     }
 
+    /// Whether the function at `address` returns nothing, as its code, that of
+    /// the functions whose results it hands on and their callers in the image
+    /// show. For guesses only. A function of the image and the address alone.
+    fn returns_nothing(&self, _address: u64) -> super::left_over::Nothing {
+        super::left_over::Nothing::Unknown
+    }
+
     /// Whether some direct caller of the function at `address` reads more
     /// of what it leaves in XMM0 than the low lane of `lane_bits`
     /// (`CallerIndex::xmm0_vector_read`), or a decorated name says that the
