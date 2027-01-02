@@ -2039,6 +2039,9 @@ impl<'a> Context<'a> {
         if self.is_weak(pair) {
             row["weak_match"] = json!(true);
         }
+        if pair.open {
+            row["pair_unproven"] = json!("twins");
+        }
 
         if pair.basis == basis::STRUCTURE {
             row["evidence"] = json!(source::names(pair.sources));

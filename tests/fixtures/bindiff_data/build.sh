@@ -1013,3 +1013,12 @@ rm table_rest.map
 for e in 0 1; do gcc -O2 -fPIC -shared -nostdlib -s -DEDIT=$e -o slot_hooks_$e.so slot_hooks.c; done
 # Where cl is:
 #   for e in 0 1 2; do cl /nologo /O2 /LD /GS- /DEDIT=$e /Tc table_rest.c /Fe:table_rest_$e.dll /link /Brepro /NOENTRY /NODEFAULTLIB; done
+# call_chain.c and twin_calls.c, by the same gcc, and where cl is by cl.
+for s in call_chain twin_calls; do
+  gcc -O2 -fPIC -shared -nostdlib -s -Wl,--build-id=none -o ${s}_0.so $s.c
+  gcc -O2 -fPIC -shared -nostdlib -s -Wl,--build-id=none -DEDIT -o ${s}_1.so $s.c
+done
+#   for s in call_chain twin_calls; do
+#     cl /nologo /O2 /LD /GS- /Tc $s.c /Fe:${s}_0.dll /link /Brepro /NOENTRY /NODEFAULTLIB
+#     cl /nologo /O2 /LD /GS- /DEDIT /Tc $s.c /Fe:${s}_1.dll /link /Brepro /NOENTRY /NODEFAULTLIB
+#   done

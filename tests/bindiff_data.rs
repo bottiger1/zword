@@ -7900,6 +7900,59 @@ fn table_rest(store: &Path, stem: &str, edit: u32, suffix: &str) -> HashMap<Stri
 }
 
 #[test]
+fn a_caller_moved_to_another_function_of_the_same_code_is_not_identical() {
+    // first(), second() and third() each call another function than before,
+    // and no function was edited. The functions they call have one code and
+    // differ in their data.
+    let scratch = Scratch::new("bindiff-data-twin-chain");
+    let store = scratch.0.join("store");
+    for suffix in [".so", ".dll"] {
+        let classes = table_rest(&store, "call_chain", 1, suffix);
+        for name in ["first", "second", "third"] {
+            assert_ne!(classes[name], "identical", "{suffix} {name}: {classes:?}");
+        }
+        for name in ["middle_1", "middle_2", "middle_3"] {
+            assert_eq!(classes[name], "identical", "{suffix} {name}: {classes:?}");
+        }
+    }
+}
+
+#[test]
+fn a_call_to_an_edited_twin_is_proven_where_what_it_holds_says_which_it_is() {
+    // The code of both functions of each group was edited alike. In the
+    // first list their callers call the other one now.
+    let scratch = Scratch::new("bindiff-data-twin-calls");
+    let store = scratch.0.join("store");
+    for suffix in [".so", ".dll"] {
+        let classes = table_rest(&store, "twin_calls", 1, suffix);
+        for group in ["swap", "tail", "table", "ring", "moved"] {
+            for caller in ["first", "second"] {
+                let name = format!("{group}_{caller}");
+                assert_ne!(classes[&name], "identical", "{suffix} {name}: {classes:?}");
+            }
+        }
+        // A changed twin says of itself that nothing proves its pair.
+        let (old, new) = (
+            fixture(&format!("twin_calls_0{suffix}")),
+            fixture(&format!("twin_calls_1{suffix}")),
+        );
+        let changed = zword(
+            &store,
+            &["diff", &old, &new, "--view", "changed", "--limit", "256"],
+        );
+        let rows = changed["rows"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| row["pair_unproven"] == "twins"),
+            "{suffix}: {changed}"
+        );
+        // These call what they called, which its own text tells apart.
+        for name in ["word_first", "word_second"] {
+            assert_eq!(classes[name], "identical", "{suffix} {name}: {classes:?}");
+        }
+    }
+}
+
+#[test]
 fn a_writable_table_that_changed_behind_what_others_read_of_it_is_not_identical() {
     // No symbol says how long the table is, and fifth() reads one element
     // of it on its own. The edit lies behind that element, where all the

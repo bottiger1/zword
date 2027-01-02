@@ -234,14 +234,14 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
         rows.extend_from_slice(&pair.similarity.to_le_bytes());
         // The other kinds of change, and what is unproven of a changed pair,
         // or of same code past the four kinds above; bit 7 for a pair that
-        // refers to writable data.
+        // refers to writable data. Then whether the pair itself is unproven.
         let changed = !pair.same_code && !pair.identical;
         let unproven = if changed {
             pair.unproven
         } else {
             pair.unproven & !0xf
         } | u8::from(pair.assumes & matcher::WRITABLE != 0) << 7;
-        rows.extend_from_slice(&[(pair.changes >> 8) as u8, unproven, 0, 0]);
+        rows.extend_from_slice(&[(pair.changes >> 8) as u8, unproven, u8::from(pair.open), 0]);
     }
     let ordinals =
         |list: &[u32]| -> Vec<u8> { list.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -337,6 +337,7 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             unproven: (row[9] >> 2) & 0xf | row[17] & 0x7f,
             part: row[9] & 0x80 != 0,
             enters_changed: row[9] & 0x40 != 0,
+            open: row[18] & 1 != 0,
             changes: u16_at(&[row[10], row[16]], 0),
             sources: row[11] & 0x3f,
             assumes: if row[11] & 0x80 != 0 {
@@ -437,6 +438,7 @@ mod tests {
             sources: 0,
             part: false,
             enters_changed: false,
+            open: false,
             assumes: 0,
         }
     }
