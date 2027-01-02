@@ -418,3 +418,23 @@ fn a_number_left_in_its_register_may_be_an_argument_and_the_text_says_so() {
         }
     }
 }
+
+/// Eight arguments beside an array of the caller's that an index reaches,
+/// through a pointer and to a function that only jumps on through it: the list
+/// ends at the registers and says that it may go on.
+#[test]
+fn a_stack_argument_an_index_may_reach_is_not_left_out_in_silence() {
+    for image in ["left-o1.dll", "left-o2.dll", "left-o1.so", "left-o2.so"] {
+        for function in ["beside_an_array", "beside_an_array_and_on"] {
+            let text = image_text(image, function);
+            let call = (text.lines())
+                .find(|line| {
+                    ["rdx, rdx, rdx", "rsi, rsi, rsi"]
+                        .iter()
+                        .any(|list| line.contains(list))
+                })
+                .unwrap_or_else(|| panic!("{image} {text}"));
+            assert!(call.contains(", ?"), "{image} {function} {text}");
+        }
+    }
+}

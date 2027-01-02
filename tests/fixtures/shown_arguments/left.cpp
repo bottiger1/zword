@@ -106,3 +106,17 @@ EXPORT long long beside_an_array(long long *p, unsigned long long n)
     long long v = kept[n % 7] + 3;
     return eight(v, n, n, n, n, n, v, n) + kept[(n + 1) % 7];
 }
+// The same through a function that only jumps on.
+NOINLINE long long on_to_eight(long long a, long long b, long long c, long long d, long long e,
+                               long long f, long long g, long long h)
+{
+    return eight(a, b, c, d, e, f, g, h);
+}
+EXPORT long long beside_an_array_and_on(long long *p, unsigned long long n)
+{
+    long long kept[7];
+    for (int i = 0; i < 7; i++)
+        kept[i] = p[i] ^ size;
+    long long v = kept[n % 7] + 3;
+    return on_to_eight(v, n, n, n, n, n, v, n) + kept[(n + 1) % 7];
+}

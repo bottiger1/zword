@@ -4695,6 +4695,8 @@ pub(crate) struct Frame {
     /// give (`indexed_start`). An array starts there, or above where the index
     /// is never zero (`text[c - '0']`).
     array: Option<i64>,
+    /// Where an array an index that is not negative counts from begins.
+    starts: BTreeSet<i64>,
     /// Entry-relative offsets of the stores.
     stored: BTreeSet<i64>,
 }
@@ -4773,10 +4775,14 @@ impl Frame {
     }
 
     /// Whether nothing but an address with an index in it reaches the slot.
+    /// The sum may count from the slot itself and add the rest of the array's
+    /// place after the index (`[rsp + rbx*8 + 10h]` behind two pushes).
     fn indexed_only(&self, offset: i64, bytes: i64) -> bool {
         let end = offset.saturating_add(bytes);
         self.reached(offset, bytes)
-            && !self.escapes_slot(offset, bytes)
+            && [&self.taken, &self.starts]
+                .into_iter()
+                .all(|places| places.range(offset..end).next().is_none())
             && !self
                 .loaded
                 .iter()
@@ -4799,6 +4805,7 @@ impl Frame {
             taken: BTreeSet::new(),
             indexed: None,
             array: None,
+            starts: BTreeSet::new(),
             stored: BTreeSet::new(),
         };
         let escape = |frame: &mut Self, id: ValueId| {
@@ -4893,6 +4900,7 @@ impl Frame {
             let start = offset.saturating_add(least_step(function, sum));
             frame.index_from(start);
             frame.escaped.insert(start);
+            frame.starts.insert(start);
         }
         frame
     }
@@ -6997,9 +7005,11 @@ fn moved_unknown_left_out(
 }
 
 /// Whether the first stack argument slot after those `args` shows was
-/// written for this call of a variadic function, whose code does not say how
-/// many it takes, and is no argument only because an index into the frame
-/// may reach it.
+/// written for this call and is no argument only because an index into the
+/// frame may reach it. The callee is a variadic function, whose code does not
+/// say how many it takes, or one reached through a pointer, of which nothing
+/// is known, here or at the end of the function called, and `args` fill the
+/// registers.
 fn variable_argument_in_doubt(
     function: &Function,
     site: &CallSite,
@@ -7012,7 +7022,20 @@ fn variable_argument_in_doubt(
     let Some(convention) = site.convention else {
         return false;
     };
-    if told_arguments(function, site, prototype, callees).saved == 0 {
+    let unknown = matches!(site.target, Target::Indirect { .. })
+        || reads_address(function, site, convention)
+            .is_some_and(|address| callees.hands_on_stack(address, convention));
+    let unknown = unknown
+        && prototype.is_none()
+        && args
+            .iter()
+            .filter(|arg| {
+                matches!(arg.place, ArgPlace::Register(_))
+                    && (arg.float.is_none() || convention == CallConvention::MicrosoftX64)
+            })
+            .count()
+            == argument_registers(convention).len();
+    if !unknown && told_arguments(function, site, prototype, callees).saved == 0 {
         return false;
     }
     let shown = args
