@@ -168,8 +168,9 @@ pub(crate) enum Write {
     /// `v += 24;`: changed in place by so much.
     Step(i64),
     /// `v = *(uint64_t*)(rsp - 0x80);`: what one of these of
-    /// [`Body::frame_writes`] wrote there.
-    Frame(Vec<usize>),
+    /// [`Body::frame_writes`] wrote there, where that is known (else none),
+    /// and the word's offset from the stack pointer at entry.
+    Frame { writers: Vec<usize>, word: i64 },
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -218,6 +219,9 @@ pub(crate) enum Sink {
     Global(u64),
     /// `<access through base at offset, pointer-wide> = v;`
     Store { base: String, offset: i64 },
+    /// `*(uint64_t*)(rsp - 0x80) = v;`: the word's offset from the stack
+    /// pointer at entry.
+    Frame(i64),
     /// `*(uint64_t*)v = &g;`: what `v` points to begins with the address of
     /// the global, a class's table where it is one.
     Begins(u64),
@@ -757,7 +761,7 @@ fn text_place<'c>(
         Some(Some(Sink::Global(_) | Sink::Store { .. })) => {
             return holds(step().is_some_and(|step| step.value == at));
         }
-        Some(Some(Sink::Begins(_))) => return None,
+        Some(Some(Sink::Begins(_) | Sink::Frame(_))) => return None,
         Some(None) => {}
     }
     // `v2 = v1;`
@@ -870,7 +874,11 @@ impl Body {
                 && let Some(kept) = lines.iter().map(|line| at.get(line).copied()).collect()
                 && let Some(var) = self.vars.get_mut(&name)
             {
-                var.writes[write] = Write::Frame(kept);
+                let word = read.1;
+                var.writes[write] = Write::Frame {
+                    writers: kept,
+                    word,
+                };
                 var.below |= above;
             }
         }
@@ -884,7 +892,10 @@ impl Body {
 
     /// The variables that get what is kept in the frame, by whatever way.
     fn kept(&self) -> std::collections::BTreeSet<String> {
-        self.made_from(|var| (var.writes.iter()).any(|write| matches!(write, Write::Frame(_))))
+        self.made_from(|var| {
+            (var.writes.iter())
+                .any(|write| matches!(write, Write::Frame { writers, .. } if !writers.is_empty()))
+        })
     }
 
     /// The variables `first` says and those that get their value by way of
@@ -908,8 +919,8 @@ impl Body {
                 .filter(|(name, var)| {
                     !below.contains(*name)
                         && var.writes.iter().any(|write| match write {
-                            Write::Frame(writes) => {
-                                (writes.iter()).any(|&at| from(&self.frame_writes[at].1, &below))
+                            Write::Frame { writers, .. } => {
+                                (writers.iter()).any(|&at| from(&self.frame_writes[at].1, &below))
                             }
                             write => from(write, &below),
                         })
@@ -1204,6 +1215,13 @@ impl Body {
                 last.insert(index);
             }
             let word = assigned.filter(|_| write == Write::Value);
+            let write = match word {
+                Some(word) => Write::Frame {
+                    writers: Vec::new(),
+                    word,
+                },
+                None => write,
+            };
             let var = self.var(&name);
             let at = var.writes.len();
             events.insert(index, Event::Write(at));
@@ -1530,8 +1548,13 @@ impl Body {
         if found.is_none() && table.is_none() {
             return None;
         }
+        let frame = (found.is_some() && pointer_bytes == 8)
+            .then(|| kept_words::written(&operand::code(text)?))
+            .flatten();
         let sink = if let Some(at) = line.lone(&place).and_then(|token| line.global(token)) {
             Sink::Global(at)
+        } else if let Some((word, _)) = frame {
+            Sink::Frame(word)
         } else {
             let mut inside = (0..line.tokens.len())
                 .filter(|&index| line.variable(index) && place.contains(&line.span(index).start));
@@ -2062,6 +2085,12 @@ pub(crate) trait Facts {
     /// The same of the global that `address` is in.
     fn several_global(&self, _address: u64) -> bool {
         false
+    }
+    /// What the set states the 8 bytes at `word` from the stack pointer at
+    /// entry to be, and its name: a local variable the debug information
+    /// places there, or a member of one.
+    fn local(&mut self, _word: i64) -> Option<(Ty, String)> {
+        None
     }
     /// Whether the member `name` of type `ty` is a pointer to a function of a
     /// known prototype.
@@ -2738,27 +2767,109 @@ impl Solver<'_, '_> {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
-            Write::Frame(writers) => {
-                let mut one: Option<Fact> = None;
-                for &writer in writers {
-                    let (line, write) = &self.body.frame_writes[writer];
-                    match (self.evaluate(write, found, *line), &one) {
-                        (Evaluated::Null, _) => {}
-                        (Evaluated::Typed(fact), None) => one = Some(fact),
-                        (Evaluated::Typed(fact), Some(one))
-                            if self.facts.same(&fact.ty, &one.ty) => {}
-                        _ => return Evaluated::Unknown,
-                    }
+            Write::Frame { writers, word } => match self.kept(writers, found) {
+                Evaluated::Unknown => {
+                    (self.local(*word)).map_or(Evaluated::Unknown, Evaluated::Typed)
                 }
-                one.map_or(Evaluated::Null, |fact| {
-                    Evaluated::Typed(fact.then("kept in the frame".to_owned()))
-                })
-            }
+                kept => kept,
+            },
             Write::Null => Evaluated::Null,
             Write::Value | Write::Literal => Evaluated::Unknown,
             Write::Times(_) => Evaluated::Unknown,
             Write::Step(_) | Write::Modified => Evaluated::Modified,
         }
+    }
+
+    /// What the lines `writers` keep in a word of the frame, where all keep
+    /// the same.
+    fn kept(&mut self, writers: &[usize], found: &Found) -> Evaluated {
+        if writers.is_empty() {
+            return Evaluated::Unknown;
+        }
+        let mut one: Option<Fact> = None;
+        for &writer in writers {
+            let (line, write) = &self.body.frame_writes[writer];
+            match (self.evaluate(write, found, *line), &one) {
+                (Evaluated::Null, _) => {}
+                (Evaluated::Typed(fact), None) => one = Some(fact),
+                (Evaluated::Typed(fact), Some(one)) if self.facts.same(&fact.ty, &one.ty) => {}
+                _ => return Evaluated::Unknown,
+            }
+        }
+        one.map_or(Evaluated::Null, |fact| {
+            Evaluated::Typed(fact.then("kept in the frame".to_owned()))
+        })
+    }
+
+    /// Takes back what the set states of the frame ([`Solver::local`]) where
+    /// anything else known of the variable is of another type: the source
+    /// converted the pointer there, so it says nothing of the variable.
+    fn frame_last(
+        &mut self,
+        var: &Evidence,
+        found: &Found,
+        start: Option<&Evaluated>,
+        writes: &mut [Evaluated],
+        sinks: &mut [Option<Fact>],
+    ) {
+        let mut stated = vec![false; writes.len()];
+        for (at, write) in var.writes.iter().enumerate() {
+            if let Write::Frame { writers, .. } = write {
+                stated[at] = matches!(writes[at], Evaluated::Typed(_))
+                    && matches!(self.kept(writers, found), Evaluated::Unknown);
+            }
+        }
+        let framed = |at: usize| matches!(var.sinks[at], Sink::Frame(_));
+        if !stated.contains(&true) && !(0..sinks.len()).any(framed) {
+            return;
+        }
+        let typed = |value: &Evaluated| match value {
+            Evaluated::Typed(fact) => Some(fact.ty.clone()),
+            _ => None,
+        };
+        let mut others: Vec<Ty> = start.and_then(typed).into_iter().collect();
+        others.extend(
+            (writes.iter().zip(&stated))
+                .filter_map(|(write, stated)| (!stated).then(|| typed(write)).flatten()),
+        );
+        others.extend((sinks.iter().enumerate()).filter_map(|(at, taken)| {
+            let taken = taken.as_ref().filter(|_| !framed(at))?;
+            Some(taken.ty.clone())
+        }));
+        let against = |others: &[Ty], ty: &Ty| {
+            (others.iter()).any(|other| !self.is_a(other, ty) && !self.is_a(ty, other))
+        };
+        for (write, _) in writes
+            .iter_mut()
+            .zip(&stated)
+            .filter(|(_, stated)| **stated)
+        {
+            if typed(write).is_some_and(|ty| against(&others, &ty)) {
+                *write = Evaluated::Unknown;
+            }
+        }
+        // A place in the frame takes a pointer of another type as the bytes
+        // it is.
+        others.extend(writes.iter().filter_map(typed));
+        for (at, taken) in sinks.iter_mut().enumerate() {
+            if framed(at)
+                && taken
+                    .as_ref()
+                    .is_some_and(|fact| against(&others, &fact.ty))
+            {
+                *taken = None;
+            }
+        }
+    }
+
+    /// The pointer the set states a word of the frame to be: a local variable
+    /// the debug information places there, or a member of one.
+    fn local(&mut self, word: i64) -> Option<Fact> {
+        let (ty, name) = self.facts.local(word)?;
+        self.loaded(&ty, &name).then(|| Fact {
+            ty,
+            chain: vec![format!("{name} in the frame as the set types it")],
+        })
     }
 
     /// The one class all calls and stores take the variable as, where what
@@ -2831,6 +2942,9 @@ impl Solver<'_, '_> {
                 .map(|fact| fact.then("returned".into())),
             Sink::Global(at) => self
                 .global(*at, false)
+                .map(|fact| fact.then("stored into it".into())),
+            Sink::Frame(word) => self
+                .local(*word)
                 .map(|fact| fact.then("stored into it".into())),
             Sink::Store { base, offset } => {
                 let fact = self.known(base, found, line)?;
@@ -2951,16 +3065,17 @@ impl Solver<'_, '_> {
             Evaluated::Null => true,
             Evaluated::Unknown => {
                 known.trusting
-                    && matches!(
-                        write,
+                    && match write {
                         Some(
                             Write::Copy(_)
-                                | Write::Load { .. }
-                                | Write::Through { .. }
-                                | Write::Scaled { .. }
-                                | Write::Frame(_)
-                        )
-                    )
+                            | Write::Load { .. }
+                            | Write::Through { .. }
+                            | Write::Scaled { .. },
+                        ) => true,
+                        // Without a writer nothing found later types it.
+                        Some(Write::Frame { writers, .. }) => !writers.is_empty(),
+                        _ => false,
+                    }
             }
             Evaluated::Modified => false,
         }
@@ -3583,6 +3698,7 @@ impl Solver<'_, '_> {
             }
             Sink::Returned => self.facts.stated_return(),
             Sink::Global(at) => self.facts.global(*at),
+            Sink::Frame(word) => self.facts.local(*word).map(|(ty, _)| ty),
             Sink::Store { base, offset } => {
                 let holder = self.known(base, found, 0)?;
                 (self.facts)
@@ -3718,7 +3834,7 @@ impl Solver<'_, '_> {
                 Callee::Slot { .. } | Callee::Pointer(_) => false,
             },
             Sink::Returned => self.facts.stated_return().is_some(),
-            Sink::Global(_) => true,
+            Sink::Global(_) | Sink::Frame(_) => true,
             Sink::Store { base, .. } => self.stated.contains_key(base),
             Sink::Begins(_) => false,
         }
@@ -3763,6 +3879,9 @@ impl Solver<'_, '_> {
                 || (self.facts.inside_global(*at, None)).is_none(),
                 |ty| self.facts.untyped_pointer(&ty),
             ),
+            Write::Frame { writers, word } if writers.is_empty() => {
+                (self.facts.local(*word)).is_none_or(|(ty, _)| self.facts.untyped_pointer(&ty))
+            }
             _ => false,
         }
     }
@@ -3819,7 +3938,7 @@ impl Solver<'_, '_> {
                     *line = place.line;
                 }
             }
-            let writes: Vec<Evaluated> = var
+            let mut writes: Vec<Evaluated> = var
                 .writes
                 .iter()
                 .zip(&lines.0)
@@ -3831,12 +3950,13 @@ impl Solver<'_, '_> {
             {
                 continue;
             }
-            let sinks: Vec<Option<Fact>> = var
+            let mut sinks: Vec<Option<Fact>> = var
                 .sinks
                 .iter()
                 .zip(&lines.1)
                 .map(|(sink, &line)| self.taken(name, sink, found, line))
                 .collect();
+            self.frame_last(var, found, start.as_ref(), &mut writes, &mut sinks);
             let alone = self.alone(name, var, found, &writes, &sinks);
             let mut lone = false;
             let asks = var
@@ -4603,6 +4723,10 @@ pub(crate) trait Stated {
     fn several_global(&self, _address: u64) -> bool {
         false
     }
+    /// See [`Facts::local`]; of the function at `entry`.
+    fn local(&mut self, _entry: u64, _word: i64) -> Option<(Ty, String)> {
+        None
+    }
     /// See [`Facts::to_function`].
     fn to_function(&self, _ty: &Ty) -> bool {
         false
@@ -5090,6 +5214,10 @@ impl Facts for Function<'_, '_> {
 
     fn several_global(&self, address: u64) -> bool {
         self.propagator.stated.several_global(address)
+    }
+
+    fn local(&mut self, word: i64) -> Option<(Ty, String)> {
+        self.propagator.stated.local(self.entry, word)
     }
 
     fn to_function(&self, ty: &Ty) -> bool {

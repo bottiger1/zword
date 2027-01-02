@@ -185,6 +185,8 @@ struct Types {
     puppy_slots: Vec<i64>,
     /// A constructor returns its object.
     returns_this: bool,
+    /// What the variables in the frame are, by their offsets.
+    frame: HashMap<i64, Ty>,
 }
 
 impl Types {
@@ -310,6 +312,11 @@ impl Stated for Types {
 
     fn global(&self, address: u64) -> Option<Ty> {
         self.globals.get(&address).cloned()
+    }
+
+    fn local(&mut self, _: u64, word: i64) -> Option<(Ty, String)> {
+        let ty = self.frame.get(&word)?.clone();
+        Some((ty, "spot".into()))
     }
 }
 
@@ -1191,6 +1198,57 @@ fn a_pointer_kept_in_the_frame_has_its_type_when_read_back() {
     assert_eq!(found("0"), dogs);
     assert_eq!(found("rsi"), Vec::new());
     assert_eq!(found("rsi + 1"), Vec::new());
+}
+
+/// A variable in the frame that is a `Dog *` types what is read from it and
+/// stored to it, but not what the function has as a `Cat *`: the source
+/// converted that.
+#[test]
+fn a_variable_in_the_frame_types_only_what_nothing_else_does() {
+    let found = |spot: Option<Ty>, lines: [&str; 3]| {
+        let mut types = takers().sign(0x1000, None, &[named("Cat"), named("Dog"), int()]);
+        types.frame.extend(spot.map(|ty| (-0x20, ty)));
+        let [first, second, third] = lines;
+        solved_lines(
+            Graph::default(),
+            &mut types,
+            &[
+                "void sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+                first,
+                second,
+                third,
+                "}",
+            ],
+        )
+    };
+    let read = |taker| {
+        [
+            "    uint64_t v1 = *(uint64_t*)(rsp - 0x20);",
+            taker,
+            "    *(uint32_t*)(v1 + 8) = 1;",
+        ]
+    };
+    let v1 = |ty| vec![("v1".to_owned(), named(ty))];
+    let dog = || Some(named("Dog"));
+    assert_eq!(found(None, read("    sub_900(0);")), []);
+    assert_eq!(found(dog(), read("    sub_900(0);")), v1("Dog"));
+    assert_eq!(found(dog(), read("    sub_100(v1);")), v1("Dog"));
+    assert_eq!(found(None, read("    sub_200(v1);")), v1("Cat"));
+    assert_eq!(found(dog(), read("    sub_200(v1);")), v1("Cat"));
+
+    let stored = |given| {
+        [
+            given,
+            "    *(uint64_t*)(rsp - 0x20) = v1;",
+            "    *(uint32_t*)(v1 + 8) = 1;",
+        ]
+    };
+    let unknown = "    uint64_t v1 = *(uint64_t*)(rdx + 8);";
+    assert_eq!(found(None, stored(unknown)), []);
+    assert_eq!(found(dog(), stored(unknown)), v1("Dog"));
+    assert_eq!(found(dog(), stored("    uint64_t v1 = rsi;")), v1("Dog"));
+    assert_eq!(found(None, stored("    uint64_t v1 = rdi;")), v1("Cat"));
+    assert_eq!(found(dog(), stored("    uint64_t v1 = rdi;")), v1("Cat"));
 }
 
 /// The variable, the line and the type that holds there.

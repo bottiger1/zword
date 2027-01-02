@@ -12750,6 +12750,10 @@ impl flow::Stated for Context<'_> {
             .is_some_and(|(start, ty)| self.several_pointers(&ty, address - start))
     }
 
+    fn local(&mut self, entry: u64, word: i64) -> Option<(Ty, String)> {
+        self.local_at(entry, word)
+    }
+
     fn to_function(&self, ty: &Ty) -> bool {
         matches!(self.strip(ty), Ty::Pointer { to, .. }
             if matches!(self.strip(&to), Ty::Function(_)))

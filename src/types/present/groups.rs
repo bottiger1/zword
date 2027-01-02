@@ -21,6 +21,10 @@
 //! those that take it so ([`flow::Rests::alone`]), has a variable for itself also
 //! where others are of that type.
 //!
+//! A function whose prototype returns nothing hands no value on: its
+//! `return v1;` reads none, and is shown without it. What other calls left in
+//! the register for it alone is no value of the variable.
+//!
 //! One type beside values without one is not enough where these may be made of
 //! the pointer: `v1 = f(k); ... v1 = v1 & ~7;` stays one number.
 //!
@@ -28,6 +32,8 @@
 //! of those. No line is added: a new variable is declared where it gets its one
 //! value, or beside others in a line that declares `uint64_t`s; without either
 //! the variable stays whole.
+
+use std::ops::Range;
 
 use super::*;
 use crate::decompile::{
@@ -42,6 +48,10 @@ struct Change {
     end: usize,
     text: String,
 }
+
+/// The variables split otherwise than where every `return` is a reader, with
+/// the lines of those that are none and where the value stands in them.
+type Left = BTreeMap<String, Vec<(usize, Range<usize>)>>;
 
 /// The new name of each group of a variable, `None` for the one it has.
 type Names = BTreeMap<usize, Option<String>>;
@@ -73,18 +83,47 @@ pub(super) fn apply(
 ) -> Option<Applied> {
     let whole = shown(lines)?;
     let types = |lines: &[SourceLine]| types(lines, &whole);
-    let Some((changes, expected)) = planned(set, entry, lines, held, &whole, &types) else {
-        return Some(standing_alone(whole, lines));
-    };
-    let split = changed(lines, &changes);
-    // Each has the type it was split for, and the text rests on no more.
-    let applied = shown(&split).filter(|applied| {
-        (expected.iter()).all(|(name, kind)| applied.declared.get(name) == kind.as_ref())
-            && applied.unproven == whole.unproven
-            && applied.prototype == whole.prototype
-            && applied.declares == whole.declares
-    });
-    let Some(applied) = applied else {
+    // A `return` shown without its value reads none. Where the text split so is
+    // not as expected, that `return` counts as a reader.
+    let handed: BTreeSet<String> = (parts(&without_returned(lines, &whole)).into_iter())
+        .map(|part| part.name)
+        .collect();
+    let mut tried = false;
+    let mut split = None;
+    for returned in [BTreeSet::new(), handed] {
+        if tried && returned.is_empty() {
+            break;
+        }
+        let plan = planned(set, entry, lines, held, &whole, &types, &returned);
+        let Some((changes, expected, left)) = plan else {
+            break;
+        };
+        tried = true;
+        let lines_split = changed(lines, &changes);
+        // Each has the type it was split for, and the text rests on no more.
+        let applied = shown(&lines_split).filter(|applied| {
+            (expected.iter()).all(|(name, kind)| applied.declared.get(name) == kind.as_ref())
+                && applied.unproven == whole.unproven
+                && applied.prototype == whole.prototype
+                && applied.declares == whole.declares
+                && (!left
+                    || without_returned(&lines_split, applied)
+                        .iter()
+                        .zip(&without_returned(lines, &whole))
+                        .all(|(new, old)| has_result(new) == has_result(old)))
+        });
+        if let Some(applied) = applied {
+            split = Some((applied, changes, lines_split));
+            break;
+        }
+        if !left {
+            break;
+        }
+    }
+    let Some((applied, changes, split)) = split else {
+        if !tried {
+            return Some(standing_alone(whole, lines));
+        }
         refused();
         return shown(lines).map(|whole| standing_alone(whole, lines));
     };
@@ -121,6 +160,11 @@ fn standing_alone(mut applied: Applied, lines: &[SourceLine]) -> Applied {
 /// The changes of `lines` that split variables, and the type each of the names
 /// is to be declared with. `None` where no variable is split; one
 /// that `whole`, what is shown without that, declares has its type as it is.
+///
+/// A `return` that `whole` shows without its value reads none; of the
+/// variables in `returned`, and of one that cannot be declared split so, it is
+/// a reader. The last of the answer: whether any is split otherwise than with
+/// it as a reader.
 #[allow(clippy::type_complexity)]
 fn planned(
     set: &AnnotationSet,
@@ -129,9 +173,30 @@ fn planned(
     held: Option<&str>,
     whole: &Applied,
     types: &dyn Fn(&[SourceLine]) -> Option<Applied>,
-) -> Option<(Vec<Vec<Change>>, Vec<(String, Option<String>)>)> {
+    returned: &BTreeSet<String>,
+) -> Option<(Vec<Vec<Change>>, Vec<(String, Option<String>)>, bool)> {
     let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
-    let mut found = parts(&texts);
+    let read = parts(&texts);
+    let mut found: Vec<Parts> = (parts(&without_returned(lines, whole)).into_iter())
+        .filter_map(|part| match returned.contains(&part.name) {
+            true => read.iter().find(|other| other.name == part.name).cloned(),
+            false => Some(part),
+        })
+        .collect();
+    // The variables that are in other groups without what such a `return` reads.
+    // The value goes from these `return`s: another line may not take it for a
+    // reader of what is left under the name.
+    let mut left: Left = (found.iter())
+        .filter(|part| !read.contains(part))
+        .map(|part| (part.name.clone(), Vec::new()))
+        .collect();
+    for (at, (line, edits)) in lines.iter().zip(&whole.edits).enumerate() {
+        if let Some((name, value)) = value_left_out(line, edits)
+            && let Some(places) = left.get_mut(name)
+        {
+            places.push((at, value));
+        }
+    }
     // A name or a type a user gave is the whole variable's.
     found.retain(|part| {
         let key = format!("0x{entry:x}/{}", part.name);
@@ -167,12 +232,13 @@ fn planned(
                 .collect()
         })
         .collect();
-    let changes = changes(&texts, &found, &each, false)?;
+    let changes = changes(&texts, &found, &each, (false, &left))?;
     let tried = changed(lines, &changes);
     let trial = types(&tried)?;
     let tried: Vec<String> = tried.into_iter().map(|line| line.text).collect();
     let mut names = fresh();
     let mut split: Vec<(Parts, Names, Vec<(String, Option<String>)>)> = Vec::new();
+    let mut again: Vec<String> = Vec::new();
     for (part, each) in found.into_iter().zip(each) {
         let mut kinds: BTreeMap<usize, Option<&String>> = (each.iter())
             .map(|(&group, name)| {
@@ -220,52 +286,79 @@ fn planned(
         {
             continue;
         }
-        // The value the declaration gives keeps the name, or else those
-        // without a type, or else the first.
-        let kinds: BTreeMap<usize, Kind> = (kinds.into_iter())
-            .map(|(group, kind)| (group, (kind, alone.contains(&group).then_some(group))))
-            .collect();
-        let own = match part.given {
-            Some(group) => kinds.get(&group).copied()?,
-            None => (kinds.values().find(|(kind, _)| kind.is_none()))
-                .or_else(|| kinds.values().next())
-                .copied()?,
+        let named = |apart: bool| {
+            let mut free = names.clone();
+            // The value the declaration gives keeps the name, or else those
+            // without a type, or else the first.
+            let kinds: BTreeMap<usize, Kind> = (kinds.iter())
+                .map(|(&group, &kind)| {
+                    // So is a value left over, where its line can declare one.
+                    let unread = || {
+                        apart
+                            && !part.reads.contains_key(&group)
+                            && matches!(part.sets[&group][..], [at] if may_declare(&texts, at, &[at]))
+                    };
+                    let own = alone.contains(&group) || unread();
+                    (group, (kind, own.then_some(group)))
+                })
+                .collect();
+            let own = match part.given {
+                Some(group) => kinds.get(&group).copied()?,
+                None => (kinds.values().find(|(kind, _)| kind.is_none()))
+                    .or_else(|| kinds.values().next())
+                    .copied()?,
+            };
+            // What a call that returns nothing is said to give, and nothing reads,
+            // keeps the name alone: the call then stands without it. Beside other
+            // values it may be all that is left of the variable.
+            let nothing = (part.given).filter(|group| {
+                whole.void_values.contains(&part.home) && part.sets[group].len() == 1
+            });
+            let mut by_kind: BTreeMap<Kind, Option<String>> = match nothing {
+                Some(_) => BTreeMap::new(),
+                None => BTreeMap::from([(own, None)]),
+            };
+            for (_, &kind) in (kinds.iter()).filter(|(group, _)| Some(**group) != nothing) {
+                by_kind.entry(kind).or_insert_with(|| free.next());
+            }
+            // Whatever the one nothing reads is declared as, it stands by itself.
+            let unread =
+                |kind: &Kind| (kind.1).is_some_and(|group| !part.reads.contains_key(&group));
+            let expected: Vec<(String, Option<String>)> = (by_kind.iter())
+                .filter(|(kind, _)| !unread(kind))
+                .map(|((kind, _), name)| {
+                    let name = name.as_ref().unwrap_or(&part.name).clone();
+                    (name, kind.cloned())
+                })
+                .collect();
+            let new: Names = (kinds.iter())
+                .map(|(&group, kind)| match Some(group) == nothing {
+                    true => (group, None),
+                    false => (group, by_kind[kind].clone()),
+                })
+                .collect();
+            // One that cannot be declared stays whole.
+            self::changes(
+                &texts,
+                std::slice::from_ref(&part),
+                std::slice::from_ref(&new),
+                (true, &left),
+            )?;
+            Some((new, expected, free))
         };
-        // What a call that returns nothing is said to give, and nothing reads,
-        // keeps the name alone: the call then stands without it. Beside other
-        // values it may be all that is left of the variable.
-        let nothing = (part.given)
-            .filter(|group| whole.void_values.contains(&part.home) && part.sets[group].len() == 1);
-        let mut by_kind: BTreeMap<Kind, Option<String>> = match nothing {
-            Some(_) => BTreeMap::new(),
-            None => BTreeMap::from([(own, None)]),
-        };
-        for (_, &kind) in (kinds.iter()).filter(|(group, _)| Some(**group) != nothing) {
-            by_kind.entry(kind).or_insert_with(|| names.next());
+        let over = left.contains_key(&part.name);
+        match (over.then(|| named(true)).flatten()).or_else(|| named(false)) {
+            Some((new, expected, free)) => {
+                names = free;
+                split.push((part, new, expected));
+            }
+            None if over => again.push(part.name.clone()),
+            None => {}
         }
-        let expected = (by_kind.iter())
-            .map(|((kind, _), name)| {
-                let name = name.as_ref().unwrap_or(&part.name).clone();
-                (name, kind.cloned())
-            })
-            .collect();
-        let new: Names = (kinds.iter())
-            .map(|(&group, kind)| match Some(group) == nothing {
-                true => (group, None),
-                false => (group, by_kind[kind].clone()),
-            })
-            .collect();
-        // One that cannot be declared stays whole.
-        if self::changes(
-            &texts,
-            std::slice::from_ref(&part),
-            std::slice::from_ref(&new),
-            true,
-        )
-        .is_some()
-        {
-            split.push((part, new, expected));
-        }
+    }
+    if !again.is_empty() {
+        let returned = returned.iter().cloned().chain(again).collect();
+        return planned(set, entry, lines, held, whole, types, &returned);
     }
     if split.is_empty() {
         return None;
@@ -278,8 +371,42 @@ fn planned(
         names.push(new);
         expected.extend(kinds);
     }
-    let changes = self::changes(&texts, &found, &names, true)?;
-    Some((changes, expected))
+    let changes = self::changes(&texts, &found, &names, (true, &left))?;
+    let over = found.iter().any(|part| left.contains_key(&part.name));
+    Some((changes, expected, over))
+}
+
+/// The texts of `lines` with blanks for each variable a `return` has that
+/// `shown` leaves out ([`Context::no_result`]).
+fn without_returned(lines: &[SourceLine], shown: &Applied) -> Vec<String> {
+    (lines.iter().zip(&shown.edits))
+        .map(|(line, edits)| {
+            let mut text = line.text.clone();
+            if let Some((_, value)) = value_left_out(line, edits) {
+                text.replace_range(value.clone(), &" ".repeat(value.len()));
+            }
+            text
+        })
+        .collect()
+}
+
+/// The variable `line` returns where its `edits` leave that out, and what
+/// stands between the `return` and its `;`.
+fn value_left_out<'l>(line: &'l SourceLine, edits: &[LineEdit]) -> Option<(&'l str, Range<usize>)> {
+    let code = operand::code(&line.text)?;
+    let from = return_keyword(&code)? + "return".len();
+    let value = code[from..].trim_end().strip_suffix(';')?;
+    let start = from + value.len() - value.trim_start().len();
+    let name = line.text.get(start..start + value.trim().len())?;
+    (is_identifier(name) && !has_result(&edited_line(line, edits)))
+        .then(|| (name, from..from + value.len()))
+}
+
+/// Whether `text` returns a value.
+fn has_result(text: &str) -> bool {
+    operand::code(text).is_some_and(|code| {
+        return_keyword(&code).is_some_and(|at| code[at + "return".len()..].trim() != ";")
+    })
 }
 
 /// What is left of `name` above a byte written into it.
@@ -290,11 +417,13 @@ fn above_byte(name: &str) -> String {
 /// What gives the groups of `found` their names and declares the new ones, for
 /// each line of `texts`. `None` where a name finds no place for that; without
 /// `strict` it is declared at its first value then, to ask for its type alone.
+/// Of a variable `left` has, a value nothing reads may be declared at its own
+/// line too, and the `return`s it lists lose their value.
 fn changes(
     texts: &[String],
     found: &[Parts],
     names: &[Names],
-    strict: bool,
+    (strict, left): (bool, &Left),
 ) -> Option<Vec<Vec<Change>>> {
     let mut out: Vec<Vec<Change>> = vec![Vec::new(); texts.len()];
     let mut listed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -308,6 +437,13 @@ fn changes(
                 });
             }
         }
+        for (line, value) in left.get(&part.name).into_iter().flatten() {
+            out[*line].push(Change {
+                start: value.start,
+                end: value.end,
+                text: String::new(),
+            });
+        }
         let new: BTreeSet<&String> = names.values().flatten().collect();
         for name in new {
             let of = |lines: &BTreeMap<usize, Vec<usize>>| -> Vec<usize> {
@@ -316,8 +452,11 @@ fn changes(
                     .flat_map(|(group, _)| lines.get(group).cloned().unwrap_or_default())
                     .collect()
             };
-            let (sets, reads) = (of(&part.sets), of(&part.reads));
+            let (sets, mut reads) = (of(&part.sets), of(&part.reads));
             let first = *sets.iter().min()?;
+            if left.contains_key(&part.name) && reads.is_empty() {
+                reads.push(first);
+            }
             let alone = matches!(sets[..], [at] if may_declare(texts, at, &reads));
             let list = match plain_list(&texts[part.home]) {
                 true => Some(part.home),
@@ -805,7 +944,13 @@ fn joined(changes: &[Change], edits: &[LineEdit], text: &str) -> Vec<LineEdit> {
                 start: from,
                 end: before(end),
                 text: shown,
-                kind: inside.first().map_or("value", |edit| edit.kind),
+                kind: (inside.first()).map_or(
+                    match of_change {
+                        Some((.., change)) if change.text.is_empty() => "return",
+                        _ => "value",
+                    },
+                    |edit| edit.kind,
+                ),
                 was: text.get(start..end).unwrap_or_default().to_owned(),
             }
         })

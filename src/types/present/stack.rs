@@ -155,6 +155,55 @@ impl Context<'_> {
         out
     }
 
+    /// The type and name of the 8 bytes at `word` from the stack pointer at the
+    /// entry of the function at `entry`, where the one variable the debug
+    /// information places in any of them is there, or a member of it that is
+    /// no union's.
+    pub(super) fn local_at(&mut self, entry: u64, word: i64) -> Option<(Ty, String)> {
+        if entry != self.entry {
+            return None;
+        }
+        let end = word.checked_add(8)?;
+        let mut holding = self.slots.iter().filter(|&(&start, var)| {
+            start < end
+                && (self.size_of(&var.ty))
+                    .and_then(|size| start.checked_add_unsigned(size))
+                    .is_none_or(|past| word < past)
+        });
+        let (&start, var) = holding.next()?;
+        if holding.next().is_some() || self.shared_slots.contains(&start) {
+            return None;
+        }
+        let ty = var.ty.clone();
+        let name = var.name.clone().unwrap_or_default();
+        let at = u64::try_from(word - start).ok()?;
+        let pointer = Ty::Pointer {
+            to: Box::new(ty.clone()),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        if at.checked_add(8)? > self.size_of(&ty)?
+            || flow::Stated::shared(self, &pointer, word - start, 8)
+        {
+            return None;
+        }
+        let (ty, member) = self.member_type(&ty, word - start, 8)?;
+        // The text reads the elements of a table of pointers as addresses: a
+        // variable of its type would have a conversion at each of them.
+        if let Ty::Pointer { to, .. } = self.strip(&ty)
+            && matches!(self.strip(&to), Ty::Pointer { .. })
+        {
+            return None;
+        }
+        Some(
+            if at == 0 && matches!(self.strip(&ty), Ty::Pointer { .. }) && member == "[0]" {
+                (ty, name)
+            } else {
+                (ty, format!("{name}.{member}"))
+            },
+        )
+    }
+
     /// The types of the stack objects whose addresses the calls of the
     /// function pass, by their offset from the entry stack pointer. The lines
     /// of `solved` have types of their own.
